@@ -25,8 +25,33 @@ const StreamTune STREAM_TUNE_DEFAULT = {
     500u,  /* same_ms (PLAN 5.4) */
     2000u, /* stale_ms (PLAN 5.6) */
     2000u, /* send_stall_ms (H3) */
-    2000u  /* err_stop_ms (H3) */
+    2000u, /* err_stop_ms (H3) */
+    3000u  /* noframe_ms (F1) */
 };
+
+/* F1: a time compare between threads. mcp_net (core 1) and mcp_enc (core 3) read the clock on different cores, so one
+ * thread's stamp can be a few ms ahead of the other's "now": the unsigned difference then wrapped to about 4e9 and every
+ * frame looked stale (S-FIT row C, zero frames). The age is signed and a negative age is 0. */
+static uint32_t age_ms(uint32_t now, uint32_t then)
+{
+    int32_t d = (int32_t)(now - then);
+    return (d < 0) ? 0u : (uint32_t)d;
+}
+
+/* Same, and the skew seen is kept (under the lock) for the host tests and the stopped record's reader. */
+static uint32_t age_ms_note(StreamCtx *st, uint32_t now, uint32_t then)
+{
+    int32_t d = (int32_t)(now - then);
+    if (d < 0 && (uint32_t)(-(int64_t)d) > st->skew_ms) {
+        st->skew_ms = (uint32_t)(-(int64_t)d);
+    }
+    return age_ms(now, then);
+}
+
+static uint32_t sat8(uint32_t n)
+{
+    return (n > 255u) ? 255u : n;
+}
 
 /* ---- the ladder (pure) ------------------------------------------------------------------------------------------- */
 
@@ -431,7 +456,9 @@ static int do_start(Session *s, StreamCtx *st, const StreamReq *req)
     st->state = STREAM_IDLE;
     st->abort = 0u;
     st->payload_len = 0u;
-    st->last_start_ms = now - 1000u;
+    st->last_start_ms = now;
+    st->started = 0u;
+    st->pump_ms = now;
     st->last_emit_ms = now;
     st->refusing = 0u;
     st->err_active = 0u;
@@ -439,6 +466,11 @@ static int do_start(Session *s, StreamCtx *st, const StreamReq *req)
     st->drops = 0u;
     st->have_real = 0;
     st->last_valid = 0;
+    st->n_drop_stale = 0u;
+    st->n_drop_refused = 0u;
+    st->n_drop_replaced = 0u;
+    st->n_drop_unusable = 0u;
+    st->skew_ms = 0u;
     st->running = 1u;
     plat_unlock();
     return (session_ok(s, NULL, 0u) != 0) ? 1 : 0;
@@ -645,10 +677,10 @@ typedef struct {
     int last_valid;
     uint32_t last_key;
     uint32_t last_crc[3];
-    uint32_t last_emit_ms;
+    uint32_t emit_age_ms; /* since the last accepted frame, on mcp_net's clock (F1) */
 } EncSnap;
 
-static int do_encode(StreamCtx *st, const EncSnap *sn, uint32_t t0)
+static int do_encode(StreamCtx *st, const EncSnap *sn)
 {
     StreamEff e = stream_effective(&sn->req, sn->rung, &st->tune);
     ShotGeom g[3];
@@ -692,7 +724,7 @@ static int do_encode(StreamCtx *st, const EncSnap *sn, uint32_t t0)
         changed = 1;
     }
     if (!changed) {
-        if ((uint32_t)(t0 - sn->last_emit_ms) >= st->tune.same_ms) {
+        if (sn->emit_age_ms >= st->tune.same_ms) {
             st->same_tick = plat_ticks();
             return ENC_SAME;
         }
@@ -743,11 +775,12 @@ int stream_want_frame(struct CmdCtx *c, uint32_t now_ms)
     /* QUIET: no capture; mcp_net (stream_pump) does the stop, so this thread never gives a buffer back */
     if (st->running && !c->link.quiet_on) {
         e = stream_effective(&st->req, st->lad.rung, &st->tune);
-        if ((uint32_t)(now_ms - st->last_start_ms) >= 1000u / ((e.fps == 0u) ? 1u : e.fps)) {
+        if (!st->started || age_ms_note(st, now_ms, st->last_start_ms) >= 1000u / ((e.fps == 0u) ? 1u : e.fps)) {
             if (st->state == STREAM_IDLE) {
                 go = 1;
             } else if (st->state == STREAM_READY) {
                 st->n_dropped++; /* newest wins at every rung: the waiting frame is replaced */
+                st->n_drop_replaced++;
                 st->drops++;
                 go = 1;
             }
@@ -755,6 +788,7 @@ int stream_want_frame(struct CmdCtx *c, uint32_t now_ms)
         if (go) {
             st->state = STREAM_ENCODING;
             st->last_start_ms = now_ms;
+            st->started = 1u;
         }
     }
     plat_unlock();
@@ -840,10 +874,12 @@ int stream_encode(struct CmdCtx *c)
     sn.last_valid = st->last_valid;
     sn.last_key = st->last_key;
     memcpy(sn.last_crc, st->last_crc, sizeof sn.last_crc);
-    sn.last_emit_ms = st->last_emit_ms;
+    /* mcp_enc's own clock against mcp_net's stamp; when that reads negative (mcp_enc behind) fall back to mcp_net's two
+     * stamps, which can only lag by one pump pass */
+    sn.emit_age_ms = ((int32_t)(t0 - st->last_emit_ms) >= 0) ? (uint32_t)(t0 - st->last_emit_ms) : age_ms(st->pump_ms, st->last_emit_ms);
     plat_unlock();
 
-    rc = do_encode(st, &sn, t0);
+    rc = do_encode(st, &sn);
     dt = (uint32_t)(plat_now_ms() - t0) + st->inject_enc_ms;
 
     plat_lock();
@@ -924,7 +960,7 @@ static Adv tx_advance(StreamCtx *st, Session *s, uint32_t stall_ms)
     if (st->tx_off == 0u) {
         return ADV_REFUSED;
     }
-    if (n == 0u && (uint32_t)(now - st->tx_progress_ms) > stall_ms) {
+    if (n == 0u && age_ms(now, st->tx_progress_ms) > stall_ms) {
         return ADV_CLOSE;
     }
     return ADV_MORE;
@@ -960,18 +996,19 @@ static int tx_conclude(struct CmdCtx *c, Adv res)
         ladder_note(st, c, now);
     } else if (res == ADV_REFUSED) {
         st->n_dropped++;
+        st->n_drop_refused++;
         st->drops++;
         if (!st->refusing) {
             st->refusing = 1u;
             st->refused_since_ms = now;
-        } else if ((uint32_t)(now - st->refused_since_ms) >= MCP_SEND_STALL_MS) {
+        } else if (age_ms(now, st->refused_since_ms) >= MCP_SEND_STALL_MS) {
             closing = 1; /* the peer stopped reading (PROTOCOL.md section 1) */
         }
         ladder_note(st, c, now);
     } else {
         st->refusing = 0u;
         st->last_emit_ms = now;
-        st->send_ms = (uint32_t)(now - st->tx_t0);
+        st->send_ms = age_ms(now, st->tx_t0);
         st_ring_add(st->tx_seq, 0u, send_tk);
         if (st->tx_kind == STREAM_KIND_REAL) {
             unsigned i;
@@ -1051,6 +1088,8 @@ int stream_pump(struct CmdCtx *c, Session *s)
     uint8_t *out;
     uint32_t t0;
     uint64_t tk0;
+    int stale;
+    uint32_t prev_pump;
     ProtoHeader h;
     if (c == NULL || c->stream == NULL || s == NULL) {
         return 0;
@@ -1058,6 +1097,8 @@ int stream_pump(struct CmdCtx *c, Session *s)
     st = c->stream;
     plat_lock();
     now = plat_now_ms(); /* after the lock: a frame finished while we waited must not look newer than now */
+    prev_pump = st->pump_ms;
+    st->pump_ms = now;
     if (st->state == STREAM_SENDING && st->tx_sess == s && !st->tx_busy) {
         st->tx_busy = 1u; /* a half-sent frame: one more try */
         plat_unlock();
@@ -1077,6 +1118,29 @@ int stream_pump(struct CmdCtx *c, Session *s)
         return send_note(c, s);
     }
     if (st->state != STREAM_READY) {
+        /* F1: nothing accepted by the socket for noframe_ms, and nothing half sent: say so (a healthy stream sends a
+         * real or a same record at least every same_ms, so this is never a quiet but working stream) */
+        if (st->state != STREAM_SENDING && age_ms(now, st->last_emit_ms) >= st->tune.noframe_ms) {
+            uint32_t why = STREAM_WHY_SILENT;
+            uint32_t big = 0u;
+            uint32_t detail;
+            if (st->n_drop_stale > big) {
+                big = st->n_drop_stale;
+                why = STREAM_WHY_STALE;
+            }
+            if (st->n_drop_refused > big) {
+                big = st->n_drop_refused;
+                why = STREAM_WHY_REFUSED;
+            }
+            if (st->n_drop_replaced > big) {
+                big = st->n_drop_replaced;
+                why = STREAM_WHY_REPLACED;
+            }
+            detail = (why << 24) | (sat8(st->n_drop_stale) << 16) | (sat8(st->n_drop_refused) << 8) | sat8(st->n_drop_replaced);
+            plat_unlock();
+            stream_stop_why(c, MCP_E_IO, detail);
+            return send_note(c, s);
+        }
         plat_unlock();
         return 0;
     }
@@ -1092,7 +1156,17 @@ int stream_pump(struct CmdCtx *c, Session *s)
 
     t0 = plat_now_ms(); /* before the tag: the HMAC over up to 64 KB counts in send_ms (S8) */
     tk0 = plat_ticks();
-    if ((uint32_t)(now - st->ready_ms) > st->tune.stale_ms || (kind == STREAM_KIND_SAME && !st->have_real)) {
+    plat_lock();
+    /* stale only when both ages say so: mcp_enc's stamp (age_ms clamps a skewed one) and mcp_net's own bound, the time
+     * since the previous pump pass, which a frame made after it cannot exceed (no cross-core compare) */
+    stale = age_ms_note(st, now, st->ready_ms) > st->tune.stale_ms && age_ms(now, prev_pump) > st->tune.stale_ms;
+    if (stale) {
+        st->n_drop_stale++;
+    } else if (kind == STREAM_KIND_SAME && !st->have_real) {
+        st->n_drop_unusable++;
+    }
+    plat_unlock();
+    if (stale || (kind == STREAM_KIND_SAME && !st->have_real)) {
         return tx_conclude(c, ADV_DROP); /* PLAN 5.6: nothing older than 2 s goes out as if it were current */
     }
     if (s->tx.next > 0xFFFFFFFFu) {

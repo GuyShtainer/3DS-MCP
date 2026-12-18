@@ -779,7 +779,7 @@ uint32_t plat_now_ms(void)
 {
     struct timespec ts;
     if (px.manual_time) {
-        return px.now_ms;
+        return px.now_ms + px.skew_ms; /* a test's per-thread clock offset (wraps like the tick does) */
     }
     if (timespec_get(&ts, TIME_UTC) == 0) {
         return 0;

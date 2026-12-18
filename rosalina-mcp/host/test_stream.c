@@ -657,7 +657,9 @@ static void test_stalled_peer(void)
         }
         expect(cnt >= 1 && g_f[cnt - 1].h.type == PT_FRAME, "after the peer reads again: a frame");
     }
-    /* never reading for MCP_SEND_STALL_MS: the link closes */
+    /* F1: a peer that takes no byte of any frame for noframe_ms is stopped with a record (which cannot go out on a
+     * socket that takes nothing, so the link closes); the 60 s MCP_SEND_STALL_MS rule now only backs a stalled stream
+     * whose frames are accepted in part (test_resumable) */
     px.net_room_on = 1;
     px.net_room = 0;
     rc = 0;
@@ -666,8 +668,8 @@ static void test_stalled_peer(void)
         tick(100);
         rc = stream_step(&g_c);
     }
-    expect(rc == 1, "no byte accepted for MCP_SEND_STALL_MS: close");
-    expect(k >= 600, "and not before");
+    expect(rc == 1, "no byte accepted for noframe_ms: stopped, the link closes");
+    expect(k >= 25 && k <= 40 && !stream_running(&g_c), "and not before noframe_ms (about 3 s)");
     px.net_room_on = 0;
 
     px.net_room_on = 0;
@@ -1306,6 +1308,98 @@ static void test_start_busy_jpeg(void)
            "START once the JPEG side is idle: OK");
 }
 
+/* ---- F1: cross-core clock skew and the no-frame stopped record ------------------------------------------------------- */
+
+/* mcp_enc's clock is `skew` ms off mcp_net's (S-FIT row C: every frame dropped as stale, zero frames on the wire). The
+ * encoder-side calls run with px.skew_ms set, the pump without. +50: the stamp is ahead of net's now (the old unsigned
+ * difference wrapped); -3000: the stamp is 3 s behind (the old compare called it stale). */
+static void enc_side(uint32_t skew, int (*fn)(void))
+{
+    px.skew_ms = skew;
+    (void)fn();
+    px.skew_ms = 0u;
+}
+
+static int fn_want_and_encode(void)
+{
+    return (stream_want_frame(&g_c, plat_now_ms()) == 1 && stream_encode(&g_c) == 0) ? 1 : 0;
+}
+
+static void test_skew(void)
+{
+    static const uint32_t skews[2] = { 50u, 0u - 3000u };
+    unsigned k;
+    for (k = 0; k < 2u; k++) {
+        RFrame r;
+        int closed = 0;
+        int cnt;
+        const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+        expect(world(MCP_ROLE_STREAM) == 0, "skew: open");
+        expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "skew: START");
+        tick(100);
+        enc_side(skews[k], fn_want_and_encode);
+        expect(g_st.state == STREAM_READY, "skew: a frame is ready");
+        tick(5);
+        expect(stream_pump(&g_c, &g_s) == 0, "skew: pump");
+        cnt = collect(g_f, 4);
+        expect(cnt == 1 && check_real(&g_f[0], 1, 0) == 1u, "skew: the frame goes out, not dropped as stale");
+        expect(g_st.n_drop_stale == 0u && g_st.n_real == 1u, "skew: no stale drop counted");
+    }
+    /* mcp_enc 300 ms behind: an unchanged picture inside same_ms is NOT a SAME (the old compare wrapped to "due") */
+    {
+        RFrame r;
+        int closed = 0;
+        int cnt;
+        const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+        expect(world(MCP_ROLE_STREAM) == 0, "skew same: open");
+        expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "skew same: START");
+        tick(100);
+        enc_side(0u - 300u, fn_want_and_encode);
+        tick(5);
+        expect(stream_pump(&g_c, &g_s) == 0 && collect(g_f, 4) == 1, "skew same: the real frame");
+        tick(100);
+        enc_side(0u - 300u, fn_want_and_encode);
+        expect(g_st.state == STREAM_IDLE && g_st.n_skipped >= 1u, "skew same: nothing to send inside same_ms");
+        tick(5);
+        expect(stream_pump(&g_c, &g_s) == 0, "skew same: pump");
+        cnt = collect(g_f, 4);
+        expect(cnt == 0, "skew same: no SAME record sent early");
+    }
+}
+
+static void test_noframe_note(void)
+{
+    RFrame r;
+    int closed = 0;
+    unsigned code = 0;
+    uint32_t detail = 0;
+    int cnt;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    /* mcp_enc makes nothing at all: after noframe_ms the Mac is told, reason SILENT */
+    expect(world(MCP_ROLE_STREAM) == 0, "noframe: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "noframe: START");
+    tick(STREAM_TUNE_DEFAULT.noframe_ms - 100u);
+    expect(stream_pump(&g_c, &g_s) == 0 && stream_running(&g_c) && collect(g_f, 4) == 0, "noframe: before the time, silent");
+    tick(200);
+    (void)stream_pump(&g_c, &g_s);
+    cnt = collect(g_f, 4);
+    expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_SILENT && (detail & 0xFFFFFFu) == 0u,
+           "noframe: stopped record IO, reason SILENT, no drops");
+    expect(!stream_running(&g_c) && !g_arena_used, "noframe: the stream is stopped, arena back");
+    /* every frame stale: the reason is STALE and the stale count is in the detail */
+    expect(world(MCP_ROLE_STREAM) == 0, "noframe stale: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "noframe stale: START");
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0, "noframe stale: a frame is ready");
+    tick(STREAM_TUNE_DEFAULT.stale_ms + 500u);
+    expect(stream_pump(&g_c, &g_s) == 0 && g_st.n_drop_stale == 1u && stream_running(&g_c), "noframe stale: dropped as stale, still running");
+    tick(600);
+    (void)stream_pump(&g_c, &g_s);
+    cnt = collect(g_f, 4);
+    expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_STALE && ((detail >> 16) & 0xFFu) == 1u,
+           "noframe stale: stopped record IO, reason STALE, one stale drop");
+}
+
 int main(void)
 {
     test_rungs();
@@ -1330,6 +1424,8 @@ int main(void)
     test_modes();
     test_ring_ticks();
     test_start_busy_jpeg();
+    test_skew();
+    test_noframe_note();
     printf("test_stream: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }
