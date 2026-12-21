@@ -9,12 +9,15 @@ written by a tiny stdlib-only writer. The combo is data the tool reads, never so
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import os
 import re
 import tempfile
 import tomllib
-from collections.abc import Sequence
+import contextlib
+import contextvars
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +33,10 @@ ENV_LINK_PORT = "THREEDS_MCP_LINK_PORT"  # test hook: the Rosalina-MCP link's TC
 ENV_FTP_USER = "THREEDS_MCP_FTP_USER"  # the console ftpd login; both variables or neither
 ENV_FTP_PASS = "THREEDS_MCP_FTP_PASS"
 ENV_TOOLS = "THREEDS_MCP_TOOLS"  # tool group (core | default | all); overrides console.toml's `tools`; empty = unset
+
+ONE_CONSOLE_ID = "n1"  # the console whose files stay where they always were (MULTI-CONSOLE 2.1)
+CONSOLES_FOLDER = "consoles"  # every other console: <config>/consoles/<id>/ and <state>/consoles/<id>/
+CONSOLE_ID_PATTERN = re.compile(r"[a-z][a-z0-9]{1,7}")  # a hostname or a serial can never become an id
 
 DEFAULT_COMBO = "L+DOWN+SELECT"  # Rosalina's own default; the operator remaps it by hand later
 
@@ -53,6 +60,51 @@ def state_dir() -> Path:
     """Return the state directory (``THREEDS_MCP_STATE_DIR`` or the default)."""
     value = os.environ.get(ENV_STATE_DIR)
     return Path(value) if value else Path.home() / ".local" / "state" / "3ds-mcp"
+
+
+_CURRENT_CONSOLE: contextvars.ContextVar[str] = contextvars.ContextVar("threeds_mcp_current_console", default=ONE_CONSOLE_ID)
+
+
+def current_console_id() -> str:
+    """The id the code runs for: ``n1`` unless a slot's call or build runs inside ``using_console`` (MULTI-CONSOLE 2.2). Every
+    reader below that takes no id (``read_console_config``, ``resolve_host``, ``read_ftp_login``, ``read_rosalina_key``,
+    ``link.client.default_link_target``) reads this, so a slot's code reaches its own console's files without every call site
+    passing the id. Task and thread-offload contexts inherit it."""
+    return _CURRENT_CONSOLE.get()
+
+
+@contextlib.contextmanager
+def using_console(console_id: str) -> Iterator[None]:
+    """Run the block for ``console_id`` (see ``current_console_id``)."""
+    token = _CURRENT_CONSOLE.set(validate_console_id(console_id))
+    try:
+        yield
+    finally:
+        _CURRENT_CONSOLE.reset(token)
+
+
+def validate_console_id(console_id: str) -> str:
+    """Return ``console_id`` when it has the id form (``n1``, ``o3``: a letter, then 1 to 7 lower-case letters or digits);
+    raise ConfigError otherwise. The message never repeats the value (it could be a hostname)."""
+    if not isinstance(console_id, str) or CONSOLE_ID_PATTERN.fullmatch(console_id) is None:
+        raise ConfigError("a console id is a letter and 1 to 7 lower-case letters or digits, for example n1 or o2")
+    return console_id
+
+
+def console_config_dir(console_id: str = ONE_CONSOLE_ID) -> Path:
+    """The config folder of ``console_id``: today's folder for ``n1``, ``<config>/consoles/<id>`` for every other id."""
+    validate_console_id(console_id)
+    if console_id == ONE_CONSOLE_ID:
+        return config_dir()
+    return config_dir() / CONSOLES_FOLDER / console_id
+
+
+def console_state_dir(console_id: str = ONE_CONSOLE_ID) -> Path:
+    """The state folder of ``console_id``: today's folder for ``n1``, ``<state>/consoles/<id>`` for every other id."""
+    validate_console_id(console_id)
+    if console_id == ONE_CONSOLE_ID:
+        return state_dir()
+    return state_dir() / CONSOLES_FOLDER / console_id
 
 
 def guard_socket_path() -> Path:
@@ -90,9 +142,9 @@ def loopback_port(variable: str, host: str | None, default: int) -> int:
     return port
 
 
-def console_toml_path() -> Path:
-    """Return the path of ``console.toml``."""
-    return config_dir() / "console.toml"
+def console_toml_path(console_id: str | None = None) -> Path:
+    """Return the path of ``console.toml`` (of ``console_id``; ``n1`` is today's file)."""
+    return console_config_dir(console_id or current_console_id()) / "console.toml"
 
 
 @dataclass(frozen=True)
@@ -253,9 +305,9 @@ def write_console_config(config: ConsoleConfig, path: Path | None = None) -> Pat
     return target
 
 
-def read_console_config(path: Path | None = None) -> ConsoleConfig:
-    """Read ``console.toml``; raise ConfigError when missing, malformed or hostless."""
-    target = path or console_toml_path()
+def read_console_config(path: Path | None = None, *, console_id: str | None = None) -> ConsoleConfig:
+    """Read ``console.toml`` (of ``console_id`` unless ``path`` is given); raise ConfigError when missing, malformed or hostless."""
+    target = path or console_toml_path(console_id)
     try:
         data = tomllib.loads(target.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -323,11 +375,11 @@ def env_tools() -> str | None:
     return os.environ.get(ENV_TOOLS) or None
 
 
-def resolve_host(override: str | None) -> str:
-    """Return the console host: the ``--host`` override if given, else console.toml."""
+def resolve_host(override: str | None, console_id: str | None = None) -> str:
+    """Return the console host: the ``--host`` override if given, else the console's ``console.toml``."""
     if override:
         return validate_host(override)
-    return read_console_config().host
+    return read_console_config(console_id=console_id).host
 
 
 OUTSIDE_COMBO_BUTTONS = frozenset({"L", "R", "Y"})
@@ -355,17 +407,19 @@ def validate_combo_for_outside(combo: str | Sequence[str]) -> str | None:
     return None
 
 
-def read_ftp_login(path: Path | None = None) -> tuple[str, str] | None:
-    """The ftpd login: ``THREEDS_MCP_FTP_USER`` + ``THREEDS_MCP_FTP_PASS`` when set, else ``console.toml`` ``[ftp]``
-    ``user`` + ``password``; None when neither is given. Raises ConfigError for half a login or a malformed table.
+def read_ftp_login(path: Path | None = None, *, console_id: str | None = None) -> tuple[str, str] | None:
+    """The ftpd login: ``THREEDS_MCP_FTP_USER`` + ``THREEDS_MCP_FTP_PASS`` when set (``n1`` only: one login for every
+    console would be wrong), else the console's ``console.toml`` ``[ftp]`` ``user`` + ``password``; None when neither is
+    given. Raises ConfigError for half a login or a malformed table.
 
     The password is a secret: callers must never print or log it (the messages here never hold it)."""
+    console_id = console_id or current_console_id()
     user, password = os.environ.get(ENV_FTP_USER), os.environ.get(ENV_FTP_PASS)
-    if user is not None or password is not None:
+    if console_id == ONE_CONSOLE_ID and (user is not None or password is not None):
         if not user or password is None:
             raise ConfigError(f"set both {ENV_FTP_USER} and {ENV_FTP_PASS}, or neither")
         return user, password
-    target = path or console_toml_path()
+    target = path or console_toml_path(console_id)
     try:
         data = tomllib.loads(target.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -385,17 +439,26 @@ ROSALINA_KEY_NAME = "rosalina-key.bin"
 ROSALINA_KEY_LEN = 32
 
 
-def rosalina_key_path() -> Path:
-    """Return the path of the Rosalina-MCP link key (inside the config folder, never in a repo)."""
-    return config_dir() / ROSALINA_KEY_NAME
+class KeyShared(ConfigError):
+    """Two console ids would hold the same link key (MULTI-CONSOLE 2.1, S1). ``ids`` names both; the key is never shown."""
+
+    def __init__(self, ids: tuple[str, str]) -> None:
+        super().__init__(f"{ids[0]} and {ids[1]} would share one link key; each console needs its own (re-key one with "
+                         f"`rosalina install --sd MOUNT --console <id> --new-key`)")
+        self.ids = ids
 
 
-def read_rosalina_key() -> bytes | None:
-    """Return the stored link key, or None when there is none. Raises ConfigError when the file is not 32 bytes.
+def rosalina_key_path(console_id: str = ONE_CONSOLE_ID) -> Path:
+    """Return the path of the Rosalina-MCP link key of ``console_id`` (inside the config folder, never in a repo)."""
+    return console_config_dir(console_id) / ROSALINA_KEY_NAME
+
+
+def read_rosalina_key(console_id: str | None = None) -> bytes | None:
+    """Return the stored link key of ``console_id``, or None when there is none. Raises ConfigError when the file is not 32 bytes.
 
     The key is a secret: callers must never print or log it.
     """
-    path = rosalina_key_path()
+    path = rosalina_key_path(console_id or current_console_id())
     try:
         key = path.read_bytes()
     except FileNotFoundError:
@@ -405,20 +468,49 @@ def read_rosalina_key() -> bytes | None:
     return key
 
 
-def store_rosalina_key(key: bytes) -> Path:
-    """Store the 32-byte link key in the config folder with file mode 0600 and return the path.
+def key_ids_with_folders() -> list[str]:
+    """Every id that has a config folder: ``n1`` (always listed) and each ``consoles/<id>`` of the id form, sorted."""
+    root = config_dir() / CONSOLES_FOLDER
+    try:
+        names = sorted(entry.name for entry in root.iterdir() if entry.is_dir() and CONSOLE_ID_PATTERN.fullmatch(entry.name))
+    except OSError:
+        names = []
+    return [ONE_CONSOLE_ID, *(name for name in names if name != ONE_CONSOLE_ID)]
+
+
+def find_key_owner(key: bytes, *, excluding: str | None = None) -> str | None:
+    """The id of another console whose stored key equals ``key`` (compared here, on the Mac only), or None. A key file
+    that cannot be read or has the wrong size is skipped: it equals nothing."""
+    for other in key_ids_with_folders():
+        if other == excluding:
+            continue
+        try:
+            other_key = rosalina_key_path(other).read_bytes()
+        except OSError:
+            continue
+        if len(other_key) == ROSALINA_KEY_LEN and hmac.compare_digest(other_key, key):
+            return other
+    return None
+
+
+def store_rosalina_key(key: bytes, console_id: str = ONE_CONSOLE_ID, *, replace: bool = False) -> Path:
+    """Store the 32-byte link key of ``console_id`` in the config folder with file mode 0600 and return the path.
 
     The key is written to a new 0600 file and moved into place, so it is never readable by others, not even briefly.
-    An existing key is replaced only by the same bytes; a different key raises ConfigError (nothing is replaced here).
+    An existing key is replaced only by the same bytes; a different key raises ConfigError, unless ``replace`` (the
+    ``--new-key --replace`` and ``pair --replace`` ways). A key equal to another id's key raises ``KeyShared`` first.
     """
     if len(key) != ROSALINA_KEY_LEN:
         raise ConfigError(f"the link key must be {ROSALINA_KEY_LEN} bytes")
-    existing = read_rosalina_key()
-    if existing is not None:
+    other = find_key_owner(key, excluding=console_id)
+    if other is not None:
+        raise KeyShared((console_id, other))
+    existing = read_rosalina_key(console_id)
+    if existing is not None and not replace:
         if existing != key:
             raise ConfigError("a different link key is already stored; it is never replaced")
-        return rosalina_key_path()
-    target = rosalina_key_path()
+        return rosalina_key_path(console_id)
+    target = rosalina_key_path(console_id)
     target.parent.mkdir(parents=True, exist_ok=True)
     part = target.with_name(target.name + ".part")
     part.unlink(missing_ok=True)
@@ -429,6 +521,7 @@ def store_rosalina_key(key: bytes) -> Path:
         os.fsync(handle.fileno())
     os.replace(part, target)
     if target.read_bytes() != key:
-        target.unlink(missing_ok=True)
+        if existing is None:
+            target.unlink(missing_ok=True)
         raise ConfigError(f"{target.name} read back differently from what was written")
     return target

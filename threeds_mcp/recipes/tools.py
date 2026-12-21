@@ -135,14 +135,19 @@ def _first_line(runner: Runner) -> str:
         return ""
 
 
-def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]:
-    """The four recipe tools. ``services`` is called per use (it needs the registry, which exists only after ``assemble``)."""
+def build_recipe_tools(services: Callable[[], RecipeServices], *, open_probe: Callable[[Callable[[], bool]], None] | None = None) -> list[ToolSpec]:
+    """The four recipe tools. ``services`` is called per use (it needs the registry, which exists only after ``assemble``).
+    ``open_probe`` is handed ``() -> bool`` (a recipe run is open), once: the dispatcher's per-spec resolver for ``n3ds_recipe_next``
+    and ``n3ds_recipe_end`` asks which slot holds the open run (MULTI-CONSOLE R2-N10)."""
     live: list[Runner] = []
 
     def runner_now() -> Runner | None:
         if live and live[0].state == "ended":
             live.clear()
         return live[0] if live else None
+
+    if open_probe is not None:
+        open_probe(lambda: runner_now() is not None)
 
     # ---------------------------------------------------------------------------------------------- check
     async def n3ds_recipe_check(recipe: str | None = None, inputs: dict[str, str] | None = None) -> ToolResult:

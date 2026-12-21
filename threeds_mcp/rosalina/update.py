@@ -3,7 +3,7 @@
 Human-only (never an agent tool). The console stores the file as ``rosalina.cxi.new``, reads it back from its SD card and
 checks it, and renames nothing: a person presses A on the console's MCP page to use it from the next boot, or X to discard
 it. This command prints the same eight hex digits the page shows (the first four bytes of the SHA-256) so the person can
-see that the page offers the file just sent. Exit code: 0 staged, 1 the console did not stage it or the outcome is unknown,
+see that the page offers the file just sent. Exit code: 0 staged and offered, 1 the console did not stage it or the outcome is unknown,
 2 a local problem (nothing was sent). The key is never printed.
 """
 
@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
+from threeds_mcp.config import ONE_CONSOLE_ID, state_dir
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
@@ -27,8 +28,11 @@ def run_update(
     build_dir: Path | None = None,
     set_name: str | None = None,
     link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
+    latch_dir: Path | None = None,
+    console_id: str | None = None,
 ) -> int:
-    """Check the build file on this Mac, send it as SELF_UPDATE and report."""
+    """Check the build file on this Mac, send it as SELF_UPDATE and report. ``latch_dir`` and ``console_id`` are the console's own
+    state folder and id (``--console``); None is today's single state folder and ``n1``."""
     if target is None:
         print("3ds-mcp rosalina update: no link key is stored; pair first (`3ds-mcp pair`), or use `rosalina install`.", file=err)
         return 2
@@ -42,27 +46,63 @@ def run_update(
     label = f"mcp-{number}" if number else "this build"
     try:
         with link_factory(target) as lk:
-            settled = FsOps(lk).self_update(build.data, number)
+            ops = FsOps(lk)
+            _before(err, ops.status())
+            settled = ops.self_update(build.data, number)
+            after = ops.status() if settled.kind is ResultKind.OK else None
     except KeyboardInterrupt:  # the human cut the settle short; the request may have gone out, so latch (safe side)
-        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.")
+        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir, console_id)
     if settled.kind is ResultKind.OK:
+        if not _offered(err, after, build.sha256):
+            return 1
         print(f"staged: {label}, sha {short}. The console read the file back from its card and checked it; nothing is "
               f"renamed yet. On the console's MCP page press A to use it from the next boot, or X to discard it. The page "
-              f"must show \"Update ready: ... sha {short}\".", file=out)
+              f"must show \"Update ready: ... sha {short}\". Press A on the MCP page before the console restarts: a reboot "
+              f"(power, n3ds_reboot, or closing System Settings) deletes the staged file. Shut the Rosalina menu before "
+              f"staging.", file=out)
         return 0
     if settled.kind is ResultKind.REFUSED:
         print(f"3ds-mcp rosalina update: refused ({settled.code}); nothing was sent: {settled.message}", file=err)
         return 2
+    if settled.kind is ResultKind.FAILED and settled.code == "low_memory":
+        print(f"3ds-mcp rosalina update: the console had no work arena ({settled.code}): shut the Rosalina menu (no arena is "
+              f"taken while it is open) and run again. An update staged earlier is unchanged.", file=err)
+        return 1
     if settled.kind is ResultKind.FAILED:
         print(f"3ds-mcp rosalina update: the console did not stage it ({settled.code}): {settled.message} The staged "
               f"file is deleted; the installed module is unchanged.", file=err)
         return 1
-    return _unknown(err, settled.code, settled.message)
+    return _unknown(err, settled.code, settled.message, latch_dir, console_id)
 
 
-def _unknown(err: TextIO, code: str, message: str) -> int:
+def _before(err: TextIO, settled) -> None:
+    """The console's state before staging: warn when an app runs (never its title id) and name the boot."""
+    status = settled.value if settled.kind is ResultKind.OK else None
+    if status is None:
+        return
+    if status.running_title:  # read and not zero; the id is never printed (privacy)
+        print("3ds-mcp rosalina update: An app is running. Close it first: closing System Settings restarts the console, "
+              "and any restart deletes a staged update.", file=err)
+    print(f"3ds-mcp rosalina update: the console is at boot {status.boot_count}.", file=err)
+
+
+def _offered(err: TextIO, settled, sha256: str) -> bool:
+    """After an OK: True when the console offers the file just sent (or the offer could not be re-read: said, not UNKNOWN)."""
+    status = settled.value if settled is not None and settled.kind is ResultKind.OK else None
+    if status is None:
+        print("3ds-mcp rosalina update: the offer was not re-checked (the status read after the stage failed); the stage "
+              "itself was confirmed. Look at the MCP page.", file=err)
+        return True
+    if status.staged_update is True and status.staged_sha4 == bytes.fromhex(sha256[:8]):
+        return True
+    print("3ds-mcp rosalina update: the console answered OK but does not offer the file now (STATUS 113/114). Stage it "
+          "again, and look at the MCP page.", file=err)
+    return False
+
+
+def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None, console_id: str | None = None) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina update: {code}")
+        latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."

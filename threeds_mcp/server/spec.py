@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -50,6 +50,9 @@ class ToolSpec:
     # The kit reasons this tool can return (KIT-PLAN R11, R12): tests/test_fixlines.py checks that every kit reason is
     # declared by some tool. Empty for a tool with no kit reason.
     reasons: frozenset[Reason] = frozenset()
+    # R2-N10: a CONSOLE-kind tool that takes no ``console`` names its slot here. ``resolver(slots)`` gets the dispatcher's slots by id and
+    # returns the ids it means (the recipe run's pinned console, a group's members); none found is REFUSED ``CONSOLE_REQUIRED``.
+    resolver: Callable[[Mapping[str, Any]], Sequence[str]] | None = None
 
     def __post_init__(self) -> None:
         if not self.name.startswith("n3ds_"):

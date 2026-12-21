@@ -17,7 +17,6 @@ import anyio
 from threeds_mcp.config import ConfigError
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
-from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -79,12 +78,13 @@ def build_small_tools(
         """Server state: latch first, then fence, lock, guard, lease, last-seen Luma, flags, run. Sends no frame to the console (one ICMP echo to its address, no TCP, only when the cached route code is no_route)."""
         guard = await console.guard.status()
         record = gate.peek_latch()
-        latch = guard.latch or record or gate.memory_latch
+        guard_latch = gate.status_latch(guard)  # this console's own (R2-S1)
+        latch = guard_latch or record or gate.memory_latch or gate.group_latch_reason()
         luma = console.gdb.last_luma()
         holder = gate.lock.holder()
         run = console.run.current()
         data = {
-            "latch": {"set": latch is not None, "reason": latch, "guard": guard.latch, "record": record},
+            "latch": {"set": latch is not None, "reason": latch, "guard": guard_latch, "record": record},
             "fence": console.fence.hint(),
             "lock": None if holder is None else dataclasses.asdict(holder),
             "guard": {
@@ -108,6 +108,12 @@ def build_small_tools(
         radio = None if gate.radio is None else await gate.radio.status_section()  # WO-3: a connect-only try, no frame at all; the gate settles the record under the lock
         if radio:
             data["radio"] = radio
+        away = None if gate.release is None else gate.release.away_until()  # L5: a console away on a release; local state, no frame
+        if away is not None:
+            data["away_until"] = away
+        pinned = gate.pin()  # S4, R2-N8: the lock is held by an open group, a release or a wireless-off; "away" is the word for the last two
+        if pinned is not None:
+            data["pinned"] = pinned[1]
         return ToolResult(ResultClass.OK, None, "server status", data, latch)
 
     async def n3ds_now() -> ToolResult:
@@ -126,11 +132,11 @@ def build_small_tools(
 
     async def n3ds_neutral(session: GateSession) -> ToolResult:
         """Send neutral input straight to the console (not through the guard)."""
-        return await _send_neutral(console, abort=False)
+        return await _send_neutral(console, abort=False, console_id=gate.console_id)
 
     async def n3ds_stop(session: GateSession) -> ToolResult:
         """Abort whatever the guard is playing, then send neutral straight to the console. It does not stop a running folder copy (n3ds_job_cancel does)."""
-        return await _send_neutral(console, abort=True)
+        return await _send_neutral(console, abort=True, console_id=gate.console_id)
 
     async def n3ds_release() -> ToolResult:
         """Release the machine-wide console lock (only when no console tool is running; the latch is untouched)."""
@@ -156,7 +162,7 @@ async def _bounded_abort(console: Console) -> bool:
     return False
 
 
-async def _send_neutral(console: Console, *, abort: bool) -> ToolResult:
+async def _send_neutral(console: Console, *, abort: bool, console_id: str) -> ToolResult:
     """The direct neutral burst FIRST (it needs nothing from the guard), then, for stop, a bounded guard
     abort and a second burst for anything the guard played in between."""
     aborted: bool | None = None
@@ -170,7 +176,7 @@ async def _send_neutral(console: Console, *, abort: bool) -> ToolResult:
         if abort:
             aborted = await _bounded_abort(console)
         try:
-            console.guard.latch_pending(ONE_CONSOLE_ID, f"direct neutral failed: {exc}")
+            console.guard.latch_pending(console_id, f"direct neutral failed: {exc}")
         except OSError as write_exc:
             return unknown(Reason.INTERNAL, f"neutral could not be sent: {exc}; latch not written: {write_exc}",
                            guard_aborted=aborted)  # fmt: skip

@@ -31,7 +31,8 @@ def staged_build(size=0x6000, number=266):
 class Staging:
     """The console's side of SELF_UPDATE: it keeps what it was sent, then runs the read-back checks of the console core."""
 
-    def __init__(self, *, drop_at_data=False, lose_end_reply=False, op_state=None, corrupt=False):
+    def __init__(self, *, drop_at_data=False, lose_end_reply=False, op_state=None, corrupt=False, running=0, after="match",
+                 err_code=None):
         self.size = self.sha = self.build = None
         self.begin_len = 0
         self.data = bytearray()
@@ -39,10 +40,27 @@ class Staging:
         self.drop_at_data, self.lose_end_reply, self.op_state, self.corrupt = drop_at_data, lose_end_reply, op_state, corrupt
         self.staged: bytes | None = None
         self.deleted = False
+        self.running, self.after, self.err_code = running, after, err_code  # after: match | none | other | fail
+        self.status_calls = 0
 
     def scenario(self, conn):
+        def status(c, f):
+            self.status_calls += 1
+            if self.staged is None:  # before the stage: what the console shows now
+                c.ok(status_payload(boot=5, tail={"running_title": self.running}))
+            elif self.after == "fail":
+                raise ConnectionError
+            elif self.after == "none":
+                c.ok(status_payload(boot=5, tail={"staged_update": 0}))
+            else:
+                sha4 = self.staged_sha[:4] if self.after == "match" else b"\xde\xad\xbe\xef"
+                c.ok(status_payload(boot=5, tail={"staged_update": 1, "staged_sha4": sha4}))
+
         def begin(c, f):
             self.types.append(f.type)
+            if self.err_code is not None:
+                c.err(self.err_code, 0)
+                return
             self.size = int.from_bytes(f.payload[16:24], "little")
             self.sha = f.payload[24:56]
             self.begin_len = len(f.payload)
@@ -65,15 +83,17 @@ class Staging:
                 c.err(frames.ErrorCode.BAD_MODULE, 8)
             elif self.lose_end_reply:
                 self.staged = got
+                self.staged_sha = hashlib.sha256(got).digest()
                 raise ConnectionError
             else:
                 self.staged = got
+                self.staged_sha = hashlib.sha256(got).digest()
                 c.ok(b"\x01")
 
         def query(c, f):
             c.ok(bytes([int(self.op_state)]))
 
-        conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)), frames.T_SELF_UPDATE: begin, frames.T_DATA: data,
+        conn.serve({frames.T_STATUS: status, frames.T_SELF_UPDATE: begin, frames.T_DATA: data,
                     frames.T_FS_WRITE_END: end, frames.T_OP_QUERY: query})
 
 
@@ -111,6 +131,59 @@ def test_good_build_is_staged_and_prints_the_eight_digits(tmp_path, stage):
     assert model.staged == data and model.types[0] == frames.T_SELF_UPDATE and model.types[-1] == frames.T_FS_WRITE_END
     assert frames.T_FS_RENAME not in model.types and frames.T_FS_DELETE not in model.types
     assert not (tmp_path / "st" / PENDING_LATCH_FILE).exists() and KEY.hex() not in out + err
+
+
+FAKE_TITLE = 0x0004000000F00000  # listed in tools/r14_fake_ids.txt; never a real title id
+
+
+def test_an_app_running_gets_a_warning_and_the_stage_still_goes_through(tmp_path, stage):
+    model, console = stage(running=FAKE_TITLE)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build(), build_number=266))
+    assert code == 0 and model.staged is not None, err
+    assert "An app is running" in err and "closing System Settings restarts the console" in err and "boot 5" in err
+    for text in (out, err):
+        assert f"{FAKE_TITLE:X}" not in text.upper() and str(FAKE_TITLE) not in text
+
+
+def test_no_app_running_prints_no_warning(tmp_path, stage):
+    model, console = stage(running=0)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 0 and "An app is running" not in err and "boot 5" in err
+
+
+def test_ok_text_says_the_stage_lasts_only_until_the_next_restart(tmp_path, stage):
+    model, console = stage()
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build(), build_number=266))
+    sha = hashlib.sha256(staged_build()).hexdigest()[:8]
+    assert code == 0 and f'"Update ready: ... sha {sha}"' in out, err
+    assert "before the console restarts" in out and "closing System Settings" in out and "Shut the Rosalina menu before staging" in out
+    assert model.status_calls >= 2  # at least one before and one after the stage (the link may add its own)
+
+
+@pytest.mark.parametrize("after", ["none", "other"])
+def test_ok_but_the_console_does_not_offer_the_file_now_is_exit_1(tmp_path, stage, after):
+    model, console = stage(after=after)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "does not offer the file now (STATUS 113/114)" in err, (out, err)
+    assert "Update ready" not in out and not (tmp_path / "st" / PENDING_LATCH_FILE).exists()
+
+
+def test_ok_and_the_status_after_fails_stays_exit_0_and_says_not_rechecked(tmp_path, stage, isolated_env):
+    from threeds_mcp.config import state_dir
+
+    model, console = stage(after="fail")
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 0 and "not re-checked" in err and "Update ready" in out, (out, err)
+    assert not (state_dir() / PENDING_LATCH_FILE).exists() and "UNKNOWN" not in err
+
+
+def test_low_memory_gets_the_close_the_menu_hint_and_other_failures_do_not(tmp_path, stage):
+    model, console = stage(err_code=frames.ErrorCode.LOW_MEMORY)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "shut the Rosalina menu" in err and "no arena is taken while it is open" in err, (out, err)
+    model, console = stage(err_code=frames.ErrorCode.BUSY)
+    code, out, err = run(console, write_build(tmp_path / "c", staged_build()))
+    assert code == 1 and "shut the Rosalina menu" not in err
 
 
 def test_the_number_sent_is_the_manifests_and_zero_without_one(tmp_path, stage):

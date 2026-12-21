@@ -1,7 +1,10 @@
-"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | stress [--folder F] [--steps N] | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
 setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
-``--host`` before the subcommand overrides ``console.toml`` on any command.
+``--host`` before the subcommand overrides ``console.toml`` on any command, but only while at most one console is configured.
+``--console <id>`` (MULTI-CONSOLE 2.1) picks one console's files on ``neutral``, ``stop``, ``unknowns``, ``pair``, ``grants`` and
+``rosalina install | remove | update | check``; with more than one console configured, ``neutral`` and ``stop`` reach every one,
+and the other commands refuse until ``--console`` is given.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
 the guard.
 """
@@ -11,18 +14,23 @@ from __future__ import annotations
 import argparse
 import socket
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NoReturn
 
-from threeds_mcp import __version__, guardclient
+from threeds_mcp import __version__, consoles, guardclient
 from threeds_mcp.config import (
+    ONE_CONSOLE_ID,
     ConfigError,
     ConsoleConfig,
+    console_state_dir,
+    console_toml_path as config_toml_path,
     guard_socket_path,
     ir_port,
     read_console_config,
     resolve_host,
+    state_dir,
+    validate_console_id,
     validate_host,
     write_console_config,
 )
@@ -30,6 +38,7 @@ from threeds_mcp.guard import run_guard
 from threeds_mcp.ir import send_neutral_sequence
 from threeds_mcp.server.groups import GROUP_NAMES
 
+CONSOLE_HELP = "the console id (n1, n2, o1 ...); needed when more than one console is configured"
 NEUTRAL_REPEATS = 3
 NEUTRAL_GAP_S = 0.02
 
@@ -49,19 +58,31 @@ def _build_parser() -> argparse.ArgumentParser:
     guard_parser = sub.add_parser("guard", help="run the guard (foreground TTY; you grant the lease here)")
     guard_parser.add_argument("--phase0", action="store_true",
                               help="Phase 0 sittings only: any local process may play until the first hello")
-    sub.add_parser("neutral", help="send three neutral packets straight to the console")
-    sub.add_parser("stop", help="abort the guard (if up), then send neutral directly")
+    for name, text in (("neutral", "send three neutral packets straight to the console (every configured console when "
+                                   "there are several and no --console)"),
+                       ("stop", "abort the guard (if up), then send neutral directly (every configured console when "
+                                "there are several and no --console)")):
+        sub.add_parser(name, help=text).add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     sub.add_parser("serve", help="run the MCP server on stdio (logs go to stderr)")
+    stress = sub.add_parser("stress", help="the stress runner (a terminal only; Guy starts it): the ramp S1..S6 and the burst")
+    stress.add_argument("--folder", default="", help="the granted SD folder for the runner's 1 MB files (none: no put or get part)")
+    stress.add_argument("--steps", type=int, default=6, dest="max_steps", help="at most this many ramp steps (1 to 6)")
+    stress.add_argument("--step-s", type=float, default=None, dest="step_s", help="seconds per step (the plan's is 300)")
+    stress.add_argument("--forget-journal", action="store_true", dest="forget_journal",
+                        help="empty the put journal after a typed confirm (a terminal only; the card files stay)")
     unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
     unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
-    sub.add_parser("accept-calibration",
-                   help="show the calibration's changes from the defaults in the guard window; on y, use them")
+    unknowns.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
+    accept = sub.add_parser("accept-calibration",
+                            help="show the calibration's changes from the defaults in the guard window; on y, use them")
+    accept.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     calibrate = sub.add_parser("calibrate",
                                help="write calibration.toml from the block in docs/phase0/RESULTS.md (never accepts it)")
     calibrate.add_argument("--results", type=Path, help="RESULTS.md path (default: the repo's docs/phase0/RESULTS.md)")
     calibrate.add_argument("--dry-run", action="store_true", dest="dry_run", help="print the table; write nothing")
     setup = sub.add_parser("setup", help="write console.toml (--host) or the Claude Code hook entry (--claude-code)")
     setup.add_argument("--host", dest="setup_host", help="console IP")
+    setup.add_argument("--console", metavar="ID", help="write this console's own console.toml (default n1: today's file)")
     setup.add_argument("--tools", choices=GROUP_NAMES, dest="setup_tools",
                        help="write the tool group to console.toml (core | default | all; none written = all); "
                             "THREEDS_MCP_TOOLS overrides it")
@@ -74,6 +95,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pair.add_argument("pair_code", metavar="code", nargs="?",
                       help="the 8-character code on the console's screen (asked for on the terminal if left out)")
     pair.add_argument("--replace", action="store_true", help="replace the link key this Mac already holds")
+    pair.add_argument("--console", metavar="ID", help="store the key and address under this console id (default n1)")
     sub.add_parser("doctor", help="one read-only line per setup check: ok, the fix line, or not checked (never arms, launches or writes; takes no machine lock); exit 1 only when a check names a fix, so exit 0 does not mean ready: \"not checked\" lines are never checked")
     _add_rosalina(sub)
     _add_init(sub)
@@ -81,6 +103,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     add_run(sub)
     grants = sub.add_parser("grants", help="the SD folders the AI may write to: `grants list`, `grants revoke <folder>|--all`")
+    grants.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     gsub = grants.add_subparsers(dest="grants_cmd", required=True)
     gsub.add_parser("list", help="show the folders granted on the console (besides /3ds-mcp and /3ds)")
     revoke = gsub.add_parser("revoke", help="take back one folder, or all of them (a human step; the console is asked)")
@@ -144,6 +167,12 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     where = install.add_mutually_exclusive_group(required=True)
     where.add_argument("--sd", metavar="MOUNT", help="where the card is mounted")
     where.add_argument("--ftp", metavar="HOST:PORT", help="the console's ftpd")
+    install.add_argument("--console", metavar="ID", help="whose key the Mac stores (default n1: today's files)")
+    install.add_argument("--new-key", action="store_true", dest="new_key",
+                         help="with --sd and --console: replace the card's key with a fresh one stored under that id (asks "
+                              "when the card holds another console's key)")
+    install.add_argument("--replace", action="store_true",
+                         help="with --new-key: re-key a card for an id that already holds a key (asks you to type the id)")
     install.add_argument("--keep", action="append", default=[], metavar="NAME",
                          help="let this leftover file pass (repeatable), after reading what it does")
     install.add_argument("--drill", action="store_true",
@@ -158,13 +187,16 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     remove = rsub.add_parser("remove", help="rename the module on the console to rosalina.cxi.off (do this before a "
                                             "Luma update); takes effect at the next boot")
     remove.add_argument("--yes", action="store_true", help="do not ask")
+    remove.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     update = rsub.add_parser("update", help="send a new module build to the console over the link and stage it (a person "
                                             "presses A on the console's page to use it); needs a paired console")
     update.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with rosalina.cxi and MANIFEST.json "
                         "(default: rosalina-mcp/out)")
     update.add_argument("--set", dest="set_name", metavar="NAME", help="the debug set (or `release`) to stage")
+    update.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     check = rsub.add_parser("check", help="go or no-go for the pinned Luma3DS (console on, debugger on); with a card, "
                                           "also the three-name report")
+    check.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     cwhere = check.add_mutually_exclusive_group()
     cwhere.add_argument("--sd", metavar="MOUNT", help="where the card is mounted")
     cwhere.add_argument("--ftp", metavar="HOST:PORT", help="the console's ftpd")
@@ -172,6 +204,62 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
                        help="compare the card with this set's own build (needs --sd or --ftp); `release` for the release build")
     check.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with the MANIFEST.json to compare the "
                        "card's rosalina.cxi with (default: rosalina-mcp/out)")
+
+
+def _scope(args: argparse.Namespace, *, needs_one: bool = True) -> str | None:
+    """The console id the command was told to use, or None for today's single-console behaviour (byte for byte).
+
+    ``--host`` and ``--console`` do not go together, and ``--host`` is accepted only while at most one console is configured
+    (S9). With several configured, a command that acts on one console (``needs_one``) refuses until ``--console`` is given:
+    there is no default console, because a missing argument must never reach the wrong one. Raises ConfigError (fix line)."""
+    console = getattr(args, "console", None)
+    if console is not None:
+        validate_console_id(console)
+        if args.host:
+            raise ConfigError("--host and --console do not go together; use --console <id>")
+        return console
+    configured = len(consoles.configured_ids())
+    if args.host and configured > 1:
+        raise ConfigError("--host works only with one configured console; use --console <id>")
+    if needs_one and configured > 1:
+        raise ConfigError("more than one console is configured; give --console <id>")
+    return None
+
+
+def _neutral_each(with_stop: bool) -> int:
+    """`neutral` / `stop` with several consoles configured and no ``--console``: reach every configured console that has a
+    host, enabled or not, at once, and print one line per id (the id only, never the address). Exit 0 when every console got
+    its packets, 1 otherwise."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if with_stop:
+        print("guard aborted" if guardclient.abort().get("ok") else "guard not reachable; sending neutral directly")
+    ids = consoles.configured_ids()
+
+    def one(console_id: str) -> str | None:
+        host = consoles.host_of(console_id)
+        if host is None:
+            return None
+        return f"{send_neutral(host, ir_port(host))}"
+
+    with ThreadPoolExecutor(max_workers=len(ids)) as pool:
+        results = list(pool.map(lambda console_id: _try(one, console_id), ids))
+    code = 0
+    for console_id, (count, problem) in zip(ids, results, strict=True):
+        if count is None:
+            code = 1
+            print(f"{console_id}: nothing sent ({problem or 'its console.toml cannot be read'})")
+        else:
+            print(f"{console_id}: sent {count} neutral packets")
+    return code
+
+
+def _try(call: "Callable[[str], str | None]", console_id: str) -> tuple[str | None, str]:
+    """Run ``call(console_id)``; (result, "") or (None, the error class name) when it raised an OSError."""
+    try:
+        return call(console_id), ""
+    except OSError as exc:
+        return None, type(exc).__name__
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -209,28 +297,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("3ds-mcp: setup needs --host <ip>, --tools <group> or --claude-code", file=sys.stderr)
         return 2
     if args.command == "unknowns":
-        from threeds_mcp.config import state_dir
-        from threeds_mcp.run.unknowns import run_unknowns
-
-        return run_unknowns(state_dir(), clear=args.clear, out=sys.stdout, stdin_tty=sys.stdin.isatty(),
-                            stdout_tty=sys.stdout.isatty(), ask=input)
+        return _unknowns(args)
     if args.command == "accept-calibration":
         import anyio
 
-        from threeds_mcp.calibration import load_calibration
-        from threeds_mcp.config import state_dir
+        from threeds_mcp.calibration import calibration_path, load_calibration
+        from threeds_mcp.config import console_state_dir
         from threeds_mcp.server.calaccept import confirm_and_record  # late: only this command needs the guard client
 
-        return anyio.run(confirm_and_record, load_calibration(), state_dir(), sys.stdout)
+        which = _scope(args) or ONE_CONSOLE_ID  # each console has its own calibration file and acceptance record (S3)
+        return anyio.run(confirm_and_record, load_calibration(calibration_path(which)), console_state_dir(which), sys.stdout)
     if args.command == "calibrate":
         from threeds_mcp.calibrate import run_calibrate
 
         return run_calibrate(args.results, args.dry_run, sys.stdout, sys.stderr)
+    if args.command == "stress":
+        if args.forget_journal:
+            from threeds_mcp.stress.real import main_forget_journal  # late, like main_stress
+
+            return main_forget_journal()
+        from threeds_mcp.stress.real import main_stress  # late: the server and the SDK are heavy
+
+        return main_stress(args.folder, max(1, min(args.max_steps, 6)), args.step_s)
     if args.command == "serve":
         from threeds_mcp.server.app import serve  # late: the SDK is heavy and only `serve` needs it
 
         return serve()
     try:
+        if args.command == "setup" and args.console is not None:
+            return _setup_console(args)
         if args.command == "setup":
             given = args.setup_host or args.host
             if given:
@@ -247,6 +342,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ConsoleConfig(host, old.combo, old.denylist, old.read_paths, old.put_sources, tools))
             print(f"wrote {path}")
             return 0
+        if args.command in ("neutral", "stop"):
+            console_id = _scope(args, needs_one=False)
+            if console_id is not None:
+                return _neutral_one(console_id, with_stop=args.command == "stop")
+            if len(consoles.configured_ids()) > 1:
+                return _neutral_each(with_stop=args.command == "stop")
         host = resolve_host(args.host)
         port = ir_port(host)
         if args.command == "neutral":
@@ -255,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "stop":
             return _stop(host, port)
-        return run_guard(host, port, Path(guard_socket_path()), phase0=args.phase0)
+        return run_guard(host, port, Path(guard_socket_path()), phase0=args.phase0, consoles=_guard_consoles(args))
     except ConfigError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 2
@@ -264,15 +365,83 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
+def _guard_consoles(args: argparse.Namespace) -> list[tuple[str, str, int, Path]] | None:
+    """The consoles the guard serves (protocol 3): every enabled console with a host, each with its own latch folder. None with one
+    console or with ``--host`` given: today's one-console guard."""
+    ids = [console_id for console_id in consoles.enabled_ids() if consoles.host_of(console_id) is not None]
+    if not ids or ids == [ONE_CONSOLE_ID] or getattr(args, "host", None):
+        return None
+    served = []
+    for console_id in ids:
+        host = resolve_host(None, console_id)
+        served.append((console_id, host, ir_port(host), console_state_dir(console_id)))
+    return served
+
+
+def _neutral_one(console_id: str, *, with_stop: bool) -> int:
+    """`neutral` / `stop` with ``--console``: the id's own host; the line names the id, never the address."""
+    host = resolve_host(None, console_id)
+    if with_stop:
+        print("guard aborted" if guardclient.abort(console_id=console_id).get("ok") else "guard not reachable; sending neutral directly")
+    print(f"{console_id}: sent {send_neutral(host, ir_port(host))} neutral packets")
+    return 0
+
+
+def _unknowns(args: argparse.Namespace) -> int:
+    """`unknowns [--clear] [--console ID]`. With several consoles and no ``--console`` the list shows each id; a clear needs the id."""
+    from threeds_mcp.run.unknowns import run_unknowns
+
+    try:
+        console_id = _scope(args, needs_one=args.clear)
+    except ConfigError as exc:
+        print(f"3ds-mcp: {exc}", file=sys.stderr)
+        return 2
+    ids = [console_id] if console_id is not None else (consoles.configured_ids() if len(consoles.configured_ids()) > 1 else [None])
+    code = 0
+    for each in ids:
+        if each is not None and len(ids) > 1:
+            print(f"== {each} ==")
+        directory = console_state_dir(each) if each is not None else state_dir()
+        code = max(code, run_unknowns(directory, clear=args.clear, out=sys.stdout, stdin_tty=sys.stdin.isatty(),
+                                      stdout_tty=sys.stdout.isatty(), ask=input))
+    return code
+
+
+def _setup_console(args: argparse.Namespace) -> int:
+    """`setup --console ID --host IP [--tools G]`: write that console's own console.toml (a taken address is refused, ids named)."""
+    console_id = validate_console_id(args.console)
+    given = args.setup_host or args.host
+    try:
+        old = read_console_config(console_id=console_id)
+    except ConfigError:
+        old = None
+    if given is None and old is None:
+        print("3ds-mcp: setup --console needs --host <ip> for a console that has no console.toml yet", file=sys.stderr)
+        return 2
+    host = validate_host(given) if given else old.host  # type: ignore[union-attr]
+    consoles.check_host_free(console_id, host)
+    base = old or ConsoleConfig(host)
+    tools = args.setup_tools if args.setup_tools is not None else base.tools
+    path = write_console_config(ConsoleConfig(host, base.combo, base.denylist, base.read_paths, base.put_sources, tools),
+                                path=config_toml_path(console_id))
+    print(f"wrote {path}")
+    return 0
+
+
 def _pair(args: argparse.Namespace) -> int:
-    """Run `pair <console-ip> [code]`: the key and the address go to the server's config folder."""
+    """Run `pair <console-ip> [code]`: the key and the address go to the server's config folder (the console's own folder
+    with ``--console``). A taken address or a key another id holds is refused before anything is stored."""
     import getpass
 
-    from threeds_mcp.config import read_rosalina_key, rosalina_key_path, store_rosalina_key
+    from threeds_mcp.config import KeyShared, find_key_owner, read_rosalina_key, rosalina_key_path, store_rosalina_key
     from threeds_mcp.link.pairing import run_pair, write_key_atomic
 
     try:
+        scoped = _scope(args)
+        console_id = scoped or ONE_CONSOLE_ID
         host = validate_host(args.pair_host)
+        if scoped is not None:
+            consoles.check_host_free(console_id, host)
     except ConfigError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 2
@@ -282,15 +451,27 @@ def _pair(args: argparse.Namespace) -> int:
 
     def save_host(address: str) -> None:
         try:
-            old = read_console_config()
+            old = read_console_config(console_id=console_id)
         except ConfigError:
             old = ConsoleConfig(address)
-        write_console_config(ConsoleConfig(address, old.combo, old.denylist, old.read_paths, old.put_sources, old.tools))
+        write_console_config(ConsoleConfig(address, old.combo, old.denylist, old.read_paths, old.put_sources, old.tools),
+                             path=config_toml_path(console_id) if scoped is not None else None)
 
+    def replace_key(key: bytes) -> None:
+        other = find_key_owner(key, excluding=console_id)
+        if other is not None:
+            raise KeyShared((console_id, other))
+        write_key_atomic(rosalina_key_path(console_id), key)
+
+    if scoped is None:  # today's calls, unchanged
+        return run_pair(
+            host, code, sys.stdout, sys.stderr, replace=args.replace, read_key=read_rosalina_key,
+            store_key=store_rosalina_key, save_host=save_host,
+            replace_key=lambda key: write_key_atomic(rosalina_key_path(), key),
+        )
     return run_pair(
-        host, code, sys.stdout, sys.stderr, replace=args.replace, read_key=read_rosalina_key,
-        store_key=store_rosalina_key, save_host=save_host,
-        replace_key=lambda key: write_key_atomic(rosalina_key_path(), key),
+        host, code, sys.stdout, sys.stderr, replace=args.replace, read_key=lambda: read_rosalina_key(console_id),
+        store_key=lambda key: store_rosalina_key(key, console_id), save_host=save_host, replace_key=replace_key,
     )
 
 
@@ -306,17 +487,26 @@ def _doctor(args: argparse.Namespace) -> int:
 
 def _grants(args: argparse.Namespace) -> int:
     """`grants list` and `grants revoke <folder>|--all`: both send to the console over the link (a human step)."""
-    from threeds_mcp.files.grants import cli_grants
+    from threeds_mcp.files.grants import GrantLog, cli_grants
+    from threeds_mcp.link.client import default_link_target
     from threeds_mcp.server import latchfiles
 
     if args.grants_cmd == "revoke" and args.all_folders == (args.folder is not None):
         print("3ds-mcp: give a folder, or --all (not both, not neither)", file=sys.stderr)
         return 2
-    code, text = cli_grants(args.grants_cmd, getattr(args, "folder", None), all_folders=getattr(args, "all_folders", False))
+    try:
+        console_id = _scope(args)
+        scoped = {} if console_id is None else {"target": default_link_target(console_id), "log": GrantLog.for_console(console_id)}
+    except ConfigError as exc:
+        print(f"3ds-mcp: {exc}", file=sys.stderr)
+        return 2
+    code, text = cli_grants(args.grants_cmd, getattr(args, "folder", None), all_folders=getattr(args, "all_folders", False),
+                            **scoped)
     print(text, file=sys.stderr if code else sys.stdout)
     if code == 3:  # UNKNOWN latches the server too; the guard loads this record at its start
         try:
-            latchfiles.write_pending("grants revoke: unsettled", console_id=latchfiles.ONE_CONSOLE_ID)
+            latchfiles.write_pending("grants revoke: unsettled", console_state_dir(console_id or latchfiles.ONE_CONSOLE_ID),
+                                     console_id=console_id or latchfiles.ONE_CONSOLE_ID)  # R2-S1: the id's own folder
         except OSError:
             print("the latch record could not be written; latch the server by hand.", file=sys.stderr)
     return code
@@ -327,38 +517,53 @@ def _rosalina(args: argparse.Namespace) -> int:
     if args.rosalina_cmd == "install":
         from threeds_mcp.rosalina.install import run_install
 
-        return run_install(args, sys.stdout, sys.stderr)
+        try:
+            if not args.drill:
+                _scope(args)  # several consoles and no --console: a key must never go to a default one
+        except ConfigError as exc:
+            print(f"3ds-mcp: {exc}", file=sys.stderr)
+            return 2
+        return run_install(args, sys.stdout, sys.stderr, ask=input, is_tty=sys.stdin.isatty())
     if args.rosalina_cmd == "remove":
         from threeds_mcp.config import read_rosalina_key
         from threeds_mcp.link.client import LinkTarget
         from threeds_mcp.rosalina.remove import run_remove
 
         try:
-            key = read_rosalina_key()
-            target = None if key is None else LinkTarget(resolve_host(args.host), key)
+            console_id = _scope(args)
+            key = read_rosalina_key() if console_id is None else read_rosalina_key(console_id)
+            target = None if key is None else LinkTarget(resolve_host(args.host, console_id or ONE_CONSOLE_ID), key)
         except ConfigError as exc:
             print(f"3ds-mcp: {exc}", file=sys.stderr)
             return 2
-        return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty())
+        return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty(),
+                          latch_dir=None if console_id is None else console_state_dir(console_id), console_id=console_id)
     if args.rosalina_cmd == "update":
         from threeds_mcp.config import read_rosalina_key
         from threeds_mcp.link.client import LinkTarget
         from threeds_mcp.rosalina.update import run_update
 
         try:
-            key = read_rosalina_key()
-            target = None if key is None else LinkTarget(resolve_host(args.host), key)
+            console_id = _scope(args)
+            key = read_rosalina_key() if console_id is None else read_rosalina_key(console_id)
+            target = None if key is None else LinkTarget(resolve_host(args.host, console_id or ONE_CONSOLE_ID), key)
         except ConfigError as exc:
             print(f"3ds-mcp: {exc}", file=sys.stderr)
             return 2
-        return run_update(sys.stdout, sys.stderr, target=target, build_dir=args.build_dir, set_name=args.set_name)
+        return run_update(sys.stdout, sys.stderr, target=target, build_dir=args.build_dir, set_name=args.set_name,
+                          latch_dir=None if console_id is None else console_state_dir(console_id), console_id=console_id)
     from threeds_mcp.rosalina.check import run_check
 
     if getattr(args, "set_name", None) and args.sd is None and args.ftp is None:
         print("3ds-mcp: rosalina check: --set needs a card to compare: pass --sd or --ftp", file=sys.stderr)
         return 2
     try:
-        host: str | None = resolve_host(args.host)
+        console_id = _scope(args)
+    except ConfigError as exc:
+        print(f"3ds-mcp: {exc}", file=sys.stderr)
+        return 2
+    try:
+        host: str | None = resolve_host(args.host, console_id or ONE_CONSOLE_ID)
     except ConfigError:
         host = None
     return run_check(args, sys.stdout, sys.stderr, host)

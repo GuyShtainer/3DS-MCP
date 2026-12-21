@@ -19,7 +19,7 @@ from typing import Any
 
 import anyio
 
-from threeds_mcp.config import ir_port, resolve_host, state_dir
+from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, ir_port, resolve_host, state_dir
 from threeds_mcp.explore.tools import ExploreServices, build_explore_tools
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.recipes.tools import build_recipe_tools
@@ -31,6 +31,8 @@ from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, ServerIdentity
+from threeds_mcp.server.groupslots import group_spec
+from threeds_mcp.server.results import Reason
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.spec import ToolSpec
@@ -77,10 +79,10 @@ def new_identity() -> ServerIdentity:
     return ServerIdentity(os.getpid(), "3ds-mcp serve", code)
 
 
-async def accept_calibration(console: Console) -> bool:
+async def accept_calibration(console: Console, console_id: str = ONE_CONSOLE_ID) -> bool:
     """True when the calibration may be used: it changes nothing from the defaults, or a human accepted its
     digest in the guard window (``python -m threeds_mcp accept-calibration``; PLAN 2.1, R2-m6). Never waits."""
-    return is_accepted(console.calibration, state_dir())
+    return is_accepted(console.calibration, console_state_dir(console_id))
 
 
 def assemble(
@@ -93,6 +95,7 @@ def assemble(
     link: LinkWatch | None = None,
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
+    console_id: str = ONE_CONSOLE_ID,
 ) -> tuple[Registry, Gate]:
     """Wire a gate, a registry, the small tools and the run tools around ``console``. Lanes pass ``extra_specs``."""
     ident = identity or new_identity()
@@ -102,14 +105,15 @@ def assemble(
         return registry.tools_status().get("hint") if name in registry.hidden_by_group() else None
 
     gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory, link=link,
-                not_registered_hint=group_hint)  # fmt: skip
+                not_registered_hint=group_hint, console_id=console_id)  # fmt: skip
     registry = Registry(gate, console.calibration)
     registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
-    registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch(), overrides_left=overrides_left,
-                                  effects_left=effects_left))
+    registry.add(*build_run_tools(console, gate.latch_reason, overrides_left=overrides_left,
+                                  effects_left=effects_left, status_latch=gate.status_latch))
     registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
                                    lambda: console.calibration.param("shot_noise")))
     registry.add(*build_soak_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs"))
+    registry.add(group_spec())  # MC-3: n3ds_group; the dispatcher runs it (its hook), a registry with none refuses
     registry.add(*extra_specs)
     return registry, gate
 
@@ -135,63 +139,102 @@ async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
                 await catch_idle_tick(gate, wiring)
             except Exception:  # noqa: BLE001 - the idle end never stops the releaser
                 LOG.exception("catch idle end failed")
-        if gate.lock.release_if_idle(gate.busy):
+        if gate.pin() is None and gate.lock.release_if_idle(gate.busy):  # S4, R2-N8: a pinned console keeps its lock
             LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
 
 
 def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -> tuple[Registry, Gate]:
-    """``assemble`` around a built ``Wiring``: its lane specs, status sections and link watch."""
-    registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs,
+    """``assemble`` around a built ``Wiring``: its lane specs, status sections and link watch. A console other than ``n1`` keeps its
+    latch files, ledger and machine lock in its own folder (``<state>/consoles/<id>/``)."""
+    folder = None if wiring.console_id == ONE_CONSOLE_ID else console_state_dir(wiring.console_id)
+    registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs, directory=folder,
                               status_extras=wiring.status_extras, link=wiring.link, overrides_left=wiring.overrides_left,
-                              effects_left=wiring.effects_left)  # fmt: skip
+                              effects_left=wiring.effects_left, console_id=wiring.console_id)  # fmt: skip
     wiring.bind_gate(gate)
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
     if wiring.emu_binding is not None:
         wiring.emu_binding.bind(lambda: RecipeServices.from_wiring(wiring, gate, registry))  # K13-BIND: the emulator tool's resolve and hardware seams
-    registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry)))  # K7-3: needs the registry, so after assemble
+    registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry), open_probe=registry.set_recipe_probe))  # K7-3: needs the registry, so after assemble
     registry.add(*build_explore_tools(lambda: ExploreServices.from_wiring(wiring, gate, registry)))  # B2: after the recipe tools
     return registry, gate
 
 
-async def _serve_async() -> None:
-    guard = AsyncGuard()
-    wiring = build_wiring(guard, neutral=direct_neutral)
+def bare_neutral_for(console_id: str) -> DirectNeutralSender:
+    """A direct neutral sender for a configured console that has no slot (disabled): built from its config, nothing else."""
+    sender = DirectNeutralSender()
+    sender.bind(resolve_host(None, console_id))
+    return sender
+
+
+async def _prepare_slot(slot: Any) -> None:
+    """One slot's start: the calibration (inert or accepted) and the route detection, run for that console."""
+    wiring = slot.wiring
     console = wiring.console
     if console.calibration.inert:
-        LOG.warning("server inert: %s", console.calibration.reason)
-    elif not await accept_calibration(console):
-        LOG.warning("calibration not accepted; staying inert")
+        LOG.warning("server inert (%s): %s", slot.console_id, console.calibration.reason)
+    elif not await accept_calibration(console, slot.console_id):
+        LOG.warning("calibration not accepted (%s); staying inert", slot.console_id)
         console.calibration = console.calibration.as_inert(not_accepted_reason(console.calibration))
+    slot.registry.set_calibration(console.calibration)
     if wiring.routes is not None and not console.calibration.inert:
         try:  # PLAN 9.2: look for the fork at server start (later: at the start of the next routed call, before its budget is read; never inside a settle window or a reply wait); the answer is cached
             await anyio.to_thread.run_sync(wiring.routes.refresh)
         except Exception:  # noqa: BLE001 - detection is a convenience: a failure leaves "not detected yet" (stock)
             LOG.exception("route detection failed")
-    registry, gate = assemble_wiring(wiring)
+
+
+async def _serve_async() -> None:
+    from threeds_mcp import consoles  # noqa: PLC0415 - consoles imports server.results; kept out of the import cycle at module load
+    from threeds_mcp.config import using_console  # noqa: PLC0415
+    from threeds_mcp.server.slots import build_slots  # noqa: PLC0415
+
+    guard = AsyncGuard()
+    audit = consoles.audit()  # MULTI-CONSOLE 2.1: two ids on one host or one key get no slot until a human fixes the files
+    for problem in audit.problems:
+        LOG.warning("console set: %s", problem.text)
+    for record in consoles.stray_latches():
+        LOG.warning("console %s has a latched record (%s): %s", record.console_id, record.name, record.reason)
+    dispatcher = build_slots(guard, neutral_factory=lambda cid: direct_neutral if cid == ONE_CONSOLE_ID else DirectNeutralSender(),
+                             neutral_for=bare_neutral_for, identity=new_identity(), audit=audit)  # fmt: skip
+    dispatcher.rebuilding = True  # R2-N3: stop and neutral are served from here on; CONSOLE tools wait for the rebuild below
+    for slot in dispatcher.slots.values():
+        with using_console(slot.console_id):
+            await _prepare_slot(slot)
+    primary = dispatcher.primary
+    registry, gate = primary.registry, primary.gate
     registry.check_groups()  # a built tool with no TOOL_GROUP entry stops the start (not inside build_mcp: tests add fakes)
     server = registry.build_mcp()
     ident = gate.identity
+    for slot in dispatcher.slots.values():  # L5 (B3, R2-S3): a record a killed server left is judged once, before any console tool runs
+        await judge_release_at_start(slot)
+    rebuild_groups(dispatcher.group_runs.session)  # L2, R2-S7: the open groups of a dead server are marked UNPROVEN before any call
+    dispatcher.rebuilding = False
     async with anyio.create_task_group() as tasks:
-        wiring.start_catch(tasks.start_soon)
-        tasks.start_soon(_idle_releaser, gate, wiring)
+        for slot in dispatcher.slots.values():
+            with using_console(slot.console_id):
+                slot.wiring.start_catch(tasks.start_soon)
+                tasks.start_soon(_idle_releaser, slot.gate, slot.wiring)
         try:
             await guard.hello(pid=ident.pid, name=ident.name, code=ident.code)
             await registry.serve_stdio(server)
         finally:
             with anyio.CancelScope(shield=True):
-                try:  # R1.10: the catch session first (stopped: latch; running: checked D), before the guard and the files close
-                    await wiring.shutdown_catch()
-                except Exception:  # noqa: BLE001 - the exit must go on
-                    LOG.exception("catch shutdown failed")
-                try:  # a folder copy still writing when the server exits: cancel it, wait a few seconds, latch if a change is out
-                    await anyio.to_thread.run_sync(wiring.shutdown_jobs)
-                except Exception:  # noqa: BLE001 - the exit must go on; the log says what was missed
-                    LOG.exception("folder copy shutdown failed")
+                for slot in dispatcher.slots.values():
+                    with using_console(slot.console_id):
+                        try:  # R1.10: the catch session first (stopped: latch; running: checked D), before the guard and the files close
+                            await slot.wiring.shutdown_catch()
+                        except Exception:  # noqa: BLE001 - the exit must go on
+                            LOG.exception("catch shutdown failed")
+                        try:  # a folder copy still writing when the server exits: cancel it, wait a few seconds, latch if a change is out
+                            await anyio.to_thread.run_sync(slot.wiring.shutdown_jobs)
+                        except Exception:  # noqa: BLE001 - the exit must go on; the log says what was missed
+                            LOG.exception("folder copy shutdown failed")
                 await guard.aclose()
-            gate.lock.release()
-            close = getattr(console.files, "close", None)
-            if close is not None:
-                close()  # drop the vFile connection
+            for slot in dispatcher.slots.values():
+                slot.gate.lock.release()
+                close = getattr(slot.wiring.console.files, "close", None)
+                if close is not None:
+                    close()  # drop the vFile connection
             tasks.cancel_scope.cancel()
 
 
@@ -201,3 +244,37 @@ def serve() -> int:
     logging.basicConfig(stream=sys.stderr, level=level, format="3ds-mcp: %(levelname)s %(message)s")
     anyio.run(_serve_async)
     return 0
+
+
+async def judge_release_at_start(slot: Any) -> None:
+    """Judge ``release-pending.json`` of one slot at server start: back (deleted), still away (REFUSED released stays), or UNKNOWN
+    latched ("did not return after the release"). A slot without a watch (a test's) is skipped."""
+    from threeds_mcp.config import using_console  # noqa: PLC0415
+
+    watch = getattr(slot.wiring, "release", None)
+    if watch is None or not watch.away():
+        return
+
+    async def latch(text: str) -> None:
+        await slot.gate.latch_from_task(slot.console_id, Reason.LINK_UNSETTLED, text)
+
+    with using_console(slot.console_id):
+        await watch.judge(latch)
+
+
+def rebuild_groups(session: str) -> list[str]:
+    """Read every group file at start: one another session opened is marked ``unproven`` ("server restarted") and stays open (its pins and
+    derived latch hold from the files); an unreadable one is logged. Returns the gids marked."""
+    from threeds_mcp.server import groupfiles  # noqa: PLC0415
+
+    _, bad = groupfiles.list_groups()
+    for text in bad:
+        LOG.warning("group file unreadable (%s): its members are not known; look at <state>/groups/", text)
+    try:
+        marked = groupfiles.mark_restarted(None, session)
+    except OSError:
+        LOG.exception("could not mark the open groups as restarted")
+        return []
+    for gid in marked:
+        LOG.warning("group %s was open when the last server ended: marked UNPROVEN (server restarted)", gid)
+    return marked

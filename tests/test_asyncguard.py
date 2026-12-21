@@ -79,7 +79,7 @@ async def test_against_the_real_guard_before_any_hello(udp_receiver, isolated_en
     with LiveGuard(udp_receiver, guard_socket_path()):
         guard = AsyncGuard()
         status = await guard.status()
-        assert status.reachable and status.protocol == 2 and status.lease_s is None and not status.bound
+        assert status.reachable and status.protocol == 3 and status.lease_s is None and not status.bound
         assert status.latch is None
         outcome = await guard.play(PRESS)
         assert not outcome.ok and outcome.reached and not outcome.lost and "bound" in outcome.error.lower()  # strict binding refuses before the lease check
@@ -97,7 +97,7 @@ async def test_hello_bind_play_confirm_latch_against_the_real_guard(udp_receiver
         handler = KeyHandler(live.engine)
         type_keys(handler, "g5\r")  # the grant prompt names the client and binds it
         status = await guard.status()
-        assert status.bound and status.protocol == 2 and status.lease_s and status.lease_s > 0
+        assert status.bound and status.protocol == 3 and status.lease_s and status.lease_s > 0
         outcome = await guard.play(PRESS)
         assert outcome.ok and outcome.reached
         # confirm: the user answers y in the window, after the question has been on screen 300 ms

@@ -20,6 +20,8 @@ user's real stop.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import hashlib
 import logging
@@ -137,7 +139,7 @@ class ArmOutcome:
     """What the link's ARM step said to the gate (M5-1 lane B). ``kind``: ``none`` (no link route or no ARM capability: the gate
     goes on as before), ``on`` (already on, nothing sent), ``armed`` (ARM answered OK), ``refused`` (nothing was sent),
     ``failed`` (the answer is known and it is a failure), ``unreadable`` (input only: STATUS byte 110 could not be read; nothing was
-    sent and the play goes the old way) or ``unknown`` (the outcome could not be proven: the gate latches)."""
+    sent and the play goes the old way) ``unknown`` (the outcome could not be proven: the gate latches) or ``unproven`` (strict only, R2-B1: no authenticated STATUS from this link)."""
 
     kind: str
     text: str = ""
@@ -149,7 +151,7 @@ class ArmService(Protocol):
 
     async def arm_debugger(self, session: GateSession) -> ArmOutcome: ...
 
-    async def arm_input(self, session: GateSession) -> ArmOutcome: ...
+    async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome: ...
 
 
 @dataclass
@@ -396,12 +398,17 @@ class GateSession:
         """Latch (guard + both records), reachability and protocol; Raises Refused."""
         if not status.reachable:
             raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
-        latch = status.latch or read_latch(self._gate.directory)
+        latch = self._gate.status_latch(status) or read_latch(self._gate.directory) or self._gate.group_latch_reason()
         if latch is not None:
             self.latch_seen = latch
             raise Refused(Reason.LATCH_SET, "clear it with c in the guard window")
-        if status.protocol < GUARD_PROTOCOL:
-            raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {GUARD_PROTOCOL}")
+        need = 3 if getattr(self._gate.console.guard, "needs_protocol_3", False) else GUARD_PROTOCOL  # protocol 2 serves one console, n1 (B1)
+        if status.protocol < need:
+            raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {need}")
+        mismatch = getattr(self._gate.console.guard, "host_mismatch", None)
+        text = mismatch(self._gate.console_id) if mismatch is not None else None
+        if text is not None:
+            raise Refused(Reason.GUARD_HOST_MISMATCH, text)
 
     async def play(
         self, script: Sequence[Step], lease_required_s: float | None = None, *, origin: Origin = "tool"
@@ -433,7 +440,13 @@ class GateSession:
         self.played = True
         self.settled = False
         self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
-        outcome = await self._gate.console.guard.play(steps)
+        listed = getattr(self._gate.console.guard, "lists_console", None)
+        if listed is not None and not listed(self._gate.console_id):  # R2-N10/§2.2: a console the guard does not list fails closed
+            raise Refused(Reason.GUARD_NO_CONSOLE, f"the guard does not list {self._gate.console_id}")
+        if listed is not None:  # the real guard client names the console; a protocol-2 guard ignores the id
+            outcome = await self._gate.console.guard.play(steps, console_id=self._gate.console_id)
+        else:
+            outcome = await self._gate.console.guard.play(steps)
         if not outcome.reached:
             self.played, self.settled = was_played, was_settled  # never left the process; an earlier play still counts
             raise Refused(Reason.GUARD_UNREACHABLE, outcome.error)
@@ -461,6 +474,47 @@ class _GuardView:
         return getattr(self._guard, name)
 
 
+@dataclass
+class FenceToken:
+    """The dispatcher's proof that one call's hook record was consumed (MULTI-CONSOLE 2.2, R2-N2). Good for one call and the
+    one fan-out of it: ``take`` checks the tool name and tool-use id and counts the gates that took it; it is never stored."""
+
+    tool: str
+    tool_use_id: str | None
+    taken: int = 0
+
+    def take(self, tool: str, tool_use_id: str | None) -> bool:
+        """True when this token is for ``tool`` and ``tool_use_id``. A fan-out (one gate per console) takes it once each."""
+        if tool != self.tool or tool_use_id != self.tool_use_id:
+            return False
+        self.taken += 1
+        return True
+
+    def for_step(self, tool: str) -> FenceToken:
+        """MC-3: the token for one step (a tool body) of the call this token proves. It carries the same tool-use id, so a gate that took
+        the call's token can run the tools of ``n3ds_group`` without a second hook record; the parent counts it as taken. Only the group's
+        step tools get one (MC-23 m3-4); any other name is a ``ValueError`` and nothing is counted."""
+        if tool not in GROUP_STEP_TOOLS:
+            raise ValueError(f"{tool} is not a step of n3ds_group")
+        self.taken += 1
+        return FenceToken(tool, self.tool_use_id)
+
+
+GROUP_STEP_TOOLS = frozenset({"n3ds_put", "n3ds_launch", "n3ds_kill", "n3ds_keep_awake", "n3ds_net_release", "n3ds_get", "n3ds_rm", "n3ds_preflight"})
+
+
+class GateBusy(Exception):
+    """``Gate.hold`` found the console's mutex taken within its short try (MC-3: ``n3ds_group`` takes every member's gate or none)."""
+
+
+#: The gates (by ``id``) whose mutex the current task holds through ``Gate.hold``: a call run inside it passes the gate's other checks and
+#: skips only the mutex it already holds (``n3ds_group`` runs each member's tool bodies one after another inside one hold). It is a contextvar,
+#: so a task spawned inside the hold inherits the mark and would skip the mutex too; no group step spawns a task today (MC-23 n3-1), and one
+#: that does must clear ``_HELD`` first.
+_HELD: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar("threeds_mcp_held_gates", default=frozenset())
+HOLD_TRY_S = 0.5
+
+
 class Gate:
     """Owns the console mutex and the machine lock; runs tools through the seven checks."""
 
@@ -474,8 +528,13 @@ class Gate:
         directory: Path | None = None,
         link: LinkWatch | None = None,
         not_registered_hint: Callable[[str], str | None] | None = None,
+        console_id: str = ONE_CONSOLE_ID,
     ) -> None:
         self.console = console
+        self._console_id = check_console_id(console_id)
+        self.token_only = False  # a slot gate under a dispatcher (MULTI-CONSOLE 2.2, R2-N2): a SAFETY or CONSOLE call needs the dispatcher's token
+        self.tag_lines = False  # two or more consoles configured: every transcript line carries ``console_id`` (MULTI-CONSOLE 2.3)
+        self.require_link_proof = False  # two or more consoles configured (R2-B1): a play first needs an authenticated STATUS from this slot's link
         self.link = link or LinkWatch()
         self.identity = identity
         self.directory = directory or state_dir()
@@ -484,9 +543,12 @@ class Gate:
         self._lock = lock or MachineLock(self.directory)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
+        self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
         self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
+        self.group_mirror: Callable[[str, str], None] | None = None  # L2: a latch here is mirrored into the open group's other members
+        self.release: Any = None  # L5 (``releaserecord.ReleaseWatch``): a console away on a release; None: none is looked for
         self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
@@ -522,8 +584,8 @@ class Gate:
 
     @property
     def console_id(self) -> str:
-        """The one console's id (``n1``) until MULTI-CONSOLE's slots land (KIT-PLAN R1.14)."""
-        return ONE_CONSOLE_ID
+        """The id of the console this gate serves (``n1`` for the one-console server; a slot's id under the dispatcher)."""
+        return self._console_id
 
     @property
     def lock(self) -> MachineLock:
@@ -555,8 +617,27 @@ class Gate:
         self._job_probe = probe
 
     def latch_reason(self) -> str | None:
-        """The reason of any latch (the in-memory one, then the two on-disk records), or None. No network; any thread."""
+        """The reason of any latch (the in-memory one, then the two on-disk records of this console, then the group's derived
+        latch), or None. No network; any thread."""
+        return self.own_latch_reason() or self.group_latch_reason()
+
+    def own_latch_reason(self) -> str | None:
+        """This console's own latch (memory, then the on-disk records), without the group's derived one. The group book reads the OTHER
+        members through this, so two members never ask each other in a circle."""
         return self.memory_latch or self.peek_latch()
+
+    def group_latch_reason(self) -> str | None:
+        """The derived latch of an open group this console is in (L2): another member latched or away past due. None outside a group
+        or with no group source bound (one console)."""
+        source = self.group_latch
+        return None if source is None else source(self._console_id)
+
+    def status_latch(self, status: GuardStatus) -> str | None:
+        """What the guard's status says about THIS console's latch (R2-S1): a protocol-3 guard lists one per id (``latches``); a
+        protocol-2 guard has one latch, which is ``n1``'s. Another console's latch is never read as this one's."""
+        if status.latches is not None:
+            return status.latches.get(self._console_id)
+        return status.latch if self._console_id == ONE_CONSOLE_ID else None
 
     def latch_from_thread(self, reason: str) -> None:
         """Latch for a background job's UNKNOWN, from the job's thread: what ``_ensure_latched`` does for a foreground UNKNOWN
@@ -578,10 +659,42 @@ class Gate:
         return read_latch(self.directory)
 
     # ---- the entry points ---------------------------------------------------------------
+    async def fence_check(self, spec: ToolSpec, tool_use_id: str | None) -> FenceToken | ToolResult:
+        """Gate step 2 on its own: consume this call's hook record. Returns the one-call ``FenceToken`` when it allows, else the
+        REFUSED result. The dispatcher calls it once per call (MULTI-CONSOLE 2.2) and hands the token to every slot gate it runs."""
+        try:
+            verdict = await self.console.fence.consume(spec.name, tool_use_id)
+        except Exception as exc:  # noqa: BLE001 - fail closed: a broken fence is a refusal, not a pass
+            LOG.exception("fence raised")
+            return self._finish(refused(Reason.FENCE_UNAVAILABLE, type(exc).__name__))
+        if not verdict.allowed:
+            return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
+        return FenceToken(spec.name, tool_use_id)
+
+    @asynccontextmanager
+    async def hold(self, token: FenceToken, tool: str, tool_use_id: str | None, try_s: float = HOLD_TRY_S) -> AsyncIterator[None]:
+        """Take this console's mutex for a whole group action (MULTI-CONSOLE 3.1, MC-3). The dispatcher's one ``token`` must be for ``tool``
+        and ``tool_use_id`` (else ``PermissionError``; the caller refuses ``FENCE_NO_RECORD``). The mutex is tried for ``try_s`` only: taken,
+        ``GateBusy``. Inside the ``with``, calls of this task through ``run`` skip the mutex they already hold."""
+        if not token.take(tool, tool_use_id):
+            raise PermissionError("the dispatcher's fence token does not match this call")
+        with anyio.move_on_after(try_s) as scope:
+            await self._mutex.acquire()
+        if scope.cancelled_caught:
+            raise GateBusy
+        mark = _HELD.set(_HELD.get() | {id(self)})
+        try:
+            yield
+        finally:
+            _HELD.reset(mark)
+            self._mutex.release()
+
     async def run(
-        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None = None
+        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None = None,
+        fence_token: FenceToken | None = None,
     ) -> ToolResult:
-        """Run a CONSOLE or SAFETY tool through the gate and return its (recorded) result."""
+        """Run a CONSOLE or SAFETY tool through the gate and return its (recorded) result. ``fence_token`` is the dispatcher's
+        proof that this call's record was consumed; the gate then does not consume it again."""
         if spec.kind is Kind.LOCAL:
             raise TypeError(f"{spec.name} is a local tool; it does not pass the gate")
         call = CallInfo.new(self.console, tool_use_id)
@@ -590,7 +703,7 @@ class Gate:
             self.in_flight += 1
         try:
             try:
-                result = await self._run(spec, args, body, tool_use_id, call)
+                result = await self._run(spec, args, body, tool_use_id, call, fence_token)
             except anyio.get_cancelled_exc_class():
                 if call.fenced:  # SR-1: a call that passed the fence leaves one line, whatever its end
                     await self._record_cancelled(spec, args, call)
@@ -733,7 +846,8 @@ class Gate:
         return f"{name}: {hint}" if hint else name
 
     async def _run(
-        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None, call: CallInfo
+        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None, call: CallInfo,
+        fence_token: FenceToken | None = None,
     ) -> ToolResult:
         if spec.name not in self._registered():
             return self._finish(refused(Reason.NOT_REGISTERED, self._not_registered_text(spec.name)))
@@ -741,13 +855,15 @@ class Gate:
             budget = spec.budget_for(args)  # argument validation; a CONSOLE tool's budget is taken again below
         except ValueError as exc:
             return self._finish(refused(Reason.BAD_ARGUMENT, str(exc)))
-        try:
-            verdict = await self.console.fence.consume(spec.name, tool_use_id)
-        except Exception as exc:  # noqa: BLE001 - fail closed: a broken fence is a refusal, not a pass
-            LOG.exception("fence raised")
-            return self._finish(refused(Reason.FENCE_UNAVAILABLE, type(exc).__name__))
-        if not verdict.allowed:
-            return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
+        if fence_token is not None:
+            if not fence_token.take(spec.name, tool_use_id):  # one call, one fan-out; a token for another call or a used-up one is nothing
+                return self._finish(refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call"))
+        elif self.token_only:  # R2-N2: under a dispatcher a SAFETY or CONSOLE call without its token never reaches the fence
+            return self._finish(refused(Reason.FENCE_NO_RECORD, "no fence token from the dispatcher"))
+        else:
+            checked = await self.fence_check(spec, tool_use_id)
+            if isinstance(checked, ToolResult):
+                return checked
         call.fenced = True
         self._notify_observers(spec, call)
         if spec.kind is Kind.SAFETY:
@@ -759,7 +875,7 @@ class Gate:
             return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
         if holder is not None:
             return self._finish(refused(Reason.LOCK_HELD, f"held by pid {holder.pid} in {holder.session_dir}"))
-        async with self._mutex:
+        async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
@@ -849,6 +965,13 @@ class Gate:
                             if self.radio.latch_text:  # an UNKNOWN settle latches like an UNKNOWN console tool (every UNKNOWN latches)
                                 await self._ensure_latched(session, self.radio.latch_text)
                                 self.radio.end_record()  # the record ends only after the latch is down (N-2)
+                            return self._finish(gone, session)
+                    if self.release is not None:  # L5: before any packet, a console on a release is REFUSED released (or UNKNOWN, latched)
+                        gone = await self.release.gate_check()
+                        if gone is not None:
+                            if gone.cls is ResultClass.UNKNOWN:
+                                await self._ensure_latched(session, gone.latch or gone.text)
+                                self.release.end_record()  # the record ends only after the latch is down
                             return self._finish(gone, session)
                     if spec.needs_gdb:
                         await self.check_gdb(session)
@@ -1011,10 +1134,16 @@ class Gate:
         """The "input on" step of the link route (PLAN 9.2, ruling Q10): at the first play of a call, when STATUS byte 110 reads
         0, send ``ARM`` bit 1 and owe a health check. No input is sent in that call: the play then ends REFUSED ``HEALTH_DUE`` for
         any tool but the health tools. No link route, no capability or an unreadable byte: nothing changes."""
-        if self.arm_link is None or session.input_arm_checked:
+        if self.arm_link is None:
+            if self.require_link_proof:  # R2-B1: no link route, so no proof of which console sits at this address
+                raise Refused(Reason.LINK_NOT_PROVEN, f"{self.console_id}'s link is not available; nothing was sent")
+            return
+        if session.input_arm_checked:
             return
         session.input_arm_checked = True
-        out = await self.arm_link.arm_input(session)
+        out = await (self.arm_link.arm_input(session, strict=True) if self.require_link_proof else self.arm_link.arm_input(session))
+        if out.kind == "unproven":  # R2-B1: the STATUS did not come back authenticated from this slot's host
+            raise Refused(Reason.LINK_NOT_PROVEN, f"{self.console_id}'s link did not answer with {self.console_id}'s key: {out.text}")
         if out.kind == "unreadable":  # N4: no ARM on a guess, no refusal on one bad byte; the anomaly is not silent
             session.arm_byte = "unreadable"
             LOG.warning("STATUS byte 110 (input) is unreadable on a console with ARM: no ARM sent, input goes the old way")
@@ -1043,7 +1172,8 @@ class Gate:
         """Latch ``console_id`` for a loss found outside a tool call (a catch session's reader, its idle end, the shutdown,
         the start-up read; KIT-PLAN R1.14): the guard's durable latch, else the pending record, then the run's note.
         ``reason`` is the result reason (``catch_lost_stopped``) and ``text`` the line a human reads in the latch."""
-        check_console_id(console_id)
+        if check_console_id(console_id) != self._console_id:
+            raise ValueError(f"this gate serves {self._console_id!r}, not {console_id!r}")
         name = reason.value if isinstance(reason, Reason) else reason
         await self._latch_for_job(f"{name}: {text}" if text else name)
 
@@ -1060,6 +1190,20 @@ class Gate:
             if not done:
                 self._write_pending(None, reason)
         self._note_run_latch(reason)
+        self._mirror(reason)
+
+    def _mirror(self, reason: str) -> None:
+        if self.group_mirror is not None:
+            try:
+                self.group_mirror(self._console_id, reason)
+            except Exception:  # noqa: BLE001 - a mirror is a convenience; the derived latch holds without it
+                LOG.exception("group latch mirror failed")
+
+    def pin(self) -> tuple[str, str] | None:
+        """Why this console's lock is pinned (an open group, a release record, a wireless-off in force), or None (S4, R2-N8)."""
+        from threeds_mcp.server.groupfiles import pin_of  # noqa: PLC0415 - groupfiles imports the latch files this module also uses
+
+        return pin_of(self._console_id, self.directory)
 
     def _write_pending(self, session: GateSession | None, reason: str) -> None:
         """Write latch-pending; if that fails the gate keeps the latch in memory (until restart)."""
@@ -1096,6 +1240,7 @@ class Gate:
             if not done:
                 self._write_pending(session, reason)
         self._note_run_latch(reason)
+        self._mirror(reason)
         session.latched = True
         session.latch_seen = reason
 
@@ -1144,7 +1289,8 @@ class Gate:
         with anyio.CancelScope(shield=True):
             try:
                 with anyio.fail_after(ABORT_ACK_S):
-                    return bool(await self.console.guard.abort())
+                    named = getattr(self.console.guard, "lists_console", None) is not None  # R2-N1: this console's play only
+                    return bool(await (self.console.guard.abort(console_id=self.console_id) if named else self.console.guard.abort()))
             except Exception as exc:  # noqa: BLE001 - any failure of the abort means "not acknowledged": fail closed
                 LOG.error("abort was not acknowledged: %r", exc)
                 return False
@@ -1164,6 +1310,9 @@ class Gate:
         """``n3ds_release``: free the machine lock when idle. The latch is untouched."""
         if self.busy:
             return self._finish(refused(Reason.BUSY, "a console tool is running"))
+        pinned = self.pin()
+        if pinned is not None:  # the lock stays until the group's run_end or the console's return
+            return self._finish(refused(Reason.GROUP_OPEN if pinned[0] == "group_open" else Reason.RELEASED, pinned[1]))
         if not self._lock.release():
             return ok("the lock was not held")
         return ok("machine lock released")
@@ -1182,7 +1331,7 @@ class Gate:
             LOG.error("%s: an UNKNOWN exit of a call with an UNKNOWN step is not latched", session.spec.name)
         if result.cls is ResultClass.OK or result.latch is not None:
             return result
-        latch = (session.latch_seen if session else None) or self.memory_latch or self.peek_latch()
+        latch = (session.latch_seen if session else None) or self.latch_reason()
         if latch is None:
             return result
         return ToolResult(result.cls, result.reason, result.text, result.data, latch)
@@ -1283,6 +1432,8 @@ class Gate:
             entry["artifacts"] = artifacts
         if spec.kind is not Kind.CONSOLE:
             entry["console"] = False  # W2: PASS needs at least one real console call
+        if self.tag_lines:
+            entry["console_id"] = self.console_id  # evidence never mixes consoles (MULTI-CONSOLE 2.3)
         try:
             with anyio.move_on_after(RECORD_BOUND_S if bounded else math.inf) as bound:
                 self.console.run.record(entry)

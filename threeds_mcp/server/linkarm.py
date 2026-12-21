@@ -88,11 +88,15 @@ class ArmLink:
             return ArmOutcome("refused", f"ARM of the debugger: {got.message or got.code}")
         return _outcome(got, "ARM of the debugger")
 
-    async def arm_input(self, session: GateSession) -> ArmOutcome:
+    async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome:
+        """``strict`` (two or more consoles configured, R2-B1): a STATUS that cannot be read is ``unproven``, not "the old way". The
+        link's handshake proves the key, so an authenticated STATUS on this slot's host is the proof of which console it is."""
         if self._runner.routes.recent_input_arm() is not None:
             return ArmOutcome("on")  # a STATUS a few seconds old already says input is on: no new connection for it
         seen = await self._link_call(session, "n3ds_arm", lambda lk, _b: lk.read_only(frames.ROLE_CONTROL, lambda c: c.status_info()), None)
         if seen is None or seen.kind is not link.ResultKind.OK:
+            if strict:
+                return ArmOutcome("unproven", "no authenticated STATUS" if seen is None else (seen.message or seen.code))
             return NO_LINK  # a STATUS that cannot be read is not a failed play: nothing was sent, input goes the old way
         byte = seen.value.input_arm  # type: ignore[union-attr]
         if byte is None:  # 0xFF, out of range or not carried on a console with ARM (N4): never an ARM on a guess, never a refusal

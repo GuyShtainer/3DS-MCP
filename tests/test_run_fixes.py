@@ -571,9 +571,9 @@ def test_a_transcript_symlink_inside_the_folder_is_not_followed(tmp_path):
 # ---- W2-15 / W2-16: redaction -------------------------------------------------------------------
 HIDDEN = ["passphrase", "api-key", "apiKey", "api_key", "API_KEY", "pwd", "cookie", "bearer", "pin", "password", "passwd", "secret",
           "token", "access_token", "private_key", "accessKey", "session_id", "credential", "credentials", "authorization",
-          "auth", "AUTH", "auth_token", "client.secret", "my pin", "code", "bind_code", "apikey"]
+          "auth", "AUTH", "auth_token", "client.secret", "my pin", "code", "bind_code", "apikey", "host_digest", "hostDigest", "peer", "host", "addr"]
 VISIBLE = ["exit_code", "status_code", "opcode", "barcode", "author", "auth_ok", "tokens", "pinned", "keyboard", "session",
-           "private", "access", "api", "key", "coder", "authority", "passes", "sdmc_path", "lease_left_s", "path"]
+           "private", "access", "api", "key", "coder", "authority", "passes", "sdmc_path", "lease_left_s", "path", "digest", "plan_digest"]  # S4: a plan's digest is evidence
 
 
 @pytest.mark.parametrize("key", HIDDEN)

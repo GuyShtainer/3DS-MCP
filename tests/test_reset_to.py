@@ -118,6 +118,17 @@ async def test_every_part_ok_runs_in_order_and_launches_uncaught(tmp_path: Path)
     assert ("reboot", False) in rig.calls  # the app was not running: no force
 
 
+async def test_a_held_bulk_lock_refuses_the_reset_before_any_part(tmp_path: Path) -> None:
+    from threeds_mcp.server.budgets import bulk_lock  # MC-1b2: one bulk job at a time across all consoles
+
+    rig = Rig(tmp_path, full(tmp_path), save=True)
+    with bulk_lock("n2", "n3ds_tree_put"):
+        result = await rig.run()
+    assert result.cls is ResultClass.REFUSED and result.reason is Reason.BULK_BUSY
+    assert rig.names() == ["is_running"]  # only the read-only check ran; no part was sent
+    assert (await rig.run()).cls is ResultClass.OK  # the lock is free again
+
+
 async def test_the_launch_call_carries_catch_false(tmp_path: Path) -> None:
     rig = Rig(tmp_path, 'app = "demo"\n')
     await rig.run()

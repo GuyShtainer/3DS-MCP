@@ -276,7 +276,7 @@ def _wired_routes(monkeypatch: pytest.MonkeyPatch, host: str | None, ping: Ping)
     lannet.forget()
     real = lannet.local_network_blocked
     monkeypatch.setattr(lannet, "local_network_blocked", lambda h: real(h, platform="darwin", ping=ping))
-    monkeypatch.setattr(wiring_module, "_detector", lambda h: (lambda: Detection("stock", "no_route", detect.FIXES["no_route"], 0.0)) if h else None)
+    monkeypatch.setattr(wiring_module, "_detector", lambda h, console_id=None: (lambda: Detection("stock", "no_route", detect.FIXES["no_route"], 0.0)) if h else None)
     (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
     if host is not None:
         write_console_config(ConsoleConfig(host, "L+Y"))
@@ -318,3 +318,22 @@ def test_routing_and_wiring_start_no_task_that_detects() -> None:  # R-1 timer v
                 if name in starters:
                     dumped = ast.dump(node)
                     assert "refresh" not in dumped and "resolve" not in dumped, (module.__name__, node.lineno)
+
+
+def test_the_install_tidy_watch_follows_redetect_due() -> None:  # HF-R1b
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from threeds_mcp.install.hbtools import _RouteWatch  # noqa: PLC0415
+
+    w = World("unreachable")
+    table = w.table()
+    watch = _RouteWatch(SimpleNamespace(routes=table))
+    assert not watch.stale()
+    w.t = REDETECT_FAST_S  # an old cached no, no mark_lost: the old counter said False here
+    assert watch.stale()
+    resolve(table)
+    assert not watch.stale()  # a fresh detection
+    table.mark_lost("test")
+    assert watch.stale()
+    resolve(table)
+    assert not watch.stale()

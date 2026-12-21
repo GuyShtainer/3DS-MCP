@@ -38,6 +38,8 @@ class GuardStatus:
     latch: str | None = None
     playing: bool = False
     error: str = ""
+    digests: Mapping[str, str] | None = field(default=None, repr=False)  # a protocol-3 guard's host digest per id (B1, R2-N4): repr=False so a log or a repr of the status never prints a value derived from a host
+    latches: Mapping[str, str] | None = None  # a protocol-3 guard's latch per console id (R2-S1); None: a protocol-2 guard, whose one latch is n1's
 
 
 @dataclass(frozen=True)
