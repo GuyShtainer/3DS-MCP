@@ -369,7 +369,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
                 return failed(Reason.RESET_PART_FAILED, f"the catch ended, then the running check was refused ({exc.text}); no reset part ran")
             return refused(exc.reason, exc.text)
         if running and not prof.reboot_first:
-            return refused(Reason.APP_RUNNING, f"{prof.app} is running, and the install and the sd copy must not replace files it holds open; kill it first, or set reboot_first")
+            return refused(Reason.APP_RUNNING, f"{prof.app} is running, and the install and the sd copy must not replace files it holds open; close it from HOME first, or set reboot_first")
         rows: list[dict[str, Any]] = []
         results: list[tuple[str, ToolResult]] = []
         stop_note = ""

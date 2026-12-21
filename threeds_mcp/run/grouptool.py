@@ -346,7 +346,7 @@ class GroupTool:
         if session.unproven and verdict is not g.GroupResult.UNPROVEN:  # a stopped sequence is never a PASS or a FAIL of the test
             verdict, reasons = g.GroupResult.UNPROVEN, [session.unproven, *reasons]
         session.verdict_done = True
-        return ok(f"group verdict {verdict.value}", gid=gid, verdict=verdict.value, reasons=reasons, consoles=dict(result.per_member))
+        return ok(f"group verdict {verdict.value}; close the test app from HOME on each console before the next launch", gid=gid, verdict=verdict.value, reasons=reasons, consoles=dict(result.per_member))
 
 
 def _check_roles(ids: Sequence[str], roles: Mapping[str, str]) -> None:

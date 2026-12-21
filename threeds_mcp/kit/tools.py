@@ -132,7 +132,13 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
         for title, manifest in list(launched.items()):
             if not KIT_EFFECTS.intersection(d.effects.live_effects(d.console_id, title)):
                 continue
-            if not await d.kill(session, manifest):
+            try:
+                ended = await d.kill(session, manifest)
+            except Refused as exc:
+                if exc.reason is not Reason.CLOSE_FROM_HOME:  # LF-CLOSE: the title is still listed and closes are refused: it is not ended
+                    raise
+                ended = False
+            if not ended:
                 stuck.append(manifest.name)
         return stuck
 
@@ -148,7 +154,7 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
             stuck = await end_running_titles(session, deps)
             if stuck:
                 return ok(f"not undone: {', '.join(stuck)} could not be ended; its files stay for the next run's first kit write or undo "
-                          "(the kit app cannot start while the title runs)", stuck=stuck)
+                          "(the kit app cannot start while the title runs); close it from HOME, then ask again", stuck=stuck)
         reply = await client.status(session, undo_all=undo_all)
         return _result(reply, "undone: see the seqs" if undo_all else "kit status")
 

@@ -248,6 +248,7 @@ class Reason(str, Enum):
     GUARD_NO_CONSOLE = "guard_no_console"  # REFUSED: the guard does not list this console id; nothing sent
     GUARD_HOST_MISMATCH = "guard_host_mismatch"  # REFUSED: the guard's host digest for this console differs from the server's
     BULK_BUSY = "bulk_busy"  # REFUSED: another bulk job holds bulk.lock
+    CLOSE_FROM_HOME = "close_from_home"  # REFUSED: a close sent from here leaves HOME's card stale; the human closes the app from HOME (LF-CLOSE)
 
 
 @dataclass(frozen=True)

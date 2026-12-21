@@ -147,7 +147,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # Gate, steps 1 to 7.
     Reason.NOT_REGISTERED: ("That tool is not registered on this server; check its name and the tool group the server started with, then ask again.", R_ONLY),
     Reason.INERT: ("The server is inert; fix the console setting its start-up report names, restart it, then ask again.", R_ONLY),  # no raise site today
-    Reason.FLAG_OFF: ("Flag off: a calibration flag comes from its sitting, a console permission by hand; n3ds_kill needs link_launch_app, else close the app at the console.", R_ONLY),
+    Reason.FLAG_OFF: ("Flag off: a calibration flag comes from its sitting, a console permission by hand; n3ds_kill checks an app closed from HOME, else close the app at the console.", R_ONLY),
+    Reason.CLOSE_FROM_HOME: ("A close from here leaves HOME's card stale and the app freezes on reopen; close it from HOME: press HOME, tap Close, confirm.", R_ONLY),
     Reason.FENCE_NO_RECORD: ("The call has no fence record; the AI asks again as a new call, not a replay.", R_ONLY),
     Reason.FENCE_UNAVAILABLE: ("The fence could not be checked, so the call was stopped; ask again, and read the server log if it repeats.", R_ONLY),
     Reason.LOCK_HELD: ("Another server session holds the machine lock (its pid is named); end that session or wait for it, then ask again.", R_ONLY),
