@@ -38,14 +38,14 @@ static uint32_t age_ms(uint32_t now, uint32_t then)
     return (d < 0) ? 0u : (uint32_t)d;
 }
 
-/* Same, and the skew seen is kept (under the lock) for the host tests and the stopped record's reader. */
-/* M3: the no-frame count starts at the later of the last accepted frame and the end of the last pump gap (mcp_net's clock only). */
+/* M3: the no-frame count starts at the later of the last accepted frame and the base moved forward by each pump gap (mcp_net's clock only). */
 #define NOFRAME_GAP_MS 500u
 static uint32_t noframe_base(const StreamCtx *st)
 {
     return ((int32_t)(st->noframe_from_ms - st->last_emit_ms) >= 0) ? st->noframe_from_ms : st->last_emit_ms;
 }
 
+/* Same, and the skew seen is kept (under the lock) for the host tests and the stopped record's reader. */
 static uint32_t age_ms_note(StreamCtx *st, uint32_t now, uint32_t then)
 {
     int32_t d = (int32_t)(now - then);
@@ -1128,7 +1128,9 @@ int stream_pump(struct CmdCtx *c, Session *s)
     prev_pump = st->pump_ms;
     st->pump_ms = now;
     if (age_ms(now, prev_pump) > NOFRAME_GAP_MS) {
-        st->noframe_from_ms = now; /* M3: mcp_net itself was away; that time is not the stream's silence */
+        /* M3/F2: mcp_net itself was away; that time is not the stream's silence. The base moves forward by the gap, it does
+         * not restart, so gaps that keep coming cannot hold a dead stream open for ever. */
+        st->noframe_from_ms = noframe_base(st) + age_ms(now, prev_pump);
     }
     /* F1: nothing accepted by the socket for noframe_ms and no byte of a frame on the wire: say so (a healthy stream sends a
      * real or a same record at least every same_ms, so this is never a quiet but working stream). A refused frame that is
@@ -1138,6 +1140,7 @@ int stream_pump(struct CmdCtx *c, Session *s)
         uint32_t why = STREAM_WHY_SILENT;
         uint32_t big = 0u;
         uint32_t detail;
+        int held_unsent = (st->state == STREAM_SENDING && st->tx_off == 0u); /* the frame is held, the socket took no byte of it */
         if (st->n_drop_stale > big) {
             big = st->n_drop_stale;
             why = STREAM_WHY_STALE;
@@ -1153,11 +1156,14 @@ int stream_pump(struct CmdCtx *c, Session *s)
         if ((uint32_t)(st->n_errors - st->errors_at_start) > big) {
             why = STREAM_WHY_ERRORS; /* L2: encode errors, not drops, are what the stream saw most */
         }
+        if (held_unsent) {
+            why = STREAM_WHY_REFUSED; /* F1: counted as a refused drop only after stale_ms; at the stop it is already refused */
+        }
         detail = (why << 24) | (sat8(st->n_drop_stale) << 16) | (sat8(st->n_drop_refused) << 8) | sat8(st->n_drop_replaced);
         plat_unlock();
         stream_stop_why(c, MCP_E_IO, detail);
-        if (why == STREAM_WHY_REFUSED && !plat_net_writable(s->conn)) {
-            return 1; /* M2: a socket that takes no byte cannot take the note either: close the link, never spin in send_all for 60 s */
+        if (!plat_net_writable(s->conn)) {
+            return 1; /* M2/F1: a socket that takes no byte cannot take the note either, whatever the largest count says: close the link, never spin in send_all for 60 s */
         }
         return send_note(c, s);
     }
