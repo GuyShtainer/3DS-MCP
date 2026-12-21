@@ -24,7 +24,7 @@ care about until the hardware exit in [docs/phase1/PLAN.md](docs/phase1/PLAN.md)
 Remote input on a real console can go wrong in ways an emulator cannot: Luma keeps the last injected input until it
 receives a neutral one, even over the console's own buttons, and a Wi-Fi cut while input redirection or the debugger
 is on may freeze the console. The design treats these as requirements: bounded input calls played by a guard
-process that you run in your own terminal and that alone grants control; a debugger restricted to your own apps; FBI
+process that you run in your own terminal and that alone grants control; a debugger that works on your own apps, with breakpoints in other titles only behind a separate switch that is off by default; FBI
 and HOME-menu steps that check a screenshot before every confirm; the Rosalina menu never navigated by the tool; no
 POWER button. Luma's input redirection and GDB stub have no authentication: while they are on, anyone on your network
 can use them, so never turn them on over public Wi-Fi.
@@ -109,9 +109,12 @@ neutral input straight to the console; `python -m threeds_mcp neutral` only send
   release tool and no POWER button. The menu combo is refused in any input.
 - **Screens:** `n3ds_screenshot`, `n3ds_wait_for`, `n3ds_wait_for_change`, `n3ds_template_save`, `n3ds_context`;
   `n3ds_camera_frame` exists only when its flag is on.
-- **Debugger (your own apps only):** `n3ds_processes`, `n3ds_read`, `n3ds_clock_refresh`, `n3ds_kill`, `n3ds_launch`,
-  each behind its own calibration flag. Readable memory is limited to the regions the app's own `boot.txt` and ELF
-  prove.
+- **Debugger (each part off until you turn it on):** `n3ds_processes`, `n3ds_read`, `n3ds_clock_refresh`,
+  `n3ds_kill`, `n3ds_launch`, `n3ds_break`, `n3ds_watchpoint`, `n3ds_continue`, `n3ds_step_over_break`, each behind
+  its own switch. For your own apps, readable memory is limited to the regions the app's own `boot.txt` and ELF prove.
+  A separate switch, off by default, also allows breakpoints by address in a title you listed in a manifest but did
+  not build, through Luma's own debugger. The project ships no addresses or patches for any title and downloads none.
+  Use it only offline, on your own console, with software you own.
 - **Files:** `n3ds_get`, `n3ds_put`, `n3ds_exists`, `n3ds_rm` (only files this server created in this run), `n3ds_ls`
   (only while ftpd is the running app). A put is capped by the calibrated throughput (120 KB with the defaults).
 - **Runs and evidence:** `n3ds_run_start`, `n3ds_run_end` (PASS, FAIL or UNPROVEN), `n3ds_status`, `n3ds_now`,
