@@ -201,14 +201,14 @@ class _PutState:
 def _default_read_paths() -> Sequence[str]:
     try:
         return read_console_config().read_paths
-    except ConfigError:
+    except (ConfigError, OSError, UnicodeDecodeError):
         return ()
 
 
 def _default_list_settings() -> ListSettings:
     try:
         config = read_console_config()
-    except ConfigError:
+    except (ConfigError, OSError, UnicodeDecodeError):
         return ListSettings("read", ())
     return ListSettings(config.list_scope, config.list_roots, config.list_note)
 

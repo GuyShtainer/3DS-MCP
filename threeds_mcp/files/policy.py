@@ -337,13 +337,23 @@ class Policy:
         (never a path named like a game image or install file)."""
         if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
             return False
+        return self._can_list_own(canon) or self.can_list_roots(canon)
+
+    def _can_list_own(self, canon: str) -> bool:
+        """The own-list half of ``can_list``: the screenshot directory or the user's own read list (manifests, ``read_paths``,
+        ``/3ds-mcp``, ``/3ds``), never a never-list path."""
         path_key = key(canon)
         if is_under(path_key, key(SHOT_DIR)):
             return True
         own = is_under(path_key, key("sdmc:/3ds")) or is_under(path_key, key(OWN_DIR))
-        if any(is_under(path_key, p) for p in self.read_prefixes()) and not list_never(path_key, segments=not own):
-            return True
-        return self.can_list_roots(canon)
+        return any(is_under(path_key, p) for p in self.read_prefixes()) and not list_never(path_key, segments=not own)
+
+    def hides_images(self, canon: str) -> bool:
+        """True when ``canon`` may be listed only because the list scope opened it: the names of game files in it are then
+        hidden (``.3dsx`` stays visible). A folder the user's own list opens keeps its names."""
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
+            return False
+        return not self._can_list_own(canon) and self.can_list_roots(canon)
 
     def can_list_roots(self, canon: str) -> bool:
         """True when the list scope (``roots`` or ``all``) lets ``ls`` list ``canon``; the never-list set and game images
@@ -400,6 +410,6 @@ class Policy:
         """A one-line statement of the rule, for refusals."""
         return (
             "allowed: manifest logs/saves/writable paths, sdmc:/3ds-mcp/, this run's own screenshots, "
-            "and the read_paths in console.toml (writes: below a manifest writable directory or sdmc:/3ds-mcp/ only, "
+            "the read_paths in console.toml, and the folders list_scope opens (set list_scope in console.toml) (writes: below a manifest writable directory or sdmc:/3ds-mcp/ only, "
             "never sdmc:/luma/, sdmc:/Nintendo 3DS/, card-root files or any boot.firm/boot.3dsx)"
         )

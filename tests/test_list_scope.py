@@ -11,6 +11,7 @@ from tests.link.test_m6b_fix import COMMANDS, Tools, console_with
 from tests.link.test_routing import anyio_backend, det, make  # noqa: F401 - fixtures
 from threeds_mcp.config import DEFAULT_LIST_ROOTS, dumps, read_console_config, write_console_config, ConsoleConfig, console_toml_path
 from threeds_mcp.files.paths import PathError, canonical
+from threeds_mcp.files.service import _default_list_settings
 from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, PROBE_ROOT, ListSettings, Policy
 from threeds_mcp.server.facade import Manifest
 
@@ -109,3 +110,12 @@ def test_dumps_writes_no_list_key_and_setup_keeps_a_written_one(isolated_env):  
     _write('host = "127.0.0.1"\nlist_scope = "all"   # mine\n')
     write_console_config(ConsoleConfig("127.0.0.2"))
     assert 'list_scope = "all"   # mine' in console_toml_path().read_text()
+
+
+@pytest.mark.parametrize("write", [lambda p: p.write_bytes(b'host = "x"\nlist_scope = "all"\n\xff\xfe'), lambda p: p.mkdir()])
+def test_a_config_that_is_not_utf8_or_cannot_be_read_falls_back(isolated_env, write):  # review L1
+    from threeds_mcp.files.service import _default_read_paths  # noqa: PLC0415
+    path = console_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write(path)
+    assert _default_list_settings() == ListSettings("read", ()) and tuple(_default_read_paths()) == ()
