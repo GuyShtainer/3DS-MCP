@@ -1,0 +1,35 @@
+# The frozen set (AUTO-UPDATE-PLAN.md 4.2, AU0). Read by tools/frozen_key.py; paths are relative to rosalina-mcp/src.
+#   early  <path> [pending]   the early-boot file (rollback runs here before the link starts); compiled, calls checked
+#   source <path> [pending]   a compiled frozen file; 'pending' = AU3 has not written it yet (the key records it MISSING)
+#   header <path> [pending]   the one dedicated frozen header (the only project header a frozen file may include, besides
+#                             each frozen .c's own pair header: sha256.h, autostart.h exist today)
+#   handoff <name>            a function the early file may call after the trial check ends
+#   allow <name-or-pattern>   a libctru/Luma function (fnmatch pattern) the early file may call
+#   waive include|cold <path> a known violation (the offending header / the .c file) accepted until AU3; a waive that
+#                             waives nothing is itself an error, so it cannot outlive its fix
+# The names of the pending files are the plan's words made into paths; AU3 renames them here when it writes them.
+early  glue/mcp_early.c   pending
+source glue/mcp_trial.c   pending
+source core/trial.c       pending
+source core/sha256.c
+source core/autostart.c
+header glue/mcp_frozen.h  pending
+
+handoff Mcp_StartWork
+allow svc*
+allow LightLock_*
+allow InputRedirection_McpLockInit
+allow srv*
+allow FSUSER_*
+allow FSFILE_*
+allow FSDIR_*
+allow R_*
+allow memcpy
+allow memcmp
+allow memset
+allow strlen
+
+# autostart.h includes ini.h (cold, changes often) and autostart.o is in P1's COLD_OBJS (-flto): both break 4.2 / F1 for
+# this file as it stands. AU3 splits auto_selfcheck and autodelay out (or moves them), then deletes these two lines.
+waive include core/ini.h
+waive cold core/autostart.c

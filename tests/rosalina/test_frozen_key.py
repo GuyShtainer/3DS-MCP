@@ -1,0 +1,245 @@
+"""The frozen key (AUTO-UPDATE-PLAN 4.2, test rows P8) over a temp tree, with the host C compiler standing in for arm gcc.
+
+Each row builds a small rosalina-mcp tree (frozen list, patch series, pins, two frozen files and their headers, one file that
+is not frozen) and asks `frozen_key.compute_key` for the key before and after one change."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+TOOL = REPO / "rosalina-mcp" / "tools" / "frozen_key.py"
+_spec = importlib.util.spec_from_file_location("frozen_key", TOOL)
+assert _spec is not None and _spec.loader is not None
+fk = importlib.util.module_from_spec(_spec)
+sys.modules["frozen_key"] = fk  # dataclasses looks the module up by name
+_spec.loader.exec_module(fk)
+
+CC = shutil.which("cc")
+pytestmark = pytest.mark.skipif(CC is None, reason="no host C compiler")
+
+LIST = """\
+early  glue/early.c
+source core/seal.c
+source core/later.c pending
+header glue/frozen.h
+handoff handoff_call
+allow LightLock_*
+"""
+P1_TEXT = """\
++COLD_OBJS :=	ini.o page.o
++$(COLD_OBJS): CFLAGS += -flto
+"""
+FILES = {
+    "glue/frozen.h": "#define MARKER \"/luma/mcp/m\"\n#define LIMIT 5\n",
+    "glue/early.c": '#include "frozen.h"\n#include <stdint.h>\nvoid LightLock_Init(void*);\nint early(void){ LightLock_Init(0); return LIMIT + seal(); }\n',
+    "core/seal.h": "int seal(void);\n",
+    "core/seal.c": '#include "seal.h"\n#include "frozen.h"\n/* a comment */\nint seal(void){ return LIMIT; }\n',
+    "core/other.c": "int other(void){ return 1; }\n",
+}
+CFLAGS = "-g -std=gnu11 -Os -D__3DS__ -DMCP_LOSSLESS -DMCP_BUILD_NUMBER=7u -DMCP_SIZE_CAP=204288u"
+
+
+def make_tree(root: Path) -> Path:
+    """Write the fixture under root/rosalina-mcp and return that folder."""
+    rm = root / "rosalina-mcp"
+    (rm / "patches").mkdir(parents=True)
+    (rm / "frozen.list").write_text(LIST)
+    (rm / "patches" / "series").write_text("# order\nP1-makefile-mcp-sources.patch\nP2-menu.patch\n")
+    (rm / "patches" / "P1-makefile-mcp-sources.patch").write_text(P1_TEXT)
+    (rm / "patches" / "P2-menu.patch").write_text("menu patch\n")
+    (rm / "pins.env").write_text("LUMA_COMMIT=abc123\nBUILD_NAME=mcp-0  # moves often\nSIZE_CAP=1\n")
+    for name, text in FILES.items():
+        path = rm / "src" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return rm
+
+
+def vars_for(rm: Path, cflags: str = CFLAGS, extra_inc: str = "") -> dict[str, str]:
+    """The probe's variables as they would look in the checkout that holds `rm`."""
+    cur = str(rm)  # stands in for the Luma folder: the real CURDIR holds source/mcp/core, here src/core
+    inc = f"-I{cur}/src/core -I{cur}/src/glue -I/opt/dkp/libctru/include {extra_inc}"
+    return {"CURDIR": cur, "DEVKITPRO": "/opt/dkp", "CFLAGS": cflags, "INCLUDE": inc}
+
+
+def key(rm: Path, mv: dict[str, str] | None = None, toolchain: str = "gcc 1;dkp 1", strict: bool = False):
+    return fk.compute_key(rm, rm / "src", mv or vars_for(rm), CC, toolchain, strict)
+
+
+def test_the_same_tree_gives_the_same_key_twice(tmp_path):
+    rm = make_tree(tmp_path)
+    assert key(rm).key == key(rm).key
+    assert len(key(rm).key) == 64
+
+
+def test_p8_a_frozen_file_edit_changes_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    (rm / "src/core/seal.c").write_text(FILES["core/seal.c"].replace("return LIMIT;", "return LIMIT + 1;"))
+    assert key(rm).key != before
+
+
+def test_p8_an_included_header_edit_changes_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    (rm / "src/glue/frozen.h").write_text(FILES["glue/frozen.h"].replace("LIMIT 5", "LIMIT 6"))
+    assert key(rm).key != before  # the header is not a frozen file itself: only its expansion carries the change
+
+
+def test_p8_a_cflags_value_change_changes_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    assert key(rm, vars_for(rm, CFLAGS.replace("-Os", "-O2"))).key != before
+    assert key(rm, vars_for(rm, CFLAGS + " -DMCP_ARM")).key != before  # one more -D changes it too
+
+
+def test_p8_a_non_frozen_file_edit_does_not_change_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    (rm / "src/core/other.c").write_text("int other(void){ return 2; }\n")
+    (rm / "src/core/new_unfrozen.c").write_text("int n;\n")
+    assert key(rm).key == before
+
+
+def test_p8_the_build_number_and_size_cap_alone_do_not_change_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    assert key(rm, vars_for(rm, CFLAGS.replace("7u", "8u").replace("204288u", "99999999u"))).key == before
+
+
+def test_p8_define_order_does_not_change_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    shuffled = "-g -std=gnu11 -Os -DMCP_LOSSLESS -D__3DS__ -DMCP_BUILD_NUMBER=7u -DMCP_SIZE_CAP=204288u"
+    assert key(rm, vars_for(rm, shuffled)).key == key(rm).key
+
+
+def test_p8_a_comment_only_edit_does_not_change_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    (rm / "src/core/seal.c").write_text(FILES["core/seal.c"].replace("a comment", "another comment, longer"))
+    assert key(rm).key == before  # the preprocessed text has no comments
+
+
+def test_p8_one_commit_in_two_worktrees_gives_one_key(tmp_path):
+    repo = tmp_path / "main"
+    make_tree(repo)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run([*git, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "c"], cwd=repo, check=True)
+    other = tmp_path / "second-worktree-with-a-longer-name"
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(other)], cwd=repo, check=True)
+    k1 = key(repo / "rosalina-mcp")
+    k2 = key(other / "rosalina-mcp")
+    assert k1.key == k2.key
+    assert vars_for(repo / "rosalina-mcp")["INCLUDE"] != vars_for(other / "rosalina-mcp")["INCLUDE"]  # the paths did differ
+
+
+def test_p1_bytes_do_not_change_the_key_but_another_patch_does(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    (rm / "patches/P1-makefile-mcp-sources.patch").write_text(P1_TEXT.replace("page.o", "page.o cmd_new.o"))
+    assert key(rm).key == before  # F1: P1 enters only through the compile line
+    (rm / "patches/P2-menu.patch").write_text("menu patch, changed\n")
+    assert key(rm).key != before
+
+
+def test_the_pins_that_enter_are_the_luma_commit_only(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    (rm / "pins.env").write_text("LUMA_COMMIT=abc123\nBUILD_NAME=mcp-9\nSIZE_CAP=777\n")
+    assert key(rm).key == before
+    (rm / "pins.env").write_text("LUMA_COMMIT=def456\nBUILD_NAME=mcp-0\n")
+    assert key(rm).key != before
+
+
+def test_the_toolchain_line_changes_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    assert key(rm).key != key(rm, toolchain="gcc 2;dkp 1").key
+
+
+def test_a_pending_file_is_recorded_missing_and_its_arrival_changes_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    first = key(rm)
+    assert first.missing == ["core/later.c"]
+    (rm / "src/core/later.c").write_text("int later(void){ return 0; }\n")
+    second = key(rm)
+    assert second.missing == [] and second.key != first.key
+
+
+def test_a_listed_file_that_is_missing_is_a_clear_error_not_an_empty_hash(tmp_path):
+    rm = make_tree(tmp_path)
+    (rm / "src/core/seal.c").unlink()
+    with pytest.raises(fk.FrozenError, match=r"missing: core/seal\.c"):
+        key(rm)
+
+
+def test_strict_makes_a_missing_pending_file_an_error(tmp_path):
+    rm = make_tree(tmp_path)
+    with pytest.raises(fk.FrozenError, match=r"later\.c"):
+        key(rm, strict=True)
+
+
+def test_an_include_path_outside_the_roots_is_refused(tmp_path):
+    rm = make_tree(tmp_path)
+    with pytest.raises(fk.FrozenError, match="outside CURDIR and DEVKITPRO"):
+        key(rm, vars_for(rm, extra_inc="-I/elsewhere/include"))
+
+
+def test_a_compiler_failure_is_an_error_with_its_text(tmp_path):
+    rm = make_tree(tmp_path)
+    (rm / "src/core/seal.c").write_text("#include <no_such_header_anywhere.h>\nint seal(void){ return 1; }\n")
+    with pytest.raises(fk.FrozenError, match="no_such_header_anywhere"):
+        key(rm)
+
+
+def test_parse_list_refuses_bad_lines(tmp_path):
+    for bad in ("source\n", "source a.c b\n", "frobnicate x\n", "waive nothing a.c\n", "header a.h\nheader b.h\n",
+                "source a.c\nsource a.c\n", "early a.c\nearly b.c\n"):
+        with pytest.raises(fk.FrozenError):
+            fk.parse_list(bad)
+
+
+def test_read_make_vars_needs_curdir_and_cflags():
+    with pytest.raises(fk.FrozenError, match="CURDIR"):
+        fk.read_make_vars("CFLAGS=-O2\n")
+    assert fk.read_make_vars("CURDIR=/a\nCFLAGS=-O2\nINCLUDE=-I/a\n")["INCLUDE"] == "-I/a"
+
+
+def test_the_cli_prints_one_json_line_and_exit_2_on_a_broken_tree(tmp_path, capsys):
+    rm = make_tree(tmp_path)
+    mv = tmp_path / "vars.txt"
+    vv = vars_for(rm)
+    mv.write_text("".join(f"{k}={v}\n" for k, v in vv.items()))
+    args = ["key", "--rm", str(rm), "--src-root", str(rm / "src"), "--make-vars", str(mv), "--cc", CC or "cc",
+            "--toolchain-line", "gcc 1;dkp 1"]
+    assert fk.main(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["frozen_key"] == key(rm).key and out["missing"] == ["core/later.c"]
+    (rm / "src/core/seal.c").unlink()
+    assert fk.main(args) == 2
+    assert "seal.c" in capsys.readouterr().err
+
+
+# ---- the real tree -------------------------------------------------------------------------------------------------
+
+
+def test_the_real_frozen_list_parses_and_its_existing_files_preprocess_the_same_twice():
+    rm = REPO / "rosalina-mcp"
+    fl = fk.parse_list((rm / "frozen.list").read_text())
+    assert {e.path for e in fl.entries if not e.pending} == {"core/sha256.c", "core/autostart.c"}
+    mv = {"CURDIR": str(rm), "DEVKITPRO": "/opt/dkp", "CFLAGS": "-std=gnu11 -Os -D__3DS__ -DMCP_BUILD_NUMBER=3u",
+          "INCLUDE": f"-I{rm}/src/core -I{rm}/src/glue"}
+    a = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
+    b = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
+    assert a.key == b.key
+    assert a.missing == ["core/trial.c", "glue/mcp_early.c", "glue/mcp_frozen.h", "glue/mcp_trial.c"]
+    assert len(a.waived) == 2  # the two known waivers of frozen.list (autostart: ini.h and COLD_OBJS), until AU3
