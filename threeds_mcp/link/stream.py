@@ -49,14 +49,14 @@ SCREENS_BIT = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
 STOP_WAIT_S = 6.0  # real seconds stop() waits for the receiver thread
 
 
-STOP_REASONS = {1: "stale", 2: "refused", 3: "replaced", 4: "silent"}  # the console's no-frame stop, cmd_stream.c
+STOP_REASONS = {1: "stale", 2: "refused", 3: "replaced", 4: "silent", 5: "errors"}  # the console's no-frame stop, cmd_stream.c
 
 
 def decode_stop_detail(detail: int) -> dict[str, object]:
     """Decode a stopped record's ``detail`` (``reason<<24 | stale<<16 | refused<<8 | replaced``, each count saturating at 255).
 
     Returns ``raw`` (the detail as sent), ``reason`` (the code), ``reason_text`` (``stale``, ``refused``, ``replaced``,
-    ``silent``, or ``none`` for 0 and ``unknown`` for any other code) and the drop counts ``stale``, ``refused``, ``replaced``."""
+    ``silent``, ``errors``, or ``none`` for 0 and ``unknown`` for any other code) and the drop counts ``stale``, ``refused``, ``replaced``."""
     reason = (detail >> 24) & 0xFF
     text = "none" if reason == 0 else STOP_REASONS.get(reason, "unknown")
     return {"raw": detail, "reason": reason, "reason_text": text,
