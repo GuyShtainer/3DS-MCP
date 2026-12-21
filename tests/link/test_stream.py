@@ -12,7 +12,7 @@ from tests.link.scripted import ScriptedConsole
 from tests.link.test_shot import expected_picture
 from threeds_mcp.link import frames, jpegdec
 from threeds_mcp.link.client import LinkTarget, ResultKind
-from threeds_mcp.link.stream import StreamSession, parse_record
+from threeds_mcp.link.stream import StreamSession, decode_stop_detail, parse_record
 
 
 def session(fake, **kw) -> StreamSession:
@@ -145,6 +145,15 @@ def test_stopped_record_parses_with_its_code_and_detail():
     assert (record.kind, record.code, record.detail, record.rung) == ("stopped", frames.ErrorCode.TOO_BIG, 0, 6)
 
 
+def test_stopped_detail_decodes_to_reason_and_counts():
+    detail = (2 << 24) | (7 << 16) | (200 << 8) | 3
+    assert decode_stop_detail(detail) == {"raw": detail, "reason": 2, "reason_text": "refused", "stale": 7, "refused": 200, "replaced": 3}
+    assert [decode_stop_detail(r << 24)["reason_text"] for r in (0, 1, 3, 4, 9)] == ["none", "stale", "replaced", "silent", "unknown"]
+    flags = frames.STREAM_F_STOPPED | (6 << frames.STREAM_RUNG_SHIFT)
+    record = parse_record(frame_of(struct.pack("<HI", frames.ErrorCode.IO, (4 << 24)), flags), 1.0, 1, True)
+    assert record.detail == 4 << 24 and record.stop_info["reason_text"] == "silent"
+
+
 @pytest.mark.parametrize(
     ("payload", "flags", "have_real"),
     [
@@ -206,6 +215,7 @@ def test_stopped_by_the_console_after_a_self_stop():
         result = s.screen()
         assert (result.kind, result.code) == (ResultKind.FAILED, "stream_stopped")
         assert "TOO_BIG" in result.message
+        assert "silent" not in result.message  # detail 0 names no reason
         assert s.records()[-1].kind == "stopped"
         s.stop()
     finally:
