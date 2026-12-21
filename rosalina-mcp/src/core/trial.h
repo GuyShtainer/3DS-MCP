@@ -3,7 +3,7 @@
  * timer and the deadline decision (AUTO-UPDATE-PLAN draft 3, 4.4 - 4.8).
  *
  * FROZEN CODE (plan 4.2): pure C, no libctru, no plat.h, no journal, no malloc, no __FILE__/assert. Every card and
- * reboot call goes through the TrialOps table the glue passes in (the frozen trial file's own wrappers on the console, a
+ * reboot call goes through the TrialFs_* functions below (the frozen trial file's own definitions on the console, a
  * counting adapter over plat_mem in the host test). Keep this file small and change it only with a new frozen key.
  *
  * A card call returns TRIAL_FS_OK (0), TRIAL_FS_NOENT (the file is not there) or another negative number (a failure).
@@ -85,23 +85,20 @@ typedef struct {
 
 #define TRIAL_REC_MAX 512u
 
-/* The card, the reboot call and the lock, passed in. */
-typedef struct {
-    void *ctx;
-    int (*hash)(void *ctx, const char *path, uint8_t out[32]);                           /* whole-file sha256 */
-    int (*read)(void *ctx, const char *path, uint8_t *buf, size_t cap, size_t *len);     /* whole file; a larger one fails */
-    int (*write)(void *ctx, const char *path, const uint8_t *data, size_t len);          /* new file (not there yet), flushed, closed */
-    int (*rename)(void *ctx, const char *from, const char *to);
-    int (*del)(void *ctx, const char *path);                                             /* NOENT when gone */
-    int (*exists)(void *ctx, const char *path);                                          /* 1 / 0 */
-    int (*reboot)(void *ctx);                                                            /* 1 = reset taken, 0 = not taken after 20 s */
-    void (*marker_drop)(void *ctx);                                                      /* delete the boot marker (best effort) */
-    void (*lock)(void *ctx);
-    void (*unlock)(void *ctx);
-} TrialOps;
+/* The card, the reboot call and the lock: link-time functions, defined by the frozen glue file on the console and by the
+ * host test's adapter (plan 4.1, ruling O). There is no exists call: TrialFs_Read answers TRIAL_FS_NOENT for a missing file and
+ * any other negative number for a card error, so an unreadable card is never read as "not there". */
+int TrialFs_Hash(const char *path, uint8_t out[32]);                               /* whole-file sha256 */
+int TrialFs_Read(const char *path, uint8_t *buf, size_t cap, size_t *len);         /* whole file; a larger one fails */
+int TrialFs_Write(const char *path, const uint8_t *data, size_t len);              /* new file (not there yet), flushed, closed */
+int TrialFs_Rename(const char *from, const char *to);
+int TrialFs_Del(const char *path);                                                 /* NOENT when gone */
+int TrialFs_Reboot(void);                                                          /* 1 = reset taken, 0 = not taken after 20 s */
+void TrialFs_MarkerDrop(void);                                                     /* delete the boot marker (best effort) */
+void TrialFs_Lock(void);
+void TrialFs_Unlock(void);
 
 typedef struct {
-    const TrialOps *ops;
     TrialRecord rec;
     int have_rec;       /* the record is on the card (parsed or just written) */
     uint8_t state;      /* RAM state (TrialState) */
@@ -179,7 +176,7 @@ typedef struct {
 TrialDecision trial_decide(const TrialFacts *f);
 
 /* ---- the steps (each runs under the trial lock) ---- */
-void trial_init(Trial *t, const TrialOps *ops);
+void trial_init(Trial *t);
 
 /* The early check (plan 4.6). self_sha is this boot's hash of rosalina.cxi (self_hash_ok 0 when it failed). sys_ok: wait_for_system
  * succeeded (R7). */
@@ -202,7 +199,9 @@ uint64_t trial_deadline_ms(const Trial *t); /* the armed deadline, 0 when not ar
 
 /* Page actions (real press): A keeps this module, X goes back (the glue then reboots through the page). */
 TrialReply trial_page_keep(Trial *t);
-TrialAction trial_page_go_back(Trial *t);
+TrialAction trial_page_go_back(Trial *t, uint64_t now_ms);
+/* 1 when a record exists (under the lock): link-start recovery must leave module files alone. */
+int trial_is_open(Trial *t);
 
 /* STATUS bytes 136-153 into out[18] (plan 4.10). */
 #define TRIAL_STATUS_LEN 18u

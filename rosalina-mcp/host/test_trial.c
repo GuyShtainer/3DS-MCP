@@ -34,7 +34,7 @@ typedef struct {
     const char *to;
     int skip;         /* matching calls to let through first */
     int armed;
-    char kind;        /* 'r' rename, 'd' delete or write, 'h' hash fails, 'l' hash lies */
+    char kind;        /* 'r' rename fails, 'd' delete or write fails, 'h' hash fails, 'l' hash lies, 'q' read fails */
 } Fault;
 
 #define NFAULT 2
@@ -153,7 +153,13 @@ static int a_read(void *c, const char *path, uint8_t *buf, size_t cap, size_t *l
     size_t n = 0;
     (void)c;
     check_lock();
-    if (g_dead || !plat_mem_get(path, tmp, sizeof tmp, &n) || n > cap) {
+    if (g_dead || fault_hit('q', path, NULL)) {
+        return TRIAL_FS_ERR;
+    }
+    if (!plat_mem_exists(path)) {
+        return TRIAL_FS_NOENT;
+    }
+    if (!plat_mem_get(path, tmp, sizeof tmp, &n) || n > cap) {
         return TRIAL_FS_ERR;
     }
     memcpy(buf, tmp, n);
@@ -206,13 +212,6 @@ static int a_del(void *c, const char *path)
     return rc == PLAT_OK ? TRIAL_FS_OK : (rc == PLAT_E_NOENT ? TRIAL_FS_NOENT : TRIAL_FS_ERR);
 }
 
-static int a_exists(void *c, const char *path)
-{
-    (void)c;
-    check_lock();
-    return !g_dead && plat_mem_exists(path);
-}
-
 static int a_reboot(void *c)
 {
     (void)c;
@@ -241,7 +240,16 @@ static void a_unlock(void *c)
     g_lock_depth--;
 }
 
-static const TrialOps k_ops = {NULL, a_hash, a_read, a_write, a_rename, a_del, a_exists, a_reboot, a_marker, a_lock, a_unlock};
+/* the link-time functions of trial.h, defined here over the counting adapter */
+int TrialFs_Hash(const char *path, uint8_t out[32]) { return a_hash(NULL, path, out); }
+int TrialFs_Read(const char *path, uint8_t *buf, size_t cap, size_t *len) { return a_read(NULL, path, buf, cap, len); }
+int TrialFs_Write(const char *path, const uint8_t *data, size_t len) { return a_write(NULL, path, data, len); }
+int TrialFs_Rename(const char *from, const char *to) { return a_rename(NULL, from, to); }
+int TrialFs_Del(const char *path) { return a_del(NULL, path); }
+int TrialFs_Reboot(void) { return a_reboot(NULL); }
+void TrialFs_MarkerDrop(void) { a_marker(NULL); }
+void TrialFs_Lock(void) { a_lock(NULL); }
+void TrialFs_Unlock(void) { a_unlock(NULL); }
 
 /* ---- fixtures ---- */
 static const char k_old[] = "MODULE OLD build 10";
@@ -349,7 +357,7 @@ static TrialAction boot_ex(int ly, int sys_ok)
     if (!ok) {
         memset(self, 0, sizeof self);
     }
-    trial_init(&g_t, &k_ops);
+    trial_init(&g_t);
     return trial_early_check(&g_t, self, ok, ly, sys_ok, T0);
 }
 
@@ -545,7 +553,7 @@ static void test_c2_branches(void)
     expect("C2 no record: NONE, nothing written", g_t.state == TRIAL_NONE && g_mut == 0);
     /* hash failure with a record: STUCK reason 2, no count, no rename */
     card_trial(TRIAL_APPLIED, 0, 0);
-    trial_init(&g_t, &k_ops);
+    trial_init(&g_t);
     (void)trial_early_check(&g_t, g_sha_new, 0, 0, 1, T0);
     {
         TrialRecord r;
@@ -690,7 +698,7 @@ static TrialReply do_apply(void)
     g_require_lock = 0;
     (void)a_hash(NULL, TRIAL_PATH_CXI, self);
     g_require_lock = 1;
-    trial_init(&g_t, &k_ops);
+    trial_init(&g_t);
     (void)trial_early_check(&g_t, self, 1, 0, 1, T0); /* no record: NONE */
     return trial_apply(&g_t, g_sha_new, 11, 10);
 }
@@ -933,7 +941,7 @@ static void test_c21_apply_undo(void)
     expect("C21 failure at A2 (record write): IO step 2, nothing renamed", do_apply() == TRIAL_R_IO && g_t.fail_step == 2 && g_mod_renames == 0 &&
                                                                           content_is(TRIAL_PATH_CXI, k_old) && !has(TRIAL_PATH_REC_TMP));
     card_apply();
-    trial_init(&g_t, &k_ops);
+    trial_init(&g_t);
     (void)trial_early_check(&g_t, g_sha_old, 1, 0, 1, T0);
     plat_mem_put(TRIAL_PATH_CXI, "X", 1u);
     g_mut = 0;
