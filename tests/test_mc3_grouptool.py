@@ -288,6 +288,7 @@ def test_verdict_pass_closes_the_apps_after_reading_and_needs_the_run_to_have_en
     fakes["n2"].files[f"peer-{GID}.jsonl"] = evidence("join", sent=10, recv=10, lost=0)
     got = call(tool, "verdict")
     assert got.cls is ResultClass.OK and got.data["verdict"] == "PASS"
+    assert "close the test app from HOME on each console before the next launch" in got.text  # LF-CLOSE: a close from here is refused
     assert log.index(("n1", f"read:peer-{GID}.jsonl")) < log.index(("n1", "close"))
 
 
