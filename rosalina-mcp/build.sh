@@ -20,6 +20,9 @@
 #   rosalina-<name>.cxi   MANIFEST-<name>.json   stack-<name>.txt   nm-<name>.txt (release and debug only for the last two)
 # The build step deletes this mode's outputs first, so a failed build leaves no stale file. The drill manifest records
 # the drill file's size S and SHA-256 (drill_size, drill_sha256); its own sha256/size are the stock file it was cut from.
+# A patched build also writes `frozen_key` and `frozen_missing` into its manifest (AUTO-UPDATE-PLAN 4.2): the SHA-256 of the
+# frozen set (frozen.list) preprocessed with this build's own flags, see tools/frozen_key.py. A rule it checks that fails
+# stops the build before the compile.
 # After a good PC run the Mac copies rosalina-<mode>.cxi and MANIFEST-<mode>.json to out/rosalina.cxi and
 # out/MANIFEST.json (the pair `3ds-mcp rosalina install` reads; a drill run makes no pair) and deletes the old pair first.
 # shellcheck disable=SC2034 # the SET_* variables are read by set_members through eval
@@ -194,6 +197,26 @@ check_toolchain() {
     [ "$have_gcc" = "$GCC_VERSION" ] || die "gcc is '$have_gcc', pins.env says '$GCC_VERSION'"
 }
 
+# The toolchain line the manifest records (gcc and the pacman versions), also an input of the frozen key. One line, no CR.
+toolchain_line() {
+    printf 'gcc %s;%s' "$(arm-none-eabi-gcc -dumpfullversion | tr -d '\r')" \
+        "$(pacman -Q devkitARM libctru 2>/dev/null | tr -d '\r' | tr '\n' ' ' | sed 's/ *$//')"
+}
+
+# AUTO-UPDATE-PLAN 4.2: the frozen key of this build (patched builds only). Sets FROZEN_KEY and FROZEN_MISSING (compact JSON).
+# The make probe prints CFLAGS (with the build's -D list, MCP_DEFINES included) and the include paths; the tool preprocesses
+# every frozen file with them. A rule broken or a listed file missing (not 'pending') stops the build here.
+compute_frozen_key() {
+    vars="$OUT/frozen-vars-$NAME.txt"
+    make --no-print-directory -s -C "$SM/rosalina" -f Makefile -f "$RM/tools/frozen_vars.mk" frozen-vars > "$vars" ||
+        die "the make probe for the frozen key failed (does the Luma Makefile still have CFLAGS and INCLUDE?)"
+    fk=$(python3 "$RM/tools/frozen_key.py" key --rm "$RM" --src-root "$SM/rosalina/source/mcp" --make-vars "$vars" \
+        --cc arm-none-eabi-gcc --toolchain-line "$(toolchain_line)") || die "frozen key failed (reason above)"
+    FROZEN_KEY=$(printf '%s' "$fk" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["frozen_key"])') || die "frozen key output unreadable"
+    FROZEN_MISSING=$(printf '%s' "$fk" | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["missing"], separators=(",", ":")))') || die "frozen key output unreadable"
+    echo "frozen key $FROZEN_KEY (missing: $FROZEN_MISSING)"
+}
+
 # Delete this mode's outputs (M0 SF-10), so a failed build cannot leave a stale file behind.
 clear_outputs() {
     rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt"
@@ -251,6 +274,11 @@ do_build() {
     got=$(sha256sum "$RM/tools-win/makerom.exe" | cut -d' ' -f1)
     [ "$got" = "$MAKEROM_SHA256" ] || die "makerom.exe sha256 $got is not the pinned $MAKEROM_SHA256"
     PATH="$RM/tools-win:$PATH"; export PATH
+    frozenfields=""
+    if [ "$MODE" = patched ]; then
+        compute_frozen_key
+        frozenfields="--field frozen_key=$FROZEN_KEY --json-field frozen_missing=$FROZEN_MISSING"
+    fi
     clear_outputs
     # legacy names of the old script: the persistent PC staging tree must never hand them back to the Mac
     rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json" "$OUT/stack-report.txt"
@@ -318,18 +346,18 @@ do_build() {
         drillfields="--json-field drill_size=$dsize --field drill_sha256=$dsha"
     fi
     numfields=""; [ "$MODE" != patched ] || numfields="--json-field build_number=$STAMP_BUILD"
-    # shellcheck disable=SC2086 # $drillfields and $numfields are flag lists on purpose (no spaces inside a value)
+    # shellcheck disable=SC2086 # $drillfields, $numfields and $frozenfields are flag lists on purpose (no spaces inside a value)
     python3 -m threeds_mcp.rosalina.cxi manifest "$BASE" --cap "$SIZE_CAP" --out "$OUT/MANIFEST-$NAME.json" \
         --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$(case $NAME in debug-*) echo debug ;; *) echo "$NAME" ;; esac)" --field "debug=$DEBUG" \
         --field "host_tests=$([ "$HOST_TESTS" = 1 ] && echo ran || echo skipped)" --field "debug_set=$SET" --json-field "debug_switches=$SWITCHES_JSON" \
         --field "build_name=$([ "$STOCK" = 1 ] && echo "stock-$LUMA_TAG" || echo "$BUILD_NAME")" \
-        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields
+        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields $frozenfields
 }
 
 do_pc() {
     PCB=${BUILD_PC:-$ROOT/../../tools/pc/build-pc}
     LIST="$OUT/pc.list"
-    printf '%s\n' rosalina-mcp/build.sh rosalina-mcp/pins.env rosalina-mcp/patches rosalina-mcp/host rosalina-mcp/tools-win \
+    printf '%s\n' rosalina-mcp/build.sh rosalina-mcp/pins.env rosalina-mcp/frozen.list rosalina-mcp/patches rosalina-mcp/host rosalina-mcp/tools-win \
         rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
