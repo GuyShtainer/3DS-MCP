@@ -425,6 +425,11 @@ def stop_note(frame: frames.Frame, after_s: float) -> dict:
         note["malformed"] = len(frame.payload)
         return note
     code, detail = struct.unpack("<HI", frame.payload)
+    if code != frames.ErrorCode.IO:
+        # only an IO stop (the no-frame stop) carries reason and counts in its detail; for any other code the detail is that code's own
+        name = frames.ErrorCode(code).name if code in frames.ErrorCode._value2member_map_ else "unknown"
+        note.update(code=code, raw=detail, code_name=name)
+        return note
     note.update(code=code, **stream_mod.decode_stop_detail(detail))
     return note
 
@@ -433,6 +438,9 @@ def stop_words(note: dict) -> str:
     """The stop in plain words for the pass line (never "paused": a stopped stream is not a paused screen)."""
     if "malformed" in note:
         return f"the console stopped the stream after {note['after_s']} s (the record was {note['malformed']} bytes, not 6)"
+    if "reason" not in note:
+        return (f"the console stopped the stream after {note['after_s']} s with code {note['code']} ({note['code_name']}), detail {note['raw']} "
+                f"(not a no-frame reason)")
     why = STOP_WORDS.get(note["reason"], "no reason given" if note["reason"] == 0 else "an unknown reason")
     return (f"the console stopped the stream after {note['after_s']} s, reason {note['reason_text']}: {why} "
             f"(dropped stale {note['stale']}, refused {note['refused']}, replaced {note['replaced']})")
@@ -484,7 +492,12 @@ def row_c(env: Env, out: dict) -> None:
                 if kind == "real":
                     real.append(env.now())
         except link_client.LinkError as exc:
-            out["stream"] = {"kinds": kinds, "n_real": len(real), "judged": False, "status_after": status_after_stop(env)}
+            after_s = round(env.now() - began, 3)
+            out["stream"] = {"kinds": kinds, "n_real": len(real), "judged": False, "after_s": after_s, "error": f"{type(exc).__name__}: {exc}",
+                             "status_after": status_after_stop(env)}
+            out["pass"] = None
+            out["pass_line"] = (f"row C stored; stream not judged: the link ended {after_s} s after START with {kinds['real']} real frames "
+                                f"({type(exc).__name__}: {exc})")
             raise StopRun(f"stream ended early: {type(exc).__name__}: {exc}") from exc
         lk.stream_stop()
     stream: dict = {"kinds": kinds, "n_real": kinds["real"], "n_same": kinds["same"], "judged": len(real) >= STREAM_MIN_REAL}
@@ -497,7 +510,9 @@ def row_c(env: Env, out: dict) -> None:
         stream["status_after"] = status_after_stop(env)
     out["stream"] = stream
     out["pass"] = None
-    if stream["judged"]:
+    if stream["judged"] and stopped is not None:
+        out["pass_line"] = f"row C stored; judged by C-judge, but the stream was stopped: {stop_words(stopped)}; {kinds['real']} real frames"
+    elif stream["judged"]:
         out["pass_line"] = "row C stored; judged by C-judge"
     elif stopped is not None:
         out["pass_line"] = (f"row C stored; stream not judged: {stop_words(stopped)}; {kinds['real']} real frames, {kinds['same']} same first")

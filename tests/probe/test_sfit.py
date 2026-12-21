@@ -605,6 +605,49 @@ def test_row_c_reads_status_after_a_lost_link_too(tmp_path):
     assert code == 1 and data["stream"]["status_after"] == {"running": False, "enc_core": 1}
 
 
+def test_row_c_a_lost_link_stores_its_time_and_text_and_sets_the_pass_line(tmp_path):
+    """F3: a REFUSED stop reaches the Mac as a lost link; the row keeps when it came and what it said, and the line says the stream half ran."""
+    world = World()
+    world.gap_s = 0.5
+
+    def lost(self, _silence_s):
+        self.w.t += 3.0
+        raise link_client.LinkLost("the console closed the connection")
+
+    original = FakeLink.read_stream_frame
+    FakeLink.read_stream_frame = lost
+    try:
+        code, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
+    finally:
+        FakeLink.read_stream_frame = original
+    data = stored(folder, "sfit_c_release-fit1")
+    assert code == 1 and data["stream"]["after_s"] == pytest.approx(3.0) and data["stream"]["error"] == "LinkLost: the console closed the connection"
+    assert "not run yet" not in data["pass_line"] and "3.0 s after START" in data["pass_line"]
+
+
+def test_row_c_a_stop_with_another_code_is_named_by_its_code_not_decoded_as_a_reason(tmp_path):
+    """F4: only an IO stop carries reason and counts in its detail; for LOW_MEMORY the detail is that code's own."""
+    world = stopped_world(7)
+    world.stop_record = (frames.ErrorCode.LOW_MEMORY, 7)
+    world.gap_s = 0.5
+    _, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
+    data = stored(folder, "sfit_c_release-fit1")
+    stop = data["stream"]["stopped"]
+    assert stop["code"] == frames.ErrorCode.LOW_MEMORY and stop["code_name"] == "LOW_MEMORY" and stop["raw"] == 7 and "reason" not in stop
+    assert "LOW_MEMORY" in data["pass_line"] and "reason none" not in data["pass_line"] and "replaced" not in data["pass_line"]
+
+
+def test_row_c_a_stop_after_enough_frames_is_named_in_the_pass_line(tmp_path):
+    """F5: 30 or more real frames before a stop still leave "stopped" in the line, not only "judged by C-judge"."""
+    world = World()
+    world.stream_flags = lambda n: frames.STREAM_F_STOPPED if n == 40 else 0
+    world.stop_record = (frames.ErrorCode.IO, 3 << 24)
+    _, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
+    data = stored(folder, "sfit_c_release-fit1")
+    assert data["stream"]["judged"] is True and data["stream"]["kinds"]["stopped"] == 1
+    assert "stopped" in data["pass_line"] and "reason replaced" in data["pass_line"]
+
+
 def test_c_judge_passes_inside_the_base_spread(tmp_path):
     result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(102, 125, 19.5, 52, 64), c_data(103, 128, 19.6, 52.4, 66))
     assert result["verdict"] == "PASS"
