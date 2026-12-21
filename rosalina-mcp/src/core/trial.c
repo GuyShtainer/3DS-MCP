@@ -6,7 +6,7 @@
 
 #include <string.h>
 
-#define HEX64 64u
+#define REC_LEN 84u
 
 /* ---- small helpers ---- */
 
@@ -25,112 +25,31 @@ static size_t put_str(uint8_t *out, size_t cap, size_t at, const char *s)
     return at + n;
 }
 
-static size_t put_u32(uint8_t *out, size_t cap, size_t at, uint32_t v)
+static void le32_put(uint8_t *p, uint32_t v)
 {
-    char d[11];
-    unsigned n = 0;
-    unsigned i;
-    char tmp[11];
-    if (v == 0u) {
-        tmp[n++] = '0';
-    }
-    while (v != 0u && n < 10u) {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    }
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t le32_get(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t fnv1a(const uint8_t *d, size_t n)
+{
+    uint32_t h = 2166136261u;
+    size_t i;
     for (i = 0; i < n; i++) {
-        d[i] = tmp[n - 1u - i];
+        h ^= d[i];
+        h *= 16777619u;
     }
-    d[n] = '\0';
-    return put_str(out, cap, at, d);
+    return h;
 }
 
-static size_t put_hex(uint8_t *out, size_t cap, size_t at, const uint8_t sha[32])
-{
-    static const char hx[] = "0123456789abcdef";
-    unsigned i;
-    if (at > cap || cap - at < HEX64) {
-        return (size_t)-1;
-    }
-    for (i = 0; i < 32u; i++) {
-        out[at + 2u * i] = (uint8_t)hx[sha[i] >> 4];
-        out[at + 2u * i + 1u] = (uint8_t)hx[sha[i] & 15u];
-    }
-    return at + HEX64;
-}
-
-/* line "<key> = " at *pos; 0 and *pos moved past it, else -1 */
-static int take_key(const uint8_t *d, size_t len, size_t *pos, const char *key)
-{
-    size_t n = strlen(key);
-    if (*pos > len || len - *pos < n + 3u) {
-        return -1;
-    }
-    if (memcmp(d + *pos, key, n) != 0 || memcmp(d + *pos + n, " = ", 3u) != 0) {
-        return -1;
-    }
-    *pos += n + 3u;
-    return 0;
-}
-
-static int take_eol(const uint8_t *d, size_t len, size_t *pos)
-{
-    if (*pos >= len || d[*pos] != (uint8_t)'\n') {
-        return -1;
-    }
-    (*pos)++;
-    return 0;
-}
-
-static int take_u32(const uint8_t *d, size_t len, size_t *pos, const char *key, uint32_t *out)
-{
-    uint64_t v = 0;
-    unsigned n = 0;
-    if (take_key(d, len, pos, key) != 0) {
-        return -1;
-    }
-    while (*pos < len && d[*pos] >= (uint8_t)'0' && d[*pos] <= (uint8_t)'9' && n < 10u) {
-        v = v * 10u + (uint64_t)(d[*pos] - (uint8_t)'0');
-        (*pos)++;
-        n++;
-    }
-    if (n == 0u || v > 0xFFFFFFFFu || (n > 1u && d[*pos - n] == (uint8_t)'0')) {
-        return -1;
-    }
-    *out = (uint32_t)v;
-    return take_eol(d, len, pos);
-}
-
-static int hexval(uint8_t c)
-{
-    if (c >= (uint8_t)'0' && c <= (uint8_t)'9') {
-        return (int)(c - (uint8_t)'0');
-    }
-    if (c >= (uint8_t)'a' && c <= (uint8_t)'f') {
-        return (int)(c - (uint8_t)'a') + 10;
-    }
-    return -1;
-}
-
-static int take_hex(const uint8_t *d, size_t len, size_t *pos, const char *key, uint8_t out[32])
-{
-    unsigned i;
-    if (take_key(d, len, pos, key) != 0 || len - *pos < HEX64) {
-        return -1;
-    }
-    for (i = 0; i < 32u; i++) {
-        int hi = hexval(d[*pos + 2u * i]);
-        int lo = hexval(d[*pos + 2u * i + 1u]);
-        if (hi < 0 || lo < 0) {
-            return -1;
-        }
-        out[i] = (uint8_t)((hi << 4) | lo);
-    }
-    *pos += HEX64;
-    return take_eol(d, len, pos);
-}
-
-/* ---- the record ---- */
+/* ---- the record: 84 bytes, "UPT1", state, verdict, boots, 0, builds, shas, FNV-1a of bytes 0..79 ---- */
 
 static int rec_state_ok(uint8_t s)
 {
@@ -139,52 +58,37 @@ static int rec_state_ok(uint8_t s)
 
 size_t trial_rec_format(const TrialRecord *r, uint8_t *out, size_t cap)
 {
-    size_t at = 0;
-    if (r == NULL || out == NULL || !rec_state_ok(r->state) || r->verdict > TRIAL_VERDICT_PAGE) {
+    if (r == NULL || out == NULL || cap < REC_LEN || !rec_state_ok(r->state) || r->verdict > TRIAL_VERDICT_PAGE) {
         return 0;
     }
-    at = put_str(out, cap, at, "state = ");
-    at = put_u32(out, cap, at, r->state);
-    at = put_str(out, cap, at, "\nverdict = ");
-    at = put_u32(out, cap, at, r->verdict);
-    at = put_str(out, cap, at, "\nnew_sha = ");
-    at = put_hex(out, cap, at, r->new_sha);
-    at = put_str(out, cap, at, "\nnew_build = ");
-    at = put_u32(out, cap, at, r->new_build);
-    at = put_str(out, cap, at, "\nbak_sha = ");
-    at = put_hex(out, cap, at, r->bak_sha);
-    at = put_str(out, cap, at, "\nbak_build = ");
-    at = put_u32(out, cap, at, r->bak_build);
-    at = put_str(out, cap, at, "\nboots = ");
-    at = put_u32(out, cap, at, r->boots);
-    at = put_str(out, cap, at, "\nend = 1\n");
-    return at == (size_t)-1 ? 0u : at;
+    memcpy(out, "UPT1", 4u);
+    out[4] = r->state;
+    out[5] = r->verdict;
+    out[6] = r->boots;
+    out[7] = 0;
+    le32_put(out + 8, r->new_build);
+    le32_put(out + 12, r->bak_build);
+    memcpy(out + 16, r->new_sha, 32u);
+    memcpy(out + 48, r->bak_sha, 32u);
+    le32_put(out + 80, fnv1a(out, 80u));
+    return REC_LEN;
 }
 
 int trial_rec_parse(const uint8_t *data, size_t len, TrialRecord *r)
 {
-    size_t pos = 0;
-    uint32_t st = 0;
-    uint32_t vd = 0;
-    uint32_t bt = 0;
-    uint32_t end = 0;
     TrialRecord x;
-    if (data == NULL || r == NULL) {
+    if (data == NULL || r == NULL || len != REC_LEN || memcmp(data, "UPT1", 4u) != 0 || le32_get(data + 80) != fnv1a(data, 80u) ||
+        data[7] != 0u || !rec_state_ok(data[4]) || data[5] > TRIAL_VERDICT_PAGE) {
         return -1;
     }
     memset(&x, 0, sizeof x);
-    if (take_u32(data, len, &pos, "state", &st) != 0 || take_u32(data, len, &pos, "verdict", &vd) != 0 ||
-        take_hex(data, len, &pos, "new_sha", x.new_sha) != 0 || take_u32(data, len, &pos, "new_build", &x.new_build) != 0 ||
-        take_hex(data, len, &pos, "bak_sha", x.bak_sha) != 0 || take_u32(data, len, &pos, "bak_build", &x.bak_build) != 0 ||
-        take_u32(data, len, &pos, "boots", &bt) != 0 || take_u32(data, len, &pos, "end", &end) != 0) {
-        return -1;
-    }
-    if (pos != len || end != 1u || st > 255u || !rec_state_ok((uint8_t)st) || vd > TRIAL_VERDICT_PAGE || bt > TRIAL_BOOTS_MAX) {
-        return -1;
-    }
-    x.state = (uint8_t)st;
-    x.verdict = (uint8_t)vd;
-    x.boots = (uint8_t)bt;
+    x.state = data[4];
+    x.verdict = data[5];
+    x.boots = data[6];
+    x.new_build = le32_get(data + 8);
+    x.bak_build = le32_get(data + 12);
+    memcpy(x.new_sha, data + 16, 32u);
+    memcpy(x.bak_sha, data + 48, 32u);
     *r = x;
     return 0;
 }
@@ -215,7 +119,7 @@ static TrialDecision dec(TrialDecideKind k, uint8_t result, uint8_t stuck, uint8
 static TrialDecision decide_old_runs(const TrialFacts *f)
 {
     uint8_t res = TRIAL_RES_RB_BOOTS;
-    if (f->rec_state == TRIAL_APPLYING) {
+    if (f->rec_state == TRIAL_APPLYING || (f->rec_state == TRIAL_STUCK && f->boots == 0u)) {
         res = TRIAL_RES_APPLY_NOT_DONE;
     } else if (f->rec_state == TRIAL_ROLLED_BACK || f->verdict != TRIAL_VERDICT_NONE) {
         res = result_of_verdict(f->verdict);
@@ -229,7 +133,7 @@ TrialDecision trial_decide(const TrialFacts *f)
     if (f == NULL) {
         return dec(TRIAL_D_STUCK, 0, TRIAL_STUCK_RECORD_DAMAGED, 0);
     }
-    if (f->ly) {
+    if (f->ly && f->record_present) {
         return dec(TRIAL_D_ESCAPED, 0, 0, 0);
     }
     if (!f->record_present) {
@@ -255,14 +159,6 @@ TrialDecision trial_decide(const TrialFacts *f)
         return dec(TRIAL_D_ROLLBACK, 0, 0, nb);
     }
     return dec(TRIAL_D_PENDING, 0, 0, nb);
-}
-
-/* A1 stage only: a card error counts as "there" */
-static int trial_exists_tmp(const char *path)
-{
-    uint8_t b[TRIAL_REC_MAX];
-    size_t n = 0;
-    return TrialFs_Read(path, b, sizeof b, &n) != TRIAL_FS_NOENT;
 }
 
 /* ---- card helpers (the lock is held by the public entry) ---- */
@@ -309,17 +205,52 @@ static int fs_is(const char *path, const uint8_t want[32])
     return eq32(h, want) ? 1 : 0;
 }
 
-/* The record: temp file, then delete the old, then rename (a rename never replaces). */
+/* 1 when path holds a whole record, 0 when not, -1 on a card error other than "not there" (the record goes into t->rec only on 1) */
+static int rec_peek(Trial *t, const char *path, int *rc_out)
+{
+    size_t len = 0;
+    int rc = TrialFs_Read(path, t->buf, sizeof t->buf, &len);
+    *rc_out = rc;
+    if (rc != TRIAL_FS_OK) {
+        return rc == TRIAL_FS_NOENT ? 0 : -1;
+    }
+    return trial_rec_parse(t->buf, len, &t->rec) == 0 ? 1 : 0;
+}
+
+/* The record: temp file, then delete the old, then rename (a rename never replaces). When the last rename of an earlier write
+ * failed, the only whole copy is the temp (rec_tmp): it is renamed into place first, and never deleted before that works. */
 static int rec_write(Trial *t, const TrialRecord *r)
 {
-    size_t n = trial_rec_format(r, t->buf, sizeof t->buf);
+    size_t n;
+    if (t->rec_tmp) {
+        if (fs_ren(TRIAL_PATH_REC_TMP, TRIAL_PATH_REC) == 0) {
+            t->rec_tmp = 0;
+        } else {
+            TrialRecord keep = t->rec;
+            int rc = 0;
+            int ok = rec_peek(t, TRIAL_PATH_REC, &rc);
+            t->rec = keep;
+            if (ok != 1) {
+                return -1; /* nothing deleted: the temp stays the record */
+            }
+            t->rec_tmp = 0;
+        }
+    }
+    n = trial_rec_format(r, t->buf, sizeof t->buf);
     if (n == 0u || fs_del_ok(TRIAL_PATH_REC_TMP) != 0) {
         return -1;
     }
     if (TrialFs_Write(TRIAL_PATH_REC_TMP, t->buf, n) != TRIAL_FS_OK) {
         return -1;
     }
-    if (fs_del_ok(TRIAL_PATH_REC) != 0 || fs_ren(TRIAL_PATH_REC_TMP, TRIAL_PATH_REC) != 0) {
+    if (fs_del_ok(TRIAL_PATH_REC) != 0) {
+        return -1;
+    }
+    if (fs_ren(TRIAL_PATH_REC_TMP, TRIAL_PATH_REC) != 0) {
+        t->rec = *r; /* the temp holds the new record and the old one is gone */
+        t->have_rec = 1;
+        t->trial_open = 1;
+        t->rec_tmp = 1;
         return -1;
     }
     t->rec = *r;
@@ -328,16 +259,16 @@ static int rec_write(Trial *t, const TrialRecord *r)
     return 0;
 }
 
+/* The temp goes first: a cut in between leaves the record, never a temp alone. */
 static int rec_drop(Trial *t)
 {
-    int a = fs_del_ok(TRIAL_PATH_REC);
-    int b = fs_del_ok(TRIAL_PATH_REC_TMP);
-    if (a == 0 && b == 0) {
-        t->have_rec = 0;
-        t->trial_open = 0;
-        return 0;
+    if (fs_del_ok(TRIAL_PATH_REC_TMP) != 0 || fs_del_ok(TRIAL_PATH_REC) != 0) {
+        return -1;
     }
-    return -1;
+    t->rec_tmp = 0;
+    t->have_rec = 0;
+    t->trial_open = 0;
+    return 0;
 }
 
 static void result_file(Trial *t, uint8_t result)
@@ -359,34 +290,45 @@ static void result_file(Trial *t, uint8_t result)
 
 typedef enum { REC_ABSENT, REC_OK, REC_DAMAGED } RecLoad;
 
-static RecLoad rec_read(Trial *t, const char *path)
-{
-    size_t len = 0;
-    if (TrialFs_Read(path, t->buf, sizeof t->buf, &len) != TRIAL_FS_OK) {
-        return REC_DAMAGED;
-    }
-    return trial_rec_parse(t->buf, len, &t->rec) == 0 ? REC_OK : REC_DAMAGED;
-}
-
-/* recover like fsseq_list_recover: a whole temp is adopted when the record is missing, else dropped */
+/* recover like fsseq_list_recover: a whole temp is adopted when the record is missing, else dropped; a card error is "damaged", never "absent" */
 static RecLoad rec_load(Trial *t)
 {
-    int have = trial_exists_tmp(TRIAL_PATH_REC);
-    int tmp = trial_exists_tmp(TRIAL_PATH_REC_TMP);
-    if (have) {
-        if (tmp) {
+    int rc = 0;
+    int ok = rec_peek(t, TRIAL_PATH_REC, &rc);
+    t->rec_tmp = 0;
+    if (rc == TRIAL_FS_OK) {
+        int rc2 = 0;
+        if (ok != 1) {
+            return REC_DAMAGED; /* the temp is left alone */
+        }
+        {
+            TrialRecord keep = t->rec;
+            (void)rec_peek(t, TRIAL_PATH_REC_TMP, &rc2);
+            t->rec = keep;
+        }
+        if (rc2 != TRIAL_FS_NOENT) {
             (void)fs_del_ok(TRIAL_PATH_REC_TMP); /* best effort: a left temp is dropped again next boot */
         }
-        return rec_read(t, TRIAL_PATH_REC);
-    }
-    if (!tmp) {
-        return REC_ABSENT;
-    }
-    if (rec_read(t, TRIAL_PATH_REC_TMP) == REC_OK && fs_ren(TRIAL_PATH_REC_TMP, TRIAL_PATH_REC) == 0) {
         return REC_OK;
     }
-    (void)fs_del_ok(TRIAL_PATH_REC_TMP);
-    return REC_ABSENT;
+    if (rc != TRIAL_FS_NOENT) {
+        return REC_DAMAGED;
+    }
+    ok = rec_peek(t, TRIAL_PATH_REC_TMP, &rc);
+    if (rc == TRIAL_FS_NOENT) {
+        return REC_ABSENT;
+    }
+    if (rc != TRIAL_FS_OK) {
+        return REC_DAMAGED;
+    }
+    if (ok != 1) {
+        (void)fs_del_ok(TRIAL_PATH_REC_TMP);
+        return REC_ABSENT;
+    }
+    if (fs_ren(TRIAL_PATH_REC_TMP, TRIAL_PATH_REC) != 0) {
+        t->rec_tmp = 1; /* used from RAM; the next write adopts the temp first */
+    }
+    return REC_OK;
 }
 
 /* STUCK: no reboot, no timer; a write of state STUCK is tried (RAM holds it when that fails) */
@@ -407,7 +349,6 @@ static void go_stuck(Trial *t, uint8_t reason)
 typedef struct {
     uint8_t cxi[32];
     int cxi_there;
-    int moved_cxi; /* R4 renamed rosalina.cxi to .bad */
 } Rb;
 
 static int rb_r2(Trial *t, Rb *rb, int *skip_r3)
@@ -466,19 +407,42 @@ static int rb_r4(Trial *t, Rb *rb)
     if (fs_ren(TRIAL_PATH_CXI, TRIAL_PATH_BAD) != 0) {
         return TRIAL_STUCK_FS_STEP;
     }
-    rb->moved_cxi = 1;
     return 0;
 }
 
-static int rb_r5(const Rb *rb)
+static int rb_r5(void)
 {
-    if (fs_ren(TRIAL_PATH_NEW, TRIAL_PATH_CXI) == 0) {
-        return 0;
+    return fs_ren(TRIAL_PATH_NEW, TRIAL_PATH_CXI) == 0 ? 0 : TRIAL_STUCK_FS_STEP;
+}
+
+/* The card must never lack rosalina.cxi while a good copy is on it: when it is gone, put the old build back, else the new one,
+ * from any of the three other names (a name counts only when its hash reads as the wanted sha). A rename that reports an
+ * error but worked is seen by the hash. Does nothing when rosalina.cxi is there or its read failed. */
+static void put_any_back(Trial *t)
+{
+    static const char *const src[3] = {TRIAL_PATH_BAK, TRIAL_PATH_NEW, TRIAL_PATH_BAD};
+    const uint8_t *want[2];
+    uint8_t h[32];
+    unsigned w;
+    unsigned p;
+    want[0] = t->rec.bak_sha;
+    want[1] = t->rec.new_sha;
+    if (fs_hash(TRIAL_PATH_CXI, h) != 1) {
+        return;
     }
-    if (rb->moved_cxi) {
-        (void)fs_ren(TRIAL_PATH_BAD, TRIAL_PATH_CXI); /* the card must never boot without MCP; STUCK follows either way */
+    for (w = 0; w < 2u; w++) {
+        for (p = 0; p < 3u; p++) {
+            int rc;
+            if (fs_is(src[p], want[w]) != 1) {
+                continue;
+            }
+            (void)fs_ren(src[p], TRIAL_PATH_CXI);
+            rc = fs_hash(TRIAL_PATH_CXI, h);
+            if (rc != 1) { /* it is there (as the wanted file, or as something else we do not touch) or unreadable */
+                return;
+            }
+        }
     }
-    return TRIAL_STUCK_FS_STEP;
 }
 
 static TrialAction rb_finish(Trial *t, int sys_ok)
@@ -504,6 +468,17 @@ static TrialAction rb_finish(Trial *t, int sys_ok)
     return TRIAL_ACT_NONE;
 }
 
+/* a rollback step failed: put a good copy back if rosalina.cxi is gone; the old build there finishes the rollback, else STUCK */
+static TrialAction rb_stuck(Trial *t, uint8_t reason, int sys_ok)
+{
+    put_any_back(t);
+    if (fs_is(TRIAL_PATH_CXI, t->rec.bak_sha) == 1) {
+        return rb_finish(t, sys_ok);
+    }
+    go_stuck(t, reason);
+    return TRIAL_ACT_NONE;
+}
+
 static TrialAction rollback(Trial *t, int sys_ok)
 {
     Rb rb;
@@ -513,8 +488,7 @@ static TrialAction rollback(Trial *t, int sys_ok)
     memset(&rb, 0, sizeof rb);
     h = fs_hash(TRIAL_PATH_CXI, rb.cxi);
     if (h < 0) {
-        go_stuck(t, TRIAL_STUCK_FS_STEP);
-        return TRIAL_ACT_NONE;
+        return rb_stuck(t, TRIAL_STUCK_FS_STEP, sys_ok);
     }
     rb.cxi_there = (h == 0);
     if (!(rb.cxi_there && eq32(rb.cxi, t->rec.bak_sha))) { /* R1 */
@@ -526,11 +500,10 @@ static TrialAction rollback(Trial *t, int sys_ok)
             rc = rb_r4(t, &rb);
         }
         if (rc == 0) {
-            rc = rb_r5(&rb);
+            rc = rb_r5();
         }
         if (rc != 0) {
-            go_stuck(t, (uint8_t)rc);
-            return TRIAL_ACT_NONE;
+            return rb_stuck(t, (uint8_t)rc, sys_ok);
         }
     }
     return rb_finish(t, sys_ok);
@@ -562,6 +535,7 @@ static TrialAction count_and_go(Trial *t, const TrialDecision *d, int sys_ok, ui
 {
     TrialRecord r = t->rec;
     r.boots = d->new_boots;
+    r.state = d->kind == TRIAL_D_ROLLBACK ? TRIAL_ROLLBACK_OWED : TRIAL_PENDING;
     if (rec_write(t, &r) != 0) {
         go_stuck(t, TRIAL_STUCK_COUNT_WRITE); /* this boot never reboots */
         return TRIAL_ACT_NONE;
@@ -609,14 +583,28 @@ TrialAction trial_early_check(Trial *t, const uint8_t self_sha[32], int self_has
     }
     lock();
     memcpy(t->self_sha, self_sha, 32u);
-    t->self_ok = self_hash_ok != 0;
+    t->self_ok = self_hash_ok != 0 && !eq32(self_sha, (const uint8_t[32]){0});
     t->ly = ly_seen != 0;
     memset(&f, 0, sizeof f);
     f.ly = t->ly;
+    f.self_hash_ok = t->self_ok;
     if (t->ly) { /* read only: nothing is recovered, written or deleted */
-        rl = trial_exists_tmp(TRIAL_PATH_REC) ? rec_read(t, TRIAL_PATH_REC) : REC_ABSENT;
+        int rc = 0;
+        int rc2 = 0;
+        int ok = rec_peek(t, TRIAL_PATH_REC, &rc);
+        rl = rc == TRIAL_FS_NOENT ? REC_ABSENT : (ok == 1 ? REC_OK : REC_DAMAGED);
         t->have_rec = (rl == REC_OK);
-        t->trial_open = t->have_rec || rl == REC_DAMAGED || trial_exists_tmp(TRIAL_PATH_REC_TMP);
+        if (t->have_rec) {
+            t->boots = t->rec.boots;
+        }
+        t->trial_open = rl != REC_ABSENT;
+        if (!t->trial_open) {
+            TrialRecord keep = t->rec;
+            (void)rec_peek(t, TRIAL_PATH_REC_TMP, &rc2);
+            t->rec = keep;
+            t->trial_open = rc2 != TRIAL_FS_NOENT;
+        }
+        f.record_present = t->trial_open;
         d = trial_decide(&f);
         a = act_on(t, &d, sys_ok, now_ms);
         unlock();
@@ -627,8 +615,6 @@ TrialAction trial_early_check(Trial *t, const uint8_t self_sha[32], int self_has
     f.record_damaged = (rl == REC_DAMAGED);
     t->have_rec = (rl == REC_OK);
     t->trial_open = f.record_present;
-    t->self_ok = self_hash_ok != 0 && !eq32(self_sha, (const uint8_t[32]){0});
-    f.self_hash_ok = t->self_ok;
     if (rl == REC_OK && t->self_ok) {
         f.self_is_new = eq32(self_sha, t->rec.new_sha);
         f.self_is_bak = eq32(self_sha, t->rec.bak_sha);
@@ -638,6 +624,10 @@ TrialAction trial_early_check(Trial *t, const uint8_t self_sha[32], int self_has
         if (f.self_is_new && !f.self_is_bak) {
             f.bak_good = fs_is(TRIAL_PATH_BAK, t->rec.bak_sha) == 1 || fs_is(TRIAL_PATH_NEW, t->rec.bak_sha) == 1;
         }
+    }
+    d = trial_decide(&f);
+    if (d.kind == TRIAL_D_STUCK && rl == REC_OK) {
+        t->boots = t->rec.boots;
     }
     d = trial_decide(&f);
     a = act_on(t, &d, sys_ok, now_ms);
@@ -662,25 +652,26 @@ static TrialReply undo_unswapped(Trial *t, int step)
     return apply_fail(t, step);
 }
 
-/* the undo when rosalina.cxi holds the new build: put it back at the staged name, then .bak back to rosalina.cxi, read back */
-static TrialReply undo_swapped(Trial *t, int step)
+/* The undo after A3 (A4-A7): rosalina.cxi must end as the old build, or as a good build with the record kept and STUCK.
+ * If rosalina.cxi holds something else and .bak reads as the old build, rosalina.cxi goes to the staged name first; only when it
+ * is then gone does .bak go back to it. Any rename may report an error and have worked: the hash decides. */
+static TrialReply apply_undo(Trial *t, int step)
 {
-    if (fs_ren(TRIAL_PATH_CXI, TRIAL_PATH_NEW) != 0 || fs_ren(TRIAL_PATH_BAK, TRIAL_PATH_CXI) != 0 ||
-        fs_is(TRIAL_PATH_CXI, t->rec.bak_sha) != 1) {
-        go_stuck(t, TRIAL_STUCK_FS_STEP);
-        return apply_fail(t, step);
+    uint8_t h[32];
+    int rc = fs_hash(TRIAL_PATH_CXI, h);
+    if (rc == 0 && !eq32(h, t->rec.bak_sha) && fs_is(TRIAL_PATH_BAK, t->rec.bak_sha) == 1) {
+        (void)fs_ren(TRIAL_PATH_CXI, TRIAL_PATH_NEW);
+        if (fs_hash(TRIAL_PATH_CXI, h) == 1) {
+            (void)fs_ren(TRIAL_PATH_BAK, TRIAL_PATH_CXI);
+        }
     }
-    return undo_unswapped(t, step);
-}
-
-/* A5 failed: rosalina.cxi is gone, .bak goes back to it, read back */
-static TrialReply undo_a5(Trial *t)
-{
-    if (fs_ren(TRIAL_PATH_BAK, TRIAL_PATH_CXI) != 0 || fs_is(TRIAL_PATH_CXI, t->rec.bak_sha) != 1) {
-        go_stuck(t, TRIAL_STUCK_FS_STEP);
-        return apply_fail(t, 5);
+    put_any_back(t);
+    rc = fs_hash(TRIAL_PATH_CXI, h);
+    if (rc == 0 && eq32(h, t->rec.bak_sha)) {
+        return undo_unswapped(t, step);
     }
-    return undo_unswapped(t, 5);
+    go_stuck(t, (rc == 0 && eq32(h, t->rec.new_sha)) ? TRIAL_STUCK_NO_GOOD_COPY : TRIAL_STUCK_FS_STEP);
+    return apply_fail(t, step);
 }
 
 /* A3: delete .bak and .bad only if their sha differs from rosalina.cxi's. 0 ok, 1 duplicate, -1 failed */
@@ -713,18 +704,18 @@ static TrialReply apply_swap(Trial *t)
 {
     TrialRecord r;
     if (fs_ren(TRIAL_PATH_CXI, TRIAL_PATH_BAK) != 0) {
-        return undo_unswapped(t, 4); /* A4: nothing to rename back */
+        return apply_undo(t, 4);
     }
     if (fs_ren(TRIAL_PATH_NEW, TRIAL_PATH_CXI) != 0) {
-        return undo_a5(t);
+        return apply_undo(t, 5);
     }
     if (fs_is(TRIAL_PATH_CXI, t->rec.new_sha) != 1 || fs_is(TRIAL_PATH_BAK, t->rec.bak_sha) != 1) {
-        return undo_swapped(t, 6);
+        return apply_undo(t, 6);
     }
     r = t->rec;
     r.state = TRIAL_APPLIED;
     if (rec_write(t, &r) != 0) {
-        return undo_swapped(t, 7);
+        return apply_undo(t, 7);
     }
     return TRIAL_R_OK;
 }
@@ -736,7 +727,7 @@ static TrialReply apply_locked(Trial *t, const uint8_t upd_sha[32], uint32_t new
     uint8_t stg[32];
     TrialReply rep;
     if (fs_hash(TRIAL_PATH_CXI, cur) != 0 || !eq32(cur, t->self_sha) || fs_hash(TRIAL_PATH_NEW, stg) != 0 ||
-        !eq32(stg, upd_sha)) {
+        !eq32(stg, upd_sha) || eq32(stg, t->self_sha)) {
         return apply_fail(t, 1);
     }
     memset(&r, 0, sizeof r);
@@ -766,12 +757,13 @@ TrialReply trial_apply(Trial *t, const uint8_t upd_sha[32], uint32_t new_build, 
     if (t == NULL || upd_sha == NULL) {
         return TRIAL_R_IO;
     }
-    if (!t->self_ok) {
-        return TRIAL_R_KEY_MISMATCH;
-    }
     lock();
     t->fail_step = 0;
-    rep = (t->have_rec || t->trial_open) ? apply_fail(t, 2) : apply_locked(t, upd_sha, new_build, bak_build);
+    if (!t->self_ok) {
+        rep = TRIAL_R_KEY_MISMATCH;
+    } else {
+        rep = (t->have_rec || t->trial_open) ? apply_fail(t, 2) : apply_locked(t, upd_sha, new_build, bak_build);
+    }
     unlock();
     return rep;
 }
@@ -816,18 +808,30 @@ void trial_set_ready(Trial *t, uint64_t now_ms)
     unlock();
 }
 
-uint64_t trial_deadline_ms(const Trial *t)
+static uint64_t deadline_inner(const Trial *t)
 {
-    if (t == NULL || !t->armed) {
+    if (!t->armed) {
         return 0;
     }
     return t->ready ? t->t_ready_ms + TRIAL_DEADLINE_READY_MS : t->t_check_ms + TRIAL_DEADLINE_NOREADY_MS;
 }
 
+uint64_t trial_deadline_ms(const Trial *t)
+{
+    uint64_t d;
+    if (t == NULL) {
+        return 0;
+    }
+    lock();
+    d = deadline_inner(t);
+    unlock();
+    return d;
+}
+
 static TrialAction deadline_locked(Trial *t, uint64_t now_ms)
 {
     TrialRecord r;
-    if (t->state == TRIAL_PENDING && t->armed && now_ms >= trial_deadline_ms(t)) {
+    if (t->state == TRIAL_PENDING && t->armed && now_ms >= deadline_inner(t)) {
         r = t->rec;
         r.state = TRIAL_ROLLBACK_OWED;
         r.verdict = TRIAL_VERDICT_TIMER;
@@ -857,6 +861,7 @@ TrialAction trial_deadline_step(Trial *t, uint64_t now_ms)
     return a;
 }
 
+/* A keeps this module: refused in APPLIED (nothing ran yet) and unless rosalina.cxi on the card is the running module */
 TrialReply trial_page_keep(Trial *t)
 {
     TrialReply rep = TRIAL_R_OK;
@@ -864,8 +869,10 @@ TrialReply trial_page_keep(Trial *t)
         return TRIAL_R_NO_TRIAL;
     }
     lock();
-    if (!t->trial_open) {
+    if (!t->trial_open || t->state == TRIAL_APPLIED) {
         rep = TRIAL_R_NO_TRIAL;
+    } else if (!t->self_ok || fs_is(TRIAL_PATH_CXI, t->self_sha) != 1) {
+        rep = TRIAL_R_SHA_MISMATCH;
     } else if (rec_drop(t) != 0) {
         rep = TRIAL_R_IO;
     } else {
@@ -883,18 +890,18 @@ TrialAction trial_page_go_back(Trial *t, uint64_t now_ms)
 {
     TrialRecord r;
     TrialAction a = TRIAL_ACT_NONE;
-    (void)now_ms;
     if (t == NULL) {
         return TRIAL_ACT_NONE;
     }
     lock();
-    if (t->have_rec && (t->state == TRIAL_PENDING || t->state == TRIAL_STUCK || t->state == TRIAL_ROLLBACK_OWED)) {
+    if (t->have_rec && (t->state == TRIAL_PENDING || t->state == TRIAL_STUCK || t->state == TRIAL_ROLLBACK_OWED || t->state == TRIAL_ESCAPED)) {
         r = t->rec;
         r.state = TRIAL_ROLLBACK_OWED;
         r.verdict = TRIAL_VERDICT_PAGE;
         if (rec_write(t, &r) == 0) {
             t->state = TRIAL_ROLLBACK_OWED;
             t->armed = 0;
+            t->next_ask_ms = now_ms + TRIAL_REBOOT_RETRY_MS;
             a = TRIAL_ACT_REBOOT_ASK;
         }
     }
@@ -911,8 +918,9 @@ void trial_status_fill(const Trial *t, uint64_t now_ms, int auto_update, int mar
     if (t == NULL || out == NULL) {
         return;
     }
+    lock();
     memset(out, 0, TRIAL_STATUS_LEN);
-    dl = trial_deadline_ms(t);
+    dl = deadline_inner(t);
     if (t->state == TRIAL_PENDING && dl != 0u) {
         secs = now_ms >= dl ? 0u : (uint32_t)((dl - now_ms + 999u) / 1000u);
         if (secs > 0xFFFEu) {
@@ -936,11 +944,19 @@ void trial_status_fill(const Trial *t, uint64_t now_ms, int auto_update, int mar
     out[16] = (uint8_t)((auto_update ? 1u : 0u) | (t->ly ? 2u : 0u) | (marker_present ? 4u : 0u) | (bad_present ? 8u : 0u) |
                         (t->reboot_owed ? 16u : 0u));
     out[17] = 0xFFu;
+    unlock();
 }
 
 int trial_is_open(Trial *t)
 {
-    return t != NULL && t->trial_open;
+    int o;
+    if (t == NULL) {
+        return 0;
+    }
+    lock();
+    o = t->trial_open;
+    unlock();
+    return o;
 }
 
 #endif /* MCP_AUTO_UPDATE */

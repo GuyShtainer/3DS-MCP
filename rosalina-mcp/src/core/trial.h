@@ -83,7 +83,7 @@ typedef struct {
     uint8_t boots;
 } TrialRecord;
 
-#define TRIAL_REC_MAX 512u
+#define TRIAL_REC_MAX 84u /* the record file is exactly this long */
 
 /* The card, the reboot call and the lock: link-time functions, defined by the frozen glue file on the console and by the
  * host test's adapter (plan 4.1, ruling O). There is no exists call: TrialFs_Read answers TRIAL_FS_NOENT for a missing file and
@@ -116,7 +116,8 @@ typedef struct {
     int ready;
     uint64_t next_ask_ms; /* the next reboot ask (ROLLBACK_OWED) */
     int fail_step;      /* the apply step that failed (1-7), for the IO reply's detail */
-    uint8_t buf[TRIAL_REC_MAX];
+    int rec_tmp;        /* the only whole copy of the record is the temp file (a rename failed) */
+    uint8_t buf[TRIAL_REC_MAX + 1u]; /* one byte more: a longer file is read whole and refused */
 } Trial;
 
 /* What the glue does next. */

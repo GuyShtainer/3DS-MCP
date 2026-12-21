@@ -235,11 +235,11 @@ def test_the_cli_prints_one_json_line_and_exit_2_on_a_broken_tree(tmp_path, caps
 def test_the_real_frozen_list_parses_and_its_existing_files_preprocess_the_same_twice():
     rm = REPO / "rosalina-mcp"
     fl = fk.parse_list((rm / "frozen.list").read_text())
-    assert {e.path for e in fl.entries if not e.pending} == {"core/sha256.c", "core/autostart.c"}
+    assert {e.path for e in fl.entries if not e.pending} == {"core/trial.c", "core/sha256.c", "core/autostart.c"}
     mv = {"CURDIR": str(rm), "DEVKITPRO": "/opt/dkp", "CFLAGS": "-std=gnu11 -Os -D__3DS__ -DMCP_BUILD_NUMBER=3u",
           "INCLUDE": f"-I{rm}/src/core -I{rm}/src/glue"}
     a = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     b = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     assert a.key == b.key
-    assert a.missing == ["core/trial.c", "glue/mcp_early.c", "glue/mcp_frozen.h", "glue/mcp_trial.c"]
+    assert a.missing == ["glue/mcp_early.c", "glue/mcp_frozen.h", "glue/mcp_trial.c"]
     assert len(a.waived) == 2  # the two known waivers of frozen.list (autostart: ini.h and COLD_OBJS), until AU3

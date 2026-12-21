@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Host test of the trial pair (src/core/trial.c): AUTO-UPDATE-PLAN 10.1 rows C1-C8, C12-C14, C16, C18, C20, C21, C23-C25.
- * The card is plat_mem behind a TrialOps adapter that counts every changing call, so a power cut can fall after call n
- * and one named call can fail once (not a cut). The clock is a plain number.
+ * Host test of the trial pair (src/core/trial.c): AUTO-UPDATE-PLAN 10.1 rows C1-C8, C12-C14, C16, C18, C20, C21, C23-C29.
+ * The card is plat_mem behind the TrialFs_* functions, defined here as an adapter that counts every changing call, so a
+ * power cut can fall after call n and one named call can fail once or every time, work and report an error, leave two
+ * names on one content then lose power, or damage the file it just wrote. The clock is a plain number.
  */
 #include <stdio.h>
 #include <string.h>
@@ -34,10 +35,12 @@ typedef struct {
     const char *to;
     int skip;         /* matching calls to let through first */
     int armed;
-    char kind;        /* 'r' rename fails, 'd' delete or write fails, 'h' hash fails, 'l' hash lies, 'q' read fails */
+    int sticky;       /* stays armed after a hit: the call fails every time */
+    char kind;        /* 'r' rename fails, 'e' rename works and reports an error, 'c' rename leaves both names on one content then power is lost,
+                         'z' rename works then the target is damaged, 'd' delete or write fails, 'h' hash fails, 'l' hash lies, 'q' read fails */
 } Fault;
 
-#define NFAULT 2
+#define NFAULT 3
 static Fault g_fault[NFAULT];
 static long g_mut;          /* changing calls so far (write, rename, delete, marker drop) */
 static long g_cut;          /* power cut after this many changing calls; < 0 none */
@@ -48,6 +51,7 @@ static int g_reboots;
 static int g_reboot_ret;
 static int g_marker_drops;
 static int g_lock_depth;
+static int g_lock_max;
 static int g_lock_takes;
 static int g_unlocked_fs;   /* card calls made with the trial lock not held */
 static int g_require_lock;
@@ -79,7 +83,9 @@ static int fault_hit(char kind, const char *from, const char *to)
             f->skip--;
             continue;
         }
-        f->armed = 0;
+        if (!f->sticky) {
+            f->armed = 0;
+        }
         return 1;
     }
     return 0;
@@ -191,9 +197,24 @@ static int a_rename(void *c, const char *from, const char *to)
     if (mut_begin() || fault_hit('r', from, to)) {
         return TRIAL_FS_ERR;
     }
+    if (fault_hit('c', from, to)) { /* the cut falls inside the rename: both names hold one content, then the card is dead */
+        uint8_t cp[1024];
+        size_t cn = 0;
+        if (plat_mem_get(from, cp, sizeof cp, &cn) && !plat_mem_exists(to)) {
+            plat_mem_put(to, cp, cn);
+        }
+        g_dead = 1;
+        return TRIAL_FS_ERR;
+    }
     rc = plat_fs_rename(from, to);
     if (rc == PLAT_OK && (is_mod(from) || is_mod(to))) {
         g_mod_renames++;
+    }
+    if (rc == PLAT_OK && fault_hit('z', from, to)) {
+        plat_mem_put(to, "DAMAGED", 7u);
+    }
+    if (rc == PLAT_OK && fault_hit('e', from, to)) { /* it worked, and the call says it did not */
+        return TRIAL_FS_ERR;
     }
     return rc == PLAT_OK ? TRIAL_FS_OK : TRIAL_FS_ERR;
 }
@@ -232,6 +253,9 @@ static void a_lock(void *c)
     (void)c;
     g_lock_depth++;
     g_lock_takes++;
+    if (g_lock_depth > g_lock_max) {
+        g_lock_max = g_lock_depth;
+    }
 }
 
 static void a_unlock(void *c)
@@ -281,6 +305,7 @@ static void world_reset(void)
     g_reboot_ret = 1;
     g_marker_drops = 0;
     g_lock_depth = 0;
+    g_lock_max = 0;
     g_lock_takes = 0;
     g_unlocked_fs = 0;
     g_require_lock = 1;
@@ -291,7 +316,7 @@ static void put(const char *path, const char *content)
     plat_mem_put(path, content, strlen(content));
 }
 
-static void put_rec(uint8_t state, uint8_t verdict, uint8_t boots)
+static void put_rec_at(const char *path, uint8_t state, uint8_t verdict, uint8_t boots)
 {
     TrialRecord r;
     uint8_t buf[TRIAL_REC_MAX];
@@ -305,7 +330,12 @@ static void put_rec(uint8_t state, uint8_t verdict, uint8_t boots)
     r.bak_build = 10;
     r.boots = boots;
     n = trial_rec_format(&r, buf, sizeof buf);
-    plat_mem_put(TRIAL_PATH_REC, buf, n);
+    plat_mem_put(path, buf, n);
+}
+
+static void put_rec(uint8_t state, uint8_t verdict, uint8_t boots)
+{
+    put_rec_at(TRIAL_PATH_REC, state, verdict, boots);
 }
 
 /* The card after an apply: rosalina.cxi = new (running), .bak = old, a record. */
@@ -372,6 +402,23 @@ static int rolled_back_card(void)
     return content_is(TRIAL_PATH_CXI, k_old) && content_is(TRIAL_PATH_BAD, k_new) && !has(TRIAL_PATH_BAK) && !has(TRIAL_PATH_NEW);
 }
 
+static int cxi_is_a_build(void)
+{
+    return content_is(TRIAL_PATH_CXI, k_old) || content_is(TRIAL_PATH_CXI, k_new);
+}
+
+/* both good builds are still somewhere on the card (any of the four module names) */
+static int builds_on_card(void)
+{
+    static const char *const p[4] = {TRIAL_PATH_CXI, TRIAL_PATH_BAK, TRIAL_PATH_NEW, TRIAL_PATH_BAD};
+    int o = 0, n = 0, i;
+    for (i = 0; i < 4; i++) {
+        o |= content_is(p[i], k_old);
+        n |= content_is(p[i], k_new);
+    }
+    return o && n;
+}
+
 /* ---- C1 ---- */
 static void test_c1_record(void)
 {
@@ -390,24 +437,50 @@ static void test_c1_record(void)
     a.bak_build = 12;
     a.boots = 255;
     n = trial_rec_format(&a, buf, sizeof buf);
-    expect("C1 format fits", n > 0 && n < TRIAL_REC_MAX);
+    expect("C1 format is exactly 84 bytes", n == 84u && TRIAL_REC_MAX == 84u);
     expect("C1 parse(format(r)) == r", trial_rec_parse(buf, n, &b) == 0 && memcmp(&a, &b, sizeof a) == 0);
     expect("C1 a small cap gives 0", trial_rec_format(&a, tmp, 40u) == 0);
 
-    for (k = 0; k < n; k++) { /* every cut of the record's text is refused */
+    {   /* the 84-byte layout, written by hand: UPT1, state, verdict, boots, 0, u32 new_build, u32 bak_build, 2 shas, FNV-1a LE */
+        uint32_t h = 2166136261u;
+        size_t i;
+        for (i = 0; i < 80u; i++) {
+            h = (h ^ buf[i]) * 16777619u;
+        }
+        expect("C1 layout: magic, state, verdict, boots, zero byte", memcmp(buf, "UPT1", 4u) == 0 && buf[4] == TRIAL_APPLYING && buf[5] == TRIAL_VERDICT_PAGE &&
+                                                                  buf[6] == 255 && buf[7] == 0);
+        expect("C1 layout: little-endian builds at 8 and 12, shas at 16 and 48", buf[8] == (4000000000u & 0xFFu) && buf[11] == (uint8_t)(4000000000u >> 24) &&
+                                                                              buf[12] == 12 && buf[13] == 0 && buf[16] == 0xAB && buf[47] == 0xAB && buf[48] == 0x07 &&
+                                                                              buf[79] == 0x07);
+        expect("C1 layout: the check word is the FNV-1a of bytes 0..79, little-endian", buf[80] == (uint8_t)(h & 0xFFu) && buf[81] == (uint8_t)((h >> 8) & 0xFFu) &&
+                                                                                       buf[82] == (uint8_t)((h >> 16) & 0xFFu) && buf[83] == (uint8_t)(h >> 24));
+    }
+    {   /* 85 bytes (one more at the end) and a zero byte 7 gone wrong are refused */
+        uint8_t big[TRIAL_REC_MAX + 1u];
+        memcpy(big, buf, n);
+        big[n] = 0;
+        expect("C1 85 bytes are refused", trial_rec_parse(big, n + 1u, &b) != 0);
+        expect("C1 83 bytes are refused", trial_rec_parse(buf, n - 1u, &b) != 0);
+    }
+    for (k = 0; k < n; k++) { /* every cut of the record is refused */
         if (trial_rec_parse(buf, k, &b) == 0) {
             cuts_ok = 0;
         }
     }
-    expect("C1 every cut of the text is damaged", cuts_ok);
-    for (k = 0; k < n; k++) { /* one flipped byte never gives a record that differs silently */
-        memcpy(tmp, buf, n);
-        tmp[k] ^= 0x20;
-        if (trial_rec_parse(tmp, n, &b) == 0 && memcmp(&a, &b, sizeof a) != 0 && k >= n - 9u) {
-            bad_ok = 0; /* only the digits and hex may change a field, never the trailer */
+    expect("C1 every cut of the record is damaged", cuts_ok);
+    for (k = 0; k < n; k++) { /* every one of the 84 bytes, flipped three ways, is refused */
+        static const uint8_t masks[3] = {0x01, 0x80, 0xFF};
+        unsigned mi;
+        for (mi = 0; mi < 3u; mi++) {
+            memcpy(tmp, buf, n);
+            tmp[k] ^= masks[mi];
+            if (trial_rec_parse(tmp, n, &b) == 0) {
+                printf("  flipped byte %u mask %02x was accepted\n", (unsigned)k, masks[mi]);
+                bad_ok = 0;
+            }
         }
     }
-    expect("C1 trailer flips are refused", bad_ok);
+    expect("C1 every one of the 84 bytes flipped is refused", bad_ok);
     a.state = TRIAL_ESCAPED;
     expect("C1 a state that is never stored does not format", trial_rec_format(&a, buf, sizeof buf) == 0);
 
@@ -484,6 +557,8 @@ static void test_c2_decide(void)
     expect("C2 decide: no .bak but ROLLED_BACK goes on", trial_decide(&f).kind != TRIAL_D_STUCK);
     f.ly = 1;
     expect("C2 decide: L+Y wins over everything", trial_decide(&f).kind == TRIAL_D_ESCAPED);
+    f.record_present = 0;
+    expect("C2 decide: L+Y with no record is NONE (the flag stays with the caller)", trial_decide(&f).kind == TRIAL_D_NONE);
 }
 
 typedef struct {
@@ -513,6 +588,8 @@ static void test_c2_branches(void)
         {"self=new verdict page", k_new, TRIAL_ROLLBACK_OWED, TRIAL_VERDICT_PAGE, 0, 1, 0, TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 1},
         {"record STUCK on a later boot retries", k_new, TRIAL_STUCK, 0, 1, 1, 0, TRIAL_ROLLED_BACK, TRIAL_RES_RB_BOOTS, 1},
         {".bak missing before the count", k_new, TRIAL_APPLIED, 0, 0, 0, 0, TRIAL_STUCK, TRIAL_RES_NONE, 0},
+        {"self=bak STUCK boots 0, no verdict (apply not done)", k_old, TRIAL_STUCK, 0, 0, 0, 0, TRIAL_NONE, TRIAL_RES_APPLY_NOT_DONE, 0},
+        {"self=bak ROLLBACK_OWED boots 2, no verdict", k_old, TRIAL_ROLLBACK_OWED, 0, 2, 0, 0, TRIAL_NONE, TRIAL_RES_RB_BOOTS, 0},
     };
     unsigned i;
     for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -576,8 +653,8 @@ static void test_c3_count_first(void)
     g_cut = 4; /* old tmp absent, tmp written, old record deleted, tmp renamed: the whole count write */
     (void)boot();
     power_back();
-    expect("C3 cut after the count write: boots 1, nothing else changed",
-           rec_read_back(&r) && r.boots == 1 && r.state == TRIAL_APPLIED && content_is(TRIAL_PATH_CXI, k_new) && content_is(TRIAL_PATH_BAK, k_old) &&
+    expect("C3 cut after the count write: boots 1, state PENDING, nothing else changed",
+           rec_read_back(&r) && r.boots == 1 && r.state == TRIAL_PENDING && content_is(TRIAL_PATH_CXI, k_new) && content_is(TRIAL_PATH_BAK, k_old) &&
                g_marker_drops == 0 && g_mod_renames == 0);
     card_trial(TRIAL_APPLIED, 0, 0);
     g_cut = 3; /* inside the count write: the old record or its adoption survives, boots is 0 or 1 and the module files are untouched */
@@ -809,8 +886,9 @@ static void test_c24_r5(void)
 {
     card_trial(TRIAL_PENDING, 0, 1);
     fault_set(0, 'r', TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0);
+    g_fault[0].sticky = 1; /* a single failure now recovers (put any back); only a lasting one ends in STUCK */
     (void)boot();
-    expect("C24 failed R5 rename: STUCK, .bad renamed back, rosalina.cxi exists", g_t.state == TRIAL_STUCK && g_t.stuck == TRIAL_STUCK_FS_STEP &&
+    expect("C24 failed R5 rename (every time): STUCK, .bad renamed back, rosalina.cxi exists", g_t.state == TRIAL_STUCK && g_t.stuck == TRIAL_STUCK_FS_STEP &&
                                                                                   content_is(TRIAL_PATH_CXI, k_new) && !has(TRIAL_PATH_BAD) &&
                                                                                   content_is(TRIAL_PATH_NEW, k_old) && g_reboots == 0);
     /* a later boot (STUCK retries) finishes it */
@@ -933,8 +1011,8 @@ static void test_c21_apply_undo(void)
     fault_set(1, 'r', TRIAL_PATH_BAK, TRIAL_PATH_CXI, 0); /* the undo fails too */
     {
         TrialReply rp = do_apply();
-        expect("C21 an undo that fails is STUCK, no reboot, marker kept", rp == TRIAL_R_IO && g_t.state == TRIAL_STUCK && g_reboots == 0 && g_marker_drops == 0 &&
-                                                                          content_is(TRIAL_PATH_BAK, k_old));
+        expect("C21 an undo that fails still leaves a rosalina.cxi (a good build), STUCK, no reboot, marker kept",
+               rp == TRIAL_R_IO && g_t.state == TRIAL_STUCK && g_reboots == 0 && g_marker_drops == 0 && has(TRIAL_PATH_CXI) && cxi_is_a_build() && builds_on_card());
     }
     card_apply();
     fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0);
@@ -947,6 +1025,385 @@ static void test_c21_apply_undo(void)
     g_mut = 0;
     expect("C21 A1: rosalina.cxi is not this boot's own build: IO step 1, nothing written", trial_apply(&g_t, g_sha_new, 11, 10) == TRIAL_R_IO &&
                                                                                              g_t.fail_step == 1 && g_mut == 0);
+}
+
+/* ---- C26: a failure never leaves the card without rosalina.cxi while a good copy is on it ---- */
+typedef struct {
+    const char *name;
+    const char *from;
+    const char *to;
+    int undo; /* the rename sits in the apply's undo: the record write of A7 is made to fail so the undo runs */
+} RenCase;
+
+static void mode_fault(int slot, char mode, const char *from, const char *to)
+{
+    if (mode == 'f') { /* fails every time */
+        fault_set(slot, 'r', from, to, 0);
+        g_fault[slot].sticky = 1;
+    } else { /* works, reports an error */
+        fault_set(slot, 'e', from, to, 0);
+    }
+}
+
+static void test_c26_apply_renames(void)
+{
+    static const RenCase cases[] = {
+        {"A4 cxi->bak", TRIAL_PATH_CXI, TRIAL_PATH_BAK, 0},
+        {"A5 new->cxi", TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0},
+        {"undo cxi->new", TRIAL_PATH_CXI, TRIAL_PATH_NEW, 1},
+        {"undo bak->cxi", TRIAL_PATH_BAK, TRIAL_PATH_CXI, 1},
+    };
+    static const char modes[2] = {'e', 'f'};
+    unsigned i, m;
+    int all = 1;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (m = 0; m < 2u; m++) {
+            const RenCase *c = &cases[i];
+            TrialReply rp;
+            int ok;
+            card_apply();
+            mode_fault(0, modes[m], c->from, c->to);
+            if (c->undo) {
+                fault_set(1, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 1); /* A7's record write fails: the undo runs */
+            }
+            rp = do_apply();
+            ok = rp == TRIAL_R_IO && has(TRIAL_PATH_CXI) && cxi_is_a_build() && builds_on_card() && g_reboots == 0 && g_marker_drops == 0;
+            if (content_is(TRIAL_PATH_CXI, k_old)) { /* a clean undo: no record left */
+                ok = ok && !has(TRIAL_PATH_REC) && !has(TRIAL_PATH_REC_TMP) && g_t.state != TRIAL_STUCK;
+            } else { /* the new build stays: STUCK, the record kept */
+                ok = ok && g_t.state == TRIAL_STUCK && (has(TRIAL_PATH_REC) || has(TRIAL_PATH_REC_TMP));
+            }
+            if (!ok) {
+                printf("  C26 apply scenario failed: %s mode %c (reply %d, cxi %s)\n", c->name, modes[m], (int)rp, has(TRIAL_PATH_CXI) ? "there" : "MISSING");
+                all = 0;
+            }
+        }
+    }
+    expect("C26 apply: every rename that works-but-errors or fails every time ends with rosalina.cxi = old or new, both builds kept", all);
+    /* .bak damaged right after A4: the new module stays, STUCK 4, never the damaged file in place */
+    card_apply();
+    fault_set(0, 'z', TRIAL_PATH_CXI, TRIAL_PATH_BAK, 0);
+    (void)do_apply();
+    expect("C26 .bak damaged after A4: the new module stays in place, STUCK 4, record kept, no damaged file as rosalina.cxi",
+           content_is(TRIAL_PATH_CXI, k_new) && g_t.state == TRIAL_STUCK && g_t.stuck == TRIAL_STUCK_NO_GOOD_COPY && has(TRIAL_PATH_REC) && g_reboots == 0);
+}
+
+static void test_c26_rollback_renames(void)
+{
+    static const RenCase cases[] = {
+        {"R3 bak->new", TRIAL_PATH_BAK, TRIAL_PATH_NEW, 0},
+        {"R4 cxi->bad", TRIAL_PATH_CXI, TRIAL_PATH_BAD, 0},
+        {"R5 new->cxi", TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0},
+    };
+    static const char modes[2] = {'e', 'f'};
+    unsigned i, m;
+    int all = 1, later = 1;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (m = 0; m < 2u; m++) {
+            const RenCase *c = &cases[i];
+            card_trial(TRIAL_PENDING, 0, 1);
+            mode_fault(0, modes[m], c->from, c->to);
+            (void)boot();
+            if (!(has(TRIAL_PATH_CXI) && cxi_is_a_build() && builds_on_card())) {
+                printf("  C26 rollback scenario failed: %s mode %c (cxi %s)\n", c->name, modes[m], has(TRIAL_PATH_CXI) ? "there" : "MISSING");
+                all = 0;
+            }
+            power_back(); /* the next boot, the fault gone */
+            (void)boot();
+            if (!(content_is(TRIAL_PATH_CXI, k_old) && builds_on_card())) {
+                printf("  C26 rollback scenario did not finish on the next boot: %s mode %c\n", c->name, modes[m]);
+                later = 0;
+            }
+        }
+    }
+    expect("C26 rollback: every rename that works-but-errors or fails every time leaves rosalina.cxi = old or new", all);
+    expect("C26 rollback: the next boot then finishes with rosalina.cxi = the old build", later);
+    /* a rollback R5 that fails once is no longer STUCK: the old build goes in through put-any-back */
+    card_trial(TRIAL_PENDING, 0, 1);
+    fault_set(0, 'r', TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0);
+    (void)boot();
+    expect("C26 one failed R5 rename recovers in the same boot: ROLLED_BACK, cxi = old", g_t.state == TRIAL_ROLLED_BACK && content_is(TRIAL_PATH_CXI, k_old));
+}
+
+/* ---- C27: the record is never lost or read as absent ---- */
+static void test_c27_record_kept(void)
+{
+    TrialRecord r;
+    /* only a whole temp, the adopting rename fails once: it is used from RAM, then adopted by the count write */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    (void)plat_fs_delete(TRIAL_PATH_REC);
+    put_rec_at(TRIAL_PATH_REC_TMP, TRIAL_APPLIED, 0, 0);
+    fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0);
+    (void)boot();
+    expect("C27 a whole temp whose adopting rename fails once: the trial goes on (PENDING, boots 1), the record is on the card",
+           g_t.state == TRIAL_PENDING && rec_read_back(&r) && r.boots == 1 && !has(TRIAL_PATH_REC_TMP));
+    /* the rename fails every time: the temp is kept, the record used from RAM, no trial dropped */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    (void)plat_fs_delete(TRIAL_PATH_REC);
+    put_rec_at(TRIAL_PATH_REC_TMP, TRIAL_APPLIED, 0, 0);
+    fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0);
+    g_fault[0].sticky = 1;
+    (void)boot();
+    expect("C27 a whole temp whose adopting rename fails every time is kept and used from RAM (not NONE, not deleted)",
+           has(TRIAL_PATH_REC_TMP) && g_t.have_rec && g_t.trial_open && g_t.state != TRIAL_NONE && content_is(TRIAL_PATH_CXI, k_new) && content_is(TRIAL_PATH_BAK, k_old));
+    /* a read error on the record is damaged (STUCK 7), never "no record" */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    fault_set(0, 'q', TRIAL_PATH_REC, NULL, 0);
+    (void)boot();
+    expect("C27 a read error on the record: STUCK 7, record kept, nothing touched", g_t.state == TRIAL_STUCK && g_t.stuck == TRIAL_STUCK_RECORD_DAMAGED &&
+                                                                                  has(TRIAL_PATH_REC) && g_mut == 0 && g_mod_renames == 0 && g_reboots == 0);
+    /* a read error on the temp with the record missing is damaged too, and the temp is not deleted */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    (void)plat_fs_delete(TRIAL_PATH_REC);
+    put_rec_at(TRIAL_PATH_REC_TMP, TRIAL_APPLIED, 0, 0);
+    fault_set(0, 'q', TRIAL_PATH_REC_TMP, NULL, 0);
+    (void)boot();
+    expect("C27 a read error on the temp (record missing): STUCK 7, the temp is not deleted", g_t.state == TRIAL_STUCK && g_t.stuck == TRIAL_STUCK_RECORD_DAMAGED &&
+                                                                                           has(TRIAL_PATH_REC_TMP) && g_mod_renames == 0);
+    /* the last rename of a write failed (record deleted, only the temp left); the next write must not delete the only copy first */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0);
+    (void)boot();
+    expect("C27 setup: the count write's last rename failed: STUCK 1, only the temp is left", g_t.state == TRIAL_STUCK && g_t.stuck == TRIAL_STUCK_COUNT_WRITE &&
+                                                                                           !has(TRIAL_PATH_REC) && has(TRIAL_PATH_REC_TMP));
+    fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0); /* the temp cannot be moved into place any more */
+    g_fault[0].sticky = 1;
+    expect("C27 the next record write fails: no action", trial_page_go_back(&g_t, T0) == TRIAL_ACT_NONE);
+    {
+        uint8_t b[TRIAL_REC_MAX + 1u];
+        size_t n = 0;
+        int whole = (plat_mem_get(TRIAL_PATH_REC, b, sizeof b, &n) && trial_rec_parse(b, n, &r) == 0) ||
+                    (plat_mem_get(TRIAL_PATH_REC_TMP, b, sizeof b, &n) && trial_rec_parse(b, n, &r) == 0);
+        expect("C27 the only copy of the record is not deleted before the new one is written", whole);
+    }
+    faults_clear();
+    expect("C27 and the write after that works: go back, verdict page on the card", trial_page_go_back(&g_t, T0) == TRIAL_ACT_REBOOT_ASK && rec_read_back(&r) &&
+                                                                                    r.verdict == TRIAL_VERDICT_PAGE && !has(TRIAL_PATH_REC_TMP));
+}
+
+static void test_c27_rec_drop_cut(void)
+{
+    uint8_t s4[4];
+    long k;
+    int ok = 1;
+    memcpy(s4, g_sha_new, 4u);
+    for (k = 0; k < 4; k++) { /* a cut inside rec_drop with a leftover whole temp beside the record */
+        trial_boot_pending();
+        put_rec_at(TRIAL_PATH_REC_TMP, TRIAL_PENDING, 0, 1);
+        g_mut = 0;
+        g_cut = k;
+        (void)trial_commit(&g_t, s4);
+        power_back();
+        if (has(TRIAL_PATH_REC_TMP) && !has(TRIAL_PATH_REC)) { /* an ended trial would be adopted back from the temp */
+            printf("  C27 rec_drop cut after %ld changing calls left a temp with no record\n", k);
+            ok = 0;
+        }
+    }
+    expect("C27 a cut at every point inside rec_drop never leaves a temp without its record", ok);
+}
+
+/* ---- C28: page actions ---- */
+static void test_c28_page(void)
+{
+    TrialRecord r;
+    uint8_t zero[32];
+    memset(zero, 0, sizeof zero);
+    card_apply();
+    expect("C28 setup: apply done, state APPLIED", do_apply() == TRIAL_R_OK && g_t.state == TRIAL_APPLIED);
+    expect("C28 keep in APPLIED is refused, the record is kept", trial_page_keep(&g_t) != TRIAL_R_OK && has(TRIAL_PATH_REC) && g_t.state == TRIAL_APPLIED);
+    trial_boot_pending();
+    plat_mem_put(TRIAL_PATH_CXI, "NOT THE RUNNING MODULE", 22u);
+    expect("C28 keep is refused when rosalina.cxi does not hash to the running module's sha", trial_page_keep(&g_t) != TRIAL_R_OK && has(TRIAL_PATH_REC));
+    trial_boot_pending();
+    expect("C28 keep in PENDING with rosalina.cxi = the running module: kept, record gone", trial_page_keep(&g_t) == TRIAL_R_OK && !has(TRIAL_PATH_REC) &&
+                                                                                           g_t.result == TRIAL_RES_KEPT_BY_PAGE);
+    /* go back from ESCAPED (the real X of sitting row H7) */
+    card_trial(TRIAL_PENDING, 0, 1);
+    (void)boot_ex(1, 1);
+    expect("C28 setup: L+Y with a record is ESCAPED", g_t.state == TRIAL_ESCAPED && g_t.have_rec);
+    expect("C28 go back from ESCAPED: one reboot ask, verdict page written", trial_page_go_back(&g_t, T0 + 1000u) == TRIAL_ACT_REBOOT_ASK && rec_read_back(&r) &&
+                                                                             r.verdict == TRIAL_VERDICT_PAGE && r.state == TRIAL_ROLLBACK_OWED);
+    expect("C28 the tick right after go back asks nothing", trial_deadline_step(&g_t, T0 + 1000u) == TRIAL_ACT_NONE);
+    expect("C28 and nothing at +29.999 s", trial_deadline_step(&g_t, T0 + 1000u + 29999u) == TRIAL_ACT_NONE);
+    expect("C28 and the retry at +30 s", trial_deadline_step(&g_t, T0 + 1000u + 30000u) == TRIAL_ACT_REBOOT_ASK);
+    /* the same from PENDING */
+    trial_boot_pending();
+    expect("C28 go back from PENDING, then no second ask within 30 s", trial_page_go_back(&g_t, T0 + 5000u) == TRIAL_ACT_REBOOT_ASK &&
+                                                                         trial_deadline_step(&g_t, T0 + 5000u + 100u) == TRIAL_ACT_NONE);
+    (void)zero;
+}
+
+/* ---- C29: state and result words ---- */
+static int cut_after_a5(void)
+{
+    long n;
+    TrialRecord r;
+    for (n = 0; n < 40; n++) {
+        card_apply();
+        g_cut = n;
+        (void)do_apply();
+        if (!g_dead) {
+            return 0;
+        }
+        power_back();
+        if (content_is(TRIAL_PATH_CXI, k_new) && rec_read_back(&r) && r.state == TRIAL_APPLYING) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_c29_words(void)
+{
+    TrialRecord r;
+    long m;
+    int seen = 0, bad = 0;
+    uint8_t zero[32];
+    uint8_t st[TRIAL_STATUS_LEN];
+    memset(zero, 0, sizeof zero);
+    expect("C29 setup: a cut after A5 leaves the new module with a record in APPLYING", cut_after_a5());
+    (void)boot();
+    expect("C29 a cut after A5, then boot 1: the card says PENDING, boots 1 (not APPLYING)", g_t.state == TRIAL_PENDING && rec_read_back(&r) && r.state == TRIAL_PENDING && r.boots == 1);
+    card_trial(TRIAL_PENDING, 0, 1);
+    g_cut = 4; /* the count write of a rollback boot */
+    (void)boot();
+    power_back();
+    expect("C29 the count write of a rollback boot says ROLLBACK_OWED, boots 2", rec_read_back(&r) && r.state == TRIAL_ROLLBACK_OWED && r.boots == 2);
+    /* a cut between R5 and R6 after a cut-after-A5 apply: a real rollback, not "apply not done" */
+    for (m = 0; m < 40; m++) {
+        if (!cut_after_a5()) {
+            bad++;
+            break;
+        }
+        (void)boot(); /* trial boot 1 */
+        power_back();
+        g_cut = m;
+        (void)boot(); /* the rollback boot, cut at m */
+        if (!g_dead) {
+            break;
+        }
+        power_back();
+        if (content_is(TRIAL_PATH_CXI, k_old) && has(TRIAL_PATH_REC)) { /* the cut fell between R5 and R6 */
+            seen++;
+            (void)boot();
+            if (g_t.result != TRIAL_RES_RB_BOOTS) {
+                bad++;
+            }
+        }
+    }
+    expect("C29 a cut between R5 and R6 reads 'rolled back (boots)', never 'apply not done'", seen >= 1 && bad == 0);
+    /* STUCK and ESCAPED carry the card's boots */
+    card_trial(TRIAL_PENDING, 0, 1);
+    (void)plat_fs_delete(TRIAL_PATH_BAK);
+    (void)boot();
+    expect("C29 STUCK (no good copy) shows the record's boots", g_t.state == TRIAL_STUCK && g_t.boots == 1);
+    card_trial(TRIAL_PENDING, 0, 1);
+    (void)boot_ex(1, 1);
+    expect("C29 ESCAPED shows the card's boots", g_t.state == TRIAL_ESCAPED && g_t.boots == 1);
+    /* L+Y with no record: NONE, flag still set */
+    world_reset();
+    put(TRIAL_PATH_CXI, k_new);
+    (void)boot_ex(1, 1);
+    trial_status_fill(&g_t, T0, 1, 0, 0, st);
+    expect("C29 L+Y with no record: NONE, no write, and STATUS flag bit 1 still set", g_t.state == TRIAL_NONE && g_mut == 0 && (st[16] & 2u) != 0 && st[0] == TRIAL_NONE);
+    /* the zero-hash check runs before the L+Y branch */
+    card_trial(TRIAL_PENDING, 0, 1);
+    trial_init(&g_t);
+    (void)trial_early_check(&g_t, zero, 1, 1, 1, T0);
+    expect("C29 L+Y with an all-zero self hash: self_ok is 0 (the check is above the L+Y branch)", g_t.self_ok == 0);
+    /* a stage equal to the running module is refused at step 1 */
+    card_apply();
+    put(TRIAL_PATH_NEW, k_old);
+    trial_init(&g_t);
+    (void)trial_early_check(&g_t, g_sha_old, 1, 0, 1, T0);
+    g_mut = 0;
+    expect("C29 a stage equal to the running module: IO step 1, nothing written", trial_apply(&g_t, g_sha_old, 10, 10) == TRIAL_R_IO && g_t.fail_step == 1 && g_mut == 0 &&
+                                                                              content_is(TRIAL_PATH_CXI, k_old));
+}
+
+/* ---- A7: one lock per public call ---- */
+#define LOCKED(name, setup, call)                                                                                                         \
+    do {                                                                                                                                  \
+        int t0_;                                                                                                                          \
+        setup;                                                                                                                            \
+        t0_ = g_lock_takes;                                                                                                               \
+        g_lock_max = 0;                                                                                                                   \
+        call;                                                                                                                             \
+        expect("A7 " name " takes the trial lock once, never nested", g_lock_takes - t0_ == 1 && g_lock_max == 1 && g_lock_depth == 0); \
+    } while (0)
+
+static void test_a7_locks(void)
+{
+    uint8_t s4[4];
+    uint8_t st[TRIAL_STATUS_LEN];
+    uint8_t self[32];
+    memcpy(s4, g_sha_new, 4u);
+    LOCKED("trial_early_check", (void)0, (void)boot());
+    LOCKED("trial_apply", (card_apply(), trial_init(&g_t), (void)trial_early_check(&g_t, g_sha_old, 1, 0, 1, T0)), (void)trial_apply(&g_t, g_sha_new, 11, 10));
+    LOCKED("trial_commit", trial_boot_pending(), (void)trial_commit(&g_t, s4));
+    LOCKED("trial_set_ready", trial_boot_pending(), trial_set_ready(&g_t, T0 + 1u));
+    LOCKED("trial_deadline_ms", trial_boot_pending(), (void)trial_deadline_ms(&g_t));
+    LOCKED("trial_deadline_step", trial_boot_pending(), (void)trial_deadline_step(&g_t, T0 + 400000u));
+    LOCKED("trial_page_keep", trial_boot_pending(), (void)trial_page_keep(&g_t));
+    LOCKED("trial_page_go_back", trial_boot_pending(), (void)trial_page_go_back(&g_t, T0));
+    LOCKED("trial_status_fill", trial_boot_pending(), trial_status_fill(&g_t, T0 + 10u, 1, 0, 0, st));
+    LOCKED("trial_is_open", trial_boot_pending(), (void)trial_is_open(&g_t));
+    expect("A7 trial_is_open answers 1 with a record, 0 without", trial_is_open(&g_t) == 1 && (world_reset(), put(TRIAL_PATH_CXI, k_new), (void)boot(), trial_is_open(&g_t) == 0));
+    /* trial_apply reads self_ok under the lock: a refusal for a zero self hash also takes it once */
+    card_apply();
+    g_require_lock = 0;
+    (void)a_hash(NULL, TRIAL_PATH_CXI, self);
+    g_require_lock = 1;
+    trial_init(&g_t);
+    (void)trial_early_check(&g_t, self, 0, 0, 1, T0);
+    {
+        int t0 = g_lock_takes;
+        expect("A7 trial_apply with a failed self hash: KEY_MISMATCH, the lock taken once", trial_apply(&g_t, g_sha_new, 11, 10) == TRIAL_R_KEY_MISMATCH && g_lock_takes - t0 == 1);
+    }
+}
+
+/* ---- A8 / C16: a cut inside a rename leaves two names on one content ---- */
+static void test_a8_cut_inside_rename(void)
+{
+    static const RenCase cases[] = {
+        {"apply A4 cxi->bak", TRIAL_PATH_CXI, TRIAL_PATH_BAK, 0},
+        {"apply A5 new->cxi", TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0},
+        {"apply undo cxi->new", TRIAL_PATH_CXI, TRIAL_PATH_NEW, 1},
+        {"apply undo bak->cxi", TRIAL_PATH_BAK, TRIAL_PATH_CXI, 1},
+        {"rollback R3 bak->new", TRIAL_PATH_BAK, TRIAL_PATH_NEW, 2},
+        {"rollback R4 cxi->bad", TRIAL_PATH_CXI, TRIAL_PATH_BAD, 2},
+        {"rollback R5 new->cxi", TRIAL_PATH_NEW, TRIAL_PATH_CXI, 2},
+    };
+    unsigned i;
+    int all = 1;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const RenCase *c = &cases[i];
+        int cut_happened, both_names, ok;
+        if (c->undo == 2) {
+            card_trial(TRIAL_PENDING, 0, 1);
+            fault_set(0, 'c', c->from, c->to, 0);
+            (void)boot();
+        } else {
+            card_apply();
+            fault_set(0, 'c', c->from, c->to, 0);
+            if (c->undo == 1) {
+                fault_set(1, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 1); /* the undo runs */
+            }
+            (void)do_apply();
+        }
+        cut_happened = g_dead;
+        power_back();
+        both_names = has(c->from) && has(c->to);
+        g_mod_deletes = 0;
+        (void)boot();
+        ok = cut_happened && both_names && g_mod_deletes == 0 && has(TRIAL_PATH_CXI) && cxi_is_a_build() && builds_on_card();
+        if (!ok) {
+            printf("  A8 scenario failed: %s (cut %d, both names %d, deletes %d, cxi %s)\n", c->name, cut_happened, both_names, g_mod_deletes,
+                   has(TRIAL_PATH_CXI) ? "there" : "MISSING");
+            all = 0;
+        }
+    }
+    expect("A8 a cut inside every rename of apply, its undo and rollback: no name deleted by the next boot, rosalina.cxi there, both builds kept", all);
 }
 
 int main(void)
@@ -974,6 +1431,14 @@ int main(void)
     test_c18_no_journal();
     test_c20_retry();
     test_c21_apply_undo();
+    test_c26_apply_renames();
+    test_c26_rollback_renames();
+    test_c27_record_kept();
+    test_c27_rec_drop_cut();
+    test_c28_page();
+    test_c29_words();
+    test_a7_locks();
+    test_a8_cut_inside_rename();
     expect("no card call ran outside the trial lock; the lock is balanced", g_unlocked_fs == 0 && g_lock_depth == 0);
     if (g_failed != 0) {
         printf("%d FAILED\n", g_failed);
