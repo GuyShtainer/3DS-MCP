@@ -63,6 +63,11 @@ class World:
         self.fail_timing_read: set[int] = set()    # numbers of the SELFTEST 6 reads that fail
         self.frames_read = 0
         self.stream_flags = lambda n: 0    # FRAME flags of the n-th stream frame: 0 real, STREAM_F_SAME, STREAM_F_STOPPED
+        self.stop_record = (frames.ErrorCode.IO, 0)      # (code, detail) a STREAM_F_STOPPED record carries; None = an empty payload
+        self.stopped_seen = False
+        self.enc_core: int | None = 3      # STATUS byte 119 as decoded (None = no thread)
+        self.stream_running: bool | None = False
+        self.after_stop_error: Exception | None = None   # raised when a control connection is opened after a stopped record
         self.payload_tag = 0               # a byte folded into every payload hash: a "miscompile" that changes bytes but not pixels
         self.arena = 0x800000              # the core's burst cap (cmd.h BURST_MAX_BYTES): a bigger burst is TOO_BIG
         self.frame_len = {0: 288000, 1: 230400}
@@ -132,7 +137,7 @@ class FakeLink:
         carried = frozenset({"running_title"})
         base = list(range(19))
         base[7] = self.w.boot_count
-        return frames.Status(*base, running_title=self.w.running_title, carried=carried,
+        return frames.Status(*base, running_title=self.w.running_title, stream=self.w.stream_running, enc_core=self.w.enc_core, carried=carried,
                              unread=carried if self.w.unread else frozenset())
 
     def stream_start(self, _request: bytes, _flags: int = 0) -> None:
@@ -142,7 +147,11 @@ class FakeLink:
         self.w.t += self.w.gap_s
         self.w.frames_read += 1
         flags = self.w.stream_flags(self.w.frames_read)
-        return frames.Frame(frames.T_FRAME, self.w.frames_read, flags, b"")
+        payload = b""
+        if flags & frames.STREAM_F_STOPPED:
+            self.w.stopped_seen = True
+            payload = struct.pack("<HI", *self.w.stop_record) if self.w.stop_record else b""
+        return frames.Frame(frames.T_FRAME, self.w.frames_read, flags, payload)
 
     def stream_stop(self, _silence_s: float = 5.0) -> None:
         return None
@@ -159,7 +168,12 @@ def make_env(world: World, *, answers: list[str] | None = None, **settings: obje
     def sleep(seconds: float) -> None:
         world.t += seconds
 
-    return sfit.Env(lambda role: FakeLink(world, role), ask, said.append, lambda: world.t, sleep, dict(settings)), said
+    def connect(role: int) -> FakeLink:
+        if world.stopped_seen and role == frames.ROLE_CONTROL and world.after_stop_error is not None:
+            raise world.after_stop_error
+        return FakeLink(world, role)
+
+    return sfit.Env(connect, ask, said.append, lambda: world.t, sleep, dict(settings)), said
 
 
 def run(tmp_path: Path, row: str, label: str, world: World, *more: str, sets: Path | None = None, **settings: object):
@@ -532,6 +546,63 @@ def test_row_c_stops_counting_at_a_stopped_frame(tmp_path):
     world.stream_flags = lambda n: frames.STREAM_F_STOPPED if n == 4 else 0
     _, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
     assert stored(folder, "sfit_c_release-fit1")["stream"]["kinds"] == {"real": 3, "same": 0, "stopped": 1}
+
+
+def stopped_world(detail: int, **more: object) -> World:
+    world = World()
+    world.stream_flags = lambda n: frames.STREAM_F_STOPPED if n == 4 else 0
+    world.stop_record = (frames.ErrorCode.IO, detail)
+    for name, value in more.items():
+        setattr(world, name, value)
+    return world
+
+
+def test_row_c_keeps_the_stopped_record_and_names_the_reason_in_its_pass_line(tmp_path):
+    """H1: the code, raw detail, reason, counts and arrival time of the stop are stored; the line never says the screen was paused."""
+    detail = (4 << 24) | (1 << 16) | (2 << 8) | 3
+    world = stopped_world(detail)
+    world.gap_s = 0.5
+    _, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
+    data = stored(folder, "sfit_c_release-fit1")
+    stop = data["stream"]["stopped"]
+    assert (stop["code"], stop["raw"], stop["reason"], stop["reason_text"]) == (frames.ErrorCode.IO, detail, 4, "silent")
+    assert (stop["stale"], stop["refused"], stop["replaced"]) == (1, 2, 3) and stop["after_s"] == pytest.approx(2.0)
+    line = data["pass_line"]
+    assert "reason silent" in line and "stopped the stream after 2.0 s" in line and "paused" not in line
+    assert data["stream"]["judged"] is False and data["pass"] is None
+
+
+def test_row_c_stored_status_after_a_stop_is_running_and_encoder_core(tmp_path):
+    """M1: after a stopped record a control connection reads STATUS bytes 118 and 119 (-1 when no encoder thread)."""
+    _, folder, _ = run(tmp_path, "C", "release-fit1", stopped_world(4 << 24, stream_running=False, enc_core=None), round_trips=1, stream_s=30.0)
+    assert stored(folder, "sfit_c_release-fit1")["stream"]["status_after"] == {"running": False, "enc_core": -1}
+    _, folder2, _ = run(tmp_path / "b", "C", "release-fit1", stopped_world(4 << 24, stream_running=True, enc_core=1), round_trips=1, stream_s=30.0)
+    assert stored(folder2, "sfit_c_release-fit1")["stream"]["status_after"] == {"running": True, "enc_core": 1}
+
+
+def test_row_c_records_a_failed_status_connect_after_a_stop_and_does_not_raise(tmp_path):
+    world = stopped_world(2 << 24, after_stop_error=link_client.LinkLost("gone"))
+    code, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
+    data = stored(folder, "sfit_c_release-fit1")
+    assert code == 0 and data["stream"]["status_after"]["error"].startswith("LinkLost") and data["stream"]["stopped"]["reason_text"] == "refused"
+
+
+def test_row_c_reads_status_after_a_lost_link_too(tmp_path):
+    world = World()
+    world.stream_flags = lambda n: 0
+
+    def lost(self, _silence_s):
+        raise link_client.LinkLost("silent")
+
+    world.enc_core = 1
+    original = FakeLink.read_stream_frame
+    FakeLink.read_stream_frame = lost
+    try:
+        code, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
+    finally:
+        FakeLink.read_stream_frame = original
+    data = stored(folder, "sfit_c_release-fit1")
+    assert code == 1 and data["stream"]["status_after"] == {"running": False, "enc_core": 1}
 
 
 def test_c_judge_passes_inside_the_base_spread(tmp_path):

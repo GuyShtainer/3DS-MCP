@@ -30,6 +30,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import struct
 import sys
 import time
 from collections.abc import Callable
@@ -40,6 +41,7 @@ from pathlib import Path
 from probe import runenv
 from threeds_mcp.link import client as link_client
 from threeds_mcp.link import frames, timing
+from threeds_mcp.link import stream as stream_mod
 
 ROOT = Path(__file__).resolve().parents[2]
 ROWS = ("A", "B", "C", "D")
@@ -410,6 +412,43 @@ def frame_kind(frame: frames.Frame) -> str:
     return "same" if low & frames.STREAM_F_SAME else "real"
 
 
+STOP_WORDS = {1: "the console's pump did not run for over 2 s", 2: "the socket took no byte of a frame for 3 s",
+              3: "frames were made but never taken by the network side", 4: "the encoder made no frame at all (starved or not running)",
+              5: "the encoder's errors outnumbered every other drop"}
+
+
+def stop_note(frame: frames.Frame, after_s: float) -> dict:
+    """What a stopped record says: its code, raw detail, the decoded reason and the three counts, and the seconds after STREAM_START it
+    arrived.  A payload that is not the 6 bytes of PROTOCOL.md 5 is kept as ``malformed`` with its length, never raised."""
+    note: dict = {"after_s": round(after_s, 3)}
+    if len(frame.payload) != frames.STREAM_STOPPED_LEN:
+        note["malformed"] = len(frame.payload)
+        return note
+    code, detail = struct.unpack("<HI", frame.payload)
+    note.update(code=code, **stream_mod.decode_stop_detail(detail))
+    return note
+
+
+def stop_words(note: dict) -> str:
+    """The stop in plain words for the pass line (never "paused": a stopped stream is not a paused screen)."""
+    if "malformed" in note:
+        return f"the console stopped the stream after {note['after_s']} s (the record was {note['malformed']} bytes, not 6)"
+    why = STOP_WORDS.get(note["reason"], "no reason given" if note["reason"] == 0 else "an unknown reason")
+    return (f"the console stopped the stream after {note['after_s']} s, reason {note['reason_text']}: {why} "
+            f"(dropped stale {note['stale']}, refused {note['refused']}, replaced {note['replaced']})")
+
+
+def status_after_stop(env: Env) -> dict:
+    """After a stopped record or a lost link: STATUS bytes 118 (stream running) and 119 (encoder core: 3, 1 = fallback, -1 = no thread).
+    A failure to connect or read is recorded, never raised."""
+    try:
+        with env.connect(frames.ROLE_CONTROL) as lk:
+            status = lk.status_info()
+    except (link_client.LinkError, OSError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    return {"running": status.stream, "enc_core": -1 if status.enc_core is None else status.enc_core}
+
+
 def row_c(env: Env, out: dict) -> None:
     """Screenshot round trip (raw, both screens, on the still screen) and, with the moving test app in front, a stream at max_fps 0.
     On a paused screen the core sends only a SAME record every 500 ms and no JPEG (cmd_stream.c), so the stream half is judged on
@@ -429,20 +468,23 @@ def row_c(env: Env, out: dict) -> None:
     seconds = env.settings.get("stream_s", STREAM_S)
     real: list[float] = []
     kinds = {"real": 0, "same": 0, "stopped": 0}
+    stopped: dict | None = None
     out["stream"] = {"kinds": kinds, "n_real": 0, "judged": False}
     with env.connect(frames.ROLE_STREAM) as lk:
         lk.stream_start(frames.encode_stream_request(3, 3, 1, 0))
         began = env.now()
         try:
             while env.now() - began < seconds:
-                kind = frame_kind(lk.read_stream_frame(STREAM_SILENCE_S))
+                frame = lk.read_stream_frame(STREAM_SILENCE_S)
+                kind = frame_kind(frame)
                 kinds[kind] += 1
                 if kind == "stopped":
+                    stopped = stop_note(frame, env.now() - began)
                     break
                 if kind == "real":
                     real.append(env.now())
         except link_client.LinkError as exc:
-            out["stream"] = {"kinds": kinds, "n_real": len(real), "judged": False}
+            out["stream"] = {"kinds": kinds, "n_real": len(real), "judged": False, "status_after": status_after_stop(env)}
             raise StopRun(f"stream ended early: {type(exc).__name__}: {exc}") from exc
         lk.stream_stop()
     stream: dict = {"kinds": kinds, "n_real": kinds["real"], "n_same": kinds["same"], "judged": len(real) >= STREAM_MIN_REAL}
@@ -450,10 +492,17 @@ def row_c(env: Env, out: dict) -> None:
         gaps = [(b - a) * 1000.0 for a, b in zip(real, real[1:], strict=False)]
         stream.update(seconds=real[-1] - real[0], fps=(len(real) - 1) / (real[-1] - real[0]),
                       gap_ms_p50=percentile(gaps, 50), gap_ms_p95=percentile(gaps, 95))
+    if stopped is not None:
+        stream["stopped"] = stopped
+        stream["status_after"] = status_after_stop(env)
     out["stream"] = stream
     out["pass"] = None
-    out["pass_line"] = ("row C stored; judged by C-judge" if stream["judged"] else
-                        f"row C stored; stream not judged: {kinds['real']} real frames ({kinds['same']} same), the screen was paused")
+    if stream["judged"]:
+        out["pass_line"] = "row C stored; judged by C-judge"
+    elif stopped is not None:
+        out["pass_line"] = (f"row C stored; stream not judged: {stop_words(stopped)}; {kinds['real']} real frames, {kinds['same']} same first")
+    else:
+        out["pass_line"] = f"row C stored; stream not judged: {kinds['real']} real frames ({kinds['same']} same), the screen was paused"
 
 
 def status_sane(status: frames.Status) -> bool:
