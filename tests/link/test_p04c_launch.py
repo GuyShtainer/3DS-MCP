@@ -29,6 +29,16 @@ class Clock:
         return 0.0
 
 
+@pytest.fixture
+def close_spy(monkeypatch):
+    """LF-CLOSE: the probe never sends a close. Every way to put a T_APP_CLOSE on the wire (``Link.app_close`` and its encoder) is recorded;
+    a test that names this fixture asserts the list is empty."""
+    sent: list[str] = []
+    monkeypatch.setattr(link.Link, "app_close", lambda self, *a, **k: sent.append("Link.app_close") or pytest.fail("the probe sent APP_CLOSE"))
+    monkeypatch.setattr(link.frames, "encode_app_close", lambda *a, **k: sent.append("encode_app_close") or pytest.fail("an APP_CLOSE frame was built"))
+    return sent
+
+
 def run_row(fake, tmp_path, row: str, *more: str, fake_opts=OPTS, answers=None):
     f = fake(*fake_opts)
     said: list[str] = []
@@ -59,26 +69,25 @@ def test_r0_reads_the_running_title_zero_now_that_the_console_fills_byte_94(fake
     assert "running_title" not in result and TEST_APP not in json.dumps(result)
 
 
-def test_r5_launches_without_catch_then_closes(fake, tmp_path):
+def test_r5_launches_without_catch_then_closes(fake, tmp_path, monkeypatch, close_spy):
+    # LF-2B F1: STATUS names the running title right after APP_LAUNCH (no 5 s wait), so the launch proof holds.  LF-CLOSE: the close is the
+    # person's from HOME; the test stands in for it by making STATUS stop naming the app after the row's own read.
+    named = iter([True])
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: next(named, False))
     code, result, _ = run_row(fake, tmp_path, "R5", "--ns-flags", "0x4", fake_opts=HOME_OPTS)
-    # LF-2B F1: STATUS names the running title right after APP_LAUNCH (no 5 s wait), so the launch proof holds
     assert code == 0 and result["pass"] is True, result
     assert result["launch"]["kind"] == "OK" and result["launch"]["value"]["caught"] is False
-    assert result["close"]["kind"] == "OK" and result["close"]["value"]["gone_ms"] == 120
+    assert result["close"] == {"status_gone": True, "card_gone": True} and close_spy == []
 
 
-def test_r3a_records_the_close_reply_and_the_order_result(fake, tmp_path):
-    code, result, _ = run_row(fake, tmp_path, "R3a", fake_opts=("--app", "--status-len", "119", "--running-title", TEST_APP, "--launch-setting", "2"))
-    # LF-7c1 B6: with the app in front the fake refuses the plain close (NS, APT result 0xC8A0CFF0), as hardware is expected to; R3a records it
-    assert code == 0 and result["close"]["kind"] == "FAILED" and result["close"]["code"] == "ns", result
-    assert result["close"]["detail"] == 0xC8A0CFF0 and result["order_result"] == 0xC8A0CFF0, result
-    assert result["pass"] is True  # the expected refusal, and the app still moves (the fake answers y)
-
-
-def test_r9_two_launches_and_closes_then_the_person_says_the_power_off_was_clean(fake, tmp_path):
+def test_r9_two_launches_and_closes_then_the_person_says_the_power_off_was_clean(fake, tmp_path, monkeypatch, close_spy):
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: False)  # the hand close happened: STATUS no longer names the app
+    # the fake console never saw a close, so its app still runs and a second launch would be refused: the launches are stubbed
+    monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: self.probe.note(name, {"kind": "OK"}) or types.SimpleNamespace(kind=link.ResultKind.OK))
     code, result, _ = run_row(fake, tmp_path, "R9", "--ns-flags", "4", fake_opts=HOME_OPTS)
     assert code == 0 and result["pass"] is True, result
-    assert all(result[k]["kind"] == "OK" for k in ("launch_1", "close_1", "launch_2", "close_2"))
+    assert all(result[k]["kind"] == "OK" for k in ("launch_1", "launch_2"))
+    assert result["close_1"] == result["close_2"] == {"status_gone": True, "card_gone": True} and close_spy == []
 
 
 def test_r7_is_recorded_as_not_made_on_hardware(fake, tmp_path):
@@ -178,7 +187,7 @@ def test_r1_polls_status_for_up_to_six_seconds(monkeypatch):
     assert row.wait_running() is False and sum(sleeps) >= 6.0
 
 
-def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monkeypatch, tmp_path):
+def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monkeypatch, tmp_path, close_spy):
     closed: list[str] = []
     attended: list[str] = []
 
@@ -192,7 +201,7 @@ def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monke
     monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: Rsp())
     monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: False)  # no flag wins: all three tries run
-    monkeypatch.setattr(p04c_launch.Row, "close_app", lambda self, name: types.SimpleNamespace(kind=link.ResultKind.OK))
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: True)
 
     def fake_launch(self, name, **_kw):
         return types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", detail=0, latches=False,
@@ -209,7 +218,7 @@ def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monke
             return False
 
     code = p04c_launch.main(["--row", "R4", "--host", "127.0.0.1", "--run-dir", str(tmp_path)], deps, lambda _probe: NoLink())
-    assert code == 0 and closed == ["closed"] * 3
+    assert code == 0 and closed == ["closed"] * 3 and close_spy == []
     assert any("POWER" in text and "wait_ms + 10 s" in text for text in attended)
 
 
@@ -224,9 +233,9 @@ def test_r2b_connects_to_nothing_and_waits_for_the_module_to_free_the_catch(monk
     def fake_close(self, name):
         closes.append(name)
         order.append(name)
-        return types.SimpleNamespace(kind=link.ResultKind.OK, value=types.SimpleNamespace(gone_ms=900))
+        return True
 
-    monkeypatch.setattr(p04c_launch.Row, "close_app", fake_close)
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", fake_close)
 
     def fake_launch(self, name, **_kw):
         seen.append(name)
@@ -250,7 +259,7 @@ def test_r2b_connects_to_nothing_and_waits_for_the_module_to_free_the_catch(monk
     code = p04c_launch.main(["--row", "R2b", "--host", "127.0.0.1", "--run-dir", str(tmp_path)], deps, lambda _probe: NoLink())
     result = json.loads((tmp_path / "p04c_r2b.json").read_text())
     assert code == 0 and result["pass"] is True and seen == ["launch", "then_wait"], result
-    assert closes == ["close"] and order == ["launch", "close", "then_wait"], order   # A1: close by the route BEFORE the second mode 1
+    assert closes == ["close"] and order == ["launch", "close", "then_wait"], order   # A1: close by hand BEFORE the second mode 1
     assert sum(slept) >= p04c_launch.RELEASE_WAIT_S
 
 
@@ -398,8 +407,7 @@ def r2b_row(monkeypatch, tmp_path, ports, answers, close_results=None):
     monkeypatch.setattr(c.Probe, "rsp", rsp)
     monkeypatch.setattr(p04c_launch.Row, "wait_running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "home_shows", lambda self: True)
-    results = iter(close_results or [])
-    monkeypatch.setattr(p04c_launch.Row, "close_app", lambda self, name: next(results, types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", value=types.SimpleNamespace(gone_ms=900))))
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: True)
     monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
         kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pid=0x29)))
     run_main(tmp_path, "R2b", deps=deps_for(answers=answers), argv=True)
@@ -427,83 +435,60 @@ def test_r2b_diagnostic_falls_back_to_base_vattach_and_never_kills(monkeypatch, 
     assert result["moves_after_diagnostic"] is True
 
 
-def test_r2b_closes_by_the_route_and_a_moving_app_skips_the_diagnostic(monkeypatch, tmp_path):
-    refused = types.SimpleNamespace(kind=link.ResultKind.FAILED, code="ns", detail=0xD, value=None)
-    presses: list[list] = []
-    guard = types.SimpleNamespace(play=lambda script: presses.append(script) or types.SimpleNamespace(ok=True))
+def test_r2b_closes_by_hand_and_a_moving_app_skips_the_diagnostic(monkeypatch, tmp_path, close_spy):
     monkeypatch.setattr(c.Probe, "rsp", lambda self, port=None: pytest.fail("no diagnostic when the app moves"))
     monkeypatch.setattr(p04c_launch.Row, "wait_running", lambda self: True)
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: False)  # STATUS no longer names the app after the hand close
     monkeypatch.setattr(p04c_launch.Row, "home_shows", lambda self: True)
-    answers = iter([refused, types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", value=types.SimpleNamespace(gone_ms=300))])
-    monkeypatch.setattr(p04c_launch.Row, "close_app", lambda self, name: next(answers))
     monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
         kind=link.ResultKind.OK, code="ok" if name == "launch" else "no_catch", detail=1, latches=False, value=types.SimpleNamespace(caught=True, pid=7)))
-    run_main(tmp_path, "R2b", deps=deps_for(guard=guard))
+    asked: list[str] = []
+    run_main(tmp_path, "R2b", deps=deps_for(asked=asked, guard=types.SimpleNamespace(play=lambda script: pytest.fail("the probe presses no HOME"))))
     result = json.loads((tmp_path / "p04c_r2b.json").read_text())
-    assert result["pass"] is True and result["close_presses"] == 1 and len(presses) == 1
-    assert presses[0][0]["buttons"] == ["HOME"]
+    assert result["pass"] is True and result["close"] == {"status_gone": True, "card_gone": True} and close_spy == []
+    assert any("Close the test app from HOME" in text for text in asked)
 
 
-def close_script(monkeypatch, outcomes):
+def hand_script(monkeypatch, outcomes):
+    """Stand in for the person's close: each call takes the next outcome (True = STATUS stopped naming the app and the card is gone)."""
     queue = list(outcomes)
     sent: list[str] = []
 
-    def close_app(self, name):
+    def close_by_hand(self, name):
         sent.append(name)
-        kind, code, value = queue.pop(0)
-        self.probe.note(name, code)
-        return types.SimpleNamespace(kind=kind, code=code, detail=0xC8A0, value=value, latches=False)
+        done = queue.pop(0)
+        self.probe.note(name, {"status_gone": done, "card_gone": done})
+        return done
 
-    monkeypatch.setattr(p04c_launch.Row, "close_app", close_app)
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", close_by_hand)
     return sent
 
 
-OK_CLOSE = (link.ResultKind.OK, "ok", types.SimpleNamespace(ns_result=0, pm_result=0, gone_ms=400))
-REFUSED_CLOSE = (link.ResultKind.FAILED, "ns", None)
+def test_withdrawn_close_rows_send_nothing_and_say_why(tmp_path, close_spy):
+    asked: list[str] = []
+    for row in ("R3a", "R3c", "R3route"):
+        assert run_main(tmp_path, row, deps=deps_for(asked=asked, guard=types.SimpleNamespace(play=lambda script: pytest.fail("no HOME press")))) == 0
+        result = json.loads((tmp_path / f"p04c_{row.lower()}.json").read_text())
+        assert result["pass"] is None and "withdrawn 2026-12-21" in result["pass_line"] and "R3C-DIAGNOSIS" in result["withdrawn"], result
+    assert close_spy == [] and not any("?" in text or "Enter" in text for text in asked)  # nothing sent, nobody asked (asked also holds the say lines)
 
 
-def test_r3route_presses_home_once_between_the_refusal_and_the_second_close(monkeypatch, tmp_path):
-    sent = close_script(monkeypatch, [REFUSED_CLOSE, OK_CLOSE])
-    presses: list = []
-    slept: list[float] = []
-    guard = types.SimpleNamespace(play=lambda script: presses.append(script) or types.SimpleNamespace(ok=True))
-    run_main(tmp_path, "R3route", deps=deps_for(guard=guard, slept=slept))
-    result = json.loads((tmp_path / "p04c_r3route.json").read_text())
-    assert result["pass"] is True and len(presses) == 1 and sent == ["close", "close_again"]
-    assert p04c_launch.ROUTE_SETTLE_S in slept and result["close_presses"] == 1
-
-
-def test_r3route_refused_twice_is_a_failure_after_one_press(monkeypatch, tmp_path):
-    close_script(monkeypatch, [REFUSED_CLOSE, REFUSED_CLOSE])
-    presses: list = []
-    guard = types.SimpleNamespace(play=lambda script: presses.append(script) or types.SimpleNamespace(ok=True))
-    run_main(tmp_path, "R3route", deps=deps_for(guard=guard))
-    result = json.loads((tmp_path / "p04c_r3route.json").read_text())
-    assert result["pass"] is False and len(presses) == 1
-
-
-def test_r3route_without_a_home_press_path_stops(monkeypatch, tmp_path):
-    close_script(monkeypatch, [REFUSED_CLOSE])
-    guard = types.SimpleNamespace(play=lambda script: types.SimpleNamespace(ok=False, error="no lease"))
-    assert run_main(tmp_path, "R3route", deps=deps_for(guard=guard)) == 1
-
-
-def test_r3a_passes_on_a_refusal_with_the_detail_recorded(monkeypatch, tmp_path):
-    close_script(monkeypatch, [REFUSED_CLOSE])
-    run_main(tmp_path, "R3a")
-    result = json.loads((tmp_path / "p04c_r3a.json").read_text())
-    assert result["pass"] is True and result["order_result"] == 0xC8A0
-
-
-def test_r3c_needs_the_close_the_screens_and_the_reopen(monkeypatch, tmp_path):
-    close_script(monkeypatch, [OK_CLOSE])
-    monkeypatch.setattr(p04c_launch.Row, "wait_running", lambda self: True)
-    run_main(tmp_path, "R3c")
-    result = json.loads((tmp_path / "p04c_r3c.json").read_text())
-    assert result["pass"] is True and result["order_result"] == 0 and result["pm_result_is_zero"] is True
-    close_script(monkeypatch, [OK_CLOSE])
-    run_main(tmp_path, "R3c", "--try", "1", deps=deps_for(answers={"card": "n"}))
-    assert json.loads((tmp_path / "p04c_r3c_try1.json").read_text())["pass"] is False
+def test_hand_close_polls_status_and_asks_about_the_card(monkeypatch):
+    noted: dict = {}
+    asked: list[str] = []
+    sleeps: list[float] = []
+    probe = types.SimpleNamespace(
+        deps=types.SimpleNamespace(clock=types.SimpleNamespace(sleep=sleeps.append)),
+        attended=asked.append, yes=lambda text: asked.append(text) or True, note=noted.__setitem__)
+    row = p04c_launch.Row(probe, None, APP_INT, 0)
+    answers = iter([True, True, None, False])  # still named, still named, unreadable, gone
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: next(answers))
+    assert row.close_by_hand("close") is True and len(sleeps) == 3
+    assert "press HOME, tap Close, confirm" in asked[0] and "card gone" in asked[1]
+    assert noted["close"] == {"status_gone": True, "card_gone": True}
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)  # never stops naming the app: not closed, whatever the card says
+    sleeps.clear()
+    assert row.close_by_hand("close") is False and sum(sleeps) >= p04c_launch.CLOSE_POLL_S and noted["close"]["status_gone"] is False
 
 
 def test_r3b_compares_status_before_and_after(monkeypatch, tmp_path):
@@ -514,17 +499,16 @@ def test_r3b_compares_status_before_and_after(monkeypatch, tmp_path):
     assert result["pass"] is True and result["running_before"] is True and result["running_after"] is False
 
 
-def test_r8_refusal_leaves_the_app_stopped_then_detach_then_the_route(monkeypatch, tmp_path):
+def test_r8_leaves_the_app_stopped_then_detach_then_the_hand_close(monkeypatch, tmp_path, close_spy):
     client = FakeRsp({"D;*": "OK"})
     patch_caught(monkeypatch, client, [0])
-    sent = close_script(monkeypatch, [REFUSED_CLOSE, OK_CLOSE])
+    sent = hand_script(monkeypatch, [True])
     monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "home_shows", lambda self: True)
-    guard = types.SimpleNamespace(play=lambda script: types.SimpleNamespace(ok=True))
-    run_main(tmp_path, "R8", "--ns-flags", "4", deps=deps_for(guard=guard))
+    run_main(tmp_path, "R8", "--ns-flags", "4", deps=deps_for(guard=types.SimpleNamespace(play=lambda script: pytest.fail("no HOME press"))))
     result = json.loads((tmp_path / "p04c_r8.json").read_text())
     assert result["pass"] is True, result
-    assert sent == ["close_while_stopped", "route_close"] and result["detach_reply"] == "OK"
+    assert sent == ["hand_close"] and result["detach_reply"] == "OK" and result["listed_while_stopped"] is True and close_spy == []
     assert "D;2a" in client.sent and "k" not in client.sent
     assert "r8b" not in json.dumps(result).lower() and "--r8b" not in p04c_launch.__doc__
 
@@ -579,7 +563,7 @@ def test_r4_writes_the_winning_flags_for_slf2(monkeypatch, tmp_path):
     monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: Rsp())
     monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: True)
-    monkeypatch.setattr(p04c_launch.Row, "close_app", lambda self, name: types.SimpleNamespace(kind=link.ResultKind.OK))
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: True)
     monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
         kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pm_flags=0)))
     run_main(tmp_path, "R4")
@@ -609,22 +593,21 @@ def test_slf2_sh_is_valid_sh_and_a_dry_run_prints_the_command(tmp_path):
     assert bad.returncode == 2
 
 
-def test_r2b_a_failed_row_ends_with_a_recovery_close_and_asks_again_at_30_s(monkeypatch, tmp_path):
-    sent = close_script(monkeypatch, [OK_CLOSE])
+def test_r2b_a_failed_row_ends_with_a_recovery_close_and_asks_again_at_30_s(monkeypatch, tmp_path, close_spy):
+    sent = hand_script(monkeypatch, [True])
     monkeypatch.setattr(p04c_launch.Row, "wait_running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
         kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pid=7)))
     run_main(tmp_path, "R2b", deps=deps_for(answers={"frozen": "n", "STILL": "n"}), argv=True)
     result = json.loads((tmp_path / "p04c_r2b.json").read_text())
-    assert result["pass"] is False and sent == ["recovery_close"], (result, sent)
+    assert result["pass"] is False and sent == ["recovery_close"] and close_spy == [], (result, sent)
 
 
-def test_r2b_a_failed_route_close_never_sends_the_second_mode_1(monkeypatch, tmp_path):
-    sent = close_script(monkeypatch, [REFUSED_CLOSE, REFUSED_CLOSE])
+def test_r2b_a_failed_hand_close_never_sends_the_second_mode_1(monkeypatch, tmp_path, close_spy):
+    sent = hand_script(monkeypatch, [False])
     launches: list[str] = []
     monkeypatch.setattr(p04c_launch.Row, "wait_running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "home_shows", lambda self: True)
-    monkeypatch.setattr(p04c_launch.Row, "press_home", lambda self: None)
 
     def fake_launch(self, name, **_kw):
         launches.append(name)
@@ -633,19 +616,17 @@ def test_r2b_a_failed_route_close_never_sends_the_second_mode_1(monkeypatch, tmp
     monkeypatch.setattr(p04c_launch.Row, "launch", fake_launch)
     run_main(tmp_path, "R2b", argv=True)
     result = json.loads((tmp_path / "p04c_r2b.json").read_text())
-    assert result["pass"] is False and launches == ["launch"] and "app_left_open" in result and sent == ["close", "close_again"]
+    assert result["pass"] is False and launches == ["launch"] and "app_left_open" in result and sent == ["close"] and close_spy == []
 
 
-def test_r5_closes_by_the_route_with_the_app_in_front(monkeypatch, tmp_path):
-    sent = close_script(monkeypatch, [REFUSED_CLOSE, OK_CLOSE])
-    presses: list[int] = []
-    monkeypatch.setattr(p04c_launch.Row, "press_home", lambda self: presses.append(1))
+def test_r5_closes_by_hand_with_the_app_in_front(monkeypatch, tmp_path, close_spy):
+    sent = hand_script(monkeypatch, [True])
     monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
         kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=False, pid=7)))
-    run_main(tmp_path, "R5", "--ns-flags", "0x4", argv=True)
+    run_main(tmp_path, "R5", "--ns-flags", "0x4", deps=deps_for(guard=types.SimpleNamespace(play=lambda script: pytest.fail("no HOME press"))), argv=True)
     result = json.loads((tmp_path / "p04c_r5.json").read_text())
-    assert sent == ["close", "close_again"] and presses == [1] and result["pass"] is True, (sent, result)
+    assert sent == ["close"] and result["pass"] is True and close_spy == [], (sent, result)
 
 
 def test_r6_refuses_to_start_with_the_app_still_open(monkeypatch, tmp_path):
@@ -655,8 +636,8 @@ def test_r6_refuses_to_start_with_the_app_still_open(monkeypatch, tmp_path):
     assert not (tmp_path / "p04c_r6.json").exists() or json.loads((tmp_path / "p04c_r6.json").read_text()).get("pass") is not True
 
 
-def test_r4_stops_with_an_app_left_open_note_when_the_route_close_fails(monkeypatch, tmp_path):
-    sent = close_script(monkeypatch, [REFUSED_CLOSE, REFUSED_CLOSE])
+def test_r4_stops_with_an_app_left_open_note_when_the_hand_close_is_not_confirmed(monkeypatch, tmp_path, close_spy):
+    sent = hand_script(monkeypatch, [False])
     launches: list[str] = []
 
     class Rsp:
@@ -669,7 +650,6 @@ def test_r4_stops_with_an_app_left_open_note_when_the_route_close_fails(monkeypa
     monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: Rsp())
     monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
     monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: False)
-    monkeypatch.setattr(p04c_launch.Row, "press_home", lambda self: None)
 
     def fake_launch(self, name, **_kw):
         launches.append(name)
@@ -678,4 +658,4 @@ def test_r4_stops_with_an_app_left_open_note_when_the_route_close_fails(monkeypa
     monkeypatch.setattr(p04c_launch.Row, "launch", fake_launch)
     run_main(tmp_path, "R4", argv=True)
     result = json.loads((tmp_path / "p04c_r4.json").read_text())
-    assert len(launches) == 1 and sent == ["close", "close_again"] and "app_left_open" in result
+    assert len(launches) == 1 and sent == ["close"] and "app_left_open" in result and close_spy == []
