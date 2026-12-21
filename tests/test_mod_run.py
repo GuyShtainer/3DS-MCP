@@ -367,6 +367,17 @@ async def test_undo_all_with_a_title_that_cannot_be_ended_sends_no_undo(tmp_path
     assert r.ledger.live_effects("n1", LISTED) == [ROMFS_MOD]
 
 
+async def test_undo_all_with_a_close_refused_lists_the_title_and_says_close_it_from_home(tmp_path, local):
+    r = make(tmp_path)
+    await run(r, {"a.bin": local["rom"]})
+    r.arm.close_refused = True
+    sent = len(r.rig.writes)
+    result = await r.tools["n3ds_kit_status"](SESSION, undo_all=True)
+    assert result.cls is ResultClass.OK and "not undone" in result.text and "close it from HOME" in result.text
+    assert result.data["stuck"] == ["listed-app"] and len(r.rig.writes) == sent  # no undo was sent
+    assert r.ledger.live_effects("n1", LISTED) == [ROMFS_MOD]
+
+
 async def test_undo_all_with_nothing_launched_kills_nothing(tmp_path):
     r = make(tmp_path)
     await r.tools["n3ds_kit_status"](SESSION, undo_all=True)

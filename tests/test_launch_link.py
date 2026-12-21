@@ -12,7 +12,7 @@ from tests.next_app_support import TITLE, next_app_rig
 from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.client import AppStart
 from threeds_mcp.gdb.tools import LinkHooks
-from threeds_mcp.install.link_launch import build_link_hooks
+from threeds_mcp.install.link_launch import CLOSE_FROM_HOME_TEXT, build_link_hooks
 from threeds_mcp.link import client as link
 from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
 
@@ -197,14 +197,9 @@ async def test_hook_maps_each_kind(kind, exc) -> None:
     runner = FakeRunner(settled(kind, "no_catch"))
     with pytest.raises(exc):
         await build_link_hooks(runner).launch_app(None, TITLE, True)  # type: ignore[arg-type,misc]
-    with pytest.raises(exc):
-        await build_link_hooks(runner).close_app(None, TITLE)  # type: ignore[arg-type,misc]
 
 
-async def test_hook_close_ok_and_no_link_route() -> None:
-    runner = FakeRunner(settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900)))
-    await build_link_hooks(runner).close_app(None, TITLE)  # type: ignore[arg-type,misc]
-    assert runner.lk.calls[0][0] == "close" and runner.decided[0][0] == "n3ds_kill"
+async def test_hook_no_link_route_is_link_unsupported() -> None:
     with pytest.raises(Refused) as caught:
         await build_link_hooks(FakeRunner(None, route="gdb")).launch_app(None, TITLE, False)  # type: ignore[arg-type,misc]
     assert caught.value.reason is Reason.LINK_UNSUPPORTED
@@ -291,108 +286,25 @@ async def test_kernel_pid_41_attaches_gdb_pid_42(isolated_env, tmp_path, monkeyp
         assert proc.pid == 42 and rig.client.catch_session is not None and rig.client.catch_session.pid == 42
 
 
-class SeqLink:
-    """A link whose APP_CLOSE answers come from a list, one per frame."""
-
-    last_status = None
-
-    def __init__(self, answers: list[link.Settled]) -> None:
-        self.answers, self.calls = list(answers), []
-
-    def app_close(self, title, **kw):
-        self.calls.append("close")
-        return self.answers.pop(0)
-
-
-class SeqRunner(FakeRunner):
-    def __init__(self, answers: list[link.Settled]) -> None:
-        super().__init__(None)
-        self.lk = SeqLink(answers)
+async def test_close_sends_no_frame_presses_no_home_and_is_refused() -> None:
+    """LF-CLOSE: the hook sends nothing and presses nothing; its refusal names HOME, Close and confirm; ``close_refusal`` is that text."""
+    runner = FakeRunner(settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900)))
+    session = HomeSession()
+    built = build_link_hooks(runner)
+    with pytest.raises(Refused) as caught:
+        await built.close_app(session, TITLE)  # type: ignore[arg-type,misc]
+    assert caught.value.reason is Reason.CLOSE_FROM_HOME
+    assert runner.lk.calls == [] and runner.decided == [] and session.plays == 0
+    text = str(caught.value)
+    assert "HOME" in text and "Close" in text and "confirm" in text
+    assert built.close_refusal == CLOSE_FROM_HOME_TEXT and CLOSE_FROM_HOME_TEXT in text
 
 
 class HomeSession:
-    """A session that records plays; ``fail`` makes the play fail."""
+    """A session that counts plays: the refusal must press nothing."""
 
-    def __init__(self, calls: list[str], *, fail: bool = False) -> None:
-        self.calls, self.fail = calls, fail
-        self.scripts: list = []
-        self.console = SimpleNamespace(calibration=SimpleNamespace(param=lambda name: {"press_hold_ms": 120, "press_gap_ms": 60}[name]))
+    def __init__(self) -> None:
+        self.plays = 0
 
     async def play(self, script, *a, **kw):
-        self.calls.append("home")
-        self.scripts.append(script)
-        return SimpleNamespace(ok=not self.fail, error="the guard said no")
-
-
-APT_REFUSED = 0xC8A0CFF0  # an APT-module (RM_APPLET 51) failure result: the order refused because the app is in front
-OTHER_NS = 0xD8E007F7  # an NS failure that is not an APT result
-
-
-def failed_close(code: str, detail: int = 0) -> link.Settled:
-    return link.Settled(link.ResultKind.FAILED, code, "test", "the console said no", b"", None, detail)
-
-
-@pytest.fixture
-def home_fast(monkeypatch):
-    from threeds_mcp.input.tools import home_script as real
-    from threeds_mcp.install import link_launch
-
-    monkeypatch.setattr(link_launch, "CLOSE_HOME_SETTLE_S", 0.0)
-    monkeypatch.setattr(link_launch, "home_script", lambda session: real(session, lambda: "L+Y"))
-
-
-async def test_close_refused_once_presses_home_once_then_ok(home_fast) -> None:
-    ok_close = settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900))
-    runner = SeqRunner([failed_close("ns", APT_REFUSED), ok_close])
-    order: list[str] = []
-    runner.lk.calls = order
-    session = HomeSession(order)
-    await build_link_hooks(runner).close_app(session, TITLE)  # type: ignore[arg-type,misc]
-    assert order == ["close", "home", "close"]
-    assert [step.buttons for step in session.scripts[0]][0] == ("HOME",)
-
-
-async def test_close_refused_twice_is_failed_with_one_home(home_fast) -> None:
-    runner = SeqRunner([failed_close("ns", APT_REFUSED), failed_close("ns", APT_REFUSED)])
-    order: list[str] = []
-    runner.lk.calls = order
-    with pytest.raises(Failed, match="stayed in front after HOME; close it from HOME"):
-        await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
-    assert order == ["close", "home", "close"]
-
-
-async def test_close_first_answer_ok_presses_no_home(home_fast) -> None:
-    runner = SeqRunner([settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900))])
-    order: list[str] = []
-    runner.lk.calls = order
-    await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
-    assert order == ["close"]
-
-
-async def test_close_failed_home_play_is_play_failed_and_no_second_close(home_fast) -> None:
-    runner = SeqRunner([failed_close("ns", APT_REFUSED)])
-    order: list[str] = []
-    runner.lk.calls = order
-    with pytest.raises(Failed) as caught:
-        await build_link_hooks(runner).close_app(HomeSession(order, fail=True), TITLE)  # type: ignore[arg-type,misc]
-    assert caught.value.reason is Reason.PLAY_FAILED and order == ["close", "home"]
-
-
-async def test_close_io_0x4503_says_close_it_from_home_or_hold_power(home_fast) -> None:
-    runner = SeqRunner([failed_close("io", 0x4503)])
-    order: list[str] = []
-    runner.lk.calls = order
-    with pytest.raises(Failed, match="told to close and is still running: close it from HOME, or hold POWER"):
-        await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
-    assert order == ["close"]  # no HOME for a refusal that is not NS
-
-
-@pytest.mark.parametrize("detail", [0, 0xC8A0, OTHER_NS, 0x00000CC05, 0x4503])
-async def test_close_ns_failure_that_is_not_the_apt_refusal_presses_no_home(home_fast, detail) -> None:
-    """LF-7c1 B5: only an APT-module refusal earns the HOME press and the retry; any other ``ns`` FAILED is reported once, with no HOME."""
-    runner = SeqRunner([failed_close("ns", detail)])
-    order: list[str] = []
-    runner.lk.calls = order
-    with pytest.raises(Failed) as caught:
-        await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
-    assert order == ["close"] and "stayed in front" not in str(caught.value)
+        self.plays += 1

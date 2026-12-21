@@ -310,9 +310,9 @@ def test_debugger_off_failed_is_neutral_about_the_debugger_being_on():
 
 
 def test_flag_off_does_not_send_the_ai_back_to_the_tool_that_refused():
-    """K16-FIXC N3: n3ds_kill itself raises FLAG_OFF when link_launch_app is off; the line says so and ends at the console."""
+    """K16-FIXC N3, reworded by LF-CLOSE: n3ds_kill only checks an app closed from HOME; the line ends at the console."""
     text = shown(Reason.FLAG_OFF, ResultClass.REFUSED)
-    assert "link_launch_app" in text and "needs link_launch_app, else close the app at the console" in text
+    assert "n3ds_kill checks an app closed from HOME, else close the app at the console" in text
     assert "close an app with n3ds_kill" not in text
 
 

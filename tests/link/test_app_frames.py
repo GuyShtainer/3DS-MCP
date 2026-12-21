@@ -135,16 +135,17 @@ def test_launch_without_catch_and_wait_mode(lk_for):
     result = lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000)
     assert result.kind is ResultKind.OK and result.value.caught is False
     closed = lk.app_close(TEST_APP)
-    assert closed.kind is ResultKind.OK
+    assert (closed.kind, closed.code) == (ResultKind.UNKNOWN, "home_unproven")  # LF-CLOSE: the process ended, HOME's card is unproven
     waited = lk.app_launch(TEST_APP, mode=1, catch=True, wait_ms=3000)  # the fake sees a launch by "someone else" at once
     assert waited.kind is ResultKind.OK and waited.value.caught is True
 
 
-def test_close_is_ok_and_reads_the_reply(lk_for):
+def test_a_close_answered_ok_is_unknown_home_unproven_with_the_reply_kept(lk_for):
     _, lk = lk_for(*CATCH_OPTS)
     assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
     closed = lk.app_close(TEST_APP)
-    assert closed.kind is ResultKind.OK and closed.value.gone_ms == 120 and closed.value.pm_result == 0, closed
+    assert (closed.kind, closed.code) == (ResultKind.UNKNOWN, "home_unproven") and closed.latches, closed
+    assert closed.value.gone_ms == 120 and closed.value.pm_result == 0 and "HOME" in closed.message, closed
 
 
 def test_a_console_without_capability_bit_15_is_refused_before_anything_is_sent(lk_for):
@@ -226,7 +227,8 @@ def test_close_with_the_app_in_front_is_refused_ns_with_an_apt_code_and_the_app_
     failed(lk.app_close(TEST_APP), "ns", 0xC8A0CFF0)  # nothing changed: the app still runs and still refuses
     _, home = lk_for(*CATCH_OPTS)
     assert home.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
-    assert home.app_close(TEST_APP).kind is ResultKind.OK
+    closed = home.app_close(TEST_APP)
+    assert (closed.kind, closed.code) == (ResultKind.UNKNOWN, "home_unproven")  # LF-CLOSE: never OK, even when the old build closed it
 
 
 def test_a_failed_launch_leaves_the_next_one_free_after_the_disarm(lk_for):
@@ -403,7 +405,7 @@ def test_launch_with_no_reconnect_is_unknown(lossy):
 def test_close_done_ok_needs_the_title_gone_in_status(lossy):
     console, _, sent = lossy([DONE_OK], running=0)
     result = close(console)
-    assert (result.kind, result.proof) == (ResultKind.OK, "op_query:done_ok+status") and sent == [frames.T_APP_CLOSE], result
+    assert (result.kind, result.code) == (ResultKind.UNKNOWN, "home_unproven") and result.latches and sent == [frames.T_APP_CLOSE], result
     console, _, _ = lossy([DONE_OK], running=TEST_APP)
     still = close(console)
     assert (still.kind, still.code) == (ResultKind.FAILED, "still_running"), still
@@ -423,10 +425,10 @@ def test_close_started_is_asked_again_for_15_s_then_unknown(lossy):
     assert 15 <= (time.monotonic() - began) * SCALE < 25  # 15 s, not the default 60 s
 
 
-def test_close_started_on_a_newer_boot_is_ok_rebooted(lossy):
+def test_close_started_on_a_newer_boot_is_unknown_home_unproven(lossy):
     console, _, _ = lossy([STARTED], boot_later=6)
     result = close(console)
-    assert (result.kind, result.proof) == (ResultKind.OK, "boot_count:newer+status") and "no longer" in result.message, result
+    assert (result.kind, result.code) == (ResultKind.UNKNOWN, "home_unproven") and result.latches and "HOME" in result.message, result
 
 
 def test_close_started_on_a_newer_boot_needs_status_byte_94(lossy):

@@ -126,10 +126,13 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "edges.csv" in text, text
         text = await rig.call("n3ds_rm", path=OWN)
         assert text.startswith("OK") and OWN not in rig.vfile.files, text
+        text = await rig.call("n3ds_kill", target="testapp")  # LF-CLOSE: nothing is sent; the app is still listed
+        assert text.startswith("REFUSED") and "close it from HOME" in text, text
+        assert rig.link is not None and frames.T_APP_CLOSE not in rig.link.frames_seen, "a close frame was sent"
+        assert rig.link.close_refusals == 0 and not rig.link.home_front
+        rig.stub.processes[:] = [p for p in rig.stub.processes if p.name != "0MCPTEST"]  # stands in for the hand close (the line the fake's close handler runs)
         text = await rig.call("n3ds_kill", target="testapp")
-        assert text.startswith("OK"), text
-        assert rig.link is not None and frames.T_APP_CLOSE in rig.link.frames_seen, "the kill did not go through APP_CLOSE"
-        assert rig.link.close_refusals == 1 and rig.link.home_front, "LF-7c1 B6: the first close was refused (app in front), a HOME press followed, the second was accepted"
+        assert text.startswith("OK") and "not running" in text, text
         text = await rig.call("n3ds_save_copy", app="testapp")  # the app is gone after the kill (the test app has no saves)
         assert text.startswith("OK") and "0 of 0" in text, text
         text = await rig.call("n3ds_save_copy", app="saveapp")  # a real save through the wired tool, facade and gate

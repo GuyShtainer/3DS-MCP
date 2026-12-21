@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import anyio
 import pytest
 
@@ -9,6 +11,8 @@ from tests.fakes.gdb import StubProcess
 from tests.next_app_support import TITLE, next_app_rig
 from tests.test_launch_link import Man, counts, hooks
 from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.tools import end_catch_checked
+from threeds_mcp.install.link_launch import CLOSE_FROM_HOME_TEXT
 from threeds_mcp.server.results import Failed, Reason, Refused
 
 pytestmark = pytest.mark.anyio
@@ -157,17 +161,16 @@ async def test_n3ds_kill_budget_covers_two_closes_and_the_home_press(isolated_en
     from tests.catch_support import catch_client  # noqa: PLC0415
     from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
     from threeds_mcp.gdb import tools as gdb_tools  # noqa: PLC0415
-    from threeds_mcp.install import link_launch  # noqa: PLC0415
     from threeds_mcp.link import client as link_client  # noqa: PLC0415
     from threeds_mcp.server.linkrun import FILE_MARGIN_S  # noqa: PLC0415
 
     assert gdb_tools.APP_CLOSE_STEP_S >= link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S  # the copied numbers keep up with their sources
-    assert gdb_tools.HOME_STEP_S >= link_launch.CLOSE_HOME_SETTLE_S + 3.0
+    assert gdb_tools.HOME_STEP_S >= 1.5 + 3.0  # the formula keeps its HOME term (the touch route needs it)
     async with catch_client(tmp_path) as rig:
         console, rsp = rig.g.rig.console, rig.g.rig.console.calibration.param("rsp_timeout_s")
         linked = {s.name: s for s in build_gdb_tools(console, rig.g.client, link_hooks=gdb_tools.LinkHooks(None, None, None))}  # type: ignore[arg-type]
         stock = {s.name: s for s in build_gdb_tools(console, rig.g.client)}
-        need = 3 * rsp + 2 * (link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S) + link_launch.CLOSE_HOME_SETTLE_S + 3.0 + gdb_tools.LINK_STEP_S
+        need = 3 * rsp + 2 * (link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S) + gdb_tools.HOME_STEP_S + gdb_tools.LINK_STEP_S
         assert linked["n3ds_kill"].budget({}).deadline_s >= need
         assert stock["n3ds_kill"].budget({}).deadline_s == 4 * rsp
 
@@ -207,3 +210,90 @@ async def test_a_deadline_inside_the_catch_end_close_is_unknown_and_latched_neve
         assert c["close"] == [TITLE]
         assert text.startswith("LATCH SET") and "UNKNOWN" in text and "FAILED deadline" not in text, text
         assert gate.rig.guard.latch_reason, "the latch was not written"
+
+
+# ---- LF-CLOSE: the hooks carry a close refusal; n3ds_kill sends nothing and reads the process list ------------------------------
+def refusing(rig, c, **kw):
+    """The rig's hooks with the real refusal text set (the field the real ``build_link_hooks`` fills)."""
+    return dataclasses.replace(hooks(rig, c, **kw), close_refusal=CLOSE_FROM_HOME_TEXT)
+
+
+async def wait_stopped(session) -> None:
+    with anyio.fail_after(5):
+        while session.state != "stopped":
+            await anyio.sleep(0.02)
+
+
+async def test_kill_with_a_close_refusal_and_the_app_listed_is_refused_and_sends_nothing(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c, caught=False))
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        with pytest.raises(Refused) as caught:
+            await arming.kill(None, Man())  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and "HOME" in str(caught.value)
+        assert c["close"] == [] and rig.closed == 0 and rig.g.stub.sent("D") == [] and rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("k") == []
+        assert "0mcptest" in rig.client._owned and any(p.name == "0MCPTEST" for p in rig.g.stub.processes)
+
+
+async def test_kill_with_a_close_refusal_and_the_title_not_listed_is_ended(isolated_env, tmp_path, monkeypatch) -> None:
+    """The kit undo's "not listed => ended" path on the real arming and client: the human closed it from HOME, nothing is sent."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c, caught=False))
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        rig.g.stub.processes[:] = [p for p in rig.g.stub.processes if p.name != "0MCPTEST"]  # the hand close
+        assert await arming.kill(None, Man()) is True  # type: ignore[arg-type]
+        assert "0mcptest" not in rig.client._owned and c["close"] == [] and rig.closed == 0 and rig.g.stub.sent("D") == []
+
+
+async def test_kill_with_a_close_refusal_and_a_live_catch_of_it_is_refused_and_keeps_the_catch(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        session = rig.client.catch_session
+        with pytest.raises(Refused) as caught:
+            await arming.kill(None, Man())  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and "n3ds_catch_end" in str(caught.value)
+        assert session.ended is None and rig.client.catch_session is session and rig.next.sent("D") == [] and c["close"] == []
+
+
+async def test_catch_end_kill_if_stopped_on_a_breakpoint_with_a_close_refusal_refuses_before_the_detach(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_break(0x100010, pid=77)
+        session = rig.client.catch_session
+        await wait_stopped(session)
+        with pytest.raises(Refused) as caught:
+            await end_catch_checked(rig.client, arming, object(), kill_if_stopped=True)  # type: ignore[arg-type]
+        text = str(caught.value)
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and "n3ds_continue" in text and "n3ds_step_over_break" in text
+        assert rig.next.sent("D") == [] and session.state == "stopped" and session.ended is None
+        assert c["disarm"] == 0 and c["close"] == []  # no DISARM, no close
+
+
+async def test_catch_end_kill_if_stopped_on_a_fault_is_still_catch_stopped(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_fault(pid=77)
+        session = rig.client.catch_session
+        await wait_stopped(session)
+        with pytest.raises(Refused) as caught:
+            await end_catch_checked(rig.client, arming, object(), kill_if_stopped=True)  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.CATCH_STOPPED  # the new guard did not fire
+        assert rig.next.sent("D") == [] and session.ended is None and c["close"] == []
+
+
+async def test_catch_end_of_a_running_next_app_with_a_close_refusal_still_detaches(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        result = await end_catch_checked(rig.client, arming, object(), kill_if_stopped=True)  # type: ignore[arg-type]
+        assert not result.is_error and result.text.startswith("catch ended")
+        assert rig.next.sent("D") != [] and c["close"] == [] and rig.closed == 0
