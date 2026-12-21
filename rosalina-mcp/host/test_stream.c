@@ -1369,6 +1369,16 @@ static void test_skew(void)
     }
 }
 
+/* n pump passes 250 ms apart (mcp_net is there, mcp_enc makes nothing). */
+static void pump_steps(unsigned n)
+{
+    unsigned k;
+    for (k = 0; k < n; k++) {
+        tick(250);
+        (void)stream_pump(&g_c, &g_s);
+    }
+}
+
 static void test_noframe_note(void)
 {
     RFrame r;
@@ -1380,10 +1390,9 @@ static void test_noframe_note(void)
     /* mcp_enc makes nothing at all: after noframe_ms the Mac is told, reason SILENT */
     expect(world(MCP_ROLE_STREAM) == 0, "noframe: open");
     expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "noframe: START");
-    tick(STREAM_TUNE_DEFAULT.noframe_ms - 100u);
-    expect(stream_pump(&g_c, &g_s) == 0 && stream_running(&g_c) && collect(g_f, 4) == 0, "noframe: before the time, silent");
-    tick(200);
-    (void)stream_pump(&g_c, &g_s);
+    pump_steps(11u); /* 2750 ms of pump passes 250 ms apart (a gap over 500 ms would restart the count: M3) */
+    expect(stream_running(&g_c) && collect(g_f, 4) == 0, "noframe: before the time, silent");
+    pump_steps(3u);
     cnt = collect(g_f, 4);
     expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_SILENT && (detail & 0xFFFFFFu) == 0u,
            "noframe: stopped record IO, reason SILENT, no drops");
@@ -1395,8 +1404,9 @@ static void test_noframe_note(void)
     expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0, "noframe stale: a frame is ready");
     tick(STREAM_TUNE_DEFAULT.stale_ms + 500u);
     expect(stream_pump(&g_c, &g_s) == 0 && g_st.n_drop_stale == 1u && stream_running(&g_c), "noframe stale: dropped as stale, still running");
-    tick(600);
-    (void)stream_pump(&g_c, &g_s);
+    pump_steps(10u); /* the 2.5 s gap restarted the no-frame count (M3): 2500 ms more is still inside noframe_ms */
+    expect(stream_running(&g_c), "noframe stale: the count restarted after the pump gap");
+    pump_steps(4u);
     cnt = collect(g_f, 4);
     expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_STALE && ((detail >> 16) & 0xFFu) == 1u,
            "noframe stale: stopped record IO, reason STALE, one stale drop");
@@ -1436,6 +1446,97 @@ static void test_refused_retry(void)
     px.net_room_on = 0;
 }
 
+/* M2: the no-frame stop of a socket that takes no byte closes the link at once; it does not queue the note through
+ * send_all (a 60 s spin of mcp_net, which freezes every session). Host time is manual, so the spin shows as elapsed time. */
+static void test_refused_stop_closes_at_once(void)
+{
+    RFrame r;
+    int closed = 0;
+    int k;
+    int rc = 0;
+    uint32_t t0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "m2: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "m2: START");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 0;
+    t0 = px.now_ms;
+    for (k = 0; k < 200 && rc == 0; k++) {
+        poke(200u + (unsigned)k);
+        tick(100);
+        rc = stream_step(&g_c);
+    }
+    expect(rc == 1 && !stream_running(&g_c), "m2: refusing socket, no-frame stop: the link closes");
+    expect((g_st.note_detail >> 24) == STREAM_WHY_REFUSED, "m2: the reason is REFUSED");
+    expect((uint32_t)(px.now_ms - t0) <= STREAM_TUNE_DEFAULT.noframe_ms + 500u, "m2: at once, no 60 s send_all spin");
+    px.net_room_on = 0;
+}
+
+/* M3: mcp_net away for 3 s (a slow raw shot on the control session) must not stop a stream that was healthy. */
+static void test_pump_gap_restarts_count(void)
+{
+    RFrame r;
+    int closed = 0;
+    unsigned k;
+    int rc = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "m3: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "m3: START");
+    for (k = 0; k < 5u; k++) {
+        poke(300u + k);
+        tick(100);
+        rc |= stream_step(&g_c);
+    }
+    expect(rc == 0 && g_st.n_real >= 1u, "m3: frames flow first");
+    tick(3000);
+    expect(stream_pump(&g_c, &g_s) == 0 && stream_running(&g_c), "m3: the first pass after a 3 s gap does not stop the stream");
+    for (k = 0; k < 10u; k++) {
+        poke(400u + k);
+        tick(100);
+        rc |= stream_step(&g_c);
+    }
+    expect(rc == 0 && stream_running(&g_c), "m3: and it keeps running");
+}
+
+/* L1: a frame kept after a refused first byte (SENDING, nothing on the wire) is freed by a stop, not kept to be sent later. */
+static void test_stop_frees_unsent_frame(void)
+{
+    RFrame r;
+    int closed = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "l1: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "l1: START");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 0;
+    tick(100);
+    expect(stream_step(&g_c) == 0 && g_st.state == STREAM_SENDING && g_st.tx_off == 0u, "l1: first byte refused, the frame is kept");
+    stream_stop(&g_c);
+    expect(!g_arena_used && stream_quiesced(&g_c), "l1: the stop frees the frame that never left");
+    px.net_room_on = 0;
+    tick(5);
+    (void)stream_step(&g_c);
+    expect(collect(g_f, 4) == 0, "l1: nothing of it is sent afterwards");
+}
+
+/* L2: errors that outnumber every drop count give reason ERRORS, not SILENT. */
+static void test_noframe_reason_errors(void)
+{
+    RFrame r;
+    int closed = 0;
+    int cnt;
+    unsigned code = 0;
+    uint32_t detail = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "l2: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "l2: START");
+    g_st.n_errors += 5u;
+    pump_steps(14u);
+    cnt = collect(g_f, 4);
+    expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_ERRORS, "l2: stopped record IO, reason ERRORS");
+}
+
 int main(void)
 {
     test_rungs();
@@ -1463,6 +1564,10 @@ int main(void)
     test_skew();
     test_noframe_note();
     test_refused_retry();
+    test_refused_stop_closes_at_once();
+    test_pump_gap_restarts_count();
+    test_stop_frees_unsent_frame();
+    test_noframe_reason_errors();
     printf("test_stream: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

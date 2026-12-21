@@ -52,6 +52,7 @@
 #define STREAM_WHY_STALE 1u    /* most drops: a finished frame was older than stale_ms at its turn */
 #define STREAM_WHY_REFUSED 2u  /* most drops: the socket took no byte of a new frame */
 #define STREAM_WHY_REPLACED 3u /* most drops: a waiting frame was replaced by a newer capture before it was sent */
+#define STREAM_WHY_ERRORS 5u   /* most drops: encode errors (L2: counted in n_errors, not in a drop count) */
 #define STREAM_WHY_SILENT 4u   /* no drop at all: no frame was ever finished (mcp_enc makes nothing) */
 #define STREAM_PIN_MASK 0x007Eu /* STREAM_START / SET frame flags: bit n (1..6) = rung n is never taken */
 #define STREAM_RUNG_SHIFT 4u  /* frame flag bits 4..7 */
@@ -189,6 +190,8 @@ typedef struct StreamCtx {
     uint32_t last_start_ms;               /* when the last capture began (pacing); mcp_enc's clock only */
     uint8_t started;                      /* F1: a capture has begun since START (the first one is due at once, whatever the clocks) */
     uint32_t pump_ms;                     /* F1: mcp_net's clock at its last pump pass: an age on mcp_net's own clock, skew-free */
+    uint32_t errors_at_start;             /* L2: n_errors when this stream began (the stop reason counts only this stream's errors) */
+    uint32_t noframe_from_ms;             /* M3: mcp_net's clock when its last pump gap over 500 ms ended (the no-frame count starts no earlier) */
     uint32_t last_emit_ms;                /* last real or same frame accepted by the socket */
     uint32_t refused_since_ms;            /* the socket has taken nothing since this time (stalled-peer clock) */
     uint8_t refusing;
