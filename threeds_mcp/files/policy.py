@@ -44,6 +44,7 @@ KNOWN_FOLDERS = tuple(key(p) for p in (
     "sdmc:/luma", "sdmc:/Nintendo 3DS", OWN_DIR, SHOT_DIR, f"{OWN_DIR}/probe", f"{OWN_DIR}/testapp", f"{OWN_DIR}/fsmatrix",
     KIT_INBOX, KIT_STATE,
 ))  # fmt: skip
+KEY_FOLDER = "sdmc:/luma/mcp"  # Rosalina's pairing key, its temporary, config.ini and grants.txt: no read, size, stat or list, whatever a list says (KF1)
 PROBE_ROOT = "sdmc:/3ds-mcp/probe"  # the probe folders: the generic tools may only STAT here (PLAN 3.7); appprobe uses put_new/get_probe_answer
 PROTECTED_LOG_NAMES = ("boot.txt", "edges.csv", "frames.csv")  # evidence the app writes, never writable anywhere
 LOG_REFUSAL = "refused: this file is a log the app writes (evidence, e.g. boot.txt decides readable addresses); logs are never written or removed"
@@ -154,6 +155,12 @@ def in_probe_tree(canon: str) -> bool:
     return is_under(key(canon), key(PROBE_ROOT))
 
 
+def in_key_folder(canon: str) -> bool:
+    """True for ``sdmc:/luma/mcp`` and everything below it (case-insensitive). The pairing key lives there, so no reader of the
+    Mac's Policy (read, size, stat, list) says yes, even when the user's ``read_paths`` names ``sdmc:/luma``."""
+    return is_under(key(canon), key(KEY_FOLDER))
+
+
 def in_kit_tree(canon: str) -> bool:
     """True for the kit's inbox, its state folder and everything below either (case-insensitive). The generic tools may only STAT
     there: the kit client alone writes ``req-<n>.txt`` and reads ``res-<n>.txt``, the journal and a copy's own files (K10-0 B1, N8)."""
@@ -259,7 +266,7 @@ class Policy:
 
     def can_read(self, canon: str) -> bool:
         """True when ``get`` may read ``canon``. A game image or install file is never readable (read time check)."""
-        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon) or in_key_folder(canon):
             return False  # the probe tree is closed to get (a failed open there would leak a Rosalina archive handle)
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or self.is_own_shot(canon)
@@ -268,7 +275,7 @@ class Policy:
         """True when ``exists`` may stat ``canon``: readable paths, any name in the screenshot directory (the macro
         looks for names it has not created yet), and a manifest's ``transient`` paths (existence only: see
         ``can_size``). A reply reveals existence only. Never a game image or install file."""
-        if is_image_path(canon):
+        if is_image_path(canon) or in_key_folder(canon):
             return False
         path_key = key(canon)
         if in_probe_tree(canon) or in_kit_tree(canon):
@@ -308,7 +315,7 @@ class Policy:
     def can_list(self, canon: str) -> bool:
         """True when ``ls`` may list directory ``canon``: a readable tree, or the screenshot directory itself
         (never a path named like a game image or install file)."""
-        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon) or in_key_folder(canon):
             return False
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or is_under(path_key, key(SHOT_DIR))
