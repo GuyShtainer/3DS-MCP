@@ -66,7 +66,7 @@ TESTS += test_touchnav test_touchnav_one
 TESTS += test_arm test_arm_off
 
 # LF-1: launching and closing an SD application (the fake launcher is in plat_posix.c) and the build without MCP_LAUNCH
-TESTS += test_app test_app_off test_app_glue test_trial_glue
+TESTS += test_app test_app_off test_app_glue test_trial_glue test_early_glue
 # AU2a: the build without MCP_AUTO_UPDATE (every console set until AU3) answers 0x52 and 0x53 UNSUPPORTED, clears capability bit 16, keeps STATUS at 136 (120 without the radio)
 TESTS += test_update_off test_update_off_nr test_update_nokey
 
@@ -238,6 +238,9 @@ $(BUILD)/test_app: test_app.c $(M1S1_DEPS) | $(BUILD)
 # AU3a: the frozen card side of the trial (src/glue/mcp_trial.c) over a model of libctru FS
 $(BUILD)/test_trial_glue: test_trial_glue.c ../src/glue/mcp_trial.c ../src/glue/mcp_frozen.h glue_stub/3ds.h ../src/core/trial.h ../src/core/sha256.c | $(BUILD)
 	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_trial_glue.c ../src/core/sha256.c
+# AU3b: the frozen early file (src/glue/mcp_early.c) over a model of libctru and Luma, with the real trial.c over the in-memory card for G18 and G31
+$(BUILD)/test_early_glue: test_early_glue.c ../src/glue/mcp_early.c ../src/glue/mcp_frozen.h glue_stub/3ds.h glue_stub/MyThread.h glue_stub/menu.h glue_stub/utils.h glue_stub/input_redirection.h glue_stub/gdb/server.h glue_stub/pmdbgext.h ../src/core/trial.c ../src/core/trial.h ../src/core/sha256.c ../src/core/bootgate.c ../src/core/bootgate.h plat_trial.c plat_trial.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_early_glue.c ../src/core/trial.c ../src/core/sha256.c ../src/core/bootgate.c plat_trial.c plat_mem.c
 $(BUILD)/test_app_glue: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
 $(BUILD)/test_swap: test_swap.c ../src/glue/mcp_swap.h | $(BUILD)

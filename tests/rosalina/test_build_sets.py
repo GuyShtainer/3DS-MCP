@@ -152,3 +152,34 @@ def test_g1_an_auto_set_without_the_cheat_cut_is_refused_naming_both_switches(en
     script = 'set -eu; set -- lib; . "$0"; check_set auto; echo NEEDS_OK'
     done = subprocess.run(["sh", "-c", script, str(path)], cwd=env["work"], env=env["env"], capture_output=True, text=True, timeout=60)
     assert done.returncode != 0 and "MCP_AUTO_UPDATE" in done.stderr and "MCP_NO_CHEATS" in done.stderr, done.stderr
+
+
+# AU3b G32: an auto set refuses to build while the early file stands and its frozen.list line says pending (half built, AU3b2 opens it)
+def early_lock(env, tmp_path, *, file_there: bool, pending: bool, members: str = "MCP_AUTO_UPDATE MCP_NO_CHEATS"):
+    from tests.rosalina.test_build_number import make_tree
+
+    tree = make_tree(tmp_path / "t")
+    rm = tree / "rosalina-mcp"
+    (rm / "src" / "glue").mkdir(parents=True)
+    if file_there:
+        (rm / "src" / "glue" / "mcp_early.c").write_text("/* x */\n", encoding="utf-8")
+    (rm / "frozen.list").write_text("early  glue/mcp_early.c" + ("   pending" if pending else "") + "\nsource core/trial.c\n", encoding="utf-8")
+    script = f'set -eu; set -- lib; . "$0"; MEMBERS="{members}"; check_early_lock; echo LOCK_PASSED'
+    return subprocess.run(["sh", "-c", script, str(rm / "build.sh")], cwd=env["work"], env=env["env"], capture_output=True, text=True, timeout=60)
+
+
+def test_g32_a_half_built_early_file_stops_an_auto_set_with_its_message(env, tmp_path):
+    done = early_lock(env, tmp_path, file_there=True, pending=True)
+    assert done.returncode != 0 and "the early file is half built; AU3b2 opens it" in done.stderr and "LOCK_PASSED" not in done.stdout, done.stderr
+
+
+def test_g32_the_lock_passes_without_the_file_without_pending_and_for_a_set_without_the_switch(env, tmp_path):
+    assert "LOCK_PASSED" in early_lock(env, tmp_path / "a", file_there=False, pending=True).stdout
+    assert "LOCK_PASSED" in early_lock(env, tmp_path / "b", file_there=True, pending=False).stdout
+    assert "LOCK_PASSED" in early_lock(env, tmp_path / "c", file_there=True, pending=True, members="MCP_DEBUG_X").stdout
+
+
+def test_g32_the_lock_is_called_right_before_the_frozen_key_is_computed():
+    lines = [ln.strip() for ln in (RM / "build.sh").read_text(encoding="utf-8").splitlines()]
+    at = lines.index("compute_frozen_key")
+    assert lines[at - 1] == "check_early_lock"
