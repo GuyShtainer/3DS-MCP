@@ -54,7 +54,14 @@ and held reads stay refused for the rest of the run. A screen step after `reset`
 ## Catch rules (check time, `RECIPE_INVALID`)
 
 - A catch opens at a `catch` step or at a `launch` whose `catch` resolves true (its key, else the header's; false in a
-  timed window). It ends at `catch_end` or `close`.
+  timed window). It ends at `catch_end` or `close`. A `close` with the catch live ends the catch first with a plain
+  `catch_end` (a stopped app is let run on first with `n3ds_continue`, or `n3ds_step_over_break` at our own breakpoint; a
+  fault stop is not continued, and the end text names the power button).
+- `close` never closes the app from here: on a console the app is closed by the person from HOME (press HOME, tap Close,
+  confirm). `n3ds_kill` is refused `close_from_home` while the app is listed, so the runner asks the person once per run
+  (the guard question, 60 s; in the finally only if it fits the time left), then runs the step once more. A yes and an app
+  that is gone is OK and the steps after it run. No answer, a no, no guard, or still listed keeps the refusal: the run ends
+  UNPROVEN and says the app may still run. The emulator closes the app itself and is unchanged.
 - `hang`, `break`, `watchpoint`, `var` and `wait_global` need a live catch. `hang` takes `seconds`, `source` and `expect` (`hung` | `alive`; without it the step passes either way; with it, an answer that differs is FAILED `expect_failed`, and `expect` is never sent to the tool). `install`, `save_copy`, `kit_save`, `reset` and `threedsx` cannot run under one.
 - A recipe that can open a catch needs `catch_end` or `close` in `[[finally]]`; one with `override` needs
   `override_clear` there. A finally `catch_end` takes no `kill_if_stopped` key.

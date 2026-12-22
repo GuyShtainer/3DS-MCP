@@ -42,6 +42,7 @@ from threeds_mcp.recipes.steps import (
 )
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_REPLY_MARGIN_S,
+    CLOSE_ASK_TIMEOUT_S,
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_WAIT_S,
     LEASE_MARGIN_S,
@@ -736,6 +737,9 @@ def _price(step: Step, calls: list[PlannedCall], extra: float) -> float:
     if step.do in ALTERNATIVE_CALLS:
         return max(c.budget_s for c in calls)
     budget = sum(c.budget_s for c in calls) + extra
+    if step.do == "close" and not step.final:  # LF-CLOSE FIX1 A: a refused main close asks the person once (timeout + margin), then runs once more.
+        # A finally close is priced as before: its question is asked only from the time the finally has left (the finally is capped at 300 s).
+        budget += sum(c.budget_s for c in calls) + CLOSE_ASK_TIMEOUT_S + ASK_HUMAN_REPLY_MARGIN_S
     if step.do == "ask_human":
         budget += float(step.params.get("timeout_s", ASK_HUMAN_TIMEOUT_DEFAULT_S)) + ASK_HUMAN_REPLY_MARGIN_S
         if step.params.get("drops_link"):

@@ -27,17 +27,13 @@ from threeds_mcp.link.armstate import with_low_memory
 from threeds_mcp.link.detect import CAP_APP_LAUNCH, CAP_ARM, CAP_TITLE_LIST
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
-from threeds_mcp.server.results import Failed, Reason, Refused, Unknown, ok
+from threeds_mcp.server.results import CLOSE_FROM_HOME_TEXT, Failed, Reason, Refused, Unknown, ok
 
 DEBUGGER_BIT = 2
 APP_WAIT_MS = 15000  # the frame's wait (1000..30000): the host deadline is this plus 10 s (plan 4.3)
 APP_MODE_NS = 0  # route A: NS LaunchApplication
 GDB_PID_OFFSET = 1  # Luma's GDB pid is the kernel pid + 1 on a multiprocess session (sysmodules/rosalina/include/gdb/thread.h:12-20); the host always sends qSupported:multiprocess+
-#: LF-CLOSE (LAUNCH-FIX-PLAN 4.4): the one text of every refusal of a close. A close sent behind HOME's back (NS or APT) leaves HOME's card stale.
-CLOSE_FROM_HOME_TEXT = (
-    "close it from HOME: press HOME, then tap Close and confirm "
-    "(a close sent from here leaves HOME's card stale and the app freezes when reopened)"
-)
+# LF-CLOSE: the one text of every refusal of a close is ``CLOSE_FROM_HOME_TEXT`` (server/results.py).
 APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; the sitting's winner is pinned in link/frames.py (M1)
 
 

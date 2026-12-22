@@ -251,6 +251,15 @@ class Reason(str, Enum):
     CLOSE_FROM_HOME = "close_from_home"  # REFUSED: a close sent from here leaves HOME's card stale; the human closes the app from HOME (LF-CLOSE)
 
 
+#: LF-CLOSE (LAUNCH-FIX-PLAN 4.4): the one text of every refusal of a close, and the question a caller asks the person (FIX1 step 1).
+CLOSE_FROM_HOME_TEXT = (
+    "close it from HOME: press HOME, then tap Close and confirm "
+    "(a close sent from here leaves HOME's card stale and the app freezes when reopened)"
+)
+#: LF-CLOSE FIX1 (D): what a reply says when a tool wanted the test app closed and nobody closed it.
+APP_MAY_STILL_RUN_TEXT = "the test app may still run on each console: press HOME, tap Close, confirm"
+
+
 @dataclass(frozen=True)
 class ToolResult:
     """What a tool returns: a class, a reason code (non-OK), a short text and optional data.
