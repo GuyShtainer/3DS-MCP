@@ -1,6 +1,6 @@
 """P0.4c launch rows of the launch-fix sittings (APP_LAUNCH / APP_CLOSE over the link; LAUNCH-FIX-PLAN.md section 8, LF7-PLAN.md section 6).
 
-One row per run: ``--row R0`` .. ``--row R10``, the R3 rows (R3b; R3a, R3c and R3route are withdrawn and send nothing), the tone rows T0 to T4 and ``DBGFAIL``.  Each
+One row per run: ``--row R0`` .. ``--row R10``, the R3 rows (R3b; R3a, R3c and R3route are withdrawn and send nothing), the tone rows T0 to T4, ``DBGFAIL`` and ``CREF`` (the module's refusal of APP_CLOSE; needs ``--close-refuse-build <n>``).  Each
 writes its own ``p04c_<row>.json`` in the run folder (``--try N`` writes ``p04c_<row>_try<N>.json``; a second run never overwrites a
 file) with ``pass`` (True, False or None when only a person can say) and the exact pass line.  Rows that can upset the console (the
 flag tries of R4) come late: run the R3 rows and R2 first, then R4 (stop at the first flag that shows the app), R5, R6, R8, R9, then R10
@@ -33,7 +33,7 @@ TONE_ROWS = {   # row: (debugger on, link on, over what, closing words of the pr
     "T4": (True, True, "another homebrew app (not the test app)", ""),
 }
 OFFLINE_ROWS = ("T0", "T1", "DBGFAIL")   # no link: the row only asks and records
-ROWS = ("R0", "R1", "R2", "R2b", "R3a", "R3b", "R3c", "R3route", *(f"R{n}" for n in range(4, 11)), *TONE_ROWS, "DBGFAIL")
+ROWS = ("R0", "R1", "R2", "R2b", "R3a", "R3b", "R3c", "R3route", *(f"R{n}" for n in range(4, 11)), *TONE_ROWS, "DBGFAIL", "CREF")
 # Luma shows every pid in GDB numbering, the kernel pid + 1 (L/sysmodules/rosalina/include/gdb/thread.h:12-20,
 # GDB_ConvertFromRealPid), on a multiprocess session: the probe asks with ``qSupported:multiprocess+``.  APP_LAUNCH's reply pid is the
 # kernel pid.  The probe keeps its own copy of the constant; it does not import the host's.
@@ -536,6 +536,32 @@ def tone_row(name: str):
     return row
 
 
+def row_cref(r: Row) -> None:
+    """Sitting row C1: the module's refusal of APP_CLOSE (PROTOCOL.md v3.9). One raw APP_CLOSE goes out with HOME in front over the suspended test app;
+    the console must answer POLICY with detail 0x4504 and change nothing: the screen is unchanged, HOME's card stays, STATUS still names the app, and the
+    app reopens from where it stopped.  Runs only against the build named by --close-refuse-build (an older build would really close the app)."""
+    wanted = r.probe.args.close_refuse_build
+    if wanted is None:
+        raise c.StopProbe("CREF needs --close-refuse-build <n> (the build number of the module with the refusal)")
+    hello = r.lk.read_only(frames.ROLE_CONTROL, lambda client: client.hello)
+    build = hello.value.build if hello.kind is link.ResultKind.OK and hello.value is not None else None
+    r.probe.note("build_seen", build)
+    if build != wanted:
+        raise c.StopProbe(f"the console runs build {build}, not {wanted}: nothing was sent (an older build would really close the app)")
+    r.probe.attended("HOME must be in front over the suspended test app. " + STOP_RULE)
+    result = r.lk.app_close(r.title)
+    r.probe.note("close", settled_dict(result))
+    refused = bool(result.kind is link.ResultKind.FAILED and result.code == "policy" and result.detail == frames.APP_REFUSE_HOME)
+    unchanged = r.probe.yes("Does the screen look unchanged (HOME still in front, nothing closed)?")
+    card_there = r.probe.yes("Is the test app's card still there in HOME?")
+    named = r.running()
+    r.probe.note("status_names_app", named)
+    r.probe.attended("Now reopen the app from HOME's card.")
+    reopened = r.probe.yes("Does the app show and move on from where it stopped?")
+    finish(r.probe, bool(refused and unchanged and card_there and named is True and reopened),
+           "FAILED policy detail 0x4504; screen unchanged, card still there, STATUS names the app, the reopen moves on from where it stopped")
+
+
 def row_dbgfail(r: Row) -> None:
     """After an error screen: was 'debugger failed' shown, with which hex code, and was the link up."""
     seen = r.probe.yes("Did the Rosalina menu say 'debugger failed' when you enabled the debugger?")
@@ -559,6 +585,7 @@ def _add_args(parser) -> None:
     parser.add_argument("--allow-other-title", action="store_true")
     parser.add_argument("--ns-flags", type=lambda text: int(text, 0), help="the winning NS launch flags of R4 (rows R5, R6, R8, R9)")
     parser.add_argument("--try", dest="try_n", type=int, help="write p04c_<row>_try<N>.json (a second run never overwrites a file)")
+    parser.add_argument("--close-refuse-build", type=int, help="CREF: the build number of the module that refuses APP_CLOSE; any other build stops the row with nothing sent")
 
 
 def make_link(probe: c.Probe) -> link.Link:

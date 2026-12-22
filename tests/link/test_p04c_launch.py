@@ -16,7 +16,7 @@ from tests.link._shared import KEY
 from threeds_mcp.link import client as link
 
 OPTS = ("--app", "--status-len", "119", "--launch-setting", "2")  # 119: STATUS carries the running title (byte 94)
-HOME_OPTS = ("--app", "--app-home-route", "--status-len", "119", "--launch-setting", "2")  # (a boolean switch cannot be last) HOME in front: APP_CLOSE is accepted (LF-7c1 B6), as after the route's HOME press on hardware
+HOME_OPTS = ("--app", "--status-len", "119", "--launch-setting", "2")  # (a boolean switch cannot be last)
 TEST_APP = "000400000F3DE700"
 APP_INT = int(TEST_APP, 16)
 
@@ -547,9 +547,38 @@ def test_dbgfail_records_the_code_and_the_link_state(tmp_path):
 
 
 def test_the_row_list_has_every_new_row_and_no_bare_r3():
-    for row in ("R3a", "R3b", "R3c", "R3route", "T0", "T1", "T2", "T3", "T4", "DBGFAIL"):
+    for row in ("R3a", "R3b", "R3c", "R3route", "T0", "T1", "T2", "T3", "T4", "DBGFAIL", "CREF"):
         assert row in p04c_launch.ROWS and row in p04c_launch.ROW_FUNCS
     assert "R3" not in p04c_launch.ROWS
+
+
+CREF_OPTS = (*HOME_OPTS, "--running-title", TEST_APP)  # the fake's host build number is 1; the test app runs, so the refusal is the POLICY one
+
+
+def test_cref_refuses_to_send_to_another_build(fake, tmp_path, monkeypatch):
+    sent: list[str] = []
+    monkeypatch.setattr(link.Link, "app_close", lambda self, *a, **k: sent.append("Link.app_close") or pytest.fail("sent to another build"))
+    code, result, asked = run_row(fake, tmp_path, "CREF", "--close-refuse-build", "7", fake_opts=CREF_OPTS)
+    assert code == 1 and "build 1, not 7" in result["outcome"] and result["build_seen"] == 1, result
+    assert sent == [] and not any("HOME must be in front" in text for text in asked)
+
+
+def test_cref_needs_the_build_number(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "CREF", fake_opts=CREF_OPTS)
+    assert code == 1 and "--close-refuse-build" in result["outcome"], result
+
+
+def test_cref_passes_on_policy_0x4504_with_the_app_still_named(fake, tmp_path):
+    code, result, asked = run_row(fake, tmp_path, "CREF", "--close-refuse-build", "1", fake_opts=CREF_OPTS)
+    assert code == 0 and result["pass"] is True, result
+    assert (result["close"]["kind"], result["close"]["code"], result["close"]["detail"]) == ("FAILED", "policy", 0x4504), result["close"]
+    assert result["status_names_app"] is True and any(step.get("step", "").startswith("HOME must be in front") for step in result["steps"])
+    assert TEST_APP not in json.dumps(result)
+
+
+def test_cref_fails_when_the_screen_changed(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "CREF", "--close-refuse-build", "1", fake_opts=CREF_OPTS, answers={"CREF": "n"})
+    assert code == 0 and result["pass"] is False and result["close"]["code"] == "policy", result
 
 
 def test_r4_writes_the_winning_flags_for_slf2(monkeypatch, tmp_path):
