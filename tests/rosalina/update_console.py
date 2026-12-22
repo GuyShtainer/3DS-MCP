@@ -42,6 +42,7 @@ class Sim:
         self.files: dict[str, bytes] = {}
         self.seen: list[str] = []
         self.times: dict[str, list[float]] = {}
+        self.stat_paths: dict[int, str] = {}  # index in ``seen`` of an FS_STAT -> the path asked for
         self.modes: dict[str, list] = {}  # frame name -> one mode per frame; the last one repeats
         self.hooks: dict[str, Callable[[Sim], None]] = {}
         self.status_fn: Callable[[Sim], bytes | None] | None = None
@@ -140,6 +141,8 @@ class Sim:
 
     def on_write_begin(self, conn: Conn, f: frames.Frame) -> None:
         self.note(frames.T_FS_WRITE_BEGIN)
+        if not self.answer(conn, self.mode("FS_WRITE")):
+            return
         n = struct.unpack_from("<H", f.payload, 16)[0]
         self.target_path = f.payload[18:18 + n].decode("ascii")
         self.buffer = bytearray()
@@ -229,6 +232,7 @@ class Sim:
         if not self.answer(conn, self.mode("FS_STAT")):  # AU4d: a test may make this frame answer BUSY, or drop
             return
         path = f.payload[2:2 + struct.unpack_from("<H", f.payload)[0]].decode("ascii")
+        self.stat_paths[len(self.seen) - 1] = path
         if path not in self.files:
             conn.err(frames.ErrorCode.NOT_FOUND)
             return

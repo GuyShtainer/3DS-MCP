@@ -1,6 +1,7 @@
 """AU4c2: the update run (`autoupdate.run_flow`) against a stateful scripted console (f1 to f9, f11) and `rosalina update --apply`
 (f10, in test_update_apply.py). Throwaway keys, loopback only, a fast clock."""
 
+import io
 import json
 import threading
 
@@ -16,7 +17,7 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.frames import TrialState as S
-from threeds_mcp.rosalina import autoupdate, install
+from threeds_mcp.rosalina import autoupdate, install, updatecmds
 from threeds_mcp.rosalina.ledger import BuildRow, LedgerStore, OpenRow
 from threeds_mcp.server import latchfiles
 
@@ -595,3 +596,119 @@ def test_a_new_build_whose_first_digits_equal_the_running_ones_is_refused(world)
     out = world.run()
     ends_with(world, out, ResultKind.REFUSED, "same_digits")
     assert world.asked == [] and world.sim.count("SELF_UPDATE") == 0 and world.ledger().rollbacks == ()
+
+
+# AU4FIX2 step 7 (minors 1 to 3): a BUSY is the console saying it did nothing
+def busy_once(sim, frame, *after):
+    """``frame`` is answered BUSY the next time it comes once the new module is on trial (then ``after``, or "ok")."""
+    armed = []
+
+    def arm(s):
+        if s.state == int(S.PENDING) and not armed:
+            armed.append(True)
+            s.modes[frame] = [BUSY, *(after or ("ok",))]
+
+    sim.hooks[frame] = arm
+
+
+def before_frame(sim, name):
+    """For every ``name`` frame: what came just before it, STATUS apart (an FS_STAT with its path)."""
+    out = []
+    for i, seen in enumerate(sim.seen):
+        if seen == name:
+            j = next(k for k in range(i - 1, -1, -1) if sim.seen[k] != "STATUS")
+            out.append((sim.seen[j], sim.stat_paths.get(j)))
+    return out
+
+
+@pytest.mark.parametrize("frame", ["SELF_UPDATE", "APPLY", "COMMIT"])
+def test_m7_a_drain_stat_comes_right_before_the_frame(world, frame):
+    ends_with(world, world.run(), ResultKind.OK, "updated")
+    assert before_frame(world.sim, frame) == [("FS_STAT", "/3ds-mcp")]
+
+
+@pytest.mark.parametrize("frame, comes_after", [("APPLY", ("FS_STAT", "FS_READ")), ("COMMIT", ("DISARM",))])
+def test_m7_the_drain_is_asked_again_while_busy_and_then_the_frame_goes_once(world, frame, comes_after):
+    armed = []
+
+    def on_the_drain(s):  # the FS_STAT that follows the digit file (APPLY) or the last check (COMMIT) is the drain
+        last = ([""] + [n for n in s.seen[:-1] if n != "STATUS"])[-1]
+        if s.staged is not None and last in comes_after and not armed:
+            armed.append(True)
+            s.modes["FS_STAT"] = [BUSY, BUSY, "ok"]
+
+    world.sim.hooks["FS_STAT"] = on_the_drain
+    ends_with(world, world.run(), ResultKind.OK, "updated")
+    sim = world.sim
+    at = sim.seen.index(frame)
+    assert armed and sim.count(frame) == 1 and [n for n in sim.seen[:at] if n != "STATUS"][-3:] == ["FS_STAT"] * 3
+
+
+@pytest.mark.parametrize("frame", ["APPLY", "COMMIT"])
+def test_m7_an_answered_busy_is_drained_and_sent_once_more(world, frame):
+    world.sim.modes[frame] = [BUSY, "ok"]
+    ends_with(world, world.run(), ResultKind.OK, "updated")
+    assert world.sim.count(frame) == 2 and before_frame(world.sim, frame) == [("FS_STAT", "/3ds-mcp")] * 2
+
+
+def test_m7_a_second_busy_to_the_apply_is_final(world):
+    world.sim.modes["APPLY"] = [BUSY]
+    out = world.run()
+    ends_with(world, out, ResultKind.FAILED, "busy")
+    assert world.sim.count("APPLY") == 2 and world.sim.count("REBOOT") == 0 and world.ledger().open is None
+
+
+def test_m7_a_second_busy_to_the_commit_is_final(world):
+    world.sim.modes["COMMIT"] = [BUSY]
+    world.run()
+    assert world.sim.count("COMMIT") == 2
+
+
+@pytest.mark.parametrize("modes, frame", [(["lost"], "APPLY"), (["lost_done"], "COMMIT")])
+def test_m7_a_lost_reply_is_never_followed_by_a_second_send(world, modes, frame):
+    world.sim.modes[frame] = list(modes)
+    ends_with(world, world.run(), ResultKind.OK, "updated")
+    assert world.sim.count(frame) == 1
+
+
+def test_m7_a_busy_and_then_a_lost_commit_is_not_sent_a_third_time(world):
+    world.sim.modes["COMMIT"] = [BUSY, "lost_pending"]
+    world.run()
+    assert world.sim.count("COMMIT") == 2
+
+
+def test_m7_self_update_answered_busy_is_never_sent_again(world):
+    world.sim.modes["SELF_UPDATE"] = [BUSY, "ok"]
+    out = world.run()
+    ends_with(world, out, ResultKind.FAILED, "busy")
+    assert world.sim.count("SELF_UPDATE") == 1 and world.sim.count("APPLY") == 0
+
+
+@pytest.mark.parametrize("frame", ["SHOT", "FS_WRITE", "FS_DELETE", "FS_STAT", "ARM", "DISARM", "KEEP_AWAKE", "FS_HASH", "FS_READ"])
+def test_m7_one_busy_in_the_health_check_keeps_the_good_trial(world, health_says, frame):
+    busy_once(world.sim, frame)
+    out = world.run()
+    ends_with(world, out, ResultKind.OK, "updated")
+    assert health_says == [None] and world.sim.count("COMMIT") == 1
+
+
+def restarted_with_the_digit(s):
+    """The console went back and only the update-result file still says why."""
+    s.state, s.running, s.build, s.result, s.boots = int(S.NONE), OLD4, OLD_BUILD, 0, 0
+    s.boot += 1
+    s.files[autoupdate.RESULT_FILE] = b"2"
+    s.modes["FS_STAT"] = [BUSY, "ok"]
+
+
+def test_m7_a_busy_read_of_the_result_file_is_asked_again_in_the_run(world):
+    world.sim.after_reboot = restarted_with_the_digit
+    ends_with(world, world.run(), ResultKind.FAILED, "rolled_back")
+    assert [r.cause for r in world.ledger().rollbacks] == ["timer"]
+
+
+def test_m7_settle_reads_a_busy_result_file_again(world):
+    open_not_applied(world)
+    restarted_with_the_digit(world.sim)
+    out, err = io.StringIO(), io.StringIO()
+    updatecmds.run_settle(out, err, target=world.sim.target(), link_factory=lambda _t: world.link(), now=lambda: 1_700_000_000.0)
+    assert [r.cause for r in world.ledger().rollbacks] == ["timer"], err.getvalue()

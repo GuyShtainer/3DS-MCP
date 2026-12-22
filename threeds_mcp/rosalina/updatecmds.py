@@ -226,11 +226,7 @@ def _view_and_digit(fs: FsOps, status: Status | None, open_row: OpenRow) -> tupl
     if status is None:
         return autoupdate.View.SILENT, None
     view = autoupdate.classify(status, open_row)
-    if view is autoupdate.View.OLD_RUNS and autoupdate.needs_result_file(status, open_row):
-        got = fs.get(autoupdate.RESULT_FILE, autoupdate.RESULT_FILE_CAP)
-        if got.kind is ResultKind.OK and isinstance(got.value, bytes):
-            return view, autoupdate.parse_result_file(got.value)
-    return view, None
+    return view, autoupdate.result_digit_for(fs, status, view, open_row)
 
 
 def _latch_unknown(err: TextIO, name: str, end: autoupdate.End, cid: str) -> None:
