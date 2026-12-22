@@ -256,6 +256,7 @@ class Reason(str, Enum):
     FTP_ERROR = "ftp_error"  # FAILED: ftpd answered with an error (its number is in the data)
     FTP_UNSETTLED = "ftp_unsettled"  # UNKNOWN (latches): a change over FTP could not be proven either way
     FTP_NOT_PROVEN = "ftp_not_proven"  # REFUSED: the link or the console set cannot prove FTP is talking to this console; no change sent
+    MODULE_UPDATE_OFF = "module_update_off"  # REFUSED: the agent may not start a module update (AU4d)
 
 
 #: LF-CLOSE (LAUNCH-FIX-PLAN 4.4): the one text of every refusal of a close, and the question a caller asks the person (FIX1 step 1).

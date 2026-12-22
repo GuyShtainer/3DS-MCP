@@ -21,7 +21,7 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.detect import CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
 from threeds_mcp.server.deadlines import ToolBudget
-from threeds_mcp.server import radiorecord, radioreport
+from threeds_mcp.server import moduleupdate, radiorecord, radioreport
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkarm import ARM_STEP_S
 from threeds_mcp.server.linkrun import default_link_factory
@@ -195,6 +195,13 @@ def build_link_tools(
         if caught_note:  # every class of result says the catch was ended first
             result = ToolResult(result.cls, result.reason, caught_note + result.text, result.data, result.latch)
         return result
+
+    async def n3ds_module_update(session: GateSession, set_name: str) -> ToolResult:
+        """Update the Rosalina module on the console (link only). Switched off: the agent never starts a module update, so this
+        always answers REFUSED module_update_off and sends nothing. A person at the Mac runs `3ds-mcp rosalina update --apply`."""
+        if moduleupdate.module_update_policy() != "auto":  # before the route is looked up: nothing reaches the console
+            return refused(Reason.MODULE_UPDATE_OFF, "module updates by the agent are switched off; nothing was sent")
+        return refused(Reason.MODULE_UPDATE_OFF, "module updates by the agent are not built; nothing was sent")  # "auto" has no body yet
 
     def reboot_budget(args: Mapping[str, Any]) -> ToolBudget:
         """The reboot's time, plus the checked catch end when force=true meets a running catch."""
@@ -497,6 +504,7 @@ def build_link_tools(
 
     return [
         ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", reboot_budget),
+        ToolSpec("n3ds_module_update", n3ds_module_update, Kind.CONSOLE, n3ds_module_update.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_preflight", n3ds_preflight, Kind.CONSOLE, n3ds_preflight.__doc__ or "", PREFLIGHT_BUDGET),
         ToolSpec("n3ds_keep_awake", n3ds_keep_awake, Kind.CONSOLE, n3ds_keep_awake.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_quiet", n3ds_quiet, Kind.CONSOLE, n3ds_quiet.__doc__ or "", TIMER_BUDGET),

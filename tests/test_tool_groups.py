@@ -75,7 +75,7 @@ DEFAULT_ADDS = {"n3ds_stopwatch", "n3ds_swipe", "n3ds_circle", "n3ds_cstick", "n
                 "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete", "n3ds_3dsx_run", "n3ds_run_diff", "n3ds_sheet",
                 "n3ds_catch_log", "n3ds_catch_end", "n3ds_hang_check", "n3ds_peek", "n3ds_wait_value"}  # fmt: skip
 ALL_ADDS = {"n3ds_camera_frame", "n3ds_probe_status", "n3ds_probe_counters", "n3ds_probe_log",
-            "n3ds_probe_hush", "n3ds_probe_frame", "n3ds_probe_mem", "n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet",
+            "n3ds_probe_hush", "n3ds_probe_frame", "n3ds_probe_mem", "n3ds_reboot", "n3ds_module_update", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet",
             "n3ds_net_release", "n3ds_wireless_off", "n3ds_record", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
             "n3ds_errf_check", "n3ds_catch_attach", "n3ds_audio_capture", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound",
             "n3ds_regs", "n3ds_threads", "n3ds_backtrace", "n3ds_memmap", "n3ds_var",
@@ -258,7 +258,7 @@ def test_a_non_string_tools_key_stays_bad_after_a_setup_rewrite(capsys):
 # ------------------------------------------------------------------------------------------------ the table
 def test_every_built_tool_has_a_group_and_nothing_else_is_listed():
     built = set(wired(selection_for("all"))._specs)  # noqa: SLF001
-    assert len(built) == 114 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
+    assert len(built) == 115 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
     assert not built - set(TOOL_GROUP), sorted(built - set(TOOL_GROUP))
     assert set(TOOL_GROUP) - built == PHASE_2_NOT_BUILT  # the entries for the tools Phase 2 will add
     check_complete(list(built))  # raises on a gap
@@ -273,7 +273,7 @@ def test_the_groups_nest_and_have_the_planned_sizes():
         names = shown_by(registry)
         assert previous < names
         sizes[value], previous = len(names), names
-    assert sizes == {"core": 20, "default": 62, "all": 114}
+    assert sizes == {"core": 20, "default": 62, "all": 115}
     registry._selection = selection_for("core")  # noqa: SLF001
     assert shown_by(registry) == CORE_TOOLS
     registry._selection = selection_for("default")  # noqa: SLF001
@@ -579,5 +579,5 @@ async def test_tools_list_size_per_group_is_recorded(capsys):
         sizes[value] = (len(tools), len(payload.encode()))
     with capsys.disabled():
         print("\ntools/list size per group (tools, bytes): " + ", ".join(f"{k}={v}" for k, v in sizes.items()), file=sys.stderr)
-    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 114
+    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 115
     assert sizes["core"][1] < sizes["default"][1] < sizes["all"][1]

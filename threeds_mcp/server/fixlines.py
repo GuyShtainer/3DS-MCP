@@ -244,6 +244,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.NOT_GRANTED: ("That folder is outside the granted roots; the human grants the folder first, then ask again.", R_ONLY),
     Reason.GRANT_NEVER: ("That folder can never be granted (system and Luma paths, the card root); choose another folder.", R_ONLY),
     Reason.LINK_UNSETTLED: ("The link could not prove what happened; look at the console; the human clears the latch.", U_ONLY),
+    Reason.MODULE_UPDATE_OFF: ("A person at the Mac can run `3ds-mcp rosalina update --apply`; do not try another way.", R_ONLY),
     Reason.NOT_BUILT: ("That route needs the kit link, which is not wired on this server; use another route.", R_ONLY),
     Reason.STREAM_BUSY: ("Both of the Mac's stream slots are in use; stop a stream, then ask again.", R_ONLY),
     Reason.RECIPE_CONSOLE: ("A step names another console than the run's pin; fix the console in the recipe, then start the run again.", R_ONLY),
