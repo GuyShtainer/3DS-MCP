@@ -17,6 +17,7 @@ from tests.link.test_m6c import FakeClock, FakeSd, new_job, make_tree, ok, wait_
 from tests.link.test_m6c import Rig as TreeRig
 from tests.link.test_m6c import scanned  # noqa: F401 - fixture
 from tests.link.test_routing import CAPS_ALL, anyio_backend, closed_port, det  # noqa: F401 - fixture
+from tests.link.waitclock import WaitClock, wait_for_reply
 from tests.server_helpers import Harness, build, n3ds_t_press, n3ds_t_read
 from threeds_mcp.config import state_dir
 from threeds_mcp.files import treejob
@@ -53,8 +54,8 @@ def neutral_recorder():
     return step, times
 
 
-def new_link(fake, *, neutral=None, scale: float = 1.0) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, fake.port), clock=link.Clock(scale), io_timeout=10.0, neutral_step=neutral)
+def new_link(fake, *, neutral=None, clock: link.Clock | None = None) -> link.Link:
+    return link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, fake.port), clock=clock or WaitClock(), io_timeout=10.0, neutral_step=neutral)
 
 
 def read_status(fake) -> frames.Status:
@@ -90,7 +91,7 @@ def lose_reply(monkeypatch):
         if frame_type in pending:
             pending.discard(frame_type)
             self._send(frame_type, *args[:1])
-            time.sleep(0.25)  # the console takes it from the socket and runs it before the Mac drops the connection
+            wait_for_reply(self)  # the console ran it; only now the Mac drops the connection
             raise link.LinkLost("the reply was lost (test)")
         return original(self, frame_type, *args, **kwargs)
 
@@ -194,7 +195,7 @@ def test_net_release_and_reboot_run_the_neutral_step_first(fake):
     """The P12 line of PLAN 4.3: the console ends the link and its input on both."""
     order: list[str] = []
     f = fake("--arm", "--running-title", "0004000000123400")  # a running title: REBOOT is refused after the step
-    with new_link(f, neutral=lambda: order.append("neutral") or 3, scale=100) as lk:  # type: ignore[func-returns-value]
+    with new_link(f, neutral=lambda: order.append("neutral") or 3) as lk:  # type: ignore[func-returns-value]
         original = lk.new_op_id
         lk.new_op_id = lambda *a, **k: (order.append("op"), original(*a, **k))[1]  # type: ignore[method-assign]
         lk.net_release(1)
@@ -238,7 +239,7 @@ class ArmRig:
             self.h.gate.arm_link = ArmLink(self.runner)
 
     def _factory(self, target: link.LinkTarget) -> link.Link:
-        lk = link.Link(target, clock=link.Clock(5.0), io_timeout=10.0, neutral_step=self.neutral)
+        lk = link.Link(target, clock=WaitClock(5.0), io_timeout=10.0, neutral_step=self.neutral)
         original = lk.arm
 
         def counting(bits, *, disarm=False, budget_s=None):  # noqa: ANN001
@@ -490,7 +491,7 @@ async def test_a_folder_copy_disarms_what_the_link_armed_first_and_a_hand_armed_
     monkeypatch.setattr(treejob, "tree_problems", lambda status: [p for p in real(status) if "armed" in p])  # the fake carries no battery
     t = TreeRig(fake, isolated_env, tmp_path, "--arm")
     neutral, times = neutral_recorder()
-    t.runner._factory = lambda target: link.Link(target, clock=link.Clock(5.0), io_timeout=10.0, neutral_step=neutral)
+    t.runner._factory = lambda target: link.Link(target, clock=WaitClock(5.0), io_timeout=10.0, neutral_step=neutral)
     with new_link(t.fake) as lk:
         assert lk.arm(3).kind is ResultKind.OK  # the link armed both
     src = make_tree(tmp_path, 3)
@@ -507,7 +508,7 @@ async def test_a_folder_copy_with_a_service_on_by_hand_is_still_refused(fake, is
     monkeypatch.setattr(treejob, "tree_problems", lambda status: [p for p in real(status) if "armed" in p])
     t = TreeRig(fake, isolated_env, tmp_path, "--arm", "--arm-hand", "3")
     neutral, times = neutral_recorder()
-    t.runner._factory = lambda target: link.Link(target, clock=link.Clock(5.0), io_timeout=10.0, neutral_step=neutral)
+    t.runner._factory = lambda target: link.Link(target, clock=WaitClock(5.0), io_timeout=10.0, neutral_step=neutral)
     src = make_tree(tmp_path, 2)
     text = await t.text("n3ds_tree_put", local=str(src), path="/3ds-mcp/tree-hand")
     assert not text.startswith("OK") and "armed" in text, text
@@ -523,7 +524,7 @@ async def test_n11_the_real_hooks_arm_then_disarm_with_the_real_model(fake, isol
     table.refresh()
     target = link.LinkTarget("127.0.0.1", FAKE_KEY, f.port)
     runner = LinkRunner(table, GrantView(), link_target=lambda: target,
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
     hooks = build_link_hooks(runner)
     session = SimpleNamespace(time_left_s=lambda: 100.0, mark_effect_pending=lambda e: None, clear_effect_pending=lambda: None)
     assert await hooks.arm(session) is True
@@ -569,7 +570,7 @@ def test_the_fake_refuses_arm_hand_and_arm_byte_without_arm(fakeconsole, args):
 def test_net_release_names_a_service_the_console_could_not_stop(fake):
     """The fake cannot show a menu that refuses the disarm, so the byte is forced: STATUS still reads 2 at the end of the wait."""
     f = fake("--arm", "--arm-byte-input", "2")
-    with new_link(f, neutral=lambda: 3) as lk:
+    with new_link(f, neutral=lambda: 3, clock=SteppedClock()) as lk:
         result = lk.net_release(1)
     assert result.kind is ResultKind.OK and "input still on from the link" in result.message and "debugger" not in result.message, result
 
@@ -611,17 +612,20 @@ async def test_b1_a_short_read_with_the_debugger_off_arms_in_its_own_time(arm_ri
     assert r.arms == [(2, False)] and r.byte("debugger") == 2
 
 
-async def test_b1_extra_time_moves_the_deadline_out_and_back_by_what_the_step_did_not_use(isolated_env):
-    """The arming step runs in room of its own: when it ends the tool still has the time it had before it."""
-    import time
+async def test_b1_extra_time_moves_the_deadline_out_and_back_by_what_the_step_did_not_use(isolated_env, monkeypatch):
+    """The arming step runs in room of its own: when it ends the tool still has the time it had before it.
+    The gate's time moves by hand, so a loaded Mac adds nothing to it."""
+    import anyio
 
     seen: dict[str, float] = {}
 
     async def n3ds_t_extra(session):  # noqa: ANN001, ANN202
+        now = [anyio.current_time()]
+        monkeypatch.setattr(anyio, "current_time", lambda: now[0])
         before = session.time_left_s()
         async with session.extra_time(40.0):
             seen["inside"] = session.time_left_s()
-            time.sleep(0.05)  # a real wait the deadline's clock sees
+            now[0] += 5.0  # the step takes 5 s
         seen["before"], seen["after"] = before, session.time_left_s()
         from threeds_mcp.server.results import ok as ok_result
 
@@ -629,8 +633,8 @@ async def test_b1_extra_time_moves_the_deadline_out_and_back_by_what_the_step_di
 
     h = build(specs=[ToolSpec("n3ds_t_extra", n3ds_t_extra, Kind.CONSOLE, "extra time", read_budget(HALT_S))])
     assert (await h.text("n3ds_t_extra")).startswith("OK")
-    assert seen["inside"] > seen["before"] + 39.0  # room for the step
-    assert abs(seen["after"] - seen["before"]) < 0.02  # the step's 0.05 s were not taken from the tool's own budget
+    assert seen["inside"] == pytest.approx(seen["before"] + 40.0)  # room for the step
+    assert seen["after"] == pytest.approx(seen["before"])  # the step's 5 s were not taken from the tool's own budget
 
 
 async def test_b1_input_on_by_hand_never_fails_a_play_when_nothing_can_be_read(arm_rig):
@@ -701,7 +705,7 @@ async def test_s2_a_launch_whose_check_7_started_the_debugger_gets_its_disarm_af
 async def test_s2_the_hook_counts_check_7s_arm_as_started_only_when_the_console_said_so(fake):
     f = fake("--arm", "--arm-hand", "2")
     runner = LinkRunner(RouteTable(lambda: det(), lambda: 0.0), GrantView(), link_target=lambda: link.LinkTarget("127.0.0.1", FAKE_KEY, f.port),
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
     runner.routes.refresh()
     hooks = build_link_hooks(runner)
     session = SimpleNamespace(time_left_s=lambda: 100.0, mark_effect_pending=lambda e: None, clear_effect_pending=lambda: None,
@@ -724,7 +728,7 @@ async def test_s3_the_first_result_after_a_loss_carries_the_notice_once_in_words
     table = RouteTable(lambda: det(), lambda: 0.0)
     table.refresh()
     runner = LinkRunner(table, GrantView(), link_target=lambda: link.LinkTarget("127.0.0.1", FAKE_KEY, f.port),
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
     table.mark_lost("the link was lost (test)")
     first = await run_on(runner, lambda lk, b: lk.arm(2))
     assert "stayed on" in first.text and "still the Mac's" in first.text and "start the link again" not in first.text.split("To stop")[0], first.text
@@ -739,7 +743,7 @@ async def test_s3_a_call_that_ends_unproven_with_the_console_low_on_memory_says_
     table = RouteTable(lambda: det(), lambda: 0.0)
     table.refresh()
     runner = LinkRunner(table, GrantView(), link_target=lambda: link.LinkTarget("127.0.0.1", FAKE_KEY, f.port),
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
     original = link.LinkClient.status_info
     monkeypatch.setattr(link.LinkClient, "status_info", lambda self: dataclasses.replace(original(self), free_system=1, floor=100))
 
@@ -791,7 +795,7 @@ def test_s4_a_disarm_the_console_makes_a_moment_after_its_ok_is_not_reported_as_
         return dataclasses.replace(status, input_arm=2 if reads["n"] <= 3 else 0)  # the first reads (the release's own among them) race
 
     monkeypatch.setattr(link.LinkClient, "status_info", racing)
-    with new_link(f, neutral=lambda: 3, scale=10) as lk:
+    with new_link(f, neutral=lambda: 3, clock=SteppedClock()) as lk:
         result = lk.net_release(1)
     assert result.kind is ResultKind.OK and "still on" not in result.message, result
     assert reads["n"] >= 3
@@ -846,7 +850,7 @@ async def test_s5_a_folder_copy_refused_after_the_link_armed_input_was_stopped_i
     monkeypatch.setattr(treejob, "tree_problems", lambda status: [p for p in real(status) if "armed" in p])
     t = TreeRig(fake, isolated_env, tmp_path, "--arm")
     neutral, _times = neutral_recorder()
-    t.runner._factory = lambda target: link.Link(target, clock=link.Clock(5.0), io_timeout=10.0, neutral_step=neutral)
+    t.runner._factory = lambda target: link.Link(target, clock=WaitClock(5.0), io_timeout=10.0, neutral_step=neutral)
     with new_link(t.fake) as lk:
         assert lk.arm(1).kind is ResultKind.OK
     src = make_tree(tmp_path, 2)
@@ -860,9 +864,11 @@ async def test_s5_a_cancel_during_check_7s_arm_writes_a_transcript_line_that_mat
 
     r = arm_rig()
     original = link.Link.arm
+    arming, cancelled = threading.Event(), threading.Event()
 
     def slow(self, bits, *, disarm=False, budget_s=None):  # noqa: ANN001
-        time.sleep(0.6)  # the ARM thread cannot be cut: the cancel meets it with the effect pending
+        arming.set()
+        assert cancelled.wait(30)  # the ARM thread cannot be cut: the cancel meets it with the effect pending
         return original(self, bits, disarm=disarm, budget_s=budget_s)
 
     monkeypatch.setattr(link.Link, "arm", slow)
@@ -875,8 +881,11 @@ async def test_s5_a_cancel_during_check_7s_arm_writes_a_transcript_line_that_mat
     r.h.rig.gdb.check = proof_after_a_checkpoint  # type: ignore[method-assign]
     async with anyio.create_task_group() as tg:
         tg.start_soon(r.text, "n3ds_t_read5")
-        await anyio.sleep(0.3)
+        with anyio.fail_after(30):
+            while not arming.is_set():
+                await anyio.sleep(0.005)
         tg.cancel_scope.cancel()
+        cancelled.set()
     lines = [e for e in r.h.rig.run.entries if e["tool"] == "n3ds_t_read5"]
     assert len(lines) == 1 and lines[-1]["class"] == "FAILED" and lines[-1]["reason"] == "cancelled", lines  # never "REFUSED: nothing was sent"
     assert bool(lines[-1]["latch"]) == bool(r.h.rig.guard.latch_calls)  # the line matches the latch (the ARM was answered, so none)
@@ -898,12 +907,12 @@ def test_s1_a_lost_arm_reply_with_no_reconnect_ends_at_the_step_time_not_69_s_la
 
     def scenario(conn: Conn) -> None:
         if conn.index == 0:
-            conn.serve({frames.T_ARM: lambda c, f: time.sleep(5), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
+            conn.serve({frames.T_ARM: lambda c, f: c.hold(1000), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
         # later connections are dropped after AUTH: the console is away
 
     console = ScriptedConsole(LOST_ARM_KEY, scenario)
     console.scale = LOST_ARM_SCALE
-    clock = link.Clock(LOST_ARM_SCALE)
+    clock = WaitClock(LOST_ARM_SCALE)
     try:
         with link.Link(link.LinkTarget("127.0.0.1", LOST_ARM_KEY, console.port), clock=clock, io_timeout=10.0) as lk:
             start = clock.now()
@@ -940,7 +949,7 @@ async def test_s1_the_launch_hooks_and_the_bulk_disarm_hand_the_time_they_have_t
     table = RouteTable(lambda: det(), lambda: 0.0)
     table.refresh()
     runner = LinkRunner(table, GrantView(), link_target=lambda: link.LinkTarget("127.0.0.1", FAKE_KEY, f.port),
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
     seen: list[float | None] = []
     original = link.Link.arm
 
@@ -979,7 +988,7 @@ async def test_s2_a_launch_arm_with_a_lost_reply_and_a_low_memory_status_names_t
     table = RouteTable(lambda: det(), lambda: 0.0)
     table.refresh()
     runner = LinkRunner(table, GrantView(), link_target=lambda: link.LinkTarget("127.0.0.1", FAKE_KEY, f.port),
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
     lowmem(monkeypatch)
     lose_reply(frames.T_ARM)
     session = SimpleNamespace(time_left_s=lambda: 100.0, mark_effect_pending=lambda e: None, clear_effect_pending=lambda: None)

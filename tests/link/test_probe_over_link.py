@@ -4,12 +4,15 @@ The same cases run on both routes: the link (LinkProbeFiles) and the vFile stand
 from __future__ import annotations
 
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.fakes.run import FakeRun
 from tests.link._shared import KEY as FAKE_KEY
 from tests.link.test_routing import SCALE, anyio_backend, det  # noqa: F401 - fixtures
+from threeds_mcp.appprobe import transport_link
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.records import OwnRecords, run_record_reader
 from threeds_mcp.files.service import PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, ProbeNameTaken
@@ -88,7 +91,7 @@ class Rig:
         self.links: list[link.Link] = []
 
         def factory(t):  # noqa: ANN001, ANN202
-            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)
+            lk = link.Link(t, clock=link.Clock(1.0) if SCALE == 1.0 else WaitClock(SCALE), io_timeout=10.0)
             self.links.append(lk)
             return lk
 
@@ -630,33 +633,34 @@ async def test_the_transcript_refresh_is_part_of_the_cap_over_the_link(rig, monk
     assert tidy_lines(r) == []  # no line, no packet
 
 
-def _slow_delete(monkeypatch, *, takes_s: float, budgets: list[float]):
-    """A console that is slow to answer a delete: it honours the budget it is GIVEN (as the real link does) and no more."""
-    import time  # noqa: PLC0415
+def _slow_delete(monkeypatch, *, takes_s: float, budgets: list[float]) -> list[float]:
+    """A console that is slow to answer a delete: it honours the budget it is GIVEN (as the real link does) and no more.
+    Returns the module's time as a one-item list: only this delete moves it."""
+    now = [100.0]
+    monkeypatch.setattr(transport_link, "time", SimpleNamespace(monotonic=lambda: now[0]))
 
     def slow(self, path, budget_s=None, reconnect_s=None):  # noqa: ANN001, ANN202
         asked = 3600.0 if budget_s is None else budget_s
         budgets.append(asked)
-        time.sleep(min(takes_s, asked))
+        now[0] += min(takes_s, asked)
         if takes_s > asked:
             return link.Settled(link.ResultKind.UNKNOWN, "no_budget", "none", "the budget ended")
         return link.Settled(link.ResultKind.OK, "ok", "proof", "")
 
     monkeypatch.setattr(FsOps, "delete", slow)
+    return now
 
 
 async def test_a_slow_real_link_delete_ends_inside_the_cap_and_the_gate_deadline(rig, monkeypatch):  # A4-9
-    import time  # noqa: PLC0415
-
     r = rig()
     await r.files.put_new(SCR, b"S" * 100, **KW)
     budgets: list[float] = []
-    _slow_delete(monkeypatch, takes_s=30.0, budgets=budgets)
+    now = _slow_delete(monkeypatch, takes_s=30.0, budgets=budgets)
     gate_left_s = 0.8  # the caller's time (the tidy passes min(its cap, what the gate has)): the real code must end inside it
-    began = time.monotonic()
+    began = now[0]
     with pytest.raises(FilesFailed) as caught:
         await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=gate_left_s)
-    assert time.monotonic() - began <= gate_left_s + 0.5
+    assert now[0] - began <= gate_left_s
     assert budgets and max(budgets) <= gate_left_s  # the real code handed the transport a budget inside the cap
     assert caught.value.reason.name == "DEADLINE"
     assert [e["action"] for e in fence(r)] == ["put"]  # the record stays
@@ -668,7 +672,7 @@ async def test_the_two_deletes_of_one_call_share_one_cap(rig, monkeypatch):  # A
     budgets: list[float] = []
     _slow_delete(monkeypatch, takes_s=0.3, budgets=budgets)
     assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=1.0) is True
-    assert len(budgets) == 2 and budgets[0] <= 1.0 and budgets[1] <= 1.0 - 0.3 + 0.05  # the final's time came off the .tmp's
+    assert len(budgets) == 2 and budgets[0] <= 1.0 and budgets[1] <= 1.0 - 0.3 + 1e-6  # the final's time came off the .tmp's
 
 
 async def test_a_cancelled_real_delete_propagates_and_the_deleting_line_is_there(rig, monkeypatch):  # A4-9
@@ -676,8 +680,14 @@ async def test_a_cancelled_real_delete_propagates_and_the_deleting_line_is_there
 
     r = rig()
     await r.files.put_new(SCR, b"S" * 100, **KW)
-    _slow_delete(monkeypatch, takes_s=0.5, budgets=[])
-    with anyio.move_on_after(0.1) as scope:
+    scope = anyio.CancelScope()
+
+    def cancelled_meanwhile(self, path, budget_s=None, reconnect_s=None):  # noqa: ANN001, ANN202
+        anyio.from_thread.run_sync(scope.cancel)  # the cancel comes while the packet is on its way
+        return link.Settled(link.ResultKind.OK, "ok", "proof", "")
+
+    monkeypatch.setattr(FsOps, "delete", cancelled_meanwhile)
+    with scope:
         await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)  # the worker thread is not cut: it ends, then...
         await anyio.sleep(0)  # ...the cancel lands at the next checkpoint
     assert scope.cancelled_caught  # the delete did not swallow the cancel
@@ -817,6 +827,7 @@ async def test_a_delete_that_could_not_start_writes_a_skipped_note(rig, monkeypa
 # ---- the 5 s probe put budget at the real clock (the fake rig's clock is 200x fast and hid this) -----------------------
 @pytest.mark.parametrize("cap_s", [5.0, 2.0])
 @pytest.mark.parametrize("path, data", [(REQ, b"R" * 64), (GO, b"\0\0\0\0")])
+@pytest.mark.real_time
 async def test_a_request_and_a_marker_put_inside_a_short_budget_at_the_real_clock(rig, monkeypatch, path, data, cap_s):
     import tests.link.test_probe_over_link as me  # noqa: PLC0415
 
@@ -826,6 +837,7 @@ async def test_a_request_and_a_marker_put_inside_a_short_budget_at_the_real_cloc
     assert done.size == len(data) and r.peek(path[5:]).value == data and r.files.last_route == "link"
 
 
+@pytest.mark.real_time
 async def test_the_short_budget_put_sends_a_data_piece(rig, monkeypatch):
     import tests.link.test_probe_over_link as me  # noqa: PLC0415
 
@@ -852,6 +864,7 @@ async def test_the_short_budget_put_sends_a_data_piece(rig, monkeypatch):
     assert seen and sum(seen) == 64
 
 
+@pytest.mark.real_time
 async def test_a_transport_round_works_with_the_default_calibration_at_the_real_clock(rig, monkeypatch):
     import tests.link.test_probe_over_link as me  # noqa: PLC0415
     from tests.appprobe_support import PCal  # noqa: PLC0415

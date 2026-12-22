@@ -5,10 +5,10 @@ reply that never arrives (scripted console). Throwaway keys, loopback only."""
 from __future__ import annotations
 
 import struct
-import time
 
 import pytest
 
+from tests.link.waitclock import WaitClock, wait_for_reply
 from tests.link._shared import KEY
 from tests.link import scripted as scripted_nc
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
@@ -106,7 +106,7 @@ def test_new_types_and_codes_are_the_protocol_values():
 
 # ------------------------------------------------------------------------------------------------ over fakeconsole
 def open_link(fake, scale: float = FAST) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=link.Clock(scale), io_timeout=10.0, neutral_step=lambda: 3)
+    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=WaitClock(scale), io_timeout=10.0, neutral_step=lambda: 3)
 
 
 @pytest.fixture
@@ -260,7 +260,7 @@ def test_a_reply_lost_after_the_launch_ran_is_done_ok_in_the_real_journal(lk_for
     client = lk.client()
     op_id = lk.new_op_id()
     client._send(frames.T_APP_LAUNCH, frames.encode_app_launch(op_id, TEST_APP, mode=0, catch=True, wait_ms=5000))
-    time.sleep(0.5)  # real time: the fake's worker journals the call on its own thread
+    wait_for_reply(client)
     op = link.Op(op_id, "APP_LAUNCH", frames.T_APP_LAUNCH)
     result = lk.settle(op)
     assert (result.kind, result.proof) == (ResultKind.OK, "op_query:done_ok"), result
@@ -271,7 +271,7 @@ def test_a_failed_launch_is_journalled_done_error_with_its_code(lk_for):
     client = lk.client()
     op_id = lk.new_op_id()
     client._send(frames.T_APP_LAUNCH, frames.encode_app_launch(op_id, TEST_APP, mode=0, catch=True, wait_ms=5000))
-    time.sleep(0.5)
+    wait_for_reply(client)
     result = lk.settle(link.Op(op_id, "APP_LAUNCH", frames.T_APP_LAUNCH))
     assert (result.kind, result.code, result.proof) == (ResultKind.FAILED, "ns", "op_query:done_error"), result
 
@@ -327,7 +327,7 @@ def lossy():
 
 
 def a_link(console, scale: float = SCALE) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(scale), io_timeout=10.0, neutral_step=lambda: 3)
+    return link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(scale), io_timeout=10.0, neutral_step=lambda: 3)
 
 
 NOT_SEEN, STARTED, DONE_OK = int(frames.OpState.NOT_SEEN), int(frames.OpState.STARTED), int(frames.OpState.DONE_OK)
@@ -357,9 +357,10 @@ def test_launch_started_same_boot_is_asked_again_until_wait_plus_10_s_then_unkno
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "started_timeout") and result.latches, result
     assert "13 s" in result.message and len(asked) >= 10, (result.message, len(asked))
     console, asked, _ = lossy([STARTED])
-    began = time.monotonic()
+    clock = WaitClock()
+    began = clock.now()
     launch(console, catch=True, wait_ms=3000)
-    assert 13 <= (time.monotonic() - began) * SCALE < 20  # the clock proves the window is wait_ms + 10 s, not the default 60 s
+    assert 13 <= clock.now() - began < 20  # the clock proves the window is wait_ms + 10 s, not the default 60 s
     console, asked, _ = lossy([STARTED])
     assert "40 s" in launch(console, catch=False, wait_ms=30000).message  # the window follows wait_ms
 
@@ -436,9 +437,10 @@ def test_close_started_is_asked_again_for_15_s_then_unknown(lossy):
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "started_timeout") and result.latches, result
     assert "15 s" in result.message and len(asked) >= 10
     console, asked, _ = lossy([STARTED])
-    began = time.monotonic()
+    clock = WaitClock()
+    began = clock.now()
     close(console)
-    assert 15 <= (time.monotonic() - began) * SCALE < 25  # 15 s, not the default 60 s
+    assert 15 <= clock.now() - began < 25  # 15 s, not the default 60 s
 
 
 def test_close_started_on_a_newer_boot_is_unknown_home_unproven(lossy):

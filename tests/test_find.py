@@ -7,6 +7,7 @@ import struct
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
 from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
@@ -100,7 +101,7 @@ async def test_never_list_folders_are_skipped_counted_and_not_sent(make, isolate
     assert [m["path"] for m in got["matches"]] == ["/3ds/app/x.3dsx", "/3ds/app/data/d.3dsx"]
 
 
-class SlowClock(link.Clock):
+class SlowClock(WaitClock):
     bump = 0.0
 
     def now(self) -> float:
