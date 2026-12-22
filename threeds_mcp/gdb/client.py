@@ -275,6 +275,7 @@ class GdbClient:
         self._luma: LumaInfo | None = None
         self._attached: Attached | None = None
         self._owned: set[str] = set()
+        self._close_ordered: set[str] = set()  # normalised names of apps this server told the module to close (the order went out, or may have)
         self.host_fence = HostFence()  # K4b: inert until the wiring gives it the run id (every host door stays shut)
         self._catch: CatchSession | None = None  # the last (or live) catch session; ``_live_catch`` says whether it still holds the target
         self._spawn: Callable[..., object] | None = None  # late-bound: the task group does not exist when the wiring is built (N4)
@@ -1104,6 +1105,7 @@ class GdbClient:
                     self.host_fence.own(normalise(name))  # killable in this run only
                 else:
                     self._owned.add(normalise(name))
+                    self._close_ordered.discard(normalise(name))  # a new launch: an old close order says nothing about this process
                 if not catch:
                     await self._detach(conn, halt, timeout)
                 return reply  # a caught launch returns the open stream and the entry stop instead of detaching (S2)
@@ -1174,6 +1176,7 @@ class GdbClient:
                 await self._unknown_if_listed(name)  # m4: FAILED, but the app is on the list: the outcome is not known
                 raise
             self._owned.add(normalise(name))
+            self._close_ordered.discard(normalise(name))  # a new launch (not an attach): the old close order is over
             if catch and not started.caught:  # the link client turns a caught mismatch into UNKNOWN; never "running, catch off" (LF-6a)
                 raise Unknown(Reason.INTERNAL, f"APP_LAUNCH asked for a catch and did not report {name} caught: the app may sit stopped at its entry")
             if not catch:
@@ -1269,7 +1272,8 @@ class GdbClient:
 
     async def close_by_hand(self, target: str, refusal: str, close: Callable[[], Awaitable[None]]) -> str:
         """CLOSE-SWITCH part B: a direct ``n3ds_kill`` with the close switched on. The same checks as ``confirm_closed``, then under one lock: one
-        process list; ``target`` gone: ``"already"`` (nothing is sent). Listed: drop the debugger connection, ``close()`` (the order), list again:
+        process list; ``target`` gone: ``"already"`` (nothing is sent), or ``"closed"`` when an earlier close order of ours for it is on record
+        (``close_was_ordered``: it may have ended after that call gave up, and then HOME's card is stale). Listed: drop the debugger connection, ``close()`` (the order), list again:
         gone is ``"closed"``, still listed is ``"listed"``. The proof is that second list, never the module's answer. A first list that cannot
         be read propagates (nothing was sent); a second one that cannot be read is ``Unknown`` (the order was sent)."""
         manifest = self._confirm_checks(target, refusal)
@@ -1278,10 +1282,17 @@ class GdbClient:
             _, before = await self._list()
             if self._unique(before, name) is None:
                 self._owned.discard(normalise(name))
-                return "already"
+                return "closed" if normalise(name) in self._close_ordered else "already"
             self._event("process_changing", manifest.name)
             await self._drop()
-            await close()
+            try:
+                await close()
+            except Refused:
+                raise  # the module refused: nothing was closed, so no order is on record
+            except BaseException:  # Failed, Unknown, a cancel or a deadline: the order went out and its end is not known
+                self._close_ordered.add(normalise(name))
+                raise
+            self._close_ordered.add(normalise(name))
             try:
                 _, after = await self._list()
             except (GdbError, Refused) as exc:
@@ -1290,6 +1301,11 @@ class GdbClient:
                 self._owned.discard(normalise(name))
                 return "closed"
             return "listed"
+
+    def close_was_ordered(self, target: str) -> bool:
+        """True when this server sent (or may have sent) a close order for ``target`` since its last launch: if the app is gone now, it
+        was not closed from HOME, and HOME's card is stale. Sends nothing."""
+        return normalise(self.resolve_target(target).process_name) in self._close_ordered
 
     async def confirm_closed(self, target: str, refusal: str) -> bool:
         """LF-CLOSE (LAUNCH-FIX-PLAN 5): ``n3ds_kill`` of an application whose closes are refused. Sends nothing. True when one fresh

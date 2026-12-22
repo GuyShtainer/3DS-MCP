@@ -600,6 +600,12 @@ def test_the_row_list_has_every_new_row_and_no_bare_r3():
     assert "R3" not in p04c_launch.ROWS
 
 
+@pytest.fixture(autouse=True)
+def _build_is_a_refusing_set(monkeypatch):
+    """The manifests of the real build folder are not read: build 1 is of the set `launch` (it refuses closes) unless a test says another."""
+    monkeypatch.setattr(p04c_launch, "_build_set", lambda number: "launch")
+
+
 CREF_OPTS = (*HOME_OPTS, "--running-title", TEST_APP)  # the fake's host build number is 1; the test app runs, so the refusal is the POLICY one
 
 
@@ -794,3 +800,17 @@ def test_r4_stops_with_an_app_left_open_note_when_the_hand_close_is_not_confirme
     run_main(tmp_path, "R4", argv=True)
     result = json.loads((tmp_path / "p04c_r4.json").read_text())
     assert len(launches) == 1 and sent == ["close"] and "app_left_open" in result and close_spy == []
+
+
+def test_cref_sends_nothing_when_the_named_build_was_made_with_the_close_switch(fake, tmp_path, monkeypatch):
+    """m14: the build number alone does not say the module refuses; the set `launch-close` does really close."""
+    monkeypatch.setattr(p04c_launch, "_build_set", lambda number: "launch-close")
+    code, result, asked, sent = run_cref(fake, tmp_path, monkeypatch)
+    assert code == 1 and sent == [] and "launch-close" in result["outcome"] and result["build_set"] == "launch-close", result
+    assert not any("HOME must be in front" in text for text in asked)
+
+
+def test_cref_with_no_manifest_needs_the_typed_sentence_and_sends_nothing_without_it(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(p04c_launch, "_build_set", lambda number: None)
+    code, result, asked, sent = run_cref(fake, tmp_path, monkeypatch)  # the scripted answer to a free question is ""
+    assert code == 1 and sent == [] and any(p04c_launch.REFUSES_CLOSES in text for text in asked) and "not confirmed" in result["outcome"], result
