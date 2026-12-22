@@ -347,6 +347,17 @@ class RouteTable:
             return True
         return found.route == "stock" and found.code in FTP_REDETECT_CODES and self._now() - found.at >= FTP_REDETECT_S
 
+    def ftp_change_detect_due(self) -> bool:
+        """FTPFIX m6: a change asked over ``ftp`` goes to whatever answers at the console's address, so a cached "link" answer older than
+        ``FTP_REDETECT_S`` is not trusted. Pure: reads the cache and the clock."""
+        found = self._detection
+        return self._detector is not None and found is not None and found.route == "link" and self._now() - found.at >= FTP_REDETECT_S
+
+    async def redetect_for_ftp_change(self) -> None:
+        """Detect again (in a worker thread) when :meth:`ftp_change_detect_due`; the caller is a forced FTP change about to start."""
+        if self.ftp_change_detect_due():
+            await anyio.to_thread.run_sync(self.refresh)
+
     async def resolve(self, requested: str, *, bit: int | None = None, link_only: bool = False, tool: str) -> RouteDecision:
         """Decide the road for one call that is starting. Detects first when ``redetect_due`` (a loss, or an old cached no)."""
         if self.redetect_due() or (requested in ("auto", "ftp") and self._ftp_detect_due()):

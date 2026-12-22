@@ -15,10 +15,11 @@ This module imports ``files.tools`` (for ``LinkFiles`` and the mask), so ``tools
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from threeds_mcp.files.paths import is_under, key, strip_put_suffix
-from threeds_mcp.files.policy import grant_need, in_kit_tree, wall_allows
+from threeds_mcp.files.policy import LIST_NEVER_SEGMENTS, grant_need, in_kit_tree, wall_allows
 from threeds_mcp.files.tools import LinkFiles, image_refusal, scrub_path
 from threeds_mcp.server.results import Reason, ToolResult, refused
 
@@ -68,14 +69,22 @@ def read_fence(files: LinkFiles, kind: str, text: str) -> Fenced:
 
 
 SAVE_FIX = "over FTP this cannot be made safe; use route=\"stock\" with the app closed"
+MANAGER_FIX = "this is the folder of a save manager; its backups of saves cannot be told apart from other files over FTP"
 GRANT_FIX = "this folder's permission can only be checked over the Rosalina link"
+SAVE_ENDINGS = (".sav", ".srm", ".dsv")  # a name that ends so is a save (any letter case)
+_SAV_DOT = re.compile(r"\.sav\.[^/]+$", re.IGNORECASE)  # ``.sav.bak``, ``.sav.1``: a copy of a save
+SAVE_MANAGER_ROOTS = tuple(key(f"sdmc:{p}") for p in ("/3ds/Checkpoint", "/3ds/JKSM", "/3ds/JKSV"))  # a delete or rename of these is refused
 
 
 def _is_save(files: LinkFiles, path: str) -> bool:
-    """True for a path in or under a manifest's saves, optional_saves or backup, a folder that holds one, or a name ending in ``.sav``
-    (any letter case, also behind an FTP put's temporary or old suffix, which is looked through)."""
+    """True for a path in or under a manifest's saves, optional_saves or backup, a folder that holds one, a path with a segment ``saves`` or
+    ``extdata`` (``LIST_NEVER_SEGMENTS``, any letter case), or a name ending in ``.sav``, ``.srm``, ``.dsv`` or ``.sav.<anything>`` (any
+    letter case; also behind an FTP put's temporary or old suffix, which is looked through). A folder's insides are only looked at in a
+    recursive delete's walk; a rename does not look inside."""
     plain = strip_put_suffix(path)
-    if plain.lower().endswith(".sav"):
+    if plain.lower().endswith(SAVE_ENDINGS) or _SAV_DOT.search(plain):
+        return True
+    if any(part.casefold() in LIST_NEVER_SEGMENTS for part in plain.split("/")):
         return True
     keys = {key(f"sdmc:{path}"), key(f"sdmc:{plain}")}
     return any(is_under(one, prefix) or is_under(prefix, one) for prefix in files.policy.save_prefixes() for one in keys)
@@ -90,11 +99,13 @@ def change_fence(files: LinkFiles, op: str, path: str, path2: str | None = None)
     2. the kit's folders, on every path, whatever the op (the link refuses them too; this check does not rely on it);
     3. ``wall_allows`` with NO grants: FTP cannot read the console's grant list, so a folder only a grant could open says that it can
        only be checked over the Rosalina link, and names no tool;
-    4. saves: no change over FTP (FTP-PLAN 4.6): ``wall_allows`` lets them through, so this is the only guard.
+    4. a save manager's own folder (``SAVE_MANAGER_ROOTS``), deleted or renamed, and saves (``_is_save``): no change over FTP (FTP-PLAN 4.6):
+       ``wall_allows`` lets them through, so this is the only guard.
     """
     shown = lambda text: shown_text(files, text, path, path2 or "")  # noqa: E731
     if (mac := files.mac_refusal(op, path, path2)) is not None:
-        return refused(Reason.PATH_POLICY, shown(mac.message or f"the policy never allows {op} on {path}"))
+        reason = Reason.BAD_ARGUMENT if mac.code == "bad_argument" else Reason.PATH_POLICY
+        return refused(reason, shown(mac.message or f"the policy never allows {op} on {path}"))
     for one in (path, path2):
         if one is not None and in_kit_tree(f"sdmc:{one}"):
             return refused(Reason.PATH_POLICY, shown(f"the policy never allows {op} on {one}: it is a folder of the kit app, which generic tools may only stat"))
@@ -103,6 +114,8 @@ def change_fence(files: LinkFiles, op: str, path: str, path2: str | None = None)
             if one is not None and grant_need(op, one) is not None:
                 return refused(Reason.PATH_POLICY, shown(f"{one}: {GRANT_FIX}"))
         return refused(Reason.PATH_POLICY, shown(f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else "")))
+    if op in ("delete", "rename") and key(f"sdmc:{path}") in SAVE_MANAGER_ROOTS:
+        return refused(Reason.PATH_POLICY, shown(f"{path}: {MANAGER_FIX}"))
     for one in (path, path2):
         if one is not None and _is_save(files, one):
             return refused(Reason.PATH_POLICY, shown(f"{one}: {SAVE_FIX}"))

@@ -217,6 +217,22 @@ class _Put:
         tail = "the copy was removed" if gone else f"the copy is at {self.temp}"
         return self.fail(Reason.DEADLINE, f"{self.x} was not touched; too little time is left to swap it safely ({tail})")
 
+    def step3c_recheck(self) -> ToolResult | None:
+        """FTPFIX m5: step 1's look may be 20 s old. Right before step 4 look at X (the same file, the same size) and at Old (absent); if
+        either changed, nothing is moved and the copy is dropped. A rewrite with the same size, or a change in the instant after this
+        look, cannot be seen over FTP."""
+        x = _look(self.conn, self.x)
+        if isinstance(x, Fault):
+            return self.settle(f"looking at {self.x}", x)
+        old = _look(self.conn, self.old)
+        if isinstance(old, Fault):
+            return self.settle(f"looking at {self.old}", old)
+        if old is not None:
+            return self._drop_temp(f"another program made {self.old} meanwhile, so nothing was moved")
+        if not _is_file(x) or _size(x) != self.old_size:
+            return self._drop_temp(f"another program changed {self.x} meanwhile, so nothing was moved")
+        return None
+
     def step4_move_old(self) -> ToolResult | None:
         self.env.effect(self.say(f"{self.x} may have been renamed to {self.old} over FTP"))
         moved = self.conn.rename_raw(self.x, self.old)
@@ -246,6 +262,13 @@ class _Put:
         return self.settle(f"{self.x} is not the new file after the rename", None)
 
     def step7_delete_old(self) -> ToolResult | None:
+        old = _look(self.conn, self.old)  # FTPFIX m5: only the copy this put made is deleted (same size as the file it replaced)
+        if isinstance(old, Fault):
+            return self.settle(f"looking at {self.old}", old)
+        if old is None:
+            return None
+        if not _is_file(old) or _size(old) != self.old_size:
+            return self.fail(Reason.FTP_ERROR, f"the new file is in place at {self.x}; {self.old} is not the old file any more, so it was not deleted")
         self.env.effect(self.say(f"{self.old} may have been deleted over FTP"))
         deleted = self.conn.delete(self.old)
         return self.settle(f"deleting {self.old}", deleted)
@@ -347,6 +370,9 @@ class _Put:
             return end
         # step 3b
         if (end := self.step3b_time()) is not None:
+            return end
+        # step 3c
+        if self.existed and (end := self.step3c_recheck()) is not None:
             return end
         # step 4
         if self.existed and (end := self.step4_move_old()) is not None:

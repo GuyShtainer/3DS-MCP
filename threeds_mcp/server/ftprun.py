@@ -43,6 +43,7 @@ NO_LOGIN_NOTICE = ("ftpd has no password by default. While it is open, anyone on
                    "the SD card. Even with a password, everything is sent unencrypted. Open it only while you need it, and close it with START.")
 
 _UNREACHABLE_KINDS = frozenset({"unreachable", "silent", "not_ftpd"})
+_NOT_REACHED_KINDS = frozenset({"config", "deadline"})  # a fault before any connection: the look says nothing
 _LOOK_KINDS = frozenset({"unreachable", "silent", "not_ftpd"})  # the kinds ``FtpLook.record`` remembers as "no ftpd"
 
 
@@ -126,6 +127,8 @@ class FtpRunner:
         """Look at port 5000 and run ``work(conn, marks)`` on the connection in a worker thread (closed at the end, whatever
         happens). ``forced``: the caller named ``route="ftp"``, so a missing ftpd is its answer (REFUSED ``ftp_unreachable``) and not
         a fall back. ``change``: the work changes the card; it needs ``ftp_standing(...).changes``. The result always names its road."""
+        if forced and change:
+            await self.routes.redetect_for_ftp_change()  # a "link" answer older than 30 s is asked again (FTPFIX m6)
         standing = ftp_standing(self.routes.detection, holds_key=self._holds_key(), consoles=self._consoles())
         if not standing.look:
             return FtpOutcome(with_route(refused(Reason.FTP_UNREACHABLE, f"{what} {OVER_FTP}: {standing.why}")) if forced else None)
@@ -145,7 +148,8 @@ class FtpRunner:
         def job() -> tuple[ToolResult | None, Fault | None]:
             opened = FtpConn.open(self.host, self.port, total_s=total_s, login=self._login, console_id=self._console_id, clock=self._clock)
             if isinstance(opened, Fault):
-                self.look.record(opened.kind if opened.kind in _LOOK_KINDS else "found")  # a login or a lost answer: ftpd is there
+                if opened.kind not in _NOT_REACHED_KINDS:  # nothing was connected for these: ftpd was neither found nor missed (FTPFIX m7)
+                    self.look.record(opened.kind if opened.kind in _LOOK_KINDS else "found")  # a login or a lost answer: ftpd is there
                 return None, opened
             self.look.record("found")
             conn = opened.value
