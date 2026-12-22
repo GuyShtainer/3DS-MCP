@@ -19,7 +19,8 @@ from tests.server_helpers import Harness
 from threeds_mcp.config import state_dir
 from threeds_mcp.gdb import build_gdb_tools
 from threeds_mcp.gdb.client import GdbError
-from threeds_mcp.input import holds, input_specs
+from threeds_mcp.input import holds
+from threeds_mcp.input.tools import play_budget, input_specs
 from threeds_mcp.input.holds import build_hold_tools
 from threeds_mcp.manifests import ManifestRegistry
 from threeds_mcp.server.app import assemble
@@ -262,6 +263,26 @@ async def test_a_counter_that_never_moves_gets_exactly_one_retry_and_nothing_is_
         assert r.guard.plays == [] and not latched(r)
 
 
+@pytest.mark.parametrize("which", [1, 2])
+async def test_a_halt_that_expires_in_the_proof_is_unknown_latched_never_settled(isolated_env, monkeypatch, which):
+    """The proof's read number ``which`` after the play hits an expired halt: no settle, no FAILED, UNKNOWN + latch."""
+    async with hold_rig() as r:
+        real, seen = holds.read_frame, []
+
+        async def read(client, app, boot):
+            if "play" in r.order:
+                seen.append(1)
+                if len(seen) == which:
+                    raise holds.HaltExpired(1.0, True)
+            return await real(client, app, boot)
+
+        monkeypatch.setattr(holds, "read_frame", read)
+        text = await r.h.text("n3ds_hold", app="HOLDAPP", steps=[{"buttons": ["A"], "ms": 900}])
+        assert "UNKNOWN" in text and "n3ds_neutral" in text and "halt budget" in text, text
+        assert latched(r)
+        assert "GDB_UNAVAILABLE" not in text.upper() and "EXPECT_FAILED" not in text.upper()
+
+
 # ---------------------------------------------------------------- T2: the other tools keep their short cap
 async def test_t2_press_and_sequence_still_refuse_a_one_second_hold_with_this_manifest(isolated_env):
     async with hold_rig() as r:
@@ -363,6 +384,18 @@ async def test_the_budget_never_raises_on_bad_arguments_and_grows_with_the_scrip
         for bad in ({}, {"steps": "x"}, {"steps": [None]}, {"steps": []}):
             assert budget(bad).deadline_s > 0
         assert spec.needs_gdb and spec.requires_flag == "gdb_attach" and spec.precheck is not None
+
+
+async def test_the_budget_covers_the_worst_case_six_halting_reads_and_the_retry_pause(isolated_env):
+    """The front proof twice (4 reads, the 0.5 s pause), the release proof (2 reads, 0.3 s), every read at its halt budget."""
+    async with hold_rig() as r:
+        (spec,) = build_hold_tools(r.g.client, r.g.rig.console.calibration, lambda: COMBO)
+        cal = r.g.rig.console.calibration
+        play = play_budget([1000]).deadline_s
+        worst_reads = 6 * (cal.param("halt_budget_s") + cal.param("rsp_timeout_s"))
+        pauses = 2 * holds.FRONT_GAP_S + holds.RETRY_GAP_S + holds.FRESH_GAP_S
+        worst = play + holds._BOOT_TRIP_S + worst_reads + 2 * holds._LIST_TRIPS * cal.param("rsp_timeout_s") + pauses  # noqa: SLF001
+        assert spec.budget({"steps": [{"buttons": ["A"], "ms": 1000}]}).deadline_s >= worst
 
 
 # ---------------------------------------------------------------- settle is called only where the proof is complete

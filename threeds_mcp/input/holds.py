@@ -159,9 +159,9 @@ def _hold_budget(calibration: CalibrationFacade):
             durations = [100]  # the body refuses the arguments; nothing is sent
         halt, rsp = calibration.param("halt_budget_s"), calibration.param("rsp_timeout_s")
         per_read = halt + rsp
-        reads = _BOOT_TRIP_S + 5 * per_read + rsp  # one boot read and four frame reads, as ``n3ds_peek`` counts them
+        reads = _BOOT_TRIP_S + 6 * per_read  # the boot read, and the 6 frame reads: 2 + 2 of the front proof and 2 of the release proof
         lists = 2 * _LIST_TRIPS * rsp  # the process list twice
-        extra = reads + lists + FRONT_GAP_S + FRESH_GAP_S + _SPARE_S
+        extra = reads + lists + 2 * FRONT_GAP_S + RETRY_GAP_S + FRESH_GAP_S + _SPARE_S
         return ToolBudget.of(play_budget(durations).deadline_s + extra)
 
     return budget
@@ -175,6 +175,8 @@ async def _frame_or_none(client: GdbClient, app: str, boot: Any, limit_s: float)
     try:
         with anyio.fail_after(limit_s):
             return await read_frame(client, app, boot)
+    except HaltExpired as exc:  # never settled: a halt that ran out proves nothing about the input
+        raise _unproven(f"the halt budget ran out after the hold: {exc}") from exc
     except (GdbError, Refused, TimeoutError, OSError):
         return None
 
@@ -183,6 +185,8 @@ async def _processes_or_none(client: GdbClient, limit_s: float) -> list[Any] | N
     try:
         with anyio.fail_after(limit_s):
             return await client.processes()
+    except HaltExpired as exc:  # never settled: a halt that ran out proves nothing about the input
+        raise _unproven(f"the halt budget ran out after the hold: {exc}") from exc
     except (GdbError, Refused, TimeoutError, OSError):
         return None
 
@@ -244,8 +248,8 @@ def build_hold_tools(client: GdbClient, calibration: CalibrationFacade, combo_so
 
     async def n3ds_hold(session: GateSession, app: str, steps: list[dict[str, Any]]) -> ToolResult:
         """Play ONE input script in an app whose manifest allows long holds (max_hold_ms, accepted by the user), then prove
-        the input is released. A step is {buttons: [..], ms, touch: [x, y]?, cpad: [x, y]?, cstick: [x, y]?}; ms is 8 to 10000
-        and the whole script at most 10 s. A neutral tail is added when the last step is not neutral. Never HOME, never the
+        the input is released. A step is {buttons: [..], ms, touch: [x, y]?, cpad: [x, y]?, cstick: [x, y]?}; ms is 17 to 2000
+        per step and the whole script at most the manifest's max_hold_ms. A neutral tail is added when the last step is not neutral. Never HOME, never the
         menu combo. Without max_hold_ms in the manifest a hold is limited like n3ds_press. The app must be in front with
         a frame counter that moves; after a long hold the tool reads that counter, sends a fresh neutral and reads it again.
         Example, ZR held and the C-stick turned for 2 s: app="myapp", steps=[{"buttons": ["ZR"], "ms": 2000, "cstick": [1.0, 0.0]}].
