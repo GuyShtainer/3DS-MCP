@@ -34,6 +34,7 @@
 #include "cmd_fs.h"
 #include "netctl.h"
 #include "lists.h"
+#include "mcp_swap.h"
 
 extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is on */
 
@@ -769,7 +770,13 @@ void McpMain_ServeRequests(void)
         if ((r & MCP_REQ_UPDATE_DISCARD) != 0u)
             cmd_update_discard(McpWork_Cmd(), sha4); /* M6d: only the page's X sets it; S2: only for the file it showed */
         if ((r & MCP_REQ_UPDATE_USE) != 0u)
-            cmd_update_use(McpWork_Cmd(), sha4);     /* M6d: the swap; the next boot loads the new module */
+        {
+            if (McpMain_SwapBegin()) /* UPD-SWAP: false = the console is going off; the staged file stays for the next start */
+            {
+                cmd_update_use(McpWork_Cmd(), sha4); /* M6d: the swap; the next boot loads the new module */
+                McpMain_SwapEnd();
+            }
+        }
     }
     if ((r & MCP_REQ_DISABLE) != 0u)
     {
@@ -792,6 +799,21 @@ void McpMain_ServeRequests(void)
     }
 }
 
+void McpSwap_Nap(void)
+{
+    svcSleepThread(10000000ll);
+}
+
+bool McpMain_SwapBegin(void)
+{
+    return McpSwap_Begin(&g_stop);
+}
+
+void McpMain_SwapEnd(void)
+{
+    McpSwap_End();
+}
+
 /* PLAN 4.4: stop the stream, end the bulk job, close sockets, miniSocExit, free any arena. mcp_net does all of that
  * when it sees the stop flag; this waits for it up to two seconds and goes on either way (Luma is ending). */
 void Mcp_OnPreTerm(void)
@@ -805,4 +827,5 @@ void Mcp_OnPreTerm(void)
     McpNet_Wake();
     (void)McpNet_Join(PRETERM_WAIT_NS);
     (void)McpStream_Join(PRETERM_WAIT_NS); /* N9: mcp_enc sees the stop within 5 ms */
+    (void)McpSwap_WaitOut();               /* UPD-SWAP: last, so a module file swap in flight ends before Luma goes on */
 }
