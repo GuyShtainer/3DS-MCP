@@ -550,6 +550,28 @@ def _cref_stop(r: Row, why: str) -> None:
     raise c.StopProbe(CREF_STOP.format(why=why) + " (reboot by hand: hold POWER)")
 
 
+REFUSES_CLOSES = "this build refuses closes"
+CLOSE_SET = "launch-close"  # the debug set whose module really closes an app (CLOSE-SWITCH)
+
+
+def _build_set(number: int) -> str | None:
+    """The set of the build named ``number`` from the build folder's manifests; None when no manifest says (kept apart so a test can set it)."""
+    from threeds_mcp.rosalina import install
+
+    return install.set_for_number(None, number)
+
+
+def _cref_build_refuses(r: Row, wanted: int) -> None:
+    """Stop (nothing sent) when the named build's manifest is the set that really closes an app; with no manifest at hand a person must type
+    that the build refuses closes. The build number alone does not say it: a build made with the switch on can carry the same number."""
+    built = _build_set(wanted)
+    r.probe.note("build_set", built)
+    if built == CLOSE_SET:
+        raise c.StopProbe(f"build {wanted} was made with the set {CLOSE_SET}, which really closes an app: nothing was sent")
+    if built is None and r.probe.question(f"No manifest names build {wanted}. To send a real close type exactly: {REFUSES_CLOSES}").strip() != REFUSES_CLOSES:
+        raise c.StopProbe(f"no manifest names build {wanted} and it was not confirmed that it refuses closes: nothing was sent")
+
+
 def row_cref(r: Row) -> None:
     """Sitting row C1: the module's refusal of APP_CLOSE (PROTOCOL.md v3.9). One raw APP_CLOSE goes out with HOME in front over the suspended test app;
     the console must answer POLICY with detail 0x4504 and change nothing: the screen is unchanged, HOME's card stays, STATUS still names the app, and the
@@ -566,6 +588,7 @@ def row_cref(r: Row) -> None:
     r.probe.note("build_seen", build)
     if build != wanted:
         raise c.StopProbe(f"the console runs build {build}, not {wanted}: nothing was sent (an older build would really close the app)")
+    _cref_build_refuses(r, wanted)
     named_before = r.running()
     r.probe.note("status_names_app_before", named_before)
     if named_before is not True:

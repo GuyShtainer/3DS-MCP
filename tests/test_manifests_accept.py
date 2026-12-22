@@ -265,3 +265,40 @@ async def test_refresh_boot_with_unreadable_elf_and_unknown_manifest(tmp_path: P
     reg2 = ManifestRegistry(tmp_path / "state", elf_dirs=[elfs])
     res = reg2.refresh_boot("myapp", boot_text("x", g_frame=0x121000))
     assert res.ok and res.elf_status == "the ELF cannot be read" and res.regions == ((0x121000, 4),)
+
+
+# ------------------------------------------------------------------------------------------------ AT1a (T7), AT1a.2
+HOLD_LINE = "HOLDS KEYS: the assistant may HOLD buttons, the circle pad and the touch screen in this app for up to 9.8 seconds"
+
+
+async def test_at1a_the_hold_line_is_first_and_adding_the_key_makes_an_accepted_manifest_pending(tmp_path: Path) -> None:
+    reg = make(tmp_path)
+    assert (await reg.accept("myapp", FakeGuard())).accepted
+    rewrite(tmp_path, "max_hold_ms = 9800\n" + BASE)
+    reg.reload()
+    assert [e.name for e in reg.pending()] == ["myapp"] and reg.get("myapp") is None
+    guard = FakeGuard()
+    assert (await reg.accept("myapp", guard)).accepted
+    question = guard.confirms[0][0]
+    assert HOLD_LINE in question and "- max_hold_ms: 9800" in question
+    assert question.index(HOLD_LINE) < question.index("- max_hold_ms:")
+    assert question.split("use these: ", 1)[1].startswith(HOLD_LINE)
+
+
+async def test_at1a_no_hold_line_without_the_key(tmp_path: Path) -> None:
+    guard = FakeGuard()
+    await make(tmp_path).accept("myapp", guard)
+    assert "HOLDS KEYS" not in guard.confirms[0][0] and "max_hold_ms" not in guard.confirms[0][0]
+
+
+async def test_at1a_the_accepted_key_reaches_the_facade_manifest_through_the_registry(tmp_path: Path) -> None:
+    reg = make(tmp_path, "max_hold_ms = 1000\n" + BASE)
+    assert reg.get("myapp") is None  # written, not accepted
+    await reg.accept("myapp", FakeGuard())
+    got = reg.get("myapp")
+    assert got is not None and got.max_hold_ms == 1000
+    rewrite(tmp_path, BASE)
+    other = make(tmp_path)
+    await other.accept("myapp", FakeGuard())
+    plain = other.get("myapp")
+    assert plain is not None and plain.max_hold_ms == 0

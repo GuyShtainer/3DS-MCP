@@ -358,11 +358,16 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
                 said = f"{target} not running (closed from HOME)" if how == "already" else f"{target}: {CLOSED_CARD_TEXT}"
                 return ok(said + ("" if note is None else f"; {note}" if note else "; the debugger the link started is off"))
             if arming.link_route(manifest):  # LF-4: an application is never closed from here (LF-CLOSE: the human closes it from HOME), never ``k``/``vKill``
+                ordered = client.close_was_ordered(target)  # read before the call: an app gone after our own close order is not "closed from HOME"
                 gone = await arming.kill(session, manifest)
                 if not gone:
                     return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list: close it from HOME (press HOME, tap Close, confirm)")
                 note = await arming.owe_disarm(session, manifest.name)
-                return ok(f"{target} {'not running (closed from HOME)' if arming.close_refusal else 'closed'}" + ("" if note is None else f"; {note}" if note else "; the debugger the link started is off"))
+                if ordered:
+                    said = f"{target}: {CLOSED_CARD_TEXT}"
+                else:
+                    said = f"{target} {'not running (closed from HOME)' if arming.close_refusal else 'closed'}"
+                return ok(said + ("" if note is None else f"; {note}" if note else "; the debugger the link started is off"))
             gone = await client.kill(target)
             if not gone:
                 return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list after k")

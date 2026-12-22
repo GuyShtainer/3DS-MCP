@@ -30,7 +30,7 @@ LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", 
 # the four recipe tools are called end to end over stdio in tests/test_recipe_tools_stdio.py (they need a recipe file and a manifest)
 RECIPE_TOOLS = {"n3ds_recipe_check", "n3ds_recipe_start", "n3ds_recipe_next", "n3ds_recipe_end"}
 EXPLORE_TOOLS = {"n3ds_explore", "n3ds_explore_emu"}  # in group all; end to end in tests/test_explore_e2e.py (it needs the fake app)
-LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound"}  # not gated: no transcript line
+LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound", "n3ds_sheet"}  # not gated: no transcript line
 # n3ds_group is a CONSOLE tool (one fence record, groupslots.py), but this test only calls it with no group open: it refuses before the hook record
 # is consumed, so it writes no line here. What a real group action records is checked in tests/test_mc3_slots.py (one fence record, step lines).
 GROUP_TOOLS = {"n3ds_group"}
@@ -112,6 +112,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "u32_le" in text, text
         text = await rig.call("n3ds_peek", app="testapp", names=["g_frame", "g_ms"])  # Phase 3 H2: typed reads by name (review M4)
         assert text.startswith("OK") and "g_frame" in text and "g_ms" in text, text
+        text = await rig.call("n3ds_wait_value", app="testapp", name="g_frame", op="ge", value=0)  # AT3: met at the first read
+        assert text.startswith("OK") and data_of(text)["polls"] == 1, text
         assert (await rig.call("n3ds_clock_refresh")).startswith("OK")
         text = await rig.call("n3ds_exists", path=EDGES)
         assert text.startswith("OK") and "true" in text, text
@@ -178,7 +180,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED path_policy") and "another server session" in text and "ask log" in text, text
         text = await rig.call("n3ds_probe_hush", app="testapp", seconds=1)  # last of the probe tools: it closes the app to us
         assert text.startswith("OK") and data_of(text)["seconds"] == 1, text
-        for tool, args in (("n3ds_probe_status", {"app": "testapp"}), ("n3ds_peek", {"app": "testapp", "names": ["g_frame"]})):
+        for tool, args in (("n3ds_probe_status", {"app": "testapp"}), ("n3ds_peek", {"app": "testapp", "names": ["g_frame"]}),
+                      ("n3ds_wait_value", {"app": "testapp", "name": "g_frame"})):
             text = await rig.call(tool, **args)  # the server's own window refuses, before any packet
             assert text.startswith("REFUSED probe_hushed"), (tool, text)
         text = await rig.call("n3ds_audio_capture", input="room")  # K14: refused before any ffmpeg start (no yes for this run)
@@ -195,6 +198,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         text = await rig.call("n3ds_stereo_depth", left="nosuch-left.png", right="nosuch-right.png")  # K21: no file, so no work
         assert text.startswith("REFUSED stereo_pair_missing"), text
         text = await rig.call("n3ds_soak_summary", run="nosuch-run")  # K23: a LOCAL tool; no such run folder, so nothing is written
+        assert text.startswith("REFUSED bad_argument"), text
+        text = await rig.call("n3ds_sheet", app="nosuch")  # AT6: a LOCAL tool; no sheet file, so it refuses before reading any run
         assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_group", action="verdict")  # MC-3: no group is open, so it refuses before any console is touched
         assert text.startswith("REFUSED console_required"), text

@@ -59,6 +59,7 @@ class Found:
     record: Record | None = None
     tmp: bool = False
     both: bool = False  # the record and a `.tmp` are both there
+    note: str = ""  # said next to a ``none``: a cut `.tmp` alone was left behind and the module drops it
 
 
 def fnv1a(data: bytes) -> int:
@@ -85,20 +86,23 @@ def read_record(target) -> Found:
     """The record first, else the `.tmp`; `target` is an `install.Target`. A file that cannot be read is damaged, never none."""
     from threeds_mcp.rosalina import install  # late: install imports this module for its refusal
 
-    answers = []
+    answers: list[tuple[str, bytes | None]] = []  # None: the file is there and could not be read
     for path in (REC_PATH, REC_TMP_PATH):
         try:
             size = target.size(path)
             data = None if size is None else target.read(path)
         except (install.InstallError, OSError, *ftplib.all_errors):  # the file may be there: damaged, never "no record" (plan 4.4)
-            answers.append((path, b"?"))
+            answers.append((path, None))
             continue
         if data is not None:
             answers.append((path, data))
     if not answers:
         return Found("none")
     path, data = answers[0]
-    record = parse(data)
+    record = None if data is None else parse(data)
+    if record is None and path == REC_TMP_PATH and data is not None and len(answers) == 1:
+        # The module drops a cut `.tmp` that stands alone and goes on as "no record" (trial.c); so does the Mac (m8).
+        return Found("none", note=f"a cut {RECORD_PATH_TEXT}.tmp was left on the card; the module drops it by itself")
     return Found("record" if record else "damaged", record, tmp=path == REC_TMP_PATH, both=len(answers) == 2)
 
 

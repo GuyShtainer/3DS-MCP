@@ -174,3 +174,33 @@ def test_no_advice_text_deletes_a_module(tmp_path):
     for _, state, files, _ in ROWS:
         _, target = card(tmp_path / f"{state}{len(files)}{sorted(files)}".replace("'", ""), files, make_record(state))
         assert not re.search(r"delete (/luma|rosalina)", advice_of(target))
+
+
+# AU4FIX m8: a cut `.tmp` that stands alone is "no record" (the module drops it), with a note; one that cannot be read stays damaged
+def test_a_cut_tmp_alone_is_none_with_a_note_and_the_install_is_not_refused(tmp_path):
+    _, target = card(tmp_path, {"cxi": OLD}, tmp_record=make_record(APPLYING)[:40])
+    found = trialcard.read_record(target)
+    assert found.kind == "none" and "cut" in found.note and ".tmp" in found.note
+    install.refuse_open_trial(target)  # does not raise
+
+
+def test_a_tmp_that_cannot_be_read_stays_damaged(tmp_path):
+    root, _ = card(tmp_path, {"cxi": OLD}, tmp_record=make_record(APPLYING))
+
+    class Mute(install.FolderTarget):
+        def read(self, path):
+            if path.endswith(".tmp"):
+                raise install.TargetError("I/O error")
+            return super().read(path)
+
+    target = Mute(root)
+    assert trialcard.read_record(target).kind == "damaged"
+    with pytest.raises(install.InstallError):
+        install.refuse_open_trial(target)
+
+
+def test_a_whole_tmp_alone_is_still_a_record_and_a_damaged_record_beside_a_cut_tmp_is_still_damaged(tmp_path):
+    _, target = card(tmp_path / "a", {"cxi": OLD}, tmp_record=make_record(APPLYING))
+    assert trialcard.read_record(target).kind == "record"
+    _, target = card(tmp_path / "b", {"cxi": OLD}, record=b"junk", tmp_record=make_record(APPLYING)[:40])
+    assert trialcard.read_record(target).kind == "damaged"
