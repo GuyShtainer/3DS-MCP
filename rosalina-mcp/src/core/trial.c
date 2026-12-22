@@ -243,7 +243,17 @@ static int rec_write(Trial *t, const TrialRecord *r)
     if (TrialFs_Write(TRIAL_PATH_REC_TMP, t->buf, n) != TRIAL_FS_OK) {
         return -1;
     }
+    {
+        TrialRecord keep = t->rec;
+        int rc = 0;
+        int ok = rec_peek(t, TRIAL_PATH_REC_TMP, &rc);
+        t->rec = keep;
+        if (ok != 1) {
+            return -1;
+        }
+    }
     if (fs_del_ok(TRIAL_PATH_REC) != 0) {
+        t->rec_tmp = 1;
         return -1;
     }
     if (fs_ren(TRIAL_PATH_REC_TMP, TRIAL_PATH_REC) != 0) {
@@ -427,7 +437,7 @@ static void put_any_back(Trial *t)
     unsigned p;
     want[0] = t->rec.bak_sha;
     want[1] = t->rec.new_sha;
-    if (fs_hash(TRIAL_PATH_CXI, h) != 1) {
+    if (fs_hash(TRIAL_PATH_CXI, h) == 0) {
         return;
     }
     for (w = 0; w < 2u; w++) {
@@ -438,7 +448,7 @@ static void put_any_back(Trial *t)
             }
             (void)fs_ren(src[p], TRIAL_PATH_CXI);
             rc = fs_hash(TRIAL_PATH_CXI, h);
-            if (rc != 1) { /* it is there (as the wanted file, or as something else we do not touch) or unreadable */
+            if (rc == 0) { /* it is there (as the wanted file, or as something else we do not touch) or unreadable */
                 return;
             }
         }
@@ -450,8 +460,15 @@ static TrialAction rb_finish(Trial *t, int sys_ok)
     TrialRecord r;
     uint8_t res = result_of_verdict(t->rec.verdict);
     if (fs_is(TRIAL_PATH_CXI, t->rec.bak_sha) != 1) {
-        go_stuck(t, TRIAL_STUCK_READBACK);
-        return TRIAL_ACT_NONE;
+        uint8_t h[32];
+        int there = fs_hash(TRIAL_PATH_CXI, h) == 0;
+        if (!there) {
+            put_any_back(t);
+        }
+        if (there || fs_is(TRIAL_PATH_CXI, t->rec.bak_sha) != 1) {
+            go_stuck(t, TRIAL_STUCK_READBACK);
+            return TRIAL_ACT_NONE;
+        }
     }
     TrialFs_MarkerDrop();
     r = t->rec;
@@ -622,7 +639,7 @@ TrialAction trial_early_check(Trial *t, const uint8_t self_sha[32], int self_has
         f.verdict = t->rec.verdict;
         f.boots = t->rec.boots;
         if (f.self_is_new && !f.self_is_bak) {
-            f.bak_good = fs_is(TRIAL_PATH_BAK, t->rec.bak_sha) == 1 || fs_is(TRIAL_PATH_NEW, t->rec.bak_sha) == 1;
+            f.bak_good = fs_is(TRIAL_PATH_BAK, t->rec.bak_sha) != 0 || fs_is(TRIAL_PATH_NEW, t->rec.bak_sha) != 0;
         }
     }
     d = trial_decide(&f);
@@ -659,9 +676,9 @@ static TrialReply apply_undo(Trial *t, int step)
 {
     uint8_t h[32];
     int rc = fs_hash(TRIAL_PATH_CXI, h);
-    if (rc == 0 && !eq32(h, t->rec.bak_sha) && fs_is(TRIAL_PATH_BAK, t->rec.bak_sha) == 1) {
+    if (!(rc == 0 && eq32(h, t->rec.bak_sha)) && fs_is(TRIAL_PATH_BAK, t->rec.bak_sha) == 1) {
         (void)fs_ren(TRIAL_PATH_CXI, TRIAL_PATH_NEW);
-        if (fs_hash(TRIAL_PATH_CXI, h) == 1) {
+        if (fs_hash(TRIAL_PATH_CXI, h) != 0) {
             (void)fs_ren(TRIAL_PATH_BAK, TRIAL_PATH_CXI);
         }
     }
@@ -895,10 +912,12 @@ TrialAction trial_page_go_back(Trial *t, uint64_t now_ms)
     }
     lock();
     if (t->have_rec && (t->state == TRIAL_PENDING || t->state == TRIAL_STUCK || t->state == TRIAL_ROLLBACK_OWED || t->state == TRIAL_ESCAPED)) {
+        uint8_t h[32];
+        put_any_back(t);
         r = t->rec;
         r.state = TRIAL_ROLLBACK_OWED;
         r.verdict = TRIAL_VERDICT_PAGE;
-        if (rec_write(t, &r) == 0) {
+        if (fs_hash(TRIAL_PATH_CXI, h) != 1 && rec_write(t, &r) == 0) {
             t->state = TRIAL_ROLLBACK_OWED;
             t->armed = 0;
             t->next_ask_ms = now_ms + TRIAL_REBOOT_RETRY_MS;

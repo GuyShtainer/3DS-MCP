@@ -37,7 +37,8 @@ typedef struct {
     int armed;
     int sticky;       /* stays armed after a hit: the call fails every time */
     char kind;        /* 'r' rename fails, 'e' rename works and reports an error, 'c' rename leaves both names on one content then power is lost,
-                         'z' rename works then the target is damaged, 'd' delete or write fails, 'h' hash fails, 'l' hash lies, 'q' read fails */
+                         'z' rename works then the target is damaged, 'd' delete or write fails, 'h' hash fails, 'l' hash lies, 'q' read fails,
+                         'n' rename says OK and did nothing, 'w' write says OK and the file holds wrong bytes, 'x' delete works and reports an error */
 } Fault;
 
 #define NFAULT 3
@@ -187,7 +188,13 @@ static int a_write(void *c, const char *path, const uint8_t *data, size_t len)
         (void)plat_fs_close(f);
         return TRIAL_FS_ERR;
     }
-    return plat_fs_close(f) == PLAT_OK ? TRIAL_FS_OK : TRIAL_FS_ERR;
+    if (plat_fs_close(f) != PLAT_OK) {
+        return TRIAL_FS_ERR;
+    }
+    if (fault_hit('w', path, NULL)) { /* says OK, holds wrong bytes */
+        plat_mem_put(path, "DAMAGED", 7u);
+    }
+    return TRIAL_FS_OK;
 }
 
 static int a_rename(void *c, const char *from, const char *to)
@@ -205,6 +212,9 @@ static int a_rename(void *c, const char *from, const char *to)
         }
         g_dead = 1;
         return TRIAL_FS_ERR;
+    }
+    if (fault_hit('n', from, to)) { /* says OK and did nothing */
+        return TRIAL_FS_OK;
     }
     rc = plat_fs_rename(from, to);
     if (rc == PLAT_OK && (is_mod(from) || is_mod(to))) {
@@ -229,6 +239,9 @@ static int a_del(void *c, const char *path)
     rc = plat_fs_delete(path);
     if (rc == PLAT_OK && is_mod(path)) {
         g_mod_deletes++;
+    }
+    if (rc == PLAT_OK && fault_hit('x', path, NULL)) { /* it worked, and the call says it did not */
+        return TRIAL_FS_ERR;
     }
     return rc == PLAT_OK ? TRIAL_FS_OK : (rc == PLAT_E_NOENT ? TRIAL_FS_NOENT : TRIAL_FS_ERR);
 }
@@ -1008,7 +1021,8 @@ static void test_c21_apply_undo(void)
     apply_fail_case("A7", 7);
     card_apply();
     fault_set(0, 'r', TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0);
-    fault_set(1, 'r', TRIAL_PATH_BAK, TRIAL_PATH_CXI, 0); /* the undo fails too */
+    fault_set(1, 'r', TRIAL_PATH_BAK, TRIAL_PATH_CXI, 0); /* the undo fails too, every time (a one-off failure ends in a clean undo: see C30) */
+    g_fault[1].sticky = 1;
     {
         TrialReply rp = do_apply();
         expect("C21 an undo that fails still leaves a rosalina.cxi (a good build), STUCK, no reboot, marker kept",
@@ -1025,6 +1039,132 @@ static void test_c21_apply_undo(void)
     g_mut = 0;
     expect("C21 A1: rosalina.cxi is not this boot's own build: IO step 1, nothing written", trial_apply(&g_t, g_sha_new, 11, 10) == TRIAL_R_IO &&
                                                                                              g_t.fail_step == 1 && g_mut == 0);
+}
+
+
+/* ---- C30: AU1c, the re-check's F1-F6 ---- */
+#define C30_SKIPS 10
+
+/* a hash of rosalina.cxi that fails from its skip-th call on, every time */
+static void cxi_hash_fails_from(int skip)
+{
+    fault_set(2, 'h', TRIAL_PATH_CXI, NULL, skip);
+    g_fault[2].sticky = 1;
+}
+
+static void test_c30_f1_unreadable_is_not_there(void)
+{
+    int skip, put_ok = 1, undo_ok = 1, undo2_ok = 1;
+    for (skip = 0; skip < C30_SKIPS; skip++) {
+        /* put_any_back (rollback R5 fails once, then the boot file cannot be read) */
+        card_trial(TRIAL_PENDING, 0, 1);
+        fault_set(0, 'r', TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0);
+        cxi_hash_fails_from(skip);
+        (void)boot();
+        if (!(has(TRIAL_PATH_CXI) && cxi_is_a_build() && builds_on_card())) {
+            printf("  C30 F1 put_any_back: skip %d left no boot file\n", skip);
+            put_ok = 0;
+        }
+        /* apply_undo (A5 fails, then the boot file cannot be read) */
+        card_apply();
+        fault_set(0, 'r', TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0);
+        cxi_hash_fails_from(skip + 2);
+        (void)do_apply();
+        if (!(has(TRIAL_PATH_CXI) && cxi_is_a_build() && builds_on_card())) {
+            printf("  C30 F1 apply_undo (A5): skip %d left no boot file\n", skip);
+            undo_ok = 0;
+        }
+        /* apply_undo's second rename (the record write after the swap fails, the new build is moved off, the boot file cannot be read) */
+        card_apply();
+        fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 1);
+        cxi_hash_fails_from(skip + 3);
+        (void)do_apply();
+        if (!(has(TRIAL_PATH_CXI) && cxi_is_a_build() && builds_on_card())) {
+            printf("  C30 F1 apply_undo (A7): skip %d left no boot file\n", skip);
+            undo2_ok = 0;
+        }
+    }
+    expect("C30 F1 a rollback whose boot file cannot be read still ends with a boot file (every read-error start)", put_ok);
+    expect("C30 F1 an apply undo (A5) whose boot file cannot be read still ends with a boot file", undo_ok);
+    expect("C30 F1 an apply undo (A7) whose boot file cannot be read still ends with a boot file", undo2_ok);
+}
+
+static void test_c30_f2_temp_read_back(void)
+{
+    TrialReply rp;
+    card_apply();
+    fault_set(0, 'w', TRIAL_PATH_REC_TMP, NULL, 1); /* the record write after the swap says OK and holds wrong bytes */
+    rp = do_apply();
+    expect("C30 F2 a wrong record temp after the swap: IO step 7, the undo ran, card restored", rp == TRIAL_R_IO && g_t.fail_step == 7 && card_restored());
+}
+
+static void test_c30_f3_delete_that_worked(void)
+{
+    TrialRecord r;
+    uint8_t b[TRIAL_REC_MAX + 1u];
+    size_t n = 0;
+    trial_boot_pending();
+    fault_set(0, 'x', TRIAL_PATH_REC, NULL, 0); /* the old record is deleted and the call says it failed */
+    expect("C30 F3 go back with a record delete that failed in words only: no action", trial_page_go_back(&g_t, T0) == TRIAL_ACT_NONE);
+    faults_clear();
+    g_mut = 0;
+    g_cut = 1; /* the next write: power is lost after its first changing call */
+    (void)trial_page_go_back(&g_t, T0);
+    power_back();
+    expect("C30 F3 the next record write first renames the temp into place: a whole record is on the card after a cut",
+           (plat_mem_get(TRIAL_PATH_REC, b, sizeof b, &n) && trial_rec_parse(b, n, &r) == 0) ||
+               (plat_mem_get(TRIAL_PATH_REC_TMP, b, sizeof b, &n) && trial_rec_parse(b, n, &r) == 0));
+}
+
+static void test_c30_f4_one_bak_read_error(void)
+{
+    card_trial(TRIAL_PENDING, 0, 1);
+    fault_set(0, 'h', TRIAL_PATH_BAK, NULL, 0); /* the first read of .bak fails, once */
+    (void)boot();
+    expect("C30 F4 one read error on .bak is not 'no good copy': the rollback goes on", g_t.stuck != TRIAL_STUCK_NO_GOOD_COPY && has(TRIAL_PATH_CXI) &&
+                                                                                      builds_on_card());
+    card_trial(TRIAL_PENDING, 0, 1);
+    fault_set(0, 'h', TRIAL_PATH_BAK, NULL, 0);
+    fault_set(1, 'h', TRIAL_PATH_NEW, NULL, 0);
+    (void)boot();
+    expect("C30 F4 one read error on .new (the other good-copy call) is not 'no good copy' either", g_t.stuck != TRIAL_STUCK_NO_GOOD_COPY && has(TRIAL_PATH_CXI));
+}
+
+static void test_c30_f5_go_back_needs_a_boot_file(void)
+{
+    TrialRecord r;
+    trial_boot_pending();
+    (void)plat_fs_delete(TRIAL_PATH_CXI); /* .bak holds the old build */
+    expect("C30 F5 go back with the boot file missing and .bak good: the boot file is put back first, then the reboot is asked",
+           trial_page_go_back(&g_t, T0) == TRIAL_ACT_REBOOT_ASK && has(TRIAL_PATH_CXI) && cxi_is_a_build() && rec_read_back(&r) && r.verdict == TRIAL_VERDICT_PAGE);
+    trial_boot_pending();
+    (void)plat_fs_delete(TRIAL_PATH_CXI);
+    (void)plat_fs_delete(TRIAL_PATH_BAK);
+    g_mut = 0;
+    expect("C30 F5 go back with the boot file missing and no copy to put back: refused, nothing written", trial_page_go_back(&g_t, T0) == TRIAL_ACT_NONE &&
+                                                                                                         rec_read_back(&r) && r.verdict == TRIAL_VERDICT_NONE &&
+                                                                                                         g_t.state != TRIAL_ROLLBACK_OWED && g_mut == 0);
+}
+
+static void test_c30_f6_a_rename_that_did_nothing(void)
+{
+    card_trial(TRIAL_PENDING, 0, 1);
+    fault_set(0, 'n', TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0); /* R5 says OK and did nothing */
+    (void)boot();
+    expect("C30 F6 a last rollback rename that says OK and did nothing: the boot file is put back, ROLLED_BACK", has(TRIAL_PATH_CXI) && content_is(TRIAL_PATH_CXI, k_old) &&
+                                                                                                                g_t.state == TRIAL_ROLLED_BACK);
+}
+
+static void test_c30_one_off_undo_failure(void)
+{
+    card_apply();
+    fault_set(0, 'r', TRIAL_PATH_NEW, TRIAL_PATH_CXI, 0);
+    fault_set(1, 'r', TRIAL_PATH_BAK, TRIAL_PATH_CXI, 0); /* the undo's rename fails once */
+    {
+        TrialReply rp = do_apply();
+        expect("C30 an undo whose rename fails once ends in a clean undo: old build in place, record gone, not STUCK", rp == TRIAL_R_IO && g_t.state != TRIAL_STUCK &&
+                                                                                                                      card_restored());
+    }
 }
 
 /* ---- C26: a failure never leaves the card without rosalina.cxi while a good copy is on it ---- */
@@ -1432,6 +1572,13 @@ int main(void)
     test_c20_retry();
     test_c21_apply_undo();
     test_c26_apply_renames();
+    test_c30_f1_unreadable_is_not_there();
+    test_c30_f2_temp_read_back();
+    test_c30_f3_delete_that_worked();
+    test_c30_f4_one_bak_read_error();
+    test_c30_f5_go_back_needs_a_boot_file();
+    test_c30_f6_a_rename_that_did_nothing();
+    test_c30_one_off_undo_failure();
     test_c26_rollback_renames();
     test_c27_record_kept();
     test_c27_rec_drop_cut();
