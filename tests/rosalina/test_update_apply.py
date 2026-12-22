@@ -250,6 +250,14 @@ def test_the_joined_run_holds_the_console_lock_and_still_goes_end_to_end_with_th
 STOPS = [signal.SIGHUP, signal.SIGTERM]
 
 
+@pytest.fixture(autouse=True)
+def hangup_not_ignored():
+    """These tests are about a SIGHUP that would kill the run; a suite started with ``nohup`` ignores it."""
+    before = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    yield
+    signal.signal(signal.SIGHUP, before)
+
+
 def signal_at(w, frame, sig, command):
     """Run ``command`` in a forked child and send ``sig`` to that child once the console has read ``frame`` (its reply is held
     until then). Returns the child's exit code, or minus the signal that killed it."""

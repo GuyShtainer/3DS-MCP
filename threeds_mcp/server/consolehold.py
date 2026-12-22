@@ -5,8 +5,8 @@
 body. It refuses (yields a sentence, the caller prints it and sends nothing) when another process holds the lock or a latch is set. It
 writes and clears no latch record: the way out of a latch is a person in the guard window.
 
-The same commands must leave a latch when they are stopped half way: ``stop_signals_raise`` turns a closed Terminal (SIGHUP) and
-SIGTERM into ``TerminalClosed``, which is caught where Ctrl-C is, and ``signals_held`` keeps a stop from cutting a latch write short.
+The same commands must leave a latch when they are stopped half way: ``stop_signals_raise`` turns a closed Terminal (SIGHUP, unless
+it was already ignored) and SIGTERM into ``TerminalClosed``, which is caught where Ctrl-C is, and ``signals_held`` keeps a stop from cutting a latch write short.
 """
 
 from __future__ import annotations
@@ -49,8 +49,10 @@ def _handling(signals: tuple[signal.Signals, ...], handler: Callable[..., Any] |
 
 
 def stop_signals_raise() -> contextlib.AbstractContextManager[None]:
-    """Inside the block SIGHUP and SIGTERM raise ``TerminalClosed`` instead of killing the process (main thread only)."""
-    return _handling((signal.SIGHUP, signal.SIGTERM), _raise_closed)
+    """Inside the block SIGHUP and SIGTERM raise ``TerminalClosed`` instead of killing the process (main thread only). A SIGHUP that
+    is ignored at entry (a run started with ``nohup``) stays ignored: that run is meant to outlive its Terminal."""
+    hangup_ignored = signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    return _handling((signal.SIGTERM,) if hangup_ignored else (signal.SIGHUP, signal.SIGTERM), _raise_closed)
 
 
 def signals_held() -> contextlib.AbstractContextManager[None]:
