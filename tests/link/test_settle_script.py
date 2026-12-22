@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
@@ -24,7 +25,7 @@ def make():
     def build(scenario, **kw):
         console = ScriptedConsole(KEY, scenario, **kw)
         made.append(console)
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=5.0,
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=5.0,
                        neutral_step=lambda: 3)  # M5-1 B1: an input DISARM needs a neutral step (here a no-op)
         links.append(lk)
         return console, lk
@@ -130,12 +131,13 @@ def test_started_waits_while_a_job_runs(make):
 
 
 def test_pending_is_asked_again_for_60_fake_seconds_then_unknown(make):
-    started = time.monotonic()
+    clock, started = WaitClock(), time.monotonic()
+    began = clock.now()
     result, asked, *_ = settle_with(make, lambda n: (6,))
-    real = time.monotonic() - started
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "pending_timeout") and result.latches
     assert 20 <= len(asked) <= 62  # about once a fake second (less when a query costs fake time)
-    assert real < 60 / SCALE * 4 + 2  # it ran on the fake clock, not for a real minute
+    assert link.PENDING_S <= clock.now() - began <= link.PENDING_S + 3 * link.POLL_S
+    assert time.monotonic() - started < 50  # it ran on the test's clock, not for a real minute
 
 
 def test_pending_that_resolves_is_settled_by_the_answer(make):
@@ -254,19 +256,21 @@ def test_keepalive_closes_a_dead_one(make):
 def test_60_seconds_without_a_frame_is_a_lost_connection(make):
     def scenario(conn: Conn):
         conn.read_frame()
-        time.sleep(30)  # never answers
+        conn.hold(1000)  # never answers
     _, lk = make(scenario)
     client = lk.client()
-    t0 = time.monotonic()
+    clock, t0 = WaitClock(), time.monotonic()
+    began = clock.now()
     with pytest.raises(link.LinkLost):
         client.call_s(frames.T_STATUS, b"")
-    assert time.monotonic() - t0 < 60 / SCALE * 4 + 2
+    assert link.LOST_S <= clock.now() - began <= link.LOST_S + 2 * link.POLL_S
+    assert time.monotonic() - t0 < 50  # not a real minute
 
 
 def test_progress_frames_keep_the_connection_alive(make):
     def slow(conn: Conn, frame):
         for _ in range(8):  # eight fake 20 s gaps: 160 s in all, each under the 60 s silence
-            time.sleep(20 / SCALE)
+            conn.hold(20)
             conn.progress(8, 1, 10, 3)
         conn.ok(b"x")
     _, lk = make(lambda c: c.serve({frames.T_SELFTEST: slow}))
@@ -277,7 +281,7 @@ def test_progress_frames_keep_the_connection_alive(make):
 def test_call_over_120_seconds_is_closed_and_settled(make):
     def stall(conn: Conn, frame):
         conn.progress(8, 0, 0, 121)  # one SD call has now run 121 s
-        time.sleep(20)
+        conn.hold(1000)
     handlers, _ = table(lambda n: (1,))
     first = {frames.T_SELFTEST: stall, frames.T_STATUS: handlers[frames.T_STATUS]}
     _, lk = make(scenario_for(first, {**handlers, frames.T_STATUS: lambda c, f: c.ok(status_payload(job=8, call_seconds=125))}))

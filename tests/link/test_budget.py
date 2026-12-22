@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
@@ -26,7 +27,7 @@ class SlowHello(ScriptedConsole):
     scale = SCALE
 
     def _hello(self, conn: Conn) -> None:
-        time.sleep(self.delay_s / self.scale)
+        conn.hold(self.delay_s)
         super()._hello(conn)
 
 
@@ -40,7 +41,7 @@ def make():
         console.delay_s = delay_s
         console.scale = scale
         made.append(console)
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(scale), io_timeout=io_timeout)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(scale), io_timeout=io_timeout)
         links.append(lk)
         return console, lk
 
@@ -52,7 +53,7 @@ def make():
 
 
 def silent_quiet(conn: Conn) -> None:
-    conn.serve({frames.T_QUIET: lambda c, f: time.sleep(5), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
+    conn.serve({frames.T_QUIET: lambda c, f: c.hold(1000), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
 
 
 # ---- R-S5 -------------------------------------------------------------------------------------------------------------
@@ -83,7 +84,7 @@ def test_slow_hello_near_the_end_of_the_budget_still_ends_by_the_budget(make):
     left), so the whole call ends at the budget. With the silence fixed before the connect it ended about 7 s after it."""
     # scale 20 (not 200): the 3 s of slack is 150 ms of real time, so a loaded Mac cannot eat it
     _, lk = make(silent_quiet, cls=SlowHello, delay_s=7.0, scale=20.0)
-    clock = link.Clock(20.0)
+    clock = WaitClock(20.0)
     start = clock.now()
     result = lk.quiet(5, 10.0)
     elapsed = clock.now() - start
@@ -126,7 +127,7 @@ def test_a_loss_at_connect_time_is_failed_nothing_sent(make):
     server.bind(("127.0.0.1", 0))
     server.listen(4)
     try:
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, server.getsockname()[1]), clock=link.Clock(SCALE), io_timeout=2.0)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, server.getsockname()[1]), clock=WaitClock(SCALE), io_timeout=2.0)
         import threading
 
         def closer():
@@ -154,7 +155,7 @@ def test_pending_forever_is_cut_by_the_budget_not_by_the_60_s_rule(make):
             conn.serve({frames.T_OP_QUERY: lambda c, f: c.ok(bytes([6])), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
 
     _, lk = make(scenario)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     result = lk.net_release(1, 20.0)
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "no_reconnect_in_budget") and result.latches
@@ -170,7 +171,7 @@ def test_a_job_that_runs_forever_is_cut_by_the_budget(make):
             conn.serve({frames.T_OP_QUERY: lambda c, f: c.ok(bytes([1])), frames.T_STATUS: lambda c, f: c.ok(status_payload(job=8))})
 
     _, lk = make(scenario)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     result = lk.net_release(1, 20.0)
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "no_reconnect_in_budget") and result.latches
@@ -204,7 +205,7 @@ def test_reboot_that_never_shows_a_new_boot_ends_at_the_budget_not_at_120_s(make
                     frames.T_OP_QUERY: lambda c, f: c.ok(bytes([6]))})
 
     _, lk = make(scenario)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     result = lk.reboot(False, 20.0)
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "no_reconnect_in_budget") and result.latches
@@ -217,11 +218,11 @@ def test_reboot_that_takes_the_command_and_never_answers_ends_at_the_budget(make
     used to run the full 60 s of silence, past the budget and past the guard lease."""
     def scenario(conn: Conn):
         if conn.index == 0:
-            conn.serve({frames.T_REBOOT: lambda c, f: time.sleep(5), frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5))})
+            conn.serve({frames.T_REBOOT: lambda c, f: c.hold(1000), frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5))})
         # later connections are dropped after AUTH: the console is down
 
     _, lk = make(scenario)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     result = lk.reboot(False, 20.0)
     elapsed = clock.now() - start

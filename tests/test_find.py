@@ -7,6 +7,7 @@ import struct
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.test_m6b_fix import Tools
 from tests.link.test_routing import SCALE, anyio_backend, make  # noqa: F401 - fixtures
 from threeds_mcp.config import DEFAULT_LIST_ROOTS, console_toml_path
@@ -93,7 +94,7 @@ async def test_never_list_folders_are_skipped_counted_and_not_sent(make, isolate
     assert [m["path"] for m in got["matches"]] == ["/3ds/app/x.3dsx", "/3ds/app/data/d.3dsx"]
 
 
-class SlowClock(link.Clock):
+class SlowClock(WaitClock):
     bump = 0.0
 
     def now(self) -> float:

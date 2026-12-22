@@ -11,8 +11,8 @@ from tests.link._shared import KEY
 from tests.link.scripted import ScriptedConsole
 from tests.link.test_shot import expected_picture
 from threeds_mcp.link import frames, jpegdec
-from threeds_mcp.link.client import LinkTarget, ResultKind
-from threeds_mcp.link.stream import StreamSession, decode_stop_detail, parse_record
+from threeds_mcp.link.client import Clock, LinkTarget, ResultKind
+from threeds_mcp.link.stream import STALE_S, StreamSession, decode_stop_detail, parse_record
 
 
 def session(fake, **kw) -> StreamSession:
@@ -26,6 +26,15 @@ def wait_until(check, seconds=8.0):
             return True
         time.sleep(0.02)
     return False
+
+
+class HandClock(Clock):
+    """Moves only when the test says so; socket waits stay real."""
+
+    t = 100.0
+
+    def now(self) -> float:
+        return self.t
 
 
 def test_start_gives_a_real_frame_that_decodes_to_the_fakes_picture(fake):
@@ -81,14 +90,20 @@ def test_a_still_picture_gives_same_records_and_stays_fresh(fake):
 
 
 def test_stale_frame_when_nothing_arrives_within_the_limit(fake):
-    fk = fake("--stream", "--stream-stall-after", "1", "--stream-stall-for", "2700")  # under the console's 3 s no-frame stop
-    s = session(fk, silence_s=20.0)
+    fk = fake("--stream", "--stream-stall-after", "1", "--stream-stall-for", "1000")  # far under the console's 3 s no-frame stop
+    clock = HandClock()
+    s = session(fk, silence_s=1e6, clock=clock)
     try:
         s.start()
-        assert s.screen().kind is ResultKind.OK
-        # past the Mac's 2 s stale limit (STALE_S) and inside the 2.7 s stall: polled, so a slow first screen() cannot miss the window
-        assert wait_until(lambda: s.screen().code == "stale_frame", 2.6)
-        assert wait_until(lambda: s.screen().kind is ResultKind.OK, 8.0)  # the peer reads again: fresh frames
+        assert wait_until(lambda: s.screen().kind is ResultKind.OK, 30.0)
+
+        def aged(seconds: float) -> str:
+            clock.t += seconds
+            return s.screen().code
+
+        assert aged(STALE_S - 0.1) == "ok"  # inside the limit
+        assert wait_until(lambda: aged(STALE_S + 0.1) == "stale_frame", 30.0)  # again when a frame was still under way
+        assert wait_until(lambda: s.screen().kind is ResultKind.OK, 30.0)  # the peer reads again: fresh frames
     finally:
         s.stop()
 

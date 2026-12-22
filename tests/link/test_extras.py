@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.scripted import Conn, status_payload
 from tests.link.test_routing import KEY, SCALE, anyio_backend, det, make, rig_for  # noqa: F401 - fixtures
 from threeds_mcp.link import client as link
@@ -331,13 +332,13 @@ async def test_timer_60_s_of_silence_then_reconnect_is_ok_with_the_window_counte
         seen.append(conn.index)
         if len(seen) == 1:
             box[0].busy_auths = 5  # five more clock seconds of BUSY after the 60 s of silence
-            time.sleep(3)  # silent for longer than LOST_S (60 clock s = 0.3 s of real time)
+            conn.hold(600)  # silent for longer than LOST_S; the Mac ends the wait
             raise ConnectionError
         conn.ok()
 
     box.append(make(lambda conn: conn.serve({frames.T_QUIET: handle, frames.T_STATUS: lambda c, f: c.ok(status_payload())})))
     rig = rig_for(box[0], isolated_env)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     text = await rig.text("n3ds_quiet", seconds=5)
     assert text.startswith("OK") and "resent_ok" in text, text
@@ -398,7 +399,7 @@ async def test_net_release_cancelled_is_failed(make, isolated_env):
 
 async def test_net_release_never_back_is_unknown_and_latches_after_minutes_plus_60_s(make, isolated_env):
     rig = rig_for(make(release_scenario([], reply="lost", back=False)), isolated_env)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     text = await rig.text("n3ds_net_release", minutes=2)
     assert "UNKNOWN link_unsettled" in text and "no_reconnect" in text and text.startswith("LATCH SET"), text
@@ -432,7 +433,7 @@ async def test_missing_capability_bit_is_refused(make, isolated_env, tool):
 # ---- the real console core (fakeconsole): byte layouts and its own limits -----------------------------------------------
 async def test_net_release_60_never_back_is_unknown_inside_the_1800_s_budget(make, isolated_env):
     rig = rig_for(make(release_scenario([], reply="lost", back=False)), isolated_env)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     text = await rig.text("n3ds_net_release", minutes=60)
     elapsed = clock.now() - start

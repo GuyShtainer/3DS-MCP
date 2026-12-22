@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 
+from tests.link import waitclock
 from threeds_mcp.link import auth, frames
 
 NC = bytes(range(0x40, 0x50))
@@ -28,9 +29,27 @@ class Conn:
         self.session: bytes | None = None
         self.role = 0
         self.buffer = b""
+        self.state = "work"  # "read" (waits for a frame), "hold" (silent on purpose) or "work"; ``busy`` reads it
+        self.hold_until = 0.0
+
+    def hold(self, seconds: float) -> None:
+        """Say nothing for ``seconds`` of the test's clock time (``WaitClock``), or until the console is stopped."""
+        self.hold_until = waitclock.line_now() + seconds
+        self.state = "hold"
+        waitclock.moved()
+        waitclock.wait_until(self.hold_until, self.console.stopping)
+        self.state = "work"
+        waitclock.moved()
+
+    def busy(self) -> bool:
+        """True while an answer may still come from this end: the test's clock then does not count the Mac's wait."""
+        if self.state == "read":
+            return waitclock.readable(self.sock)
+        return self.state == "work" or (self.state == "hold" and waitclock.line_now() >= self.hold_until)
 
     def send(self, ftype: int, payload: bytes = b"", flags: int = 0) -> None:
         raw = frames.encode_frame(ftype, payload, seq=self.seq, flags=flags, key=self.session, direction=frames.DIR_CONSOLE)
+        waitclock.moved()
         self.sock.sendall(raw)
         self.seq += 1
 
@@ -45,6 +64,10 @@ class Conn:
 
     def _read(self, count: int) -> bytes:
         while len(self.buffer) < count:
+            self.state = "read"
+            self.sock.recv(1, socket.MSG_PEEK)  # waits, takes nothing: until the next line the socket still reads as readable
+            self.state = "work"
+            waitclock.moved()
             chunk = self.sock.recv(4096)
             if not chunk:
                 raise ConnectionError
@@ -128,17 +151,27 @@ class ScriptedConsole:
         self.server = socket.socket()
         self.server.bind(("127.0.0.1", 0))
         self.server.listen(8)
+        self.server.settimeout(1.0)  # accept() never blocks for good; an accepted socket still blocks (Python resets it)
         self.port = self.server.getsockname()[1]
         self.connections: list[Conn] = []
         self.roles: list[int] = []
         self.wrong_codes = 0
         self.paired_key: bytes | None = None
         self._closing = False
+        self.accepting = False
+        self.stopping = threading.Event()
+        waitclock.CONSOLES.add(self)
         self._threads: list[threading.Thread] = []
         self._start(self._accept)
 
+    def busy(self) -> bool:
+        """True while a connection waits to be accepted or an answer may still come from one that is open."""
+        return waitclock.readable(self.server) or self.accepting or any(conn.busy() for conn in list(self.connections))
+
     def stop(self) -> None:
         self._closing = True
+        self.stopping.set()
+        waitclock.CONSOLES.discard(self)
         try:
             self.server.shutdown(socket.SHUT_RDWR)  # Linux: close() alone does not wake a thread blocked in accept()
         except OSError:
@@ -161,12 +194,22 @@ class ScriptedConsole:
 
     def _accept(self) -> None:
         while not self._closing:
+            if self.server.fileno() < 0:
+                return
+            if not waitclock.readable(self.server, 50):
+                continue
+            self.accepting = True  # before accept() empties the queue, until the connection is in the list
             try:
                 sock, _ = self.server.accept()
+                conn = Conn(sock, self, len(self.connections))
+                self.connections.append(conn)
+                waitclock.moved()
+            except TimeoutError:  # the peer took its connection back before the accept
+                continue
             except OSError:
                 return
-            conn = Conn(sock, self, len(self.connections))
-            self.connections.append(conn)
+            finally:
+                self.accepting = False
             self._start(self._run, conn)
 
     def _hello(self, conn: Conn) -> None:
@@ -207,6 +250,8 @@ class ScriptedConsole:
                 conn.sock.close()
             except OSError:
                 pass
+            conn.state = "done"  # after the close: the end of the connection is the last answer still to come
+            waitclock.moved()
 
     def _pairing(self, conn: Conn, begin: frames.Frame) -> None:
         """The console's side of PROTOCOL.md 3.2, written out with plain hmac calls."""

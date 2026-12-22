@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
 from tests.link.test_routing import Console, anyio_backend, reboot_scenario, rig_for  # noqa: F401 - fixtures and helpers
 from tests.link.test_routing import make as routing_make  # noqa: F401
@@ -26,7 +27,7 @@ def make():
     def build(scenario):
         console = ScriptedConsole(KEY, scenario)
         made.append(console)
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0)
         links.append(lk)
         return console, lk
 
@@ -44,10 +45,9 @@ def assert_unknown(result):
 def test_s1_progress_every_5_fake_seconds_cannot_stretch_a_reboot_past_its_budget(make):
     """A command queued behind the worker is answered with PROGRESS only. The wait must end at the budget, not at the 120 s rule."""
     def chatter(conn: Conn, frame):
-        end = time.monotonic() + 2.0  # 400 fake seconds at most
-        while time.monotonic() < end:
+        for _ in range(80):  # 400 clock seconds at most
             conn.progress(8, 0, 0, 0)  # a send error ends the loop when the Mac closes
-            time.sleep(5 / SCALE)
+            conn.hold(5)
 
     def scenario(conn: Conn):
         if conn.index == 0:
@@ -55,7 +55,7 @@ def test_s1_progress_every_5_fake_seconds_cannot_stretch_a_reboot_past_its_budge
         # later connections are dropped after AUTH: the console is down
 
     _, lk = make(scenario)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     result = lk.reboot(False, 20.0)
     elapsed = clock.now() - start
@@ -125,7 +125,7 @@ def test_r3s1_a_reboot_whose_status_and_connect_use_the_budget_is_refused_and_se
     seen = []
 
     def slow_status(conn: Conn, frame):
-        time.sleep(0.03)  # 6 fake seconds (under the 10 s silence rule), the budget is 5
+        conn.hold(6)  # 6 clock seconds (under the 10 s silence rule), the budget is 5
         conn.ok(status_payload(boot=5))
 
     def reboot(conn: Conn, frame):
