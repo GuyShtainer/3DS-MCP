@@ -25,6 +25,8 @@ Switches (all keyword arguments):
 ``lose_tail``             a ``STOR`` ends with ``226`` but its last 256 KiB (or all of a smaller file) never reaches the file
 ``refuse_reconnect``      the second and every later connection is closed on accept
 ``late_command=(verb, delay_s[, match])`` once: the command is received, answered with nothing, and takes effect ``delay_s`` later
+``on_command(verb, arg)`` called for every command line before its verb runs (and before any switch looks at it), on the server's thread, so a test
+                          can change ``files`` between two steps (a stranger's file appearing); it may be set after construction
 ``v321``                  release 3.2.1: ``MKD`` answers 250, ``SIZE`` has no 504 in text mode
 
 Where the fake had to guess (ftpd's source gives only the number): the text of ``DELE`` on a missing name, the exact ``MLST``
@@ -232,6 +234,8 @@ class _Session:
         verb = verb.upper()
         server.commands.append(line)
         server.verbs.append(verb)
+        if server.on_command is not None:
+            server.on_command(verb, arg)
         if self.xfer is not None:  # fact 7
             if self.xfer.kind == "stor":
                 saved = self.ctl
@@ -488,6 +492,7 @@ class ModelFtpd:
         refuse_reconnect: bool = False,
         late_command: tuple | None = None,
         v321: bool = False,
+        on_command: Callable[[str, str], None] | None = None,
     ) -> None:
         self.files: dict[str, bytes] = dict(files or {})
         self.dirs: set[str] = {"/", *(dirs or set())}
@@ -506,6 +511,7 @@ class ModelFtpd:
         self.refuse_reconnect = refuse_reconnect
         self.late_rule = _Rule(*late_command) if late_command else None
         self.v321 = v321
+        self.on_command = on_command
         self.commands: list[str] = []  # every command line, with its argument
         self.verbs: list[str] = []
         self.connections = 0

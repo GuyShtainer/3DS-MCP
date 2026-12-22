@@ -29,7 +29,7 @@ from typing import Any
 
 import anyio.to_thread
 
-from threeds_mcp.files.ftpconn import Fault, FtpConn
+from threeds_mcp.files.ftpconn import Fault, FtpConn, Result
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ToolResult, failed, refused
 from threeds_mcp.server.routing import FtpLook, RouteTable, ftp_standing
@@ -170,6 +170,11 @@ class FtpRunner:
             return FtpOutcome(shown if fault.kind in _LOOK_KINDS or fault.kind in ("config", "deadline") else self._first_notice(shown))
         assert result is not None
         return FtpOutcome(self._first_notice(self._shown(result, standing.read_note if not change else "")))
+
+    def reopen(self, total_s: float) -> Result[FtpConn]:
+        """One more connection to the same ftpd with its own deadline of ``total_s`` seconds, for a put's finding out (FTP-PLAN 4.4).
+        Blocking: the work thread calls it; it neither looks at the route table nor records anything in ``FtpLook``."""
+        return FtpConn.open(self.host, self.port, total_s=total_s, login=self._login, console_id=self._console_id, clock=self._clock)
 
     def _first_notice(self, result: ToolResult) -> ToolResult:
         """``result`` with ``NO_LOGIN_NOTICE`` (FTP-PLAN 4.5) when it is the first reply of this server run that ftpd itself was

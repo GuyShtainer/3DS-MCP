@@ -36,7 +36,7 @@ from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import (  # noqa: F401 - TITLE_NAME stays importable from here
     IMAGE_EXTENSIONS, TITLE_MASK, TITLE_NAME, PathError, basename, canonical, is_image_path, is_under, key, title_mask,
 )
-from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, in_kit_tree, in_probe_tree, never_write, wall_allows
+from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, grant_need, in_kit_tree, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
@@ -315,10 +315,10 @@ class LinkFiles:
             parent = one.rsplit("/", 1)[0] or "/"
             if needs_list and (wall_allows("mkdir", one, [parent]) or (op == "mkdir" and parent == "/" and wall_allows("grant", one))):
                 return unread  # the GRANT_LIST of this connect failed: say so (FAILED), not "not granted, ask the user again" (re-check 2 N1)
-            if op == "mkdir" and parent == "/" and wall_allows("grant", one):
-                return link._refused("not_granted", f"{one} is a top-level folder that is not granted. Ask the user; if they agree, call n3ds_grant_folder")
-            if parent != "/" and wall_allows("mkdir", one, [parent]) and not wall_allows("mkdir", one, grants):
-                return link._refused("not_granted", f"{parent} is not an allowed folder. Ask the user; if they agree, call n3ds_grant_folder")
+            if (need := grant_need(op, one, grants)) is not None:
+                if need.top_level:
+                    return link._refused("not_granted", f"{one} is a top-level folder that is not granted. Ask the user; if they agree, call n3ds_grant_folder")
+                return link._refused("not_granted", f"{need.folder} is not an allowed folder. Ask the user; if they agree, call n3ds_grant_folder")
         return link._refused("path_policy", f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else ""))
 
     async def change(self, session: GateSession, tool: str, op: str, path: str, path2: str | None,
