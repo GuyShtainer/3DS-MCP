@@ -5,8 +5,8 @@
 The frozen key says "the code that decides a trial update's rollback is byte-for-byte what the console already runs".
 It is the SHA-256 over, in order:
 
-  1. every patch of ``patches/series`` except the ones named in ``COMPILE_LINE_ONLY`` (P1: it changes whenever a file
-     joins ``COLD_OBJS``; its effect on frozen code enters only through the compile line, item 4);
+  1. every patch of ``patches/series``; P1 (``COMPILE_LINE_ONLY``) without the object names of its ``COLD_OBJS`` list, so
+     a new cold file does not move the key but a line giving a frozen object its own flags does (``p1_key_bytes``);
   2. the ``LUMA_COMMIT`` pin and the toolchain line the manifest records;
   3. for each compiled frozen file, the output of ``<cc> -E -P`` with the build's flags (headers are covered because
      they are expanded; a listed file that does not exist yet is hashed as MISSING and named in ``missing``);
@@ -30,8 +30,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-STAMP_DEFINES = ("MCP_BUILD_NUMBER", "MCP_SIZE_CAP")  # per-build values: never in the key, never in a frozen file
-COMPILE_LINE_ONLY = ("P1-makefile-mcp-sources.patch",)  # F1: hashed through the compile line, not as bytes
+STAMP_DEFINES = ("MCP_BUILD_NUMBER", "MCP_SIZE_CAP", "MCP_FROZEN_KEY_A", "MCP_FROZEN_KEY_B")  # per-build values: never in the key, never in a frozen file
+COMPILE_LINE_ONLY = ("P1-makefile-mcp-sources.patch",)  # F1: P1 enters the key without the object names of its COLD_OBJS list (C1)
 PIN_KEYS = ("LUMA_COMMIT",)  # the lines of pins.env that enter the key (the rest, BUILD_NAME and the caps, move often)
 BANNED_TOKENS = ("__FILE__", "__DATE__", "__TIME__", "__TIMESTAMP__", "__BASE_FILE__", "assert")
 KINDS = ("early", "source", "header")
@@ -223,17 +223,20 @@ def _digest(data: bytes) -> str:
 
 
 def series_parts(rm: Path) -> list[tuple[str, bytes]]:
-    """The patches of ``patches/series`` in order, minus the compile-line-only ones, as (name, bytes)."""
+    """The patches of ``patches/series`` in order as (name, bytes). P1 enters with its COLD_OBJS object names removed (C1)."""
     series = rm / "patches" / "series"
     parts: list[tuple[str, bytes]] = []
     for line in series.read_text().splitlines():
         name = line.strip()
-        if not name or name.startswith("#") or name in COMPILE_LINE_ONLY:
+        if not name or name.startswith("#"):
             continue
         patch = rm / "patches" / name
         if not patch.is_file():
             raise FrozenError(f"patches/series names {name}, which does not exist")
-        parts.append((name, patch.read_bytes()))
+        data = patch.read_bytes()
+        if name in COMPILE_LINE_ONLY:
+            data = p1_key_bytes(data.decode()).encode()
+        parts.append((name, data))
     return parts
 
 
@@ -292,8 +295,9 @@ def compute_key(rm: Path, src_root: Path, make_vars: dict[str, str], cc: str, to
 
 # ------------------------------------------------------------------------------------------------------------- the rules
 
-_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
-_STRING = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
+# one pass over comments and literals (C3): whichever starts first wins, so a "/*" inside a string starts nothing
+_TOKEN = re.compile(r'(/\*.*?\*/|//[^\n]*)|("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')', re.S)
+_INCLUDE_BAD = re.compile(r'^[ \t]*#[ \t]*include\b(?![ \t]*[<"])[^\n]*', re.M)
 _INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*([<"])([^>"\n]+)[>"]', re.M)
 _CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 _FUNC_DEF = re.compile(r"^[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{", re.M)
@@ -302,7 +306,7 @@ _MACRO_DEF = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(", re.M)
 
 def strip_code(text: str) -> str:
     """The text without comments and string/char literals (their length is not kept)."""
-    return _STRING.sub('""', _COMMENT.sub(" ", text))
+    return _TOKEN.sub(lambda m: " " if m.group(1) is not None else '""', text)
 
 
 def defined_names(text: str) -> set[str]:
@@ -370,7 +374,9 @@ def check_includes(fl: FrozenList, src_root: Path, include_dirs: list[Path]) -> 
         if owner.resolve() in seen:
             continue
         seen.add(owner.resolve())
-        for kind, name in _INCLUDE.findall(strip_code_keep_strings(owner.read_text())):
+        code = strip_code_keep_strings(owner.read_text())
+        bad += [f"{owner.name}: `{m.group(0).strip()}` (an #include must be followed by < or \")" for m in _INCLUDE_BAD.finditer(code)]
+        for kind, name in _INCLUDE.findall(code):
             target = _resolve(name, owner, include_dirs)
             if target is None:
                 if kind == '"':
@@ -387,7 +393,7 @@ def check_includes(fl: FrozenList, src_root: Path, include_dirs: list[Path]) -> 
 
 def strip_code_keep_strings(text: str) -> str:
     """Comments removed, string literals kept (an ``#include "x.h"`` line holds one)."""
-    return _COMMENT.sub(" ", text)
+    return _TOKEN.sub(lambda m: " " if m.group(1) is not None else m.group(2), text)
 
 
 def check_early_calls(fl: FrozenList, src_root: Path) -> tuple[list[str], list[str]]:
@@ -411,13 +417,32 @@ def check_early_calls(fl: FrozenList, src_root: Path) -> tuple[list[str], list[s
     return bad, calls
 
 
-def cold_objs(p1_text: str) -> set[str]:
-    """The ``.c`` names of the ``COLD_OBJS`` list in patch P1 (built with -flto)."""
-    match = re.search(r"^\+COLD_OBJS\s*:=(.*?)(?=^\+\$\(COLD_OBJS\))", p1_text, re.M | re.S)
+_COLD_LIST = re.compile(r"^\+COLD_OBJS\s*:=(.*?)(?=^\+\$\(COLD_OBJS\))", re.M | re.S)
+_HUNK_HEAD = re.compile(r"^@@ [^@\n]*@@", re.M)
+
+
+def _cold_words(p1_text: str) -> tuple[re.Match[str], list[str]]:
+    match = _COLD_LIST.search(p1_text)
     if match is None:
         raise FrozenError("patch P1 has no COLD_OBJS list: the Makefile assumption of AUTO-UPDATE-PLAN 4.2 broke")
-    words = re.sub(r"^\+", "", match.group(1), flags=re.M).replace("\\", " ").split()
-    return {w[:-2] + ".c" for w in words if w.endswith(".o")}
+    return match, re.sub(r"^\+", "", match.group(1), flags=re.M).replace("\\", " ").split()
+
+
+def cold_objs(p1_text: str) -> set[str]:
+    """The ``.c`` names of the ``COLD_OBJS`` list in patch P1 (built with -flto)."""
+    return {w[:-2] + ".c" for w in _cold_words(p1_text)[1] if w.endswith(".o")}
+
+
+def p1_key_bytes(p1_text: str) -> str:
+    """P1 as the key sees it (C1): the object names of ``COLD_OBJS`` removed, and the line counts of the hunk headers.
+
+    A new cold file is a name on that list (and one more line of the hunk), which must not move the key; every other
+    line of P1 does, so a line giving ``trial.o`` its own flags changes the key.
+    """
+    match, words = _cold_words(p1_text)
+    kept = " ".join(w for w in words if not w.endswith(".o"))
+    text = p1_text[: match.start(1)] + (" " + kept if kept else "") + "\n" + p1_text[match.end(1):]
+    return _HUNK_HEAD.sub("@@", text)
 
 
 def check_cold(fl: FrozenList, rm: Path) -> list[str]:
@@ -426,6 +451,58 @@ def check_cold(fl: FrozenList, rm: Path) -> list[str]:
     cold = cold_objs(p1.read_text())
     return [f"{e.path}: its object is in P1's COLD_OBJS (built with -flto)" for e in fl.compiled()
             if Path(e.path).name in cold]
+
+
+# what the compiler may call on its own (division, shifts, 64-bit maths, long jumps through the toolchain's runtime)
+COMPILER_HELPERS = ("__aeabi_*", "__gnu_*", "__udivsi3", "__divsi3", "__umodsi3", "__modsi3", "__clzsi2", "__ctzsi2")
+
+
+def object_symbols(nm: str, obj: Path) -> tuple[set[str], set[str], bool]:
+    """(defined, undefined, only_lto_bytecode) of one object file, from ``nm -g`` (external symbols; a static is never undefined)."""
+    proc = subprocess.run([nm, "-g", str(obj)], capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+    if proc.returncode != 0:
+        raise FrozenError(f"{nm} could not read {obj.name}: {proc.stderr.strip()[:200]}")
+    defined: set[str] = set()
+    undefined: set[str] = set()
+    for line in proc.stdout.splitlines():
+        words = line.split()
+        if len(words) >= 2 and words[-2] == "U":
+            undefined.add(words[-1])
+        elif len(words) >= 2 and len(words[-2]) == 1:
+            defined.add(words[-1])
+    lto = any(name.startswith("__gnu_lto_") for name in defined)
+    return defined, undefined, lto
+
+
+def check_objects(fl: FrozenList, obj_dir: Path, nm: str) -> tuple[list[str], list[str]]:
+    """C2: the calls of every frozen object that was built, read from the object and not from the text.
+
+    Each undefined name must be defined by a frozen object, match an ``allow`` line or be a compiler helper. An object with
+    only LTO bytecode cannot be read: an error, except for a file with a ``waive cold`` line (skipped, and said so).
+    Returns (violations, notes). A listed file with no object (pending, or empty in this build) is not an error.
+    """
+    objs = {e.path: obj_dir / (Path(e.path).stem + ".o") for e in fl.compiled()}
+    syms: dict[str, tuple[set[str], set[str]]] = {}
+    bad: list[str] = []
+    notes: list[str] = []
+    for path, obj in objs.items():
+        if not obj.is_file():
+            continue
+        defined, undefined, lto = object_symbols(nm, obj)
+        if lto:
+            if ("cold", path) in fl.waive:
+                notes.append(f"{path}: only LTO bytecode, its calls were not read (waive cold)")
+            else:
+                bad.append(f"{path}: the object holds only LTO bytecode, so its calls cannot be read")
+            continue
+        syms[path] = (defined, undefined)
+    own = set().union(*(d for d, _ in syms.values())) if syms else set()
+    patterns = [*fl.allow, *COMPILER_HELPERS]
+    for path, (_, undefined) in syms.items():
+        for name in sorted(undefined - own):
+            if not any(fnmatch.fnmatchcase(name, pat) for pat in patterns):
+                bad.append(f"{path}: its object calls {name}, which is neither frozen, allowed nor a compiler helper")
+    return bad, notes
 
 
 def check_all(fl: FrozenList, src_root: Path, rm: Path, flags: Flags | None = None,
@@ -459,14 +536,16 @@ def check_all(fl: FrozenList, src_root: Path, rm: Path, flags: Flags | None = No
 
 
 def main(argv: list[str] | None = None) -> int:
-    """``frozen_key.py key|rules --rm DIR --src-root DIR [--make-vars FILE --cc CC --toolchain-line S]``."""
+    """``frozen_key.py key|rules|objects --rm DIR --src-root DIR [--make-vars FILE --cc CC --toolchain-line S]``."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    ap.add_argument("command", choices=("key", "rules"))
+    ap.add_argument("command", choices=("key", "rules", "objects"))
     ap.add_argument("--rm", type=Path, required=True, help="the rosalina-mcp folder (frozen.list, patches/, pins.env)")
     ap.add_argument("--src-root", type=Path, required=True, help="the folder frozen.list paths are relative to")
     ap.add_argument("--make-vars", type=Path, help="the probe makefile's output (key); optional for rules")
     ap.add_argument("--cc", default="arm-none-eabi-gcc")
     ap.add_argument("--toolchain-line", default="")
+    ap.add_argument("--obj-dir", type=Path, help="objects: the folder of the built .o files")
+    ap.add_argument("--nm", default="arm-none-eabi-nm", help="objects: the nm to read them with")
     ap.add_argument("--strict", action="store_true", help="a pending file that is missing is an error too")
     ap.add_argument("--explain", action="store_true", help="print each component's digest on stderr")
     args = ap.parse_args(argv)
@@ -478,6 +557,16 @@ def main(argv: list[str] | None = None) -> int:
             for line in waived:
                 print(line, file=sys.stderr)
             print(json.dumps({"calls": check_early_calls(fl, args.src_root)[1], "waived": waived}))
+            return 0
+        if args.command == "objects":
+            if args.obj_dir is None:
+                raise FrozenError("objects needs --obj-dir")
+            bad, notes = check_objects(parse_list((args.rm / "frozen.list").read_text()), args.obj_dir, args.nm)
+            for line in notes:
+                print(f"frozen_key: {line}", file=sys.stderr)
+            if bad:
+                raise FrozenError("frozen objects break the call rule:\n  " + "\n  ".join(bad))
+            print(json.dumps({"checked": sorted(p.name for p in args.obj_dir.glob("*.o")), "notes": notes}))
             return 0
         if args.make_vars is None:
             raise FrozenError("key needs --make-vars")

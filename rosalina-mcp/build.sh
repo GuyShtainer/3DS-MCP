@@ -217,6 +217,16 @@ compute_frozen_key() {
     echo "frozen key $FROZEN_KEY (missing: $FROZEN_MISSING)"
 }
 
+# AU1b C4: the frozen key's first 8 bytes as two 32-bit defines for the module (no code reads them yet). Needs FROZEN_KEY and
+# FROZEN_MISSING. A build with a frozen file still missing carries zeros: its key names a half-built set, so it must never match.
+# Both names are stamps (frozen_key.py STAMP_DEFINES): they cannot enter the key they carry.
+frozen_key_defines() {
+    if [ "$FROZEN_MISSING" != "[]" ]; then printf '%s' "-DMCP_FROZEN_KEY_A=0x0u -DMCP_FROZEN_KEY_B=0x0u"; return 0; fi
+    case "$FROZEN_KEY" in *[!0-9a-f]*|'') die "frozen key '$FROZEN_KEY' is not lower-case hex" ;; esac
+    [ "${#FROZEN_KEY}" = 64 ] || die "frozen key '$FROZEN_KEY' is not 64 hex characters"
+    printf '%s' "-DMCP_FROZEN_KEY_A=0x$(printf '%s' "$FROZEN_KEY" | cut -c1-8)u -DMCP_FROZEN_KEY_B=0x$(printf '%s' "$FROZEN_KEY" | cut -c9-16)u"
+}
+
 # Delete this mode's outputs (M0 SF-10), so a failed build cannot leave a stale file behind.
 clear_outputs() {
     rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt"
@@ -277,6 +287,7 @@ do_build() {
     frozenfields=""
     if [ "$MODE" = patched ]; then
         compute_frozen_key
+        export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }$(frozen_key_defines)"
         frozenfields="--field frozen_key=$FROZEN_KEY --json-field frozen_missing=$FROZEN_MISSING"
     fi
     clear_outputs
@@ -291,6 +302,11 @@ do_build() {
     if [ "$STOCK" = 0 ]; then # SZ-3, WO-2 bytes S2: every object, for tools/hot_ident.sh (the hot code is the same with and without LTO)
         mkdir -p "$OUT/obj-$NAME"
         cp "$SM"/rosalina/build/*.o "$OUT/obj-$NAME/"
+        # AU1b C2: the calls of every frozen object, read from the object (a patched build only; stock has none)
+        if [ "$MODE" = patched ]; then
+            python3 "$RM/tools/frozen_key.py" objects --rm "$RM" --src-root "$SM/rosalina/source/mcp" --obj-dir "$OUT/obj-$NAME" \
+                --nm arm-none-eabi-nm > /dev/null || die "a frozen object breaks the call rule (reason above)"
+        fi
     fi
     if [ "$STOCK" = 0 ]; then
         # Not piped: the nm status must show. A symbol list that cannot be read fails the build too.

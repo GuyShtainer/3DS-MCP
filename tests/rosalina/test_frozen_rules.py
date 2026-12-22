@@ -166,6 +166,97 @@ def test_a_waiver_turns_the_violation_into_a_warning_and_a_stale_waiver_fails(tm
         run_rules(rm)
 
 
+# C3: comments and strings are stripped in one pass; an #include must be followed by < or "
+def test_c3_a_comment_start_inside_a_string_hides_nothing():
+    code = fk.strip_code('const char *s = "/*"; int call_me(void){ return other(1); } /* real */ // x\n')
+    assert "other" in code and "real" not in code and "/*" not in code
+    assert fk.list_calls('const char *s = "/*"; int f(void){ return hidden(1); }\n/* a */') == ["f", "hidden"]
+    assert fk.list_calls('int f(void){ return a(1); } // "\nint g(void){ return b(2); }\n') == ["a", "b", "f", "g"]  # a quote in a comment starts no string
+
+
+def test_c3_a_string_start_inside_a_comment_hides_nothing():
+    assert fk.list_calls('/* " */ int f(void){ return seen(1); } /* " */') == ["f", "seen"]
+
+
+@pytest.mark.parametrize("line", ["#include MACRO", "#  include SOME(x)", "#include"])
+def test_c3_an_include_not_followed_by_a_bracket_or_quote_fails(tmp_path, line):
+    rm = make_tree(tmp_path)
+    write(rm, "core/seal.c", FILES["core/seal.c"] + line + "\n")
+    with pytest.raises(fk.FrozenError, match="followed by < or"):
+        run_rules(rm)
+
+
+def test_c3_an_include_in_a_comment_is_not_an_include(tmp_path):
+    rm = make_tree(tmp_path)
+    write(rm, "core/seal.c", FILES["core/seal.c"] + "/* #include MACRO */\n// #include X\n")
+    assert run_rules(rm) == []
+
+
+# C2: the calls of every frozen object, read with nm (a stub that prints the object's own text stands in for arm nm)
+NM = "#!/bin/sh\nfor a; do f=$a; done\ncat \"$f\"\n"
+OBJ_LIST = LIST.replace("source core/later.c pending\n", "source core/later.c pending\nsource core/trial.c\n")
+
+
+def objects(tmp_path, files: dict[str, str], extra_list: str = ""):
+    rm = make_tree(tmp_path)
+    (rm / "frozen.list").write_text(OBJ_LIST + extra_list)
+    nm = tmp_path / "nm-stub"
+    nm.write_text(NM)
+    nm.chmod(0o755)
+    objs = tmp_path / "objs"
+    objs.mkdir()
+    for name, text in files.items():
+        (objs / name).write_text(text)
+    fl = fk.parse_list((rm / "frozen.list").read_text())
+    return fk.check_objects(fl, objs, str(nm))
+
+
+SEAL_O = "00000000 T seal\n00000010 T TrialFs_Open\n         U LightLock_Init\n         U __aeabi_uidiv\n"
+
+
+def test_c2_a_trial_object_calling_an_unfrozen_function_fails(tmp_path):
+    bad, notes = objects(tmp_path, {"seal.o": SEAL_O, "trial.o": "00000000 T trial\n         U fsseq_module_swap\n"})
+    assert bad == ["core/trial.c: its object calls fsseq_module_swap, which is neither frozen, allowed nor a compiler helper"]
+    assert notes == []
+
+
+def test_c2_trial_calling_only_functions_another_frozen_object_defines_passes(tmp_path):
+    bad, _ = objects(tmp_path, {"seal.o": SEAL_O, "trial.o": "00000000 T trial\n         U TrialFs_Open\n         U seal\n"})
+    assert bad == []
+
+
+def test_c2_allow_lines_and_compiler_helpers_pass_and_an_unlisted_libc_name_fails(tmp_path):
+    ok = "00000000 T trial\n         U LightLock_Lock\n         U __aeabi_idivmod\n         U __gnu_thumb1_case_uqi\n"
+    assert objects(tmp_path / "a", {"trial.o": ok})[0] == []
+    bad, _ = objects(tmp_path / "b", {"trial.o": ok + "         U strcpy\n"})
+    assert [b.split(" its object calls ")[1].split(",")[0] for b in bad] == ["strcpy"]
+
+
+def test_c2_a_listed_file_with_no_object_is_not_an_error(tmp_path):
+    assert objects(tmp_path, {}) == ([], [])  # pending, or empty in this build
+
+
+def test_c2_an_object_with_only_lto_bytecode_is_an_error_unless_it_has_a_waive_cold_line(tmp_path):
+    lto = "00000000 D __gnu_lto_v1\n"
+    bad, _ = objects(tmp_path / "a", {"trial.o": lto})
+    assert bad == ["core/trial.c: the object holds only LTO bytecode, so its calls cannot be read"]
+    bad, notes = objects(tmp_path / "b", {"trial.o": lto}, "waive cold core/trial.c\n")
+    assert bad == [] and notes == ["core/trial.c: only LTO bytecode, its calls were not read (waive cold)"]
+
+
+def test_c2_an_nm_that_fails_stops_the_check(tmp_path):
+    rm = make_tree(tmp_path)
+    fl = fk.parse_list((rm / "frozen.list").read_text())
+    (tmp_path / "seal.o").write_text("x")
+    with pytest.raises(fk.FrozenError, match="could not read"):
+        fk.check_objects(fl, tmp_path, "false")
+
+
+def test_c2_the_real_list_does_not_allow_the_trial_functions_by_name():
+    fl = fk.parse_list((REPO / "rosalina-mcp/frozen.list").read_text())
+    assert not any(a.startswith("TrialFs") for a in fl.allow)  # AU3's frozen file defines them
+
+
 # the real tree
 def test_the_real_tree_passes_with_exactly_the_two_documented_waivers():
     rm = REPO / "rosalina-mcp"

@@ -341,9 +341,9 @@ static void auto_update_key(void)
     expect(load("auto_update = yes\nend = 1\n", &c) == INI_DAMAGED, "C9 a word is damaged");
     ini_defaults(&c);
     c.auto_update = 1;
-    expect(ini_format(&c, buf, sizeof buf, &n) == 0 && load(buf, &back) == INI_WHOLE && back.auto_update == 1, "C9 format then load gives auto_update 1 back");
+    expect(ini_format(&c, buf, sizeof buf, &n) == 0 && ini_load((const uint8_t *)buf, n, 1, &back) == INI_WHOLE && back.auto_update == 1, "C9 format then load gives auto_update 1 back");
     c.auto_update = 0;
-    expect(ini_format(&c, buf, sizeof buf, &n) == 0 && load(buf, &back) == INI_WHOLE && back.auto_update == 0, "C9 format then load gives auto_update 0 back");
+    expect(ini_format(&c, buf, sizeof buf, &n) == 0 && ini_load((const uint8_t *)buf, n, 1, &back) == INI_WHOLE && back.auto_update == 0, "C9 format then load gives auto_update 0 back");
     c.auto_update = 2;
     expect(ini_format(&c, buf, sizeof buf, &n) == -1, "C9 the writer refuses auto_update 2");
 }

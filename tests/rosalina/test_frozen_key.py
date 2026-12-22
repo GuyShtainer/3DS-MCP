@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.rosalina.test_build_number import env, make_tree as bn_make_tree  # noqa: F401  (env is a fixture)
+
 REPO = Path(__file__).resolve().parents[2]
 TOOL = REPO / "rosalina-mcp" / "tools" / "frozen_key.py"
 _spec = importlib.util.spec_from_file_location("frozen_key", TOOL)
@@ -143,13 +145,36 @@ def test_p8_one_commit_in_two_worktrees_gives_one_key(tmp_path):
     assert vars_for(repo / "rosalina-mcp")["INCLUDE"] != vars_for(other / "rosalina-mcp")["INCLUDE"]  # the paths did differ
 
 
-def test_p1_bytes_do_not_change_the_key_but_another_patch_does(tmp_path):
+def test_p1_a_new_cold_name_does_not_move_the_key_but_a_line_for_a_frozen_object_does(tmp_path):
+    """C1: P1 enters the key without the object names of COLD_OBJS; any other line of it moves the key."""
     rm = make_tree(tmp_path)
+    p1 = rm / "patches/P1-makefile-mcp-sources.patch"
     before = key(rm).key
-    (rm / "patches/P1-makefile-mcp-sources.patch").write_text(P1_TEXT.replace("page.o", "page.o cmd_new.o"))
-    assert key(rm).key == before  # F1: P1 enters only through the compile line
+    p1.write_text(P1_TEXT.replace("page.o", "page.o cmd_new.o"))
+    assert key(rm).key == before  # a name on the same line
+    p1.write_text("+COLD_OBJS :=\tini.o page.o \\\n+\t\tcmd_new.o cmd_newer.o\n+$(COLD_OBJS): CFLAGS += -flto\n")
+    assert key(rm).key == before  # names on a new line (one more line in the hunk)
+    p1.write_text(P1_TEXT + "+trial.o: CFLAGS += -O3\n")
+    assert key(rm).key != before  # a frozen object given its own flags
+    p1.write_text(P1_TEXT.replace("-flto", "-flto -fno-inline"))
+    assert key(rm).key != before  # the flags every cold object gets
     (rm / "patches/P2-menu.patch").write_text("menu patch, changed\n")
+    p1.write_text(P1_TEXT)
     assert key(rm).key != before
+
+
+def test_p1_key_bytes_keep_everything_but_the_object_names_and_the_hunk_counts():
+    text = "@@ -24,15 +24,15 @@ x\n+A := 1\n+COLD_OBJS :=\ta.o b.o \\\n+\t\tc.o\n+$(COLD_OBJS): CFLAGS += -flto\n+B := 2\n"
+    got = fk.p1_key_bytes(text)
+    assert got == "@@ x\n+A := 1\n+COLD_OBJS :=\n+$(COLD_OBJS): CFLAGS += -flto\n+B := 2\n"
+    assert fk.p1_key_bytes(text.replace("c.o", "c.o d.o").replace("+24,15", "+24,16")) == got
+
+
+def test_the_real_p1_is_not_moved_by_a_new_cold_name():
+    p1 = (REPO / "rosalina-mcp/patches/P1-makefile-mcp-sources.patch").read_text()
+    longer = p1.replace("numtext.o", "numtext.o newcold.o", 1)
+    assert longer != p1 and fk.p1_key_bytes(longer) == fk.p1_key_bytes(p1)
+    assert fk.p1_key_bytes(p1.replace("-fstack-usage", "-fstack-usage -O1", 1)) != fk.p1_key_bytes(p1)
 
 
 def test_the_pins_that_enter_are_the_luma_commit_only(tmp_path):
@@ -243,3 +268,42 @@ def test_the_real_frozen_list_parses_and_its_existing_files_preprocess_the_same_
     assert a.key == b.key
     assert a.missing == ["glue/mcp_early.c", "glue/mcp_frozen.h", "glue/mcp_trial.c"]
     assert len(a.waived) == 2  # the two known waivers of frozen.list (autostart: ini.h and COLD_OBJS), until AU3
+
+
+# C4: the key's first 8 bytes become two defines; both are stamps, so they cannot enter the key they carry
+def test_c4_the_key_stamps_leave_the_key_unchanged(tmp_path):
+    rm = make_tree(tmp_path)
+    before = key(rm).key
+    stamped = CFLAGS + " -DMCP_FROZEN_KEY_A=0x12345678u -DMCP_FROZEN_KEY_B=0x9abcdef0u"
+    assert key(rm, vars_for(rm, stamped)).key == before
+    assert "MCP_FROZEN_KEY_A" in fk.STAMP_DEFINES and "MCP_FROZEN_KEY_B" in fk.STAMP_DEFINES
+
+
+def test_c4_a_frozen_file_may_not_name_the_key_stamps(tmp_path):
+    rm = make_tree(tmp_path)
+    (rm / "src/core/seal.c").write_text(FILES["core/seal.c"] + "unsigned k = MCP_FROZEN_KEY_A;\n")
+    with pytest.raises(fk.FrozenError, match="uses MCP_FROZEN_KEY_A"):
+        key(rm)
+
+
+def key_defines(env, tmp_path, key_text: str, missing: str):
+    tree = bn_make_tree(tmp_path / "t")
+    script = f'set -eu; set -- lib; . "$0"; FROZEN_KEY={key_text!r}; FROZEN_MISSING={missing!r}; frozen_key_defines'
+    return subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+
+
+HEX = "0123456789abcdef" * 4
+
+
+def test_c4_the_defines_are_bytes_0_to_3_and_4_to_7_of_the_key(env, tmp_path):
+    done = key_defines(env, tmp_path, HEX, "[]")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "-DMCP_FROZEN_KEY_A=0x01234567u -DMCP_FROZEN_KEY_B=0x89abcdefu"
+
+
+def test_c4_a_missing_frozen_file_gives_zeros_and_a_bad_key_stops(env, tmp_path):
+    done = key_defines(env, tmp_path, HEX, '["glue/mcp_trial.c"]')
+    assert done.returncode == 0 and done.stdout == "-DMCP_FROZEN_KEY_A=0x0u -DMCP_FROZEN_KEY_B=0x0u"
+    for n, bad in enumerate(("", "ABCD" * 16, HEX[:-1])):  # empty, not lower-case hex, 63 characters
+        assert key_defines(env, tmp_path / f"bad{n}", bad, "[]").returncode != 0
