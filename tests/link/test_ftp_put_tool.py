@@ -22,7 +22,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.files import ftpput
 from threeds_mcp.files.ftpfence import GRANT_FIX, SAVE_FIX
 from threeds_mcp.files.policy import Policy
-from threeds_mcp.files.tools import LinkFiles, build_file_tools
+from threeds_mcp.files.tools import LinkFiles, build_file_tools, build_link_file_tools
 from threeds_mcp.link import client as link
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.deadlines import ToolBudget
@@ -60,6 +60,7 @@ class Rig:
         self.look = FtpLook(time.monotonic)
         self.ftp = FtpRunner("127.0.0.1", ftp_port, self.look, self.table, login=None, consoles=lambda: consoles, clock=clock)
         specs = build_file_tools(self.rig.console, sd, link_files=self.link_files, ftp=self.ftp, put_sources=lambda: [str(source_dir)])
+        specs += build_link_file_tools(self.link_files, self.rig.console, ftp=self.ftp)  # mkdir, rename and hash (FTP-F4)
         if put_budget_s is not None:
             specs = [dataclasses.replace(s, budget=ToolBudget.of(put_budget_s)) if s.name == "n3ds_put" else s for s in specs]
         registry, gate = assemble(self.rig.console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=specs, directory=where)

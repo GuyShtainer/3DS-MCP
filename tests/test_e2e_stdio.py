@@ -126,7 +126,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "edges.csv" in text and '"route": "ftp"' in text, text
         text = await rig.call("n3ds_put", local=local, path="sdmc:/3ds-mcp/e2e-ftp.txt", route="ftp")
         assert text.startswith("OK") and '"route": "ftp"' in text and '"replaced": false' in text, text
-        text = await rig.call("n3ds_rm", path=OWN)
+        text = await rig.call("n3ds_rm", path=OWN, route="stock")  # auto takes the open FTP road before stock, like the put above
         assert text.startswith("OK") and OWN not in rig.vfile.files, text
         text = await rig.call("n3ds_kill", target="testapp")  # LF-CLOSE: nothing is sent; the app is still listed
         assert text.startswith("REFUSED") and "close it from HOME" in text, text

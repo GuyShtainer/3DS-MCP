@@ -29,6 +29,7 @@ from threeds_mcp.files import errfcheck
 from threeds_mcp.files.crashdecode import candidate_frames, report_data, summary
 from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
+from threeds_mcp.files.ftpchange import RM_TREE_MAX, ftp_mkdir, ftp_rename, ftp_rm, ftp_rm_tree
 from threeds_mcp.files.ftpconn import Absent, Done, Fault
 from threeds_mcp.files.ftpls import sanitise_name
 from threeds_mcp.files.grants import console_folder
@@ -62,7 +63,6 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
 PREVIEW_CHARS = 2000
 RM_MIN_STEP_S = 3.0  # a recursive rm starts no delete with less than this left (about one settle window): the end is FAILED partial, not a latch
-RM_TREE_MAX = 300  # entries one recursive rm walks (each is one settled delete inside the 30 s budget)
 LINK_BUDGET = ToolBudget.of(30.0)  # the link-only file tools: 24 s of work after the margin
 LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vFile throughput)
 FTP_GET_CAP_BYTES = 4 * 1024 * 1024  # one get over FTP: the whole file, read into memory, then checked against ftpd's announced size
@@ -321,8 +321,8 @@ class LinkFiles:
         return link._refused("path_policy", f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else ""))
 
     async def change(self, session: GateSession, tool: str, op: str, path: str, path2: str | None,
-                     act: Callable[[FsOps, float], link.Settled], what: str) -> ToolResult:
-        decision = await self.runner.decide(tool, link_only=True)
+                     act: Callable[[FsOps, float], link.Settled], what: str, *, decision: Any = None) -> ToolResult:
+        decision = decision or await self.runner.decide(tool, link_only=True)
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             refusal = self.wall(op, path, path2, self.runner.grants.folders)
@@ -337,6 +337,27 @@ ERRF_BUDGET = ToolBudget.of(180.0)  # a shot, the press and its 5 s wait, then a
 
 def _stamp(console: Console) -> str:
     return time.strftime("%Y%m%dT%H%M%S", time.gmtime(console.clock.wall()))
+
+
+async def ftp_change(link_files: LinkFiles, ftp: FtpRunner, session: GateSession, what: str, requested: str, path: str,
+                     path2: str | None, act: Callable[..., ToolResult]) -> FtpOutcome:
+    """The FTP road of one change: the fence on every name first (nothing is opened when it says no), then ``act(conn, env, path[, path2])``
+    from ``files.ftpchange`` on the runner's connection, with the gate marks and the mask in its environment."""
+    from threeds_mcp.files.ftpfence import change_fence, shown_text  # noqa: PLC0415 - ftpfence imports this module
+    from threeds_mcp.files.ftpput import PutEnv  # noqa: PLC0415
+
+    op = {"mkdir": "mkdir", "rename": "rename", "rm": "delete", "rm -r": "delete"}[what]
+    if (refusal := change_fence(link_files, op, path, path2)) is not None:
+        return FtpOutcome(with_route(refusal))
+
+    def work(conn: Any, marks: Any) -> ToolResult:
+        env = PutEnv(
+            reopen=ftp.reopen, fence=lambda o, one, other: change_fence(link_files, o, one, other),
+            state_sent=marks.state_sent, effect=marks.effect, show=lambda text, *paths: shown_text(link_files, text, *paths),
+        )  # fmt: skip
+        return act(conn, env, path) if path2 is None else act(conn, env, path, path2)
+
+    return await ftp.run(session, what, work, forced=requested == "ftp", change=True)
 
 
 def build_link_file_tools(
@@ -354,17 +375,70 @@ def build_link_file_tools(
         info = console.run.current()
         return Path(info.folder) if info and Path(info.folder).is_dir() else None
 
-    async def n3ds_mkdir(session: GateSession, path: str) -> ToolResult:
-        """Make an SD folder through the link (link only; below /3ds-mcp, /3ds or a granted folder). A folder that already
-        exists is FAILED (code exists; nothing changed). A folder outside the roots is REFUSED not_granted: ask the user, then call n3ds_grant_folder."""
-        target = link_files.path(path)
-        return await link_files.change(session, "n3ds_mkdir", "mkdir", target, None, lambda ops, b: ops.mkdir(target, b), f"mkdir {target}")
+    async def _change_road(session: GateSession, tool: str, what: str, requested: str, ftp_road: Callable[[], Any]) -> tuple[Any, ToolResult | None]:
+        """The road of a link-only change (mkdir, rename): ``(decision, result)``. ``result`` None: the link is the road and the caller runs
+        it with ``decision``. Otherwise it is the answer: a refusal, or the FTP road's outcome (``auto`` tries FTP only when the link is
+        not the road; the link's refusal then says that ftpd can be opened instead). There is no stock road."""
+        decision = await runner.decide(tool, link_only=True, requested=requested)
+        if decision.refusal is not None and (requested == "link" or not decision.try_ftp):
+            return decision, decision.refusal
+        if decision.route == "link" and decision.refusal is None:
+            return decision, None
+        if ftp is None:
+            if requested == "ftp":
+                return decision, with_route(refused(Reason.FTP_UNREACHABLE, f"{what} over FTP: FTP is not set up for this console (no address)"))
+            return decision, decision.refusal or refused(Reason.LINK_UNREACHABLE, f"{tool} needs the Rosalina-MCP link")
+        outcome = await ftp_road()
+        if outcome.result is not None:
+            return decision, outcome.result
+        base = decision.refusal or refused(Reason.LINK_UNREACHABLE, f"{tool} needs the Rosalina-MCP link")
+        return decision, outcome.finish(dataclasses.replace(base, text=f"{base.text}; or open ftpd on the console"))
 
-    async def n3ds_rename(session: GateSession, source: str, target: str) -> ToolResult:
-        """Rename or move an SD file or folder through the link (link only; both paths in the allowed roots, none of the
-        protected paths). The target must not exist."""
+    async def n3ds_mkdir(session: GateSession, path: str, route: str = "auto") -> ToolResult:
+        """Make an SD folder, through the link or over ftpd. `route`: auto (default: link, then FTP when ftpd is open), link or ftp;
+        there is no stock route. Link: below /3ds-mcp, /3ds or a granted folder. A folder that already exists is FAILED (code exists;
+        nothing changed). A folder outside the roots is REFUSED not_granted: ask the user, then call n3ds_grant_folder. Over FTP
+        (ftpd open on the console; no debugger needed): the parent folder must be there, and a new top-level folder, a folder that only a
+        grant opens, a folder of the kit app, the key folder and the other protected places are REFUSED; with two consoles configured no
+        change goes over FTP. The reply names its road."""
+        try:
+            requested = check_requested(route)
+        except ValueError as exc:
+            return refused(Reason.BAD_ARGUMENT, str(exc))
+        target = link_files.path(path)
+
+        async def over_ftp() -> Any:
+            return await _ftp_change(session, "mkdir", requested, target, None, ftp_mkdir)
+
+        decision, result = await _change_road(session, "n3ds_mkdir", "mkdir", requested, over_ftp)
+        if result is not None:
+            return result
+        return await link_files.change(session, "n3ds_mkdir", "mkdir", target, None, lambda ops, b: ops.mkdir(target, b), f"mkdir {target}", decision=decision)
+
+    async def n3ds_rename(session: GateSession, source: str, target: str, route: str = "auto") -> ToolResult:
+        """Rename or move an SD file or folder, through the link or over ftpd (the protected paths never; the target must not exist).
+        `route`: auto (default: link, then FTP when ftpd is open), link or ftp; there is no stock route. Link: both paths in the allowed
+        roots. Over FTP (ftpd open on the console; no debugger needed): ftpd would delete a file at the target without a word, so a
+        target that is there is FAILED (code exists) and nothing is sent; a rename that changes only letter case finds itself there:
+        rename it to another name first. Save files and the folders of a manifest's saves, a folder that only a grant opens and the
+        protected places are REFUSED over FTP, and so is a game image renamed to a plain name. The `.sav` files inside a renamed folder are
+        not looked for. With two consoles configured no change goes over FTP. The reply names its road."""
+        try:
+            requested = check_requested(route)
+        except ValueError as exc:
+            return refused(Reason.BAD_ARGUMENT, str(exc))
         src, dst = link_files.path(source), link_files.path(target)
-        return await link_files.change(session, "n3ds_rename", "rename", src, dst, lambda ops, b: ops.rename(src, dst, b), f"rename {src} to {dst}")
+
+        async def over_ftp() -> Any:
+            return await _ftp_change(session, "rename", requested, src, dst, ftp_rename)
+
+        decision, result = await _change_road(session, "n3ds_rename", "rename", requested, over_ftp)
+        if result is not None:
+            return result
+        return await link_files.change(session, "n3ds_rename", "rename", src, dst, lambda ops, b: ops.rename(src, dst, b), f"rename {src} to {dst}", decision=decision)
+
+    async def _ftp_change(session: GateSession, what: str, requested: str, path: str, path2: str | None, act: Callable[..., ToolResult]) -> Any:
+        return await ftp_change(link_files, ftp, session, what, requested, path, path2, act)
 
     async def _ftp_hash(session: GateSession, path: str, requested: str) -> Any:
         """The FTP road of ``hash``: the whole file is read, checked against ftpd's size and hashed here; nothing is saved."""
@@ -1073,21 +1147,48 @@ def build_file_tools(
         )  # fmt: skip
         return missed.finish(result) if missed is not None else result
 
-    async def n3ds_rm(session: GateSession, path: str, recursive: bool = False) -> ToolResult:
-        """Stock route: delete a file this server created in this run (nothing else, ever). Link route: delete a file or an empty
-        folder strictly below /3ds-mcp, /3ds or a granted folder (never the probe tree, the evidence logs or a system path).
-        With recursive=true (link route only) the folder and everything in it go, one delete per entry; a folder that holds
-        evidence logs or the test app's folder is refused before anything is sent, and at most 300 entries are walked."""
-        if link_files is not None and (road := await link_files.runner.decide("n3ds_rm")).route == "link" and road.refusal is None:
+    async def n3ds_rm(session: GateSession, path: str, recursive: bool = False, route: str = "auto") -> ToolResult:
+        """Delete from the SD card. `route`: auto (default: link, then FTP when ftpd is open, then stock), link, ftp or stock; a road that
+        is not there is REFUSED and never replaced. Stock route: delete a file this server created in this run (nothing else, ever).
+        Link route: delete a file or an empty folder strictly below /3ds-mcp, /3ds or a granted folder (never the probe tree, the
+        evidence logs or a system path). With recursive=true (link or FTP route) the folder and everything in it go, one delete per
+        entry; a folder that holds evidence logs, a save, a kit folder or the test app's folder is refused before anything is sent, and
+        at most 300 entries are walked. FTP route (ftpd open on the console; no debugger needed): a file or an empty folder (a folder that
+        is not empty is FAILED: use recursive=true); save files and the folders of a manifest's saves, a folder that only a grant opens
+        and the protected places are REFUSED, and with two consoles configured no change goes over FTP. A run that stops half way is
+        FAILED `partial` with the count: call again. The reply names its road."""
+        try:
+            requested = check_requested(route)
+        except ValueError as exc:
+            return refused(Reason.BAD_ARGUMENT, str(exc))
+        road = await link_files.runner.decide("n3ds_rm", requested=requested) if link_files is not None else None
+        if road is not None and requested == "link" and road.refusal is not None:
+            return road.refusal  # the named road is not there: nothing sent, no other road
+        if road is not None and road.route == "link" and road.refusal is None:
             return await (_link_rm_tree if recursive else _link_rm)(session, path, road)
+        if requested == "link":
+            return refused(Reason.LINK_UNREACHABLE, "the link route is not set up on this server")
+        missed: Any = None  # an FtpOutcome whose look found no ftpd: its note goes on the stock answer
+        if requested != "stock":
+            if road is not None and road.try_ftp and ftp is not None:
+                target = link_files.path(path)  # type: ignore[union-attr]
+                outcome = await ftp_change(link_files, ftp, session, "rm -r" if recursive else "rm", requested, target, None,  # type: ignore[arg-type]
+                                           ftp_rm_tree if recursive else ftp_rm)
+                if outcome.result is not None:
+                    return outcome.result
+                missed = outcome
+            elif requested == "ftp":
+                return with_route(refused(Reason.FTP_UNREACHABLE, "rm over FTP: FTP is not set up for this console (no address)"))
         if recursive:
-            return refused(Reason.PATH_POLICY, "recursive rm needs the Rosalina link; the stock route deletes one file this server created")
+            result = refused(Reason.PATH_POLICY, "recursive rm needs the Rosalina link or ftpd; the stock route deletes one file this server created")
+            return missed.finish(result) if missed is not None else result
         await session.require_gdb()
         try:
             gone = await files.rm(path)
         except FilesFailed as exc:
             return failed(exc.reason, exc.text)
-        return ok(f"deleted {path}" if gone else f"{path} was already gone", deleted=gone)
+        result = ok(f"deleted {path}" if gone else f"{path} was already gone", deleted=gone, route="stock")
+        return missed.finish(result) if missed is not None else result
 
     async def n3ds_ls(session: GateSession, path: str, route: str = "auto") -> ToolResult:
         """List an SD directory: through the link (the read list, the folders `list_scope` in console.toml opens, and `/luma/dumps`)
@@ -1127,8 +1228,7 @@ def build_file_tools(
         ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET),
         ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget()),
         ToolSpec("n3ds_put", n3ds_put, Kind.CONSOLE, n3ds_put.__doc__ or "", transfer_budget()),
-        ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "",
-                 lambda args: transfer_budget() if args.get("recursive") else SHORT_BUDGET),  # a recursive rm walks and deletes entry by entry
+        ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "", transfer_budget()),  # one entry over FTP needs 8 s and a finding out of 10.5 s
         ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET),
     ]
 
