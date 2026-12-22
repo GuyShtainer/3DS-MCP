@@ -9,6 +9,11 @@ switch on the console, off by default and turned on only by a real press on its 
 ``--settle`` (AU4c, plan 8.2) needs no typing: it sends STATUS and at most one file read, says where the open update ended and settles
 the ledger (``autoupdate.end_of`` holds the words). It works while the UNKNOWN latch is set and never clears it.
 
+``--apply`` (AU4c2, plan 4.7) runs the whole update (``autoupdate.run_flow``) after a person at a Terminal typed the new build's first 8
+SHA digits. The same caveat holds: this check stops accidents, not an agent; the lock is the auto-update switch on the console. It
+refuses (exit 2, nothing sent) without a Terminal, while the UNKNOWN latch is set, and while another process holds the console's lock.
+Exit codes of ``--apply``: 0 updated (a fresh read says the new module runs), 1 failed or unknown, 2 nothing was sent.
+
 All three take the machine lock of the console's own state folder. Exit codes: 0 done (``--settle``: the new module runs, or nothing is open), 1 the console could not be read (``--settle``: any other
 end), 2 refused or not a Terminal or the lock is held
 (nothing was changed), 1 the console could not be read.
@@ -29,6 +34,7 @@ from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina import autoupdate, install
 from threeds_mcp.rosalina.guards import frozen_key_ok
 from threeds_mcp.rosalina.ledger import BuildRow, Ledger, LedgerError, LedgerStore, OpenRow
+from threeds_mcp.server import latchfiles
 from threeds_mcp.server.machinelock import MachineLock
 
 NO_TERMINAL = "needs a person at a Terminal; nothing was changed."
@@ -168,15 +174,7 @@ def run_clear_stop(
 
 def _write_end(store: LedgerStore, end: autoupdate.End, open_row: OpenRow, now: float) -> None:
     """Put the ledger change an end asks for on disk (``LedgerError`` or ``OSError`` when it cannot be)."""
-    step = end.ledger
-    if step.action == autoupdate.SUCCESS:
-        store.record_success(open_row.new, now)
-    elif step.action == autoupdate.CLEAR_OPEN:
-        store.clear_open()
-    elif step.action == autoupdate.ROLLBACK:
-        store.record_rollback(step.cause or "unknown", now, open_row.sitting)
-    elif step.action == autoupdate.STUCK_STOP:
-        store.record_stuck(step.reason or "the console could not finish an update", now)
+    autoupdate.write_end(store, end, open_row, now)
 
 
 def _no_open_text(status: Status | None, ledger: Ledger) -> str:
@@ -229,11 +227,8 @@ def _settle(out, err, name, target, cid, link_factory, now) -> int:
         fs = FsOps(lk)
         read = fs.status()
         status = read.value if read.kind is ResultKind.OK else None
-        if status is not None and open_row is not None and autoupdate.classify(status, open_row) is autoupdate.View.OLD_RUNS \
-                and autoupdate.needs_result_file(status, open_row):
-            got = fs.get(autoupdate.RESULT_FILE, autoupdate.RESULT_FILE_CAP)
-            if got.kind is ResultKind.OK and isinstance(got.value, bytes):  # a failed read is "no digit", never UNKNOWN
-                file_digit = autoupdate.parse_result_file(got.value)
+        if status is not None and open_row is not None:  # a failed file read is "no digit", never UNKNOWN
+            file_digit = autoupdate.result_digit_for(fs, status, autoupdate.classify(status, open_row), open_row)
     if open_row is None:
         print(_no_open_text(status, ledger), file=out)
         return 0 if status is not None else 1
@@ -247,3 +242,81 @@ def _settle(out, err, name, target, cid, link_factory, now) -> int:
               f"({exc.__class__.__name__}); run --settle again.", file=err)
         return 1
     return 0 if end.kind is ResultKind.OK else 1
+
+
+def default_link_factory(target: link.LinkTarget) -> link.Link:
+    """A link with the real neutral step (the restart and the input disarm need it)."""
+    from threeds_mcp.link.neutral import udp_neutral_step
+
+    return link.Link(target, neutral_step=udp_neutral_step(target.host))
+
+
+def run_apply(
+    out: TextIO,
+    err: TextIO,
+    *,
+    target: link.LinkTarget | None,
+    set_name: str | None,
+    build_dir: Path | None = None,
+    console_id: str | None = None,
+    sitting: bool = False,
+    no_commit: bool = False,
+    ask: Callable[[str], str] = input,
+    is_tty: bool = False,
+    link_factory: Callable[[link.LinkTarget], link.Link] = default_link_factory,
+    now: Callable[[], float] = time.time,
+) -> int:
+    """Run one module update to the end. Exit 0 updated; 1 failed or unknown (the words say which, and what to do); 2 nothing was sent."""
+    name = "3ds-mcp rosalina update --apply"
+    cid = console_id or config.ONE_CONSOLE_ID
+    if no_commit and not sitting:
+        print(f"{name}: --no-commit is only for --sitting. Nothing was sent.", file=err)
+        return 2
+    if not is_tty:
+        print(f"{name}: needs a person at a Terminal; nothing was sent.", file=err)
+        return 2
+    if target is None:
+        print(f"{name}: no link key is stored; pair first (`3ds-mcp pair`). Nothing was sent.", file=err)
+        return 2
+    state_dir = config.console_state_dir(cid)
+    latch = latchfiles.read_latch(state_dir)
+    if latch is not None:
+        print(f"{name}: a past update or restart ended without a known result ({latch}). Check the console, then use "
+              f"`3ds-mcp rosalina update --settle` and clear the latch by hand. Nothing was sent.", file=err)
+        return 2
+    lock, held = _locked(cid)
+    if lock is None:
+        print(f"{name}: {held.replace('Nothing was changed.', 'Nothing was sent.')}", file=err)
+        return 2
+    try:
+        return _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now)
+    finally:
+        lock.release()
+
+
+def _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now) -> int:
+    try:
+        build = install.load_build(build_dir or install.DEFAULT_BUILD_DIR, False, set_name)
+    except install.InstallError as exc:
+        print(f"{name}: {exc}. Nothing was sent.", file=err)
+        return 2
+    store = LedgerStore(config.console_state_dir(cid))
+
+    def confirm(old: BuildRow, new: BuildRow) -> bool:
+        print(f"console {cid}: update the module from build {old.build} ({old.set}) to build {new.build} ({new.set}).\n"
+              f"If the check fails the console goes back by itself.\n"
+              f"Close any app first; lid open, on the charger, and leave the console alone until this ends.", file=out)
+        typed = ask(f"To go on type the new build's first 8 SHA digits ({new.sha256[:8]}): ").strip().lower()
+        if typed != new.sha256[:8].lower():
+            print(f"{name}: the digits were not typed exactly; nothing was sent.", file=err)
+            return False
+        return True
+
+    with link_factory(target) as lk:
+        outcome = autoupdate.run_flow(lk, build, store, sitting=sitting, no_commit=no_commit, confirm=confirm,
+                                      say=lambda text: print(text, file=out), now=now, console_id=cid)
+    if outcome.kind is ResultKind.OK:
+        print(outcome.text, file=out)
+        return 0
+    print(f"{name}: {outcome.code}: {outcome.text}", file=err)
+    return 2 if outcome.kind is ResultKind.REFUSED else 1
