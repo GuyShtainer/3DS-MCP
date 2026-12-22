@@ -29,6 +29,7 @@ from threeds_mcp.files import errfcheck
 from threeds_mcp.files.crashdecode import candidate_frames, report_data, summary
 from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
+from threeds_mcp.files.ftpconn import Absent, Done
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import IMAGE_EXTENSIONS, PathError, basename, canonical, is_image_path, is_under, key
@@ -48,8 +49,10 @@ from threeds_mcp.screens.image import ImageError, encode_png
 from threeds_mcp.screens.templates import TemplateError, TemplateStore
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.ftprun import FtpRunner, fault_result, with_route
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
+from threeds_mcp.server.routing import check_requested
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
@@ -605,9 +608,10 @@ def build_link_file_tools(
 
 def build_file_tools(
     console: Console, files: SdFiles, *, put_sources: Callable[[], Sequence[str]] = default_put_sources,
-    link_files: LinkFiles | None = None,
+    link_files: LinkFiles | None = None, ftp: FtpRunner | None = None,
 ) -> list[ToolSpec]:
-    """Return the file tool specs, bound to ``console`` and the real ``files`` service.
+    """Return the file tool specs, bound to ``console`` and the real ``files`` service. ``ftp`` is this console's FTP road
+    (FTP-PLAN; ``n3ds_exists`` is its first user): None builds none, and ``route="ftp"`` is then REFUSED.
 
     ``put_sources`` returns the host directories (besides the run folder) a put may read from; by default the
     ``put_sources`` list of ``console.toml``, read afresh on every call.
@@ -752,16 +756,54 @@ def build_file_tools(
 
         return await _link_run(session, "n3ds_ls", f"ls {path}", _read_call(lambda o, t, b: o.list(t, b), target, "list"), decision, done)
 
-    async def n3ds_exists(session: GateSession, path: str) -> ToolResult:
+    async def _ftp_exists(session: GateSession, path: str, requested: str) -> Any:
+        """The FTP road of ``exists``: an ``FtpOutcome`` (its ``result`` None: no ftpd, the caller goes on). The fence runs on the open
+        connection, before the one command that names the path."""
+        from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
+
+        def work(conn: Any, marks: Any) -> ToolResult:
+            fenced = read_fence(link_files, "stat", path)  # type: ignore[arg-type]
+            if fenced.refusal is not None:
+                return with_route(fenced.refusal)
+            shown = shown_path(link_files, fenced.path)  # type: ignore[arg-type]
+            got = conn.stat(fenced.path)
+            if isinstance(got, Done):
+                return ok(f"{shown} exists", exists=True, is_dir=got.value.is_dir, size=got.value.size)
+            if isinstance(got, Absent):
+                return ok(f"{shown} does not exist", exists=False)
+            return fault_result(got, f"exists {shown}")
+
+        return await ftp.run(session, "exists", work, forced=requested == "ftp")  # type: ignore[union-attr]
+
+    async def n3ds_exists(session: GateSession, path: str, route: str = "auto") -> ToolResult:
         """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows. On the link route the
-        scope is the same read list plus `/luma/dumps` (not the console's wider reach)."""
+        scope is the same read list plus `/luma/dumps` (not the console's wider reach). `route`: auto (default: link, then FTP,
+        then stock), link, ftp or stock; a road that is not there is REFUSED and never replaced. The reply names its road."""
+        try:
+            requested = check_requested(route)
+        except ValueError as exc:
+            return refused(Reason.BAD_ARGUMENT, str(exc))
         if (barred := image_refusal(path)) is not None:
             return barred
-        if link_files is not None and (road := await link_files.runner.decide("n3ds_exists")).route == "link" and road.refusal is None:
+        road = await link_files.runner.decide("n3ds_exists", requested=requested) if link_files is not None else None
+        if road is not None and requested == "link" and road.refusal is not None:
+            return road.refusal  # the named road is not there: nothing sent, no other road
+        if road is not None and road.route == "link" and road.refusal is None:
             return await _link_exists(session, path, road)
+        if requested == "link":
+            return refused(Reason.LINK_UNREACHABLE, "the link route is not set up on this server")
+        missed: Any = None  # an FtpOutcome whose look found no ftpd: its note goes on the stock answer
+        if road is not None and road.try_ftp and ftp is not None:
+            outcome = await _ftp_exists(session, path, requested)
+            if outcome.result is not None:
+                return outcome.result
+            missed = outcome
+        elif requested == "ftp":
+            return with_route(refused(Reason.FTP_UNREACHABLE, "exists over FTP: FTP is not set up for this console (no address)"))
         await session.require_gdb()  # the stock route needs the debugger (vFile); the link route does not
         found = await files.exists(path)
-        return ok(f"{path} {'exists' if found else 'does not exist'}", exists=found)
+        result = ok(f"{path} {'exists' if found else 'does not exist'}", exists=found, route="stock")
+        return missed.finish(result) if missed is not None else result
 
     async def n3ds_get(session: GateSession, path: str, offset: int | None = None, length: int | None = None) -> ToolResult:
         """Read a file from the SD card (manifest logs/saves/writable, sdmc:/3ds-mcp/, own shots, read_paths).

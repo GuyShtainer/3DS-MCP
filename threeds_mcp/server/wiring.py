@@ -70,6 +70,7 @@ from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.server.ftprun import FtpRunner
 from threeds_mcp.gdb.hostfence import HostFence, is_host
 from threeds_mcp.install.hbldr_route import HbldrRoute, HostRunState
 from threeds_mcp.install.hbput import LinkHbFiles
@@ -107,7 +108,7 @@ from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.releaserecord import build_release_watch
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
 from threeds_mcp.server.linkwatch import LinkWatch
-from threeds_mcp.server.routing import RouteTable
+from threeds_mcp.server.routing import FtpLook, RouteTable
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
 
@@ -365,6 +366,7 @@ def build_wiring(
         record_reader=run_record_reader(run),
     )  # fmt: skip
     link_files = LinkFiles(runner, files.policy)  # the Mac's first wall and read list; grants widen the link wall only
+    ftp = _ftp_runner(host, console_id, routes, luma_version)  # FTP-F2a: this console's FTP road and its look at port 5000
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
     # read only after a ``hello``) and ``note_processes`` (every osdata read prunes hush entries of pids that are gone).
@@ -415,7 +417,7 @@ def build_wiring(
         *build_inspect_tools(client, debug, console.calibration),
         *build_break_tools(client, debug, console.calibration, WatchBook(), effects),  # N8: one book per wiring (one client, so one per console)
         *probe_specs,
-        *build_file_tools(console, files, link_files=link_files),
+        *build_file_tools(console, files, link_files=link_files, ftp=ftp),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
         *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched, on_unknown=wiring.job_latch),
         *build_grant_tools(runner, grant_view),
@@ -685,6 +687,30 @@ def _console_host() -> str | None:
         return read_console_config().host
     except ConfigError:
         return None
+
+
+def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Callable[[], str]) -> FtpRunner:
+    """The FTP road of one console (FTP-PLAN 3.4, 3.1, 4.7): host, the FTP port (``THREEDS_MCP_FTP_PORT`` on a loopback host), the look's
+    memory, and the two words the table of 3.1 needs: whether this Mac holds a link key for the console, and how many consoles are
+    configured. The login is read by the client from the console's settings (``login="config"``)."""
+    from threeds_mcp import consoles  # noqa: PLC0415
+    from threeds_mcp.config import ENV_FTP_PORT, loopback_port, read_rosalina_key  # noqa: PLC0415
+    from threeds_mcp.install.push import push_open  # noqa: PLC0415
+
+    port = loopback_port(ENV_FTP_PORT, host, FTPD_PORT)
+
+    def holds_key() -> bool:
+        try:
+            return read_rosalina_key(console_id) is not None
+        except (OSError, ConfigError, ValueError):
+            return False  # an unreadable key file is "no key" here, as in ``_detector``
+
+    def answers() -> object:  # what the look's silent listener waits for: the link's or the debugger's answer changing
+        found = routes.detection
+        return (None if found is None else (found.route, found.code), bool(luma_version()))
+
+    look = FtpLook(time.monotonic, answers=answers, pushing=lambda: push_open(host, port))
+    return FtpRunner(host, port, look, routes, holds_key=holds_key, consoles=lambda: len(consoles.configured_ids()), console_id=console_id)
 
 
 def _detector(host: str | None, console_id: str = ONE_CONSOLE_ID) -> Callable[[], Any] | None:
