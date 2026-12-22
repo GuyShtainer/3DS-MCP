@@ -46,6 +46,14 @@
 #define STREAM_F_SAME 0x0001u /* frame flag bit 0 */
 #define STREAM_F_STOPPED 0x0002u /* frame flag bit 1: the stream ended by itself (v3.4) */
 #define STREAM_STOPPED_LEN 6u
+/* F1: the stopped record of a stream that put nothing on the wire for tune.noframe_ms is MCP_E_IO with this detail:
+ * bits 24..31 the main reason (STREAM_WHY_*), bits 16..23 frames dropped as stale, 8..15 refused by the socket, 0..7
+ * replaced by a newer capture (each count saturates at 255). */
+#define STREAM_WHY_STALE 1u    /* most drops: a finished frame was older than stale_ms at its turn */
+#define STREAM_WHY_REFUSED 2u  /* most drops: the socket took no byte of a new frame */
+#define STREAM_WHY_REPLACED 3u /* most drops: a waiting frame was replaced by a newer capture before it was sent */
+#define STREAM_WHY_ERRORS 5u   /* most drops: encode errors (L2: counted in n_errors, not in a drop count) */
+#define STREAM_WHY_SILENT 4u   /* no drop at all: no frame was ever finished (mcp_enc makes nothing) */
 #define STREAM_PIN_MASK 0x007Eu /* STREAM_START / SET frame flags: bit n (1..6) = rung n is never taken */
 #define STREAM_RUNG_SHIFT 4u  /* frame flag bits 4..7 */
 #define STREAM_JPEG_FMT 16u   /* image header format code of a JPEG (PROTOCOL.md 9) */
@@ -91,6 +99,7 @@ typedef struct {
     uint32_t stale_ms;      /* a finished frame older than this when its turn to be sent comes is dropped (PLAN 5.6) */
     uint32_t send_stall_ms; /* a frame partly sent: the link closes when no byte was taken for this long (H3) */
     uint32_t err_stop_ms;   /* an encoder error (not TOO_BIG) that lasts this long stops the stream (H3) */
+    uint32_t noframe_ms;    /* F1: no frame accepted by the socket for this long (nothing half sent): a stopped record says why */
 } StreamTune;
 
 extern const StreamTune STREAM_TUNE_DEFAULT;
@@ -178,7 +187,11 @@ typedef struct StreamCtx {
     uint32_t payload_len;
     uint64_t same_tick;
     uint32_t ready_ms;
-    uint32_t last_start_ms;               /* when the last capture began (pacing) */
+    uint32_t last_start_ms;               /* when the last capture began (pacing); mcp_enc's clock only */
+    uint8_t started;                      /* F1: a capture has begun since START (the first one is due at once, whatever the clocks) */
+    uint32_t pump_ms;                     /* F1: mcp_net's clock at its last pump pass: an age on mcp_net's own clock, skew-free */
+    uint32_t errors_at_start;             /* L2: n_errors when this stream began (the stop reason counts only this stream's errors) */
+    uint32_t noframe_from_ms;             /* M3: mcp_net's clock when its last pump gap over 500 ms ended (the no-frame count starts no earlier) */
     uint32_t last_emit_ms;                /* last real or same frame accepted by the socket */
     uint32_t refused_since_ms;            /* the socket has taken nothing since this time (stalled-peer clock) */
     uint8_t refusing;
@@ -204,6 +217,8 @@ typedef struct StreamCtx {
     uint32_t last_key;                    /* the settings and screen set of the last frame sent */
     int last_valid;
     uint32_t n_real, n_same, n_dropped, n_skipped, n_errors; /* counters, for STATUS and the tests */
+    uint32_t n_drop_stale, n_drop_refused, n_drop_replaced, n_drop_unusable; /* F1: n_dropped by reason (the close paths are in none) */
+    uint32_t skew_ms;                     /* F1: the most a cross-thread clock read was seen behind the other (0 = never) */
     /* mcp_enc only (buf_enc and the encoder's state) */
     uint8_t strip[SHOT_STRIP_BYTES];
     McpJpegStore store;

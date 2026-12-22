@@ -642,9 +642,11 @@ static void test_stalled_peer(void)
         rc |= stream_step(&g_c);
     }
     expect(rc == 0 && stream_running(&g_c), "a peer that takes nothing: the link stays, the stream stays");
-    dropped = g_st.n_dropped;
-    expect(dropped >= 10u && g_st.n_real == 0u, "frames dropped, none counted as sent");
-    expect(g_st.lad.rung >= RUNG_DROP, "the drops step the ladder down");
+    dropped = g_st.n_dropped; /* F3: the first frame is kept (younger than stale_ms), not dropped each pass */
+    expect(dropped == 0u && g_st.n_real == 0u && g_st.state == STREAM_SENDING, "the frame is kept, none counted as sent");
+    tick(300);
+    (void)stream_step(&g_c);
+    expect(g_st.n_dropped == 1u && g_st.n_drop_refused == 1u && g_st.n_real == 0u, "past stale_ms: dropped, counted as refused");
     /* it reads again: frames flow */
     px.net_room_on = 0;
     {
@@ -657,7 +659,9 @@ static void test_stalled_peer(void)
         }
         expect(cnt >= 1 && g_f[cnt - 1].h.type == PT_FRAME, "after the peer reads again: a frame");
     }
-    /* never reading for MCP_SEND_STALL_MS: the link closes */
+    /* F1: a peer that takes no byte of any frame for noframe_ms is stopped with a record (which cannot go out on a
+     * socket that takes nothing, so the link closes); the 60 s MCP_SEND_STALL_MS rule now only backs a stalled stream
+     * whose frames are accepted in part (test_resumable) */
     px.net_room_on = 1;
     px.net_room = 0;
     rc = 0;
@@ -666,8 +670,8 @@ static void test_stalled_peer(void)
         tick(100);
         rc = stream_step(&g_c);
     }
-    expect(rc == 1, "no byte accepted for MCP_SEND_STALL_MS: close");
-    expect(k >= 600, "and not before");
+    expect(rc == 1, "no byte accepted for noframe_ms: stopped, the link closes");
+    expect(k >= 25 && k <= 45 && !stream_running(&g_c), "and not before noframe_ms (about 3 s)");
     px.net_room_on = 0;
 
     px.net_room_on = 0;
@@ -1264,7 +1268,7 @@ static void test_ring_ticks(void)
     px.net_room_on = 1; /* the socket takes nothing: a refused frame */
     px.net_room = 0;
     px.net_room_conn = g_s.conn;
-    for (k = 0; k < 3; k++) {
+    for (k = 0; k < 25; k++) { /* F3: a refused frame is kept up to stale_ms, then dropped */
         poke(10u + (unsigned)k);
         tick(100);
         (void)stream_step(&g_c);
@@ -1306,6 +1310,338 @@ static void test_start_busy_jpeg(void)
            "START once the JPEG side is idle: OK");
 }
 
+/* ---- F1: cross-core clock skew and the no-frame stopped record ------------------------------------------------------- */
+
+/* mcp_enc's clock is `skew` ms off mcp_net's (S-FIT row C: every frame dropped as stale, zero frames on the wire). The
+ * encoder-side calls run with px.skew_ms set, the pump without. +50: the stamp is ahead of net's now (the old unsigned
+ * difference wrapped); -3000: the stamp is 3 s behind (the old compare called it stale). */
+static void enc_side(uint32_t skew, int (*fn)(void))
+{
+    px.skew_ms = skew;
+    (void)fn();
+    px.skew_ms = 0u;
+}
+
+static int fn_want_and_encode(void)
+{
+    return (stream_want_frame(&g_c, plat_now_ms()) == 1 && stream_encode(&g_c) == 0) ? 1 : 0;
+}
+
+static void test_skew(void)
+{
+    static const uint32_t skews[2] = { 50u, 0u - 3000u };
+    unsigned k;
+    for (k = 0; k < 2u; k++) {
+        RFrame r;
+        int closed = 0;
+        int cnt;
+        const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+        expect(world(MCP_ROLE_STREAM) == 0, "skew: open");
+        expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "skew: START");
+        tick(100);
+        enc_side(skews[k], fn_want_and_encode);
+        expect(g_st.state == STREAM_READY, "skew: a frame is ready");
+        tick(5);
+        expect(stream_pump(&g_c, &g_s) == 0, "skew: pump");
+        cnt = collect(g_f, 4);
+        expect(cnt == 1 && check_real(&g_f[0], 1, 0) == 1u, "skew: the frame goes out, not dropped as stale");
+        expect(g_st.n_drop_stale == 0u && g_st.n_real == 1u, "skew: no stale drop counted");
+    }
+    /* mcp_enc 300 ms behind: an unchanged picture inside same_ms is NOT a SAME (the old compare wrapped to "due") */
+    {
+        RFrame r;
+        int closed = 0;
+        int cnt;
+        const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+        expect(world(MCP_ROLE_STREAM) == 0, "skew same: open");
+        expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "skew same: START");
+        tick(100);
+        enc_side(0u - 300u, fn_want_and_encode);
+        tick(5);
+        expect(stream_pump(&g_c, &g_s) == 0 && collect(g_f, 4) == 1, "skew same: the real frame");
+        tick(100);
+        enc_side(0u - 300u, fn_want_and_encode);
+        expect(g_st.state == STREAM_IDLE && g_st.n_skipped >= 1u, "skew same: nothing to send inside same_ms");
+        tick(5);
+        expect(stream_pump(&g_c, &g_s) == 0, "skew same: pump");
+        cnt = collect(g_f, 4);
+        expect(cnt == 0, "skew same: no SAME record sent early");
+    }
+}
+
+/* n pump passes 250 ms apart (mcp_net is there, mcp_enc makes nothing). */
+static void pump_steps(unsigned n)
+{
+    unsigned k;
+    for (k = 0; k < n; k++) {
+        tick(250);
+        (void)stream_pump(&g_c, &g_s);
+    }
+}
+
+static void test_noframe_note(void)
+{
+    RFrame r;
+    int closed = 0;
+    unsigned code = 0;
+    uint32_t detail = 0;
+    int cnt;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    /* mcp_enc makes nothing at all: after noframe_ms the Mac is told, reason SILENT */
+    expect(world(MCP_ROLE_STREAM) == 0, "noframe: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "noframe: START");
+    pump_steps(11u); /* 2750 ms of pump passes 250 ms apart (a gap over 500 ms would restart the count: M3) */
+    expect(stream_running(&g_c) && collect(g_f, 4) == 0, "noframe: before the time, silent");
+    pump_steps(3u);
+    cnt = collect(g_f, 4);
+    expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_SILENT && (detail & 0xFFFFFFu) == 0u,
+           "noframe: stopped record IO, reason SILENT, no drops");
+    expect(!stream_running(&g_c) && !g_arena_used, "noframe: the stream is stopped, arena back");
+    /* every frame stale: the reason is STALE and the stale count is in the detail */
+    expect(world(MCP_ROLE_STREAM) == 0, "noframe stale: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "noframe stale: START");
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0, "noframe stale: a frame is ready");
+    tick(STREAM_TUNE_DEFAULT.stale_ms + 500u);
+    expect(stream_pump(&g_c, &g_s) == 0 && g_st.n_drop_stale == 1u && stream_running(&g_c), "noframe stale: dropped as stale, still running");
+    pump_steps(10u); /* the 2.5 s gap restarted the no-frame count (M3): 2500 ms more is still inside noframe_ms */
+    expect(stream_running(&g_c), "noframe stale: the count restarted after the pump gap");
+    pump_steps(4u);
+    cnt = collect(g_f, 4);
+    expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_STALE && ((detail >> 16) & 0xFFu) == 1u,
+           "noframe stale: stopped record IO, reason STALE, one stale drop");
+}
+
+/* F3: a socket that refuses the first byte of a frame for a moment does not cost the frame: it is kept and sent when the
+ * socket takes it, as long as it is younger than stale_ms; older, it is dropped and counted as refused. */
+static void test_refused_retry(void)
+{
+    RFrame r;
+    int closed = 0;
+    int cnt;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "retry: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "retry: START");
+    px.net_room_on = 1;
+    px.net_room = 0;
+    tick(100);
+    expect(stream_step(&g_c) == 0 && g_st.state == STREAM_SENDING && g_st.n_dropped == 0u, "retry: refused first byte, the frame is kept");
+    tick(400);
+    expect(stream_pump(&g_c, &g_s) == 0 && g_st.state == STREAM_SENDING && g_st.n_dropped == 0u, "retry: still kept inside stale_ms");
+    px.net_room_on = 0;
+    tick(5);
+    expect(stream_pump(&g_c, &g_s) == 0, "retry: pump once the socket takes bytes");
+    cnt = collect(g_f, 4);
+    expect(cnt == 1 && check_real(&g_f[0], 1, 0) == 1u && g_st.n_real == 1u && g_st.n_drop_refused == 0u, "retry: the kept frame went out intact");
+    /* refused for longer than stale_ms: dropped and counted */
+    poke(9);
+    px.net_room_on = 1;
+    px.net_room = 0;
+    tick(100);
+    (void)stream_step(&g_c);
+    expect(g_st.state == STREAM_SENDING, "retry: second frame kept");
+    tick(STREAM_TUNE_DEFAULT.stale_ms + 100u);
+    (void)stream_pump(&g_c, &g_s);
+    expect(g_st.state == STREAM_IDLE && g_st.n_drop_refused == 1u && g_st.n_dropped == 1u, "retry: older than stale_ms, dropped as refused");
+    px.net_room_on = 0;
+}
+
+/* M2: the no-frame stop of a socket that takes no byte closes the link at once; it does not queue the note through
+ * send_all (a 60 s spin of mcp_net, which freezes every session). Host time is manual, so the spin shows as elapsed time. */
+static void test_refused_stop_closes_at_once(void)
+{
+    RFrame r;
+    int closed = 0;
+    int k;
+    int rc = 0;
+    uint32_t t0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "m2: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "m2: START");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 0;
+    t0 = px.now_ms;
+    for (k = 0; k < 200 && rc == 0; k++) {
+        poke(200u + (unsigned)k);
+        tick(100);
+        rc = stream_step(&g_c);
+    }
+    expect(rc == 1 && !stream_running(&g_c), "m2: refusing socket, no-frame stop: the link closes");
+    expect((g_st.note_detail >> 24) == STREAM_WHY_REFUSED, "m2: the reason is REFUSED");
+    expect((uint32_t)(px.now_ms - t0) <= STREAM_TUNE_DEFAULT.noframe_ms + 500u, "m2: at once, no 60 s send_all spin");
+    px.net_room_on = 0;
+}
+
+/* M3: mcp_net away for 3 s (a slow raw shot on the control session) must not stop a stream that was healthy. */
+static void test_pump_gap_restarts_count(void)
+{
+    RFrame r;
+    int closed = 0;
+    unsigned k;
+    int rc = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "m3: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "m3: START");
+    for (k = 0; k < 5u; k++) {
+        poke(300u + k);
+        tick(100);
+        rc |= stream_step(&g_c);
+    }
+    expect(rc == 0 && g_st.n_real >= 1u, "m3: frames flow first");
+    tick(3000);
+    expect(stream_pump(&g_c, &g_s) == 0 && stream_running(&g_c), "m3: the first pass after a 3 s gap does not stop the stream");
+    for (k = 0; k < 10u; k++) {
+        poke(400u + k);
+        tick(100);
+        rc |= stream_step(&g_c);
+    }
+    expect(rc == 0 && stream_running(&g_c), "m3: and it keeps running");
+}
+
+/* F1 (a): older REPLACED drops, then a socket that refuses everything and no held frame: the stop still closes the link
+ * at once and sends no note, whatever the largest count is. */
+static void test_refused_stop_with_older_replaced(void)
+{
+    RFrame r;
+    int closed = 0;
+    int k;
+    int rc = 0;
+    uint32_t t1;
+    unsigned code = 0;
+    uint32_t detail = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "f1a: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "f1a: START");
+    for (k = 0; k < 5; k++) { /* the encoder runs and mcp_net does not: each new frame replaces the waiting one */
+        poke(500u + (unsigned)k);
+        tick(100);
+        expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0, "f1a: a frame is ready");
+    }
+    expect(g_st.n_drop_replaced == 4u, "f1a: four replaced drops");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 0;
+    tick(100);
+    expect(stream_pump(&g_c, &g_s) == 0 && g_st.state == STREAM_SENDING && g_st.tx_off == 0u, "f1a: the socket refuses the first byte, frame kept");
+    tick(STREAM_TUNE_DEFAULT.stale_ms + 100u);
+    expect(stream_pump(&g_c, &g_s) == 0 && g_st.state == STREAM_IDLE && g_st.n_drop_refused == 1u, "f1a: dropped as refused, nothing held");
+    t1 = px.now_ms;
+    for (k = 0; k < 40 && rc == 0 && stream_running(&g_c); k++) {
+        tick(250);
+        rc = stream_pump(&g_c, &g_s);
+    }
+    expect(rc == 1 && !stream_running(&g_c), "f1a: refusing socket, REPLACED the largest count: the link closes");
+    expect((g_st.note_detail >> 24) == STREAM_WHY_REPLACED, "f1a: the reason is REPLACED");
+    expect((uint32_t)(px.now_ms - t1) <= STREAM_TUNE_DEFAULT.noframe_ms + 750u, "f1a: at once, no send_all spin");
+    px.net_room_on = 0;
+    expect(find_note(g_f, collect(g_f, 8), &code, &detail) < 0, "f1a: no note was sent");
+}
+
+/* F1 (b) and (c): the first frame is ready late, so the refused count is still 0 at the stop: the link closes, the reason is
+ * REFUSED (not SILENT); the next START is accepted and sends a frame. */
+static void test_refused_late_first_frame(void)
+{
+    RFrame r;
+    int closed = 0;
+    int k;
+    int rc = 0;
+    int cnt;
+    unsigned code = 0;
+    uint32_t detail = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "f1b: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "f1b: START");
+    pump_steps(6u); /* 1500 ms with no frame */
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 0;
+    poke(600u);
+    tick(100);
+    expect(stream_step(&g_c) == 0 && g_st.state == STREAM_SENDING && g_st.tx_off == 0u && g_st.n_drop_refused == 0u,
+           "f1b: a late first frame is held, refused less than 2 s ago");
+    for (k = 0; k < 20 && rc == 0 && stream_running(&g_c); k++) {
+        tick(250);
+        rc = stream_pump(&g_c, &g_s);
+    }
+    expect(rc == 1 && !stream_running(&g_c), "f1b: the stop closes the link");
+    expect((g_st.note_detail >> 24) == STREAM_WHY_REFUSED, "f1b: the reason is REFUSED, not SILENT");
+    expect(find_note(g_f, collect(g_f, 8), &code, &detail) < 0, "f1b: no note was sent");
+    expect(!g_arena_used && g_st.state == STREAM_IDLE, "f1c: the held frame is freed, the state is IDLE");
+    px.net_room_on = 0;
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "f1c: a new START is accepted");
+    poke(700u);
+    tick(100);
+    (void)stream_step(&g_c);
+    cnt = collect(g_f, 8);
+    expect(cnt >= 1 && g_st.n_real >= 1u, "f1c: and it sends a frame");
+}
+
+/* F2: a pump gap moves the no-frame base forward by its length; two gaps in a row on a dead stream still stop it once 3 s of
+ * pumped time have passed without a frame. */
+static void test_two_gaps_do_not_restart(void)
+{
+    RFrame r;
+    int closed = 0;
+    int k;
+    int stopped_at = -1;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "f2: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "f2: START");
+    pump_steps(8u); /* 2000 ms of silence */
+    tick(1500);
+    expect(stream_pump(&g_c, &g_s) == 0 && stream_running(&g_c), "f2: gap one: running, 2000 ms of silence still counted");
+    pump_steps(1u);
+    tick(1000);
+    expect(stream_pump(&g_c, &g_s) == 0 && stream_running(&g_c), "f2: gap two: running");
+    for (k = 1; k <= 8 && stopped_at < 0; k++) {
+        tick(250);
+        (void)stream_pump(&g_c, &g_s);
+        if (!stream_running(&g_c)) {
+            stopped_at = k;
+        }
+    }
+    expect(stopped_at > 0 && stopped_at <= 4, "f2: the dead stream stops within 1 s of pumped time after the second gap");
+}
+
+/* L1: a frame kept after a refused first byte (SENDING, nothing on the wire) is freed by a stop, not kept to be sent later. */
+static void test_stop_frees_unsent_frame(void)
+{
+    RFrame r;
+    int closed = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "l1: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "l1: START");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 0;
+    tick(100);
+    expect(stream_step(&g_c) == 0 && g_st.state == STREAM_SENDING && g_st.tx_off == 0u, "l1: first byte refused, the frame is kept");
+    stream_stop(&g_c);
+    expect(!g_arena_used && stream_quiesced(&g_c), "l1: the stop frees the frame that never left");
+    px.net_room_on = 0;
+    tick(5);
+    (void)stream_step(&g_c);
+    expect(collect(g_f, 4) == 0, "l1: nothing of it is sent afterwards");
+}
+
+/* L2: errors that outnumber every drop count give reason ERRORS, not SILENT. */
+static void test_noframe_reason_errors(void)
+{
+    RFrame r;
+    int closed = 0;
+    int cnt;
+    unsigned code = 0;
+    uint32_t detail = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "l2: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "l2: START");
+    g_st.n_errors += 5u;
+    pump_steps(14u);
+    cnt = collect(g_f, 4);
+    expect(find_note(g_f, cnt, &code, &detail) >= 0 && code == MCP_E_IO && (detail >> 24) == STREAM_WHY_ERRORS, "l2: stopped record IO, reason ERRORS");
+}
+
 int main(void)
 {
     test_rungs();
@@ -1330,6 +1666,16 @@ int main(void)
     test_modes();
     test_ring_ticks();
     test_start_busy_jpeg();
+    test_skew();
+    test_noframe_note();
+    test_refused_retry();
+    test_refused_stop_closes_at_once();
+    test_pump_gap_restarts_count();
+    test_refused_stop_with_older_replaced();
+    test_refused_late_first_frame();
+    test_two_gaps_do_not_restart();
+    test_stop_frees_unsent_frame();
+    test_noframe_reason_errors();
     printf("test_stream: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

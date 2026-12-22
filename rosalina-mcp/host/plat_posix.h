@@ -126,6 +126,7 @@ typedef struct {
     PxCopyHook hook;
     int manual_time; /* 1: plat_now_ms returns now_ms and plat_sleep_ms advances it */
     uint32_t now_ms;
+    uint32_t skew_ms; /* added to plat_now_ms in manual time: one core's clock ahead of another's (stream F1 tests) */
     uint64_t ticks;
     uint8_t key[32];
     int have_key;

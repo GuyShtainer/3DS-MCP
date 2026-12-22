@@ -417,7 +417,8 @@ static void pump_all(void)
             close_conn(i);
     if (c->stream != NULL)
     {
-        /* N3: sess, tx_sess and note_sess are read without plat_lock on purpose: only mcp_net (this thread) ever writes them. */
+        /* N3: sess, tx_sess and note_sess are read without plat_lock on purpose: mcp_net writes them, and mcp_enc writes note_sess and sess
+         * in its stop path (stream_encode, stop_locked); the read is one word and stream_pump re-checks under the lock, so the worst case is one pass late. */
         Session *ss = c->stream->sess;
         if (ss == NULL)
             ss = (c->stream->tx_sess != NULL) ? c->stream->tx_sess : c->stream->note_sess;

@@ -49,6 +49,20 @@ SCREENS_BIT = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
 STOP_WAIT_S = 6.0  # real seconds stop() waits for the receiver thread
 
 
+STOP_REASONS = {1: "stale", 2: "refused", 3: "replaced", 4: "silent", 5: "errors"}  # the console's no-frame stop, cmd_stream.c
+
+
+def decode_stop_detail(detail: int) -> dict[str, object]:
+    """Decode a stopped record's ``detail`` (``reason<<24 | stale<<16 | refused<<8 | replaced``, each count saturating at 255).
+
+    Returns ``raw`` (the detail as sent), ``reason`` (the code), ``reason_text`` (``stale``, ``refused``, ``replaced``,
+    ``silent``, ``errors``, or ``none`` for 0 and ``unknown`` for any other code) and the drop counts ``stale``, ``refused``, ``replaced``."""
+    reason = (detail >> 24) & 0xFF
+    text = "none" if reason == 0 else STOP_REASONS.get(reason, "unknown")
+    return {"raw": detail, "reason": reason, "reason_text": text,
+            "stale": (detail >> 16) & 0xFF, "refused": (detail >> 8) & 0xFF, "replaced": detail & 0xFF}  # fmt: skip
+
+
 @dataclass(eq=False)
 class StreamRecord:
     """One FRAME record. ``kind`` is ``real``, ``same`` or ``stopped``. A real record holds the headers and the JPEG bytes
@@ -66,6 +80,11 @@ class StreamRecord:
     code: int = 0
     detail: int = 0
     _pixels: dict[str, Pixels] | None = field(default=None, repr=False)
+
+    @property
+    def stop_info(self) -> dict[str, object]:
+        """The decoded ``detail`` of a stopped record (see ``decode_stop_detail``; ``raw`` keeps the sent value)."""
+        return decode_stop_detail(self.detail)
 
     @property
     def screens(self) -> tuple[str, ...]:
@@ -152,6 +171,14 @@ def _parse_real(frame: frames.Frame, arrived: float, asked: int, rung: int) -> S
                 raise frames.FrameError("a FRAME's picture is not a JPEG")
         return StreamRecord(frame.seq, "real", rung, arrived, headers=headers, jpegs=tuple(jpegs))
     raise frames.FrameError("the image headers of a FRAME do not add up to its payload")
+
+
+def _stop_words(record: StreamRecord) -> str:
+    """The decoded reason and drop counts, as the tail of a stopped message ("" when the detail names no reason)."""
+    info = record.stop_info
+    if not info["reason"]:
+        return ""
+    return f" ({info['reason_text']}; dropped stale {info['stale']}, refused {info['refused']}, replaced {info['replaced']})"
 
 
 @dataclass(frozen=True)
@@ -372,7 +399,7 @@ class StreamSession:
         if state == "lost":
             return _failed("stream_lost", "stream", f"the stream connection ended: {cause}")
         if state == "stopped" and stopped is not None:
-            return _failed("stream_stopped", "stream", f"the console stopped the stream: {frames.error_name(stopped.code)} detail {stopped.detail}")
+            return _failed("stream_stopped", "stream", f"the console stopped the stream: {frames.error_name(stopped.code)} detail {stopped.detail}{_stop_words(stopped)}")
         if newest is None:
             return _failed("no_frame", "stream", "the stream is running but no frame has arrived yet")
         names = tuple(which) if which is not None else newest.screens
