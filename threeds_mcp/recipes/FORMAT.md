@@ -168,8 +168,9 @@ recipe. `n3ds_sheet` reads the stored runs and says per row `passed`, `failed` o
 sends nothing to the console. The newest run of the row on the sheet's build decides. A row with a `person` is never
 `passed` by the machine: the verdict is `open` until a person judges. A row has exactly one of `recipe` and `blocked`.
 Row keys: `id` (a-z 0-9 -, unique), `title`, `recipe`, `person`, `blocked`, `evidence`. Evidence kinds name what the run
-folder must hold: `log` (transcript.jsonl), `shots` (the run's screenshots), `values` (results.json), `hash`
-(recipe/recipe.sha256); a pass with a kind missing is `open`. At most 40 rows; an unknown key is an error that names it.
+folder must hold: `log` (a file of the app's log saved in the run's `files/`), `shots` (a `shot-*.png` that starts with a
+picture's first bytes), `values` (a step in `recipe/steps.jsonl` that read the app and checked a value), `hash`
+(recipe/recipe.sha256); an empty file never counts, and a pass with a kind missing is `open`. At most 40 rows; an unknown key is an error that names it.
 
 ```toml
 schema = 1
