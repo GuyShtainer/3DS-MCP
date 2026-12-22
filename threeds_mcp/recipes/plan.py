@@ -308,6 +308,10 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
             raise RecipeError("invalid", f"{ctx.where(step)}: wait_global needs a value unless op is changed")
         _wait_checks(ctx, step, ctx.symbols[p["name"]], p.get("op", "eq"), p.get("value", 0))
         return [("n3ds_wait_for_global", args)], 0.0
+    if do == "wait_value":
+        return [("n3ds_wait_value", _wait_value_args(ctx, step))], 0.0
+    if do == "home_back":
+        return [("n3ds_home_and_back", {"app": app, **_only(p, "away_s")})], 0.0
     if do == "override":
         return [("n3ds_probe_override", {"app": app, "values": dict(p["values"])})], 0.0
     if do == "override_clear":
@@ -425,6 +429,28 @@ def _wait_checks(ctx: _Context, step: Step, symbol: Any, op: str, value: int) ->
         raise RecipeError("mismatch", f"{ctx.where(step)}: the value does not fit {symbol.name}'s {size} byte(s)")
 
 
+def _wait_value_args(ctx: _Context, step: Step) -> dict[str, Any]:
+    """The arguments of ``n3ds_wait_value``, refused at plan time where the tool would refuse them after the launch: a symbol
+    that is no integer, no ``value`` (unless ``op`` is ``changed``), a value outside the type's own range. ``already_ok`` is
+    the runner's key and is never sent."""
+    p = step.params
+    symbol, op = _symbol(ctx, step, p["name"]), p.get("op", "eq")
+    if symbol.type not in _INT_TYPES:
+        raise RecipeError(
+            "mismatch",
+            f"{ctx.where(step)}: wait_value takes an integer symbol; {symbol.name} is {symbol.type}. Use instead: a hold with "
+            "check op changed or same on the block, or expect_memory, or sleep and then expect_log",
+        )
+    if op != "changed":
+        if "value" not in p:
+            raise RecipeError("invalid", f"{ctx.where(step)}: wait_value needs a value unless op is changed")
+        bits, signed = int(symbol.type[1:]), symbol.type.startswith("i")
+        low, high = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+        if not low <= p["value"] <= high:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the value does not fit {symbol.name}'s {symbol.type} ({low} to {high})")
+    return {"app": ctx.manifest.name, **_only(p, "name", "op", "value", "timeout_s", "poll_ms")}
+
+
 def _compatible(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any]) -> None:
     """The check's operator and value fit the symbol's declared type (``n3ds_peek`` decodes with it)."""
     kind, op = symbol.type, check["op"]
@@ -461,8 +487,8 @@ def _guard_question(ctx: _Context, step: Step) -> str:
     """What the step may ask at the guard (PLAN 4.6.2)."""
     if step.do == "context" and (step.params["name"] in ("home", "fbi_main_0") or not ctx.flags("gdb_attach")):
         return f"n3ds_context {step.params['name']} asks you to confirm in the guard window"
-    if step.do == "home":
-        return "n3ds_home asks you to confirm in the guard window (the home context)"
+    if step.do in ("home", "home_back"):
+        return f"{STEP_TYPES[step.do].tools[0]} asks you to confirm in the guard window (the home context)"
     if step.do == "ask_human":
         return "asks you: " + step.params["say"]
     if step.do == "threedsx":

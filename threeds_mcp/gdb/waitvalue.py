@@ -13,6 +13,8 @@ from typing import Any
 
 import anyio
 
+from threeds_mcp.gdb.client import GdbError, HaltExpired
+from threeds_mcp.gdb.comeback import _pid_of
 from threeds_mcp.gdb.inspect import (
     HALT_FLOOR_FIRST_S,
     HALT_FLOOR_NEXT_S,
@@ -29,6 +31,7 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 
 WAIT_TIMEOUT_MIN_S = 1.0
 POLL_MS_MIN, POLL_MS_MAX = 400, 5000
+_LIST_TRIPS = 3  # ``n3ds_processes`` budgets three round trips of the RSP timeout for one list
 INT_BITS = {"u8": 8, "u16": 16, "u32": 32, "u64": 64, "i8": 8, "i16": 16, "i32": 32, "i64": 64}
 
 
@@ -65,7 +68,8 @@ def build_wait_value_tool(
         timeout = args.get("timeout_s", 10)
         wait = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout <= WAIT_TIMEOUT_MAX_S else WAIT_TIMEOUT_MAX_S
         per_read = calibration.param("halt_budget_s") + calibration.param("rsp_timeout_s")
-        return ToolBudget.of(wait + 10.0 + 30.0 + per_read + calibration.param("rsp_timeout_s"))
+        rsp = calibration.param("rsp_timeout_s")
+        return ToolBudget.of(wait + 10.0 + 30.0 + per_read + rsp + 2 * _LIST_TRIPS * rsp)  # the process list before and after
 
     def quiet(manifest: Any) -> None:
         """PROBE_HUSHED while a hush window is open (no packet), as ``n3ds_peek``."""
@@ -98,6 +102,18 @@ def build_wait_value_tool(
         plan(str(args.get("app", "")), str(args.get("name", "")), str(args.get("op", "eq")), args.get("value", 0),
              args.get("timeout_s", 10), args.get("poll_ms", 1000))  # fmt: skip
 
+    async def pid_now(process_name: str) -> tuple[bool, int | None]:
+        """(the list was read, the app's pid or None). The list halts nothing. Two processes of that name prove nothing."""
+        try:
+            return True, _pid_of(await client.processes(), process_name)
+        except HaltExpired:
+            raise
+        except (GdbError, Refused, TimeoutError, OSError):
+            return False, None
+
+    def unproven_run(why: str, **data: Any) -> ToolResult:
+        return failed(Reason.EXPECT_FAILED, why, **data)
+
     async def n3ds_wait_value(
         session: GateSession, app: str, name: str, op: str = "eq", value: int = 0, timeout_s: float = 10, poll_ms: int = 1000
     ) -> ToolResult:
@@ -106,11 +122,15 @@ def build_wait_value_tool(
         read halts the app for a moment, so the gap between polls is at least 10 times the longest halt (0.6 s before the first
         halt is measured, then 0.4 s). Reads only. Met: OK with value, first, already (true when it was met at the first read, so it may predate
         your action), polls, waited_ms. Time over: FAILED wait_timeout with last_value. The app gone, or a quiet window opening, after a
-        read was made: FAILED with last_value and polls, never REFUSED. Any other type (char[n], bytes, f32): REFUSED, use n3ds_peek."""
+        read was made: FAILED with last_value and polls, never REFUSED. The app's process id is read before the first poll and
+        again when the condition is met: another id (another run of the app), none, or no list is FAILED. Any other type (char[n], bytes, f32): REFUSED, use n3ds_peek."""
         manifest, kind, length = plan(app, name, op, value, timeout_s, poll_ms)
 
         async def run() -> ToolResult:
             boot, _text = await client.read_boot(app)
+            listed, pid = await pid_now(manifest.process_name)
+            if not listed:
+                return unproven_run("the process list could not be read, so a match is not proven to be the same run; nothing was polled")
             start = clock()
             deadline = start + timeout_s
             polls, first, last, longest = 0, 0, 0, 0.0
@@ -132,6 +152,13 @@ def build_wait_value_tool(
                 first = last if polls == 1 else first
                 report = {"polls": polls, "waited_ms": round((clock() - start) * 1000), "halt_s": round(longest, 3)}
                 if wait_met(op, last, value, first):
+                    listed, pid_after = await pid_now(manifest.process_name)
+                    if not listed:
+                        return unproven_run(f"{name} = {last}, but the process list could not be read: not proven to be the same run",
+                                            last_value=last, **report)  # fmt: skip
+                    if pid is None or pid_after != pid:
+                        return unproven_run(f"{name} = {last}, but this is another run of the app (process id {pid} before, {pid_after} now)",
+                                            last_value=last, **report)  # fmt: skip
                     early = " (already true at the first read: it may predate the action)" if polls == 1 else ""
                     return ok(f"{name} = {last} ({op} {value}) after {polls} poll(s){early}", value=last, first=first, already=polls == 1, **report)
                 left = deadline - clock()
@@ -149,5 +176,5 @@ def build_wait_value_tool(
 
     return [
         ToolSpec("n3ds_wait_value", n3ds_wait_value, Kind.CONSOLE, n3ds_wait_value.__doc__ or "", budget, needs_gdb=True,
-                 requires_flag="gdb_attach", precheck=precheck, reasons=CATCH_READ_REASONS | {Reason.WAIT_TIMEOUT, Reason.GDB_UNAVAILABLE, Reason.PROBE_HUSHED}),
+                 requires_flag="gdb_attach", precheck=precheck, reasons=CATCH_READ_REASONS | {Reason.WAIT_TIMEOUT, Reason.GDB_UNAVAILABLE, Reason.PROBE_HUSHED, Reason.EXPECT_FAILED}),
     ]  # fmt: skip

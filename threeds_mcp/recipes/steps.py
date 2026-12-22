@@ -48,6 +48,10 @@ WHERE_MAX = 8
 SAY_MAX = 200  # ask_human's say (PLAN 4.6)
 ASK_TIMEOUT_RANGE = (10, 120)  # ask_human's timeout_s: the guard's confirm cap (PLAN 4.6, G1)
 HANG_SECONDS = (2, 120)
+# ``n3ds_wait_value``'s poll range and ``n3ds_home_and_back``'s away range. Not imported from those modules: this file is on the
+# hook's import path. ``tests/test_recipe_plan.py`` holds them equal.
+WAIT_VALUE_POLL_MS = (400, 5000)
+AWAY_S = (1, 60)
 
 # The shield constants of PLAN 5.3 rule 5 (``StepType.overrun_s``), taken from the tool modules, not guessed.
 GDB_OVERRUN_S = RESUME_PROOF_LIMIT_S + CLEANUP_BOUND_S  # _after_halt_expiry's resume proof + the halted target's checked detach: 11 s
@@ -573,6 +577,11 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("wait_global", ("n3ds_wait_for_global",), "observe", overrun_s=GDB_OVERRUN_S, needs_catch=True,
        params=(Param("name", _symbol("wait_global.name"), True), Param("op", _enum(*WAIT_OPS)), Param("value", _wait_value),
                Param("timeout_s", _int(1, int(WAIT_TIMEOUT_MAX_S))), Param("poll_ms", _int(WAIT_POLL_MS_MIN, WAIT_POLL_MS_MAX)))),
+    _t("wait_value", ("n3ds_wait_value",), "observe", overrun_s=GDB_OVERRUN_S,
+       params=(Param("name", _symbol("wait_value.name"), True), Param("op", _enum(*WAIT_OPS)), Param("value", _wait_value),
+               Param("timeout_s", _int(1, int(WAIT_TIMEOUT_MAX_S))), Param("poll_ms", _int(*WAIT_VALUE_POLL_MS)),
+               Param("already_ok", _bool))),
+    _t("home_back", ("n3ds_home_and_back",), "act", overrun_s=GDB_OVERRUN_S, params=(Param("away_s", _number(*AWAY_S)),)),
     _t("override", ("n3ds_probe_override",), "act", params=(Param("values", _override_values, True),)),
     _t("override_clear", ("n3ds_probe_override_clear",), "act", final_ok=True),
     _t("script", ("n3ds_probe_script",), "act",
@@ -609,7 +618,7 @@ RETIRED_DO: Mapping[str, str] = MappingProxyType({"replay": "replay is retired: 
 ONLINE_DO = re.compile(r"online|multiplayer|matchmak|trade|leaderboard|netplay|friend", re.IGNORECASE)
 
 # The steps that change what is in front of the console or whether the app runs (PLAN 4.6.4: input at HOME can start a title).
-INPUT_STEPS = frozenset({"press", "sequence", "touch", "swipe", "home"})
+INPUT_STEPS = frozenset({"press", "sequence", "touch", "swipe", "home", "home_back"})
 # After a proof, only these A or I steps may come before a held read (they cannot start the app; v4: close and install).
 PROOF_SAFE_STEPS = frozenset({"close", "install"})
 # A screen step needs a context set first by one of these (PLAN 4.6.1).

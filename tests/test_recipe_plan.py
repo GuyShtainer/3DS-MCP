@@ -899,3 +899,50 @@ def test_the_test_doubles_wait_price_equals_the_real_wait_budget():
     for timeout in (1, 30, 120):
         args = {"timeout_s": timeout}
         assert _wait_budget(args).deadline_s == real.budget_for(args).deadline_s == timeout + 22
+
+
+# ---------------------------------------------------------------- AT5b.1: wait_value and home_back
+def _typed_manifest():
+    base = make_manifest()
+    return dataclasses.replace(base, symbols=(*base.symbols, SymbolSpec("g_score", 0x123000, 4, "i32"), SymbolSpec("g_flag", 0x123004, 1, "u8"),
+                                              SymbolSpec("g_name", 0x123008, 8, "char[8]")))
+
+
+def _wait_text(body: str) -> str:
+    return MINI + f'[[step]]\ndo = "wait_value"\n{body}\n'
+
+
+def test_wait_value_takes_a_negative_value_of_a_signed_symbol_and_never_sends_already_ok():
+    got = run_plan(_wait_text('name = "g_score"\nop = "ge"\nvalue = -1\nalready_ok = true'), "mini", manifest=_typed_manifest())
+    (call,) = got.main_steps[-1].calls
+    assert call.tool == "n3ds_wait_value" and "already_ok" not in call.args
+    assert {k: call.args[k] for k in ("app", "name", "op", "value")} == {"app": "testapp", "name": "g_score", "op": "ge", "value": -1}
+
+
+@pytest.mark.parametrize("body, words", [
+    ('name = "g_flag"\nvalue = 256', "does not fit"),
+    ('name = "g_flag"\nop = "ge"\nvalue = -1', "does not fit"),
+    ('name = "g_name"\nvalue = 1', "takes an integer symbol.*a hold with check op changed or same"),
+    ('name = "g_shot"\nop = "changed"', "takes an integer symbol"),
+])
+def test_wait_value_refuses_at_plan_time_what_the_tool_would(body, words):
+    refused("mismatch", words, text=_wait_text(body), name="mini", manifest=_typed_manifest())
+
+
+def test_wait_value_needs_a_value_unless_changed():
+    refused("invalid", "needs a value", text=_wait_text('name = "g_score"'), name="mini", manifest=_typed_manifest())
+    assert run_plan(_wait_text('name = "g_score"\nop = "changed"'), "mini", manifest=_typed_manifest())
+
+
+def test_home_back_asks_what_home_asks():
+    got = run_plan(MINI + '[[step]]\ndo = "home_back"\naway_s = 5\n', "mini")
+    step = got.main_steps[-1]
+    assert dict(step.calls[0].args) == {"app": "testapp", "away_s": 5}
+    assert step.guard_question == "n3ds_home_and_back asks you to confirm in the guard window (the home context)"
+
+
+def test_the_ranges_the_step_table_copies_are_the_tools_own():
+    from threeds_mcp.gdb import comeback, waitvalue
+
+    assert steps_module.WAIT_VALUE_POLL_MS == (waitvalue.POLL_MS_MIN, waitvalue.POLL_MS_MAX)
+    assert steps_module.AWAY_S == (comeback.AWAY_MIN_S, comeback.AWAY_MAX_S)

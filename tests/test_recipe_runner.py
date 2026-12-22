@@ -456,3 +456,24 @@ async def test_s3e_a_finally_step_that_no_longer_validates_after_a_manifest_chan
     await run._finally(FakeParent(), new)
     assert "n3ds_kill" not in ex.tools and "n3ds_catch_end" in ex.tools
     assert next(r for r in new if r.do == "close").skipped.startswith("manifest changed")
+
+
+# ---- AT5b.1: a wait_value that was already true before it looked -----------------------------------------------------
+@pytest.mark.parametrize("extra, already, want", [
+    ("", True, ResultClass.FAILED),
+    ("", False, ResultClass.OK),
+    ('already_ok = true', True, ResultClass.OK),
+    ('op = "changed"', False, ResultClass.OK),
+    ("", None, ResultClass.FAILED),
+])
+async def test_a_wait_value_met_at_the_first_read_is_failed_unless_the_recipe_says_so(extra, already, want):
+    text = MINI + f'[[step]]\ndo = "wait_value"\nname = "g_frame"\nvalue = 5\n{extra}\n'
+    data = {} if already is None else {"already": already, "polls": 1 if already else 2}
+    ex = FakeExec(n3ds_wait_value=ok("met", **data))
+    run, _, _ = make(text, ex=ex)
+    while not (out := await run.next(FakeParent())).done:
+        pass
+    got = out.records[-1]
+    assert got.cls is want, got.text
+    if want is ResultClass.FAILED:
+        assert got.reason is Reason.EXPECT_FAILED and ("already there" in got.text or "does not say" in got.text)

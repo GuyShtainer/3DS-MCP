@@ -164,7 +164,7 @@ async def test_the_budget_is_the_timeout_plus_one_peek_read(isolated_env):
         per_read = cal.param("halt_budget_s") + cal.param("rsp_timeout_s")
         assert spec.name == "n3ds_wait_value" and spec.requires_flag == "gdb_attach" and spec.needs_gdb
         assert Reason.WAIT_TIMEOUT in spec.reasons
-        assert spec.budget_for({"timeout_s": 20}).deadline_s == pytest.approx(20 + 10.0 + 30.0 + per_read + cal.param("rsp_timeout_s"))
+        assert spec.budget_for({"timeout_s": 20}).deadline_s == pytest.approx(20 + 10.0 + 30.0 + per_read + 7 * cal.param("rsp_timeout_s"))  # 6 of them: the process list twice
 
 
 # ---- AT-FIX1 M4, m1, m2 and the changes no test noticed -----------------------------------------------------------------
@@ -261,3 +261,45 @@ async def test_an_expired_halt_during_a_poll_is_failed_when_the_counter_is_prove
         text = await wait_harness(g, Time()).text("n3ds_wait_value", app="0MCPTEST", name="g_ms", op="eq", value=99, timeout_s=60)
         assert text.startswith("FAILED deadline") and '"resumed": "g_frame"' in text, text
         assert g.rig.guard.latch_calls == []
+
+
+# ---- AT5b.1 (ruling m3): the value must be of the same run of the app --------------------------------------------------
+def pids(g, *answers):
+    """Make process list ``n`` answer ``answers[n]`` (the last repeats): a pid, None (not listed) or an exception."""
+    from threeds_mcp.server.facade import ProcessInfo
+
+    seen = {"n": 0}
+
+    async def processes():
+        got = answers[min(seen["n"], len(answers) - 1)]
+        seen["n"] += 1
+        if isinstance(got, Exception):
+            raise got
+        return [] if got is None else [ProcessInfo(pid=got, name="0MCPTEST")]
+
+    g.client.processes = processes
+    return seen
+
+
+@pytest.mark.parametrize("answers, words", [
+    ((40, 41), "another run of the app"),
+    ((40, None), "another run of the app"),
+    ((40, OSError("gone")), "not proven to be the same run"),
+    ((OSError("gone"),), "not proven to be the same run"),
+])
+async def test_a_match_in_another_run_of_the_app_is_failed(isolated_env, answers, words):
+    async with gdb_rig(state_dir(), hello_seen=HELLO) as g:
+        await setup(g)
+        script(g, "g_frame", [1, 99])
+        pids(g, *answers)
+        text = await wait_harness(g, Time()).text("n3ds_wait_value", app="0MCPTEST", name="g_frame", value=99)
+        assert text.startswith("FAILED expect_failed") and words in text, text
+
+
+async def test_the_same_process_id_before_and_after_is_ok(isolated_env):
+    async with gdb_rig(state_dir(), hello_seen=HELLO) as g:
+        await setup(g)
+        script(g, "g_frame", [1, 99])
+        seen = pids(g, 40)
+        text = await wait_harness(g, Time()).text("n3ds_wait_value", app="0MCPTEST", name="g_frame", value=99)
+        assert text.startswith("OK") and seen["n"] == 2, text
