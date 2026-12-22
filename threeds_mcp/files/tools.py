@@ -78,9 +78,9 @@ def _preview(data: bytes) -> dict[str, str]:
         return {"preview_hex": data[:64].hex()}
 
 
-def _check_local(local: str, cap: int, *, run_folder: Path | None = None, sources: Iterable[str] = ()) -> bytes:
+def _check_local(local: str, cap: int, *, run_folder: Path | None = None, sources: Iterable[str] = (), one_pass: bool = False) -> bytes:
     """The bytes of the host file a put reads (allowlist, denylist and inode-checked read: see the local module)."""
-    return read_local(local, cap, run_folder=run_folder, sources=sources)
+    return read_local(local, cap, run_folder=run_folder, sources=sources, one_pass=one_pass)
 
 
 def remove_tree(link_files: LinkFiles, ops: FsOps, root: str, budget_s: float) -> link.Settled:
@@ -673,8 +673,10 @@ def build_file_tools(
         on_link = road is not None and road.route == "link" and road.refusal is None
         if not on_link:
             await session.require_gdb()
+        # read_local counts a put's bytes twice (cap // 2 is the largest file); the link sends them once, so it gets twice its limit (KF1)
         data = await anyio.to_thread.run_sync(
-            partial(_check_local, local, LINK_PUT_CAP_BYTES if on_link else files.cap_bytes, run_folder=run_folder(), sources=put_sources())
+            partial(_check_local, local, 2 * LINK_PUT_CAP_BYTES if on_link else files.cap_bytes, run_folder=run_folder(),
+                    sources=put_sources(), one_pass=on_link)
         )
         if on_link:
             return await _link_put(session, data, path, road)

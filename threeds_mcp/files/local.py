@@ -138,10 +138,12 @@ def read_local(
     run_folder: Path | None = None,
     sources: Iterable[str] = (),
     fd_path: Callable[[int], str | None] = _fd_path,
+    one_pass: bool = False,
 ) -> bytes:
     """Return the bytes of host file ``local`` under the rules above; raise ``Refused`` otherwise.
 
-    ``cap`` is the transfer cap; a put moves its bytes twice, so the largest file is ``cap // 2``.
+    ``cap`` is the transfer cap; a put moves its bytes twice, so the largest file is ``cap // 2``. A link put sends its bytes
+    once (the console checks them itself): its caller passes ``2 * limit`` and ``one_pass=True`` for the link's wording.
     Blocking (a file read): call it in a worker thread.
     """
     if not isinstance(local, str) or not local or "\0" in local:
@@ -169,10 +171,8 @@ def read_local(
         if opened.st_nlink > 1:
             raise _refuse(f"{local!r} has {opened.st_nlink} hard links; a put refuses a multiply linked file")
         if 2 * opened.st_size > cap:
-            raise _refuse(
-                f"{local!r} is {opened.st_size} bytes; the largest put is {cap // 2} bytes "
-                "(a put moves its bytes twice in 30 s); bulk files go over ftpd"
-            )
+            why = "a link put sends its bytes once" if one_pass else "a put moves its bytes twice in 30 s"
+            raise _refuse(f"{local!r} is {opened.st_size} bytes; the largest put is {cap // 2} bytes ({why}); bulk files go over ftpd")
         named = fd_path(fd)
         if named is not None:
             _check_name(named, roots, run_folder)
