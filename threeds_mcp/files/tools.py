@@ -150,7 +150,10 @@ def _name_of(entry: Any) -> str:
 
 
 def _renamed(entry: Any, name: str) -> Any:
-    return {**entry, "name": name} if isinstance(entry, dict) else name
+    """``entry`` under a mask name. A masked row carries no size and no mtime: they could identify a known game file (J-8)."""
+    if isinstance(entry, dict):
+        return {"name": name, **{k: v for k, v in entry.items() if k not in ("name", "size", "mtime")}}
+    return name
 
 
 def scrub_title_names(entries: Iterable[Any]) -> list[Any]:
@@ -376,7 +379,7 @@ def build_link_file_tools(
                 if left < FIND_MIN_LEFT_S:
                     state["truncated"] = state["budget_end"] = True
                     break
-                got = ops.list(folder, left)
+                got = ops.list(folder, left, max(max_entries - state["seen"], 0) + 1)  # one more than may still be used: that one tells "left out"
                 if got.kind is not link.ResultKind.OK:
                     out_of_time = lk.clock.now() >= end
                     if got.code == "link_lost":

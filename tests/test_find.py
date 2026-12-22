@@ -215,7 +215,7 @@ async def test_the_stock_ls_scrubs_and_hides_too(isolated_env, tmp_path):  # T7 
 
 
 def test_the_scrub_helpers():
-    assert scrub_title_names([TID, {"name": TID_CIA, "size": 1}, "x"]) == ["[a title id]", {"name": "[a title id]", "size": 1}, "x"]
+    assert scrub_title_names([TID, {"name": TID_CIA, "size": 1}, "x"]) == ["[a title id]", {"name": "[a title id]"}, "x"]  # a masked row keeps no size
     assert scrub_path(f"/3ds/{TID}/a") == "/3ds/[a title id]/a" and not TITLE_NAME.fullmatch("x" + TID)
 
 

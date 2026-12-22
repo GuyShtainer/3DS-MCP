@@ -118,3 +118,64 @@ async def test_j6_the_cap_reached_with_a_folder_still_queued_is_truncated(make, 
     card = {"/3ds": [("a", True)], "/3ds/a": [("x.txt", False)]}
     t = Tools(card_console(make, card, []), isolated_env, tmp_path, policy=roots())
     assert data(await find(t, "*", "/3ds", max_entries=1))["truncated"] is True
+
+
+# -- J-8, J-7: masked rows carry no size or mtime; a wide folder is not read past what find may still use -------------------------
+
+
+def test_j8_a_masked_row_carries_no_size_and_no_mtime():
+    from threeds_mcp.files.tools import hide_game_files, scrub_title_names  # noqa: PLC0415
+    row = {"name": "TID", "size": 123, "is_dir": False, "mtime": 99}
+    title = scrub_title_names([{**row, "name": "0004000000AABBCC"}])[0]
+    game = hide_game_files([{**row, "name": "game.cia"}])[0]
+    assert title == {"name": "[a title id]", "is_dir": False} and game == {"name": "[a game file]", "is_dir": False}
+    plain = scrub_title_names([{**row, "name": "n.txt"}])[0]
+    assert plain == {**row, "name": "n.txt"}  # an ordinary row keeps both
+
+
+async def test_j8_the_link_listing_masks_title_ids_and_game_files_without_size_or_mtime(make, isolated_env, tmp_path):
+    card = {"/cias": [("0004000000AABBCC", True), ("game.cia", False), ("tool.3dsx", False)]}
+    t = Tools(card_console(make, card, []), isolated_env, tmp_path, policy=roots())
+    rows = data(await t.text("n3ds_ls", path="/cias"))["entries"]
+    assert rows[0] == {"name": "[a title id]", "is_dir": True} and rows[1] == {"name": "[a game file]", "is_dir": False}
+    assert rows[2]["size"] == 7 and rows[2]["mtime"] == 5
+
+
+def paged_console(make, names, log, page=5):
+    """A scripted console whose LIST of "/3ds" answers ``page`` names at a time (the start offset is in the request); logs every start."""
+    def list_handler(c, f):
+        path, end = frames._decode_path(f.payload, 0)
+        start = struct.unpack_from("<I", f.payload, end)[0]
+        log.append((path, start))
+        chunk = names[start:start + page]
+        body = b"".join(frames.encode_path(n) + struct.pack("<QBQ", 7, 0, 5) for n in chunk)
+        c.ok(body + (b"\x01" if start + page < len(names) else b"\x00"))
+
+    def scenario(conn):
+        from tests.link.scripted import status_payload  # noqa: PLC0415
+        conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)), frames.T_GRANT_LIST: lambda c, f: c.ok(b"\x00"),
+                    frames.T_FS_LIST: list_handler})
+
+    return make(scenario)
+
+
+async def test_j7_find_reads_no_page_past_what_it_may_still_use(make, isolated_env, tmp_path):
+    names = [f"f{i}.txt" for i in range(50)]
+    log: list = []
+    t = Tools(paged_console(make, names, log), isolated_env, tmp_path, policy=roots())
+    got = data(await find(t, "*", "/3ds", max_entries=3))
+    assert got["seen"] == 3 and got["truncated"] is True and log == [("/3ds", 0)]  # one page of 5, not ten
+
+
+async def test_j7_without_a_cap_in_the_way_every_page_is_read(make, isolated_env, tmp_path):
+    names = [f"f{i}.txt" for i in range(12)]
+    log: list = []
+    t = Tools(paged_console(make, names, log), isolated_env, tmp_path, policy=roots())
+    got = data(await find(t, "*", "/3ds"))
+    assert got["seen"] == 12 and got["truncated"] is False and [s for _, s in log] == [0, 5, 10]
+
+
+def test_j9_the_not_bound_fix_line_names_the_b_key():
+    from threeds_mcp.server.fixlines import FIX_LINES  # noqa: PLC0415
+    from threeds_mcp.server.results import Reason  # noqa: PLC0415
+    assert "Press b in the guard window" in FIX_LINES[Reason.GUARD_NOT_BOUND][0]
