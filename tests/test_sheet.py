@@ -18,6 +18,7 @@ from tests.recipe_rf_support import MINI
 from threeds_mcp.recipes.loader import RecipeLoader
 from threeds_mcp.recipes.sheet import Row, Sheet, SheetError, find_sheet, judge, parse_sheet, read_sheet
 from threeds_mcp.recipes.evidence import jsonl_line
+from threeds_mcp.recipes import sheettool
 from threeds_mcp.recipes.sheettool import build_sheet_tool, collect_evidence
 from threeds_mcp.run import RunStore
 from threeds_mcp.run.evidence import evidence_path, write_evidence
@@ -193,6 +194,23 @@ def test_a_cut_run_then_a_pass_is_passed_but_a_pass_then_a_cut_run_is_open():
     assert table(judge(one, [run("a", Verdict.PASS), cut]))["a"][0] == "open"
 
 
+@pytest.mark.parametrize("first", [run("a", Verdict.UNKNOWN, name="u"), run("a", Verdict.NOT_RUN, build="", cause="no results", name="u")])
+def test_an_unknown_or_cut_run_stays_until_a_later_pass_or_fail(first):
+    one = sheet_of(Row("a", "t", recipe="a"))
+    unproven = run("a", Verdict.UNPROVEN, reason="expect_failed")
+    not_run = run("a", Verdict.NOT_RUN, reason="no_go")
+    for later in ([unproven], [not_run], [unproven, not_run]):
+        result = judge(one, [first, *later])
+        assert table(result)["a"][0] == "open" and table(result)["a"][1].startswith("outcome unknown: a person must look")
+        assert result.next == "" and not result.rows[0].waiting and result.rows[0].run == "u"
+    assert table(judge(one, [first, unproven, run("a", Verdict.PASS)]))["a"][0] == "passed"
+    assert table(judge(one, [first, unproven, run("a", Verdict.FAIL)]))["a"][0] == "failed"
+    hidden = judge(one, [unproven], hidden=[first])
+    assert hidden.next == "" and table(hidden)["a"][1].startswith("outcome unknown: a person must look")
+    silent = judge(one, [], build=B1, hidden=[first, unproven])
+    assert silent.next == "" and "an older run is unknown" in table(silent)["a"][1]
+
+
 def test_another_build_does_not_count_and_a_finished_run_without_a_build_cannot_pass():
     one = sheet_of(Row("a", "t", recipe="a"))
     result = judge(one, [run("a", Verdict.PASS, build=B1), run("a", Verdict.UNPROVEN, build=B2)])
@@ -225,7 +243,7 @@ def _epoch(stamp: str) -> float:
     return dt.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.UTC).timestamp()
 
 
-def _stored_run(root: Path, stamp: str, data: bytes, verdict: str, *, build: str = "0123456789ab", end: bool = True, png: bool = False,
+def _stored_run(root: Path, stamp: str, data: bytes, verdict: str, *, build: str = "0123456789ab", end: bool = True, png: bool = False, route: str = "recipe",
                 log: bytes | None = None, steps: tuple[dict, ...] = (), pictures: Mapping[str, bytes] | None = None, sha: bool = True) -> str:
     """A run folder made by the real ``RunStore`` and the real evidence writers (``write_evidence``, ``jsonl_line``, ``write_results``)."""
     store = RunStore(root.parent, FakeClock(base_wall=_epoch(stamp)), inflight=lambda: 0)
@@ -240,7 +258,7 @@ def _stored_run(root: Path, stamp: str, data: bytes, verdict: str, *, build: str
         write_evidence(evidence_path(folder, "files", f"{hashlib.sha256(log).hexdigest()[:12]}-app.log"), log)
     for name, content in ({"shot-top-001_top.png": PNG} if png else {}).items() | (pictures or {}).items():
         write_evidence(folder / name, content)
-    write_results(folder, ResultsContext(build_id=build, route="recipe"), verdict)
+    write_results(folder, ResultsContext(build_id=build, route=route), verdict)
     if end:
         store.end(verdict, owner="recipe")
     else:
@@ -466,3 +484,30 @@ async def test_the_window_moves_with_the_hosts_clock(tmp_path):
     s.wall += 3 * 86400  # three days later the same run is outside the 24 hours
     later = await s.call(app="testapp")
     assert later.data["since"] == "20270117T080000Z" and later.data["rows"][0]["runs"] == 0 and "an older run is failed" in later.data["rows"][0]["why"]
+
+
+async def test_run_folders_beyond_the_limit_are_counted_and_said(tmp_path, monkeypatch):
+    s = Setup(tmp_path)
+    for minute in range(3):
+        _stored_run(s.root, f"20270115T080{minute}00Z", s.data, "PASS", **FULL)
+    quiet = (await s.call(app="testapp", since="20270101T000000Z")).text
+    assert "not read" not in quiet and "not counted" not in quiet and "could not be read" not in quiet
+    monkeypatch.setattr(sheettool, "RUNS_MAX", 2)
+    res = await s.call(app="testapp", since="20270101T000000Z")
+    assert "1 older run folders not read (limit 2)" in res.text and res.data["rows"][0]["verdict"] == "passed"
+
+
+async def test_an_emulator_run_is_counted_as_unreadable_and_decides_nothing(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T080000Z", s.data, "PASS", **FULL)
+    _stored_run(s.root, "20270115T090000Z", s.data, "FAIL", route="emulator")
+    res = await s.call(app="testapp", since="20270101T000000Z")
+    assert "1 run folders could not be read as console runs" in res.text and res.data["rows"][0]["verdict"] == "passed"
+
+
+async def test_a_run_of_a_recipe_edited_since_is_counted_and_said(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T080000Z", s.data + b"# as it was before an edit\n", "PASS", **FULL)
+    res = await s.call(app="testapp", since="20270101T000000Z")
+    assert "1 runs of recipes that are not on this computer in that version are not counted" in res.text
+    assert res.data["rows"][0]["verdict"] == "open"

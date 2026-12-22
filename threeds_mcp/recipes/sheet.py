@@ -211,6 +211,25 @@ def _cut(run: Outcome) -> bool:
     return run.verdict is Verdict.NOT_RUN and run.cause in _CUT_CAUSES
 
 
+def _unknown_stands(runs: Sequence[Outcome], build: str) -> Outcome | None:
+    """The run a person must still look at (``runs`` oldest first): an UNKNOWN run of this build, or a cut run, with no later
+    PASS or FAIL. UNPROVEN and NOT_RUN runs after it settle nothing."""
+    finished = False  # a later PASS or FAIL of any build: it ends a cut run, which has no build of its own
+    for r in reversed(runs):
+        if _cut(r):
+            if not finished:
+                return r
+            continue
+        here = not r.build or r.build == build
+        if r.verdict in (Verdict.PASS, Verdict.FAIL):
+            if here:
+                return None
+            finished = True
+        elif r.verdict is Verdict.UNKNOWN and here:
+            return r
+    return None
+
+
 def sheet_build(sheet: Sheet, runs: Sequence[Outcome]) -> str:
     """The build of the newest run (of a recipe of this sheet) that has one; ``""`` when none has."""
     keys = {f"{sheet.app}/{row.recipe}" for row in sheet.rows if row.recipe}
@@ -259,18 +278,19 @@ def _row(sheet: Sheet, row: Row, runs: Sequence[Outcome], build: str, missing: S
     older = sum(1 for r in live if r not in counted)
     base = {"id": row.id, "recipe": row.recipe, "older": older}
     older_note = f" ({older} run(s) of an older build not counted)" if older else ""
+    stands = _unknown_stands([*(r for r in hidden if r.key == key), *mine], build)
     if not counted:
         before = [r for r in hidden if r.key == key and (_cut(r) or not r.build or r.build == build)]
-        if before and (_cut(before[-1]) or before[-1].verdict in (Verdict.FAIL, Verdict.UNKNOWN)):
-            word = "failed" if before[-1].verdict is Verdict.FAIL else "unknown"
+        if stands is not None or (before and before[-1].verdict is Verdict.FAIL):
+            word = "unknown" if stands is not None else "failed"
             why = f"no run in this window; an older run is {word}: call with since= an earlier time to see it{older_note}"
             return RowResult(verdict=OPEN, why=why, **base)  # type: ignore[arg-type]
         return RowResult(verdict=OPEN, why=f"no run on this build{older_note}", waiting=True, **base)  # type: ignore[arg-type]
     newest = counted[-1]
     shaky = _shaky(counted)
     common = {**base, "runs": len(counted), "run": newest.run_private}
-    if _cut(newest) or newest.verdict is Verdict.UNKNOWN:
-        return RowResult(verdict=OPEN, why=UNKNOWN_TEXT + shaky + older_note, **common)  # type: ignore[arg-type]
+    if stands is not None:
+        return RowResult(verdict=OPEN, why=UNKNOWN_TEXT + shaky + older_note, **{**common, "run": stands.run_private})  # type: ignore[arg-type]
     if newest.verdict is Verdict.FAIL:
         return RowResult(verdict=FAILED, why=("failed" + shaky + older_note) if shaky else "failed" + older_note, **common)  # type: ignore[arg-type]
     if newest.verdict is Verdict.PASS:

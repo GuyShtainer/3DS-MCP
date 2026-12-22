@@ -10,7 +10,7 @@ import os
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import anyio
 
@@ -70,26 +70,57 @@ def _order(name: str) -> tuple[str, int, str]:
     return (name[:16], int(tail.group(1)) if tail else 1, name)
 
 
-def read_runs(root: Path, loader: Any, keys: set[str], since: str) -> tuple[list[Outcome], list[Outcome]]:
-    """``(inside, before)``: the outcomes of the run folders at or after ``since`` (by the stamp in the name) and of the earlier ones that
+class Skipped(NamedTuple):
+    """Run folders ``read_runs`` left out. They change no verdict; the reply names each count that is not 0."""
+
+    older: int = 0  # beyond the newest ``RUNS_MAX``
+    unreadable: int = 0  # ``report_runs_with_sha`` refused it (an emulator run, an unsafe folder)
+    other_recipe: int = 0  # its recipe sha256 is none the loader holds now
+
+    def lines(self) -> list[str]:
+        texts = (
+            (self.older, f"older run folders not read (limit {RUNS_MAX})"),
+            (self.unreadable, "run folders could not be read as console runs"),
+            (self.other_recipe, "runs of recipes that are not on this computer in that version are not counted"),
+        )
+        return [f"{count} {text}" for count, text in texts if count]
+
+
+def _shas_held(loader: Any) -> set[str]:
+    out: set[str] = set()
+    for entry in loader.listing():
+        if entry.status == "ok" and entry.app and entry.name:
+            try:
+                out.add(loader.find(entry.app, entry.name).sha256)
+            except RecipeError:
+                continue
+    return out
+
+
+def read_runs(root: Path, loader: Any, keys: set[str], since: str) -> tuple[list[Outcome], list[Outcome], Skipped]:
+    """``(inside, before, skipped)``: the outcomes of the run folders at or after ``since`` (by the stamp in the name) and of the earlier ones that
     are among the newest ``RUNS_MAX``, each oldest first, only for recipes in ``keys``. A missing folder is no runs;
     ``RunsUnreadable`` for any other failure."""
     try:
         names = sorted((n for n in os.listdir(root) if STAMP.fullmatch(n[:16])), key=_order)
     except FileNotFoundError:
-        return [], []
+        return [], [], Skipped()
     except OSError as exc:
         raise RunsUnreadable("the runs folder cannot be read (" + type(exc).__name__ + ")") from None
     snap = _Snapshot(loader)
     inside: list[Outcome] = []
     before: list[Outcome] = []
+    held = _shas_held(snap)
+    unreadable = other = 0
     for name in names[-RUNS_MAX:]:
         try:
-            found, _shas = report_runs_with_sha([name], root, snap)
+            found, shas = report_runs_with_sha([name], root, snap)
         except ReportRefused:
+            unreadable += 1
             continue
+        other += sum(1 for o in found if o.key in shas and shas[o.key] not in held)
         (inside if name[:16] >= since else before).extend(o for o in found if o.key in keys)
-    return inside, before
+    return inside, before, Skipped(max(0, len(names) - RUNS_MAX), unreadable, other)
 
 
 def _candidates(folder: Path, kind: str) -> list[Path]:
@@ -196,7 +227,7 @@ def build_sheet_tool(services: Callable[[], RecipeServices], console: Any) -> li
             return refused(Reason.BAD_ARGUMENT if exc.code in {"bad_argument", "none", "ambiguous"} else Reason.RECIPE_INVALID, exc.text)
         keys = {f"{sheet.app}/{r.recipe}" for r in sheet.rows if r.recipe}
         try:
-            runs, before = read_runs(root, loader, keys, wanted)
+            runs, before, skipped = read_runs(root, loader, keys, wanted)
         except RunsUnreadable as exc:
             return failed(Reason.INTERNAL, str(exc))
         if build:
@@ -207,6 +238,7 @@ def build_sheet_tool(services: Callable[[], RecipeServices], console: Any) -> li
                                         _unusable(sheet, loader))  # fmt: skip
         lines = [f"{r.id}  {r.verdict}  {r.why}" for r in result.rows]
         lines.append(f"next: {result.next}" if result.next else f"next: none ({result.next_why})")
+        lines += skipped.lines()
         rows = [{"id": r.id, "recipe": r.recipe, "verdict": r.verdict, "why": r.why, "runs": r.runs, "older_build_runs": r.older,
                  "run": r.run, "evidence": evidence.get(r.id, [])} for r in result.rows]  # fmt: skip
         done = sum(1 for r in result.rows if r.verdict == PASSED)
