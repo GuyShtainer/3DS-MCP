@@ -92,7 +92,23 @@ typedef struct {
     int end_seen;
 } Parse;
 
-enum { K_ENABLED, K_PORT, K_WRITE, K_INSTALL, K_DELETE, K_LAUNCH, K_PROTECT, K_QUALITY, K_FPS, K_FLOOR, K_HELD, K_COUNT };
+enum {
+    K_ENABLED,
+    K_PORT,
+    K_WRITE,
+    K_INSTALL,
+    K_DELETE,
+    K_LAUNCH,
+    K_PROTECT,
+    K_QUALITY,
+    K_FPS,
+    K_FLOOR,
+    K_HELD,
+#ifdef MCP_AUTO_UPDATE
+    K_AUTO,
+#endif
+    K_COUNT
+};
 
 static int apply_flag(const uint8_t *v, size_t vn, uint8_t *dst)
 {
@@ -213,6 +229,10 @@ static int apply_line(Parse *p, const uint8_t *line, size_t n)
         which = K_FLOOR;
     } else if (key_is(line, kn, "held_cap_kb")) {
         which = K_HELD;
+#ifdef MCP_AUTO_UPDATE
+    } else if (key_is(line, kn, "auto_update")) {
+        which = K_AUTO;
+#endif
     }
     if (which < 0) {
         return 0; /* unknown key, well-formed: ignored */
@@ -227,6 +247,9 @@ static int apply_line(Parse *p, const uint8_t *line, size_t n)
     case K_INSTALL: rc = apply_flag(val, vn, &p->cfg.allow_install); break;
     case K_DELETE: rc = apply_delete(val, vn, &p->cfg.allow_delete); break;
     case K_LAUNCH: rc = apply_delete(val, vn, &p->cfg.allow_launch); break;
+#ifdef MCP_AUTO_UPDATE
+    case K_AUTO: rc = apply_flag(val, vn, &p->cfg.auto_update); break;
+#endif
     case K_PROTECT: rc = parse_protect(val, vn, &p->cfg); break;
     default: rc = apply_num(val, vn, which, &p->cfg); break;
     }
@@ -335,6 +358,9 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
         return -1;
     }
     if (c->enabled > 1u || c->allow_write > 1u || c->allow_install > 1u || c->allow_delete > 2u || c->allow_launch > 2u ||
+#ifdef MCP_AUTO_UPDATE
+        c->auto_update > 1u ||
+#endif
         c->protect_count > INI_MAX_PROTECT || c->port < INI_PORT_MIN || c->stream_quality > 3u ||
         c->stream_fps < 1u || c->stream_fps > INI_FPS_MAX || c->sys_floor_kb < INI_FLOOR_KB_MIN ||
         c->sys_floor_kb > INI_FLOOR_KB_MAX || c->held_cap_kb > INI_HELD_KB_MAX) {
@@ -363,6 +389,10 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
     put_str(&o, k_del[c->allow_delete]);
     put_str(&o, "\nallow_launch = ");
     put_str(&o, k_del[c->allow_launch]);
+#ifdef MCP_AUTO_UPDATE
+    put_str(&o, "\nauto_update = ");
+    put_dec(&o, c->auto_update);
+#endif
     put_str(&o, "\nprotect = ");
     for (unsigned i = 0; i < c->protect_count; i++) {
         if (i > 0u) {
