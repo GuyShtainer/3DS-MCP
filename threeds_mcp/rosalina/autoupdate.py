@@ -338,7 +338,7 @@ TRIAL_NOT_APPLIED_DETAILS = (1, 2, 3, 5)  # ERR TRIAL detail: trial_open, no_tri
 TRIAL_DUPLICATE = 4
 DISARM_CHECK = "the input disarm"
 SCREEN_SIZES = {"top": ((400, 240), (800, 240)), "bottom": ((320, 240),)}
-LATCH_NOTE = "The server is latched: clear it with c in the guard window after the check."
+LATCH_NOTE = "The server is latched: after the check, clear it in the guard window (`3ds-mcp guard`, then c)."
 
 
 @dataclass(frozen=True)
@@ -348,6 +348,10 @@ class Outcome:
     kind: ResultKind
     code: str
     text: str
+
+
+def _not_written(exc: Exception) -> str:
+    return f"But the record on this Mac could not be written ({exc.__class__.__name__}); run `--settle` again."
 
 
 class _Owed:
@@ -427,8 +431,18 @@ class _Run:
                 what = "a closed Terminal or a stop signal"
             if self.level == 0:
                 return Outcome(ResultKind.FAILED, "interrupted", f"the run broke off ({what}) before anything was sent.")
-            return self._unknown("interrupted", f"the run broke off ({what}) after a change may have been sent; the update record is kept "
-                                                "open. Wait 5 minutes, then `--settle`.")
+            then = ("the update record is kept open. Wait 5 minutes, then `--settle`." if self._record_open()
+                    else "no update record was opened; check the console, then clear the latch.")
+            return self._unknown("interrupted", f"the run broke off ({what}) after a change may have been sent; {then}")
+
+    def _record_open(self) -> bool:
+        """Does the ledger hold an open update? A ledger that cannot be read counts as yes: `--settle` then says more."""
+        if self.open_row is not None:
+            return True
+        try:
+            return self.store.read().open is not None
+        except (LedgerError, OSError):
+            return True
 
     def _unknown(self, code: str, text: str) -> Outcome:
         note = self._latch(code)
@@ -475,10 +489,10 @@ class _Run:
         try:
             write_end(self.store, end, self.open_row, self.now())
         except (LedgerError, OSError) as exc:
-            if view is not View.NEW_RUNS:
-                raise
-            return Outcome(ResultKind.FAILED, "ledger", f"{end.text} But the record on this Mac could not be written "
-                                                        f"({exc.__class__.__name__}); run `--settle` again.")
+            if view is View.NEW_RUNS:  # the module runs, but the run did not finish its work: not "updated"
+                return Outcome(ResultKind.FAILED, "ledger", f"{end.text} {_not_written(exc)}")
+            out = self._of_end(end)
+            return replace(out, text=f"{out.text} {_not_written(exc)}")
         return self._of_end(end)
 
     # ---- the run ----
@@ -518,7 +532,7 @@ class _Run:
         has_cap = client.hello is not None and bool(client.hello.caps & CAP_TRIAL_UPDATE)
         status = self._status()
         if status is None:
-            raise _Stop(Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read; nothing was sent."))
+            raise _Stop(Outcome(ResultKind.REFUSED, "status_unreadable", "the console's state could not be read; nothing was sent."))
         refusal = guards.check_status(status, has_cap, ledger, self.build.build_number, self.build.sha256)
         if refusal is not None:
             raise _Stop(Outcome(ResultKind.REFUSED, refusal.code, refusal.text))
@@ -567,7 +581,7 @@ class _Run:
         staged = self.fs.self_update(self.build.data, self.build.build_number, budget_s=STAGE_S)
         if staged.kind is not ResultKind.OK:
             if staged.kind is ResultKind.FAILED and staged.code == "low_memory":
-                raise _Stop(Outcome(ResultKind.REFUSED, "low_memory", "the console has no room to stage it: shut the Rosalina menu and "
+                raise _Stop(Outcome(ResultKind.FAILED, "low_memory", "the console has no room to stage it: shut the Rosalina menu and "
                                                                        "run again. Nothing was replaced."))
             raise _Stop(self._of_settled(staged, f"the console did not stage the module ({staged.code}); nothing was replaced"))
         status = self._status()
@@ -577,6 +591,8 @@ class _Run:
 
     def _keep_awake_before(self) -> None:
         kept = self.lk.keep_awake(30)
+        if kept.kind is ResultKind.REFUSED:  # REFUSED means nothing was sent, and the stage already went out
+            kept = replace(kept, kind=ResultKind.FAILED)
         if kept.kind is not ResultKind.OK:
             raise _Stop(self._of_settled(kept, "the console could not be kept awake; nothing was replaced, the file is only staged"))
 
@@ -595,11 +611,14 @@ class _Run:
             self.open_row = self.store.read().open
         except (LedgerError, OSError) as exc:
             raise _Stop(Outcome(ResultKind.FAILED, "ledger", f"the update record could not be written ({exc.__class__.__name__}); "
-                                                              "nothing was sent.")) from exc
+                                                              "nothing was replaced.")) from exc
         return before
 
     def _clear_open(self, text: str, code: str, kind: ResultKind = ResultKind.FAILED) -> Outcome:
-        self.store.clear_open()
+        try:
+            self.store.clear_open()
+        except (LedgerError, OSError) as exc:
+            text = f"{text} {_not_written(exc)}"
         self.open_row = None
         return Outcome(kind, code, text)
 

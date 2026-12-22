@@ -578,7 +578,7 @@ def test_m3_the_guards_are_checked_again_after_the_prompt(world, change, code):
 
 def test_m3_a_console_that_no_longer_answers_after_the_prompt_is_sent_nothing(world):
     out = world.run(at_prompt=lose_status)
-    ends_with(world, out, ResultKind.FAILED, "status_unreadable")
+    ends_with(world, out, ResultKind.REFUSED, "status_unreadable")
     assert world.sim.count("SELF_UPDATE") == 0
 
 

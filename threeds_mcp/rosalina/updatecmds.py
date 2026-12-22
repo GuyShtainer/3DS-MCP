@@ -12,7 +12,8 @@ the ledger (``autoupdate.end_of`` holds the words). It works while the UNKNOWN l
 ``--apply`` (AU4c2, plan 4.7) runs the whole update (``autoupdate.run_flow``) after a person at a Terminal typed the new build's first 8
 SHA digits. The same caveat holds: this check stops accidents, not an agent; the lock is the auto-update switch on the console. It
 refuses (exit 2, nothing sent) without a Terminal, while the UNKNOWN latch is set, and while another process holds the console's lock.
-Exit codes of ``--apply``: 0 updated (a fresh read says the new module runs), 1 failed or unknown, 2 nothing was sent.
+Exit codes of ``--apply``: 0 updated (a fresh read says the new module runs), 1 failed or unknown, 2 refused before any frame that
+changes the console went out.
 
 All three take the machine lock of the console's own state folder. Exit codes: 0 done (``--settle``: the new module runs, or nothing is
 open), 1 the console could not be read (``--settle``: any other end), 2 refused or not a Terminal or the lock is held (nothing was
@@ -319,7 +320,7 @@ def run_apply(
         latch = latchfiles.read_latch(config.console_state_dir(cid))  # under the lock: a run that just ended has written its own
         if latch is not None:
             print(f"{name}: a past update or restart ended without a known result ({latch}). Check the console, then use "
-                  f"`3ds-mcp rosalina update --settle` and clear the latch by hand. Nothing was sent.", file=err)
+                  f"`3ds-mcp rosalina update --settle` and clear the latch in the guard window (`3ds-mcp guard`, then c). Nothing was sent.", file=err)
             return 2
         with stop_signals_raise():  # a closed Terminal ends like Ctrl-C: UNKNOWN, latch, the update record kept
             return _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now)

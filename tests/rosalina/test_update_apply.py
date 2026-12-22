@@ -15,7 +15,12 @@ from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse
 from threeds_mcp import config
 from threeds_mcp.cli import main
 from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
+from threeds_mcp.link.client import ResultKind
+from threeds_mcp.link.frames import TrialState as S
+from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina import autoupdate, updatecmds
+from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.rosalina.update import run_update
 from threeds_mcp.server import latchfiles
 from threeds_mcp.server.machinelock import MachineLock
@@ -53,6 +58,85 @@ def apply(w, *, typed=None, tty=True, cid=None, sitting=False, no_commit=False):
 
 def nothing_sent(w):
     return w.sim.seen == [] or all(n in ("STATUS", "PING") for n in w.sim.seen) and w.sim.count("APPLY") == 0
+
+
+# AU4FIX2 step 10 (minors 8 to 12): words and exit codes
+def broken(*_args, **_kwargs):
+    raise LedgerError("the ledger could not be written")
+
+
+def apply_answers(w, code, then=None):
+    w.sim.modes["APPLY"] = [("err", code, 0)]
+    if then is not None:
+        w.sim.hooks["APPLY"] = then
+
+
+NOT_WRITTEN = "the record on this Mac could not be written (LedgerError); run `--settle` again."
+
+
+def test_m10_a_stuck_end_that_cannot_be_recorded_keeps_its_words(made, monkeypatch):
+    w = made()
+    apply_answers(w, frames.ErrorCode.IO, lambda s: setattr(s, "state", int(S.STUCK)))
+    monkeypatch.setattr(autoupdate, "write_end", broken)
+    code, out, err, _asked = apply(w)
+    assert code == 1 and "changes nothing more by itself" in out + err and NOT_WRITTEN in out + err and "broke off" not in out + err, (out, err)
+
+
+def test_m10_a_record_that_cannot_be_cleared_keeps_its_words(made, monkeypatch):
+    w = made()
+    apply_answers(w, frames.ErrorCode.POLICY)
+    monkeypatch.setattr(LedgerStore, "clear_open", broken)
+    code, out, err, _asked = apply(w)
+    assert code == 1 and "nothing was replaced" in out + err and NOT_WRITTEN in out + err, (out, err)
+
+
+def test_m10_a_record_that_cannot_be_opened_says_nothing_was_replaced(made, monkeypatch):
+    w = made()
+    monkeypatch.setattr(LedgerStore, "open_update", broken)
+    code, out, err, _asked = apply(w)
+    assert code == 1 and "nothing was replaced" in out + err and "nothing was sent" not in out + err, (out, err)
+    assert w.sim.count("SELF_UPDATE") == 1 and w.sim.count("APPLY") == 0
+
+
+def test_m10_no_room_to_stage_exits_1_because_the_frame_went_out(made):
+    w = made()
+    w.sim.modes["SELF_UPDATE"] = [("err", frames.ErrorCode.LOW_MEMORY, 0)]
+    code, out, err, _asked = apply(w)
+    assert code == 1 and "shut the Rosalina menu" in out + err and w.sim.count("SELF_UPDATE") == 1, (out, err)
+
+
+def test_m10_an_unreadable_state_before_the_stage_exits_2(made):
+    w = made()
+    w.sim.modes["STATUS"] = ["drop"]
+    code, out, err, _asked = apply(w)
+    assert code == 2 and "could not be read; nothing was sent" in out + err and w.sim.count("SELF_UPDATE") == 0, (out, err)
+
+
+def test_m10_a_keep_awake_refused_after_the_stage_exits_1(made, monkeypatch):
+    w = made()
+    refused = link.Settled(ResultKind.REFUSED, "latched", "nothing_sent", "refused")
+    monkeypatch.setattr(link.Link, "keep_awake", lambda *_a, **_k: refused)
+    code, out, err, _asked = apply(w)
+    assert code == 1 and w.sim.count("SELF_UPDATE") == 1, (out, err)
+
+
+def test_m10_a_break_at_the_stage_says_no_record_was_opened(made, monkeypatch):
+    w = made()
+
+    def cut(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(FsOps, "self_update", cut)
+    code, out, err, _asked = apply(w)
+    assert code == 1 and "no update record was opened; check the console, then clear the latch" in out + err, (out, err)
+    assert "kept open" not in out + err and "`3ds-mcp guard`, then c" in out + err
+
+
+def test_m10_the_latched_refusal_names_the_guard_window(made):
+    w = made()
+    latchfiles.write_pending("test", config.console_state_dir(config.ONE_CONSOLE_ID), console_id=config.ONE_CONSOLE_ID)
+    code, out, err, _asked = apply(w)
+    assert code == 2 and "`3ds-mcp guard`, then c" in err and "by hand" not in err, (out, err)
 
 
 # f10
