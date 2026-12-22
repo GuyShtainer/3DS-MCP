@@ -273,3 +273,12 @@ def test_the_elf_build_marker_check(env, tmp_path):
 def test_build_sh_calls_the_marker_check_for_patched_builds_before_makerom():
     text = (RM / "build.sh").read_text()
     assert '[ "$MODE" != patched ] || check_build_marker "$SM/rosalina/rosalina.elf" "$STAMP_BUILD"' in text
+
+
+def test_d9b_a_wiped_counter_continues_after_a_packed_builds_manifest(env, tmp_path):
+    """AU4d: MANIFEST-release-pack.json counts too, else a wiped counter repeats a packed build's number."""
+    tree = make_tree(tmp_path / "t")
+    out = tree / "rosalina-mcp" / "out"
+    out.mkdir()
+    (out / "MANIFEST-release-pack.json").write_text('{"build_number": 40}')
+    assert sh(env, tree, "number").stdout.strip() == "41"
