@@ -37,7 +37,7 @@ from threeds_mcp.script import Step
 from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, ResultClass, ToolResult, Unknown, failed, ok
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, Unknown, failed, ok, refused
 from threeds_mcp.server.spec import Kind
 
 pytestmark = pytest.mark.anyio
@@ -56,7 +56,8 @@ MANIFEST = SimpleNamespace(name="0MCPTEST", process_name="0MCPTEST", probe=True)
 class World:
     """The fake console: one app, a fake clock, and a log of every tool call the backend made."""
 
-    def __init__(self, triggers: dict[str, str] | None = None) -> None:
+    def __init__(self, triggers: dict[str, str] | None = None, close_works: bool = False) -> None:
+        self.close_works = close_works  # False: the real link route, n3ds_kill is REFUSED close_from_home while the app is listed
         self.triggers = triggers
         self.app = MonkeyApp(triggers=triggers)
         self.now = 0.0
@@ -166,6 +167,8 @@ async def n3ds_processes(session: GateSession) -> ToolResult:
 async def n3ds_kill(session: GateSession, target: str) -> ToolResult:
     w().calls.append(("n3ds_kill", {"target": target}))
     app = w().app
+    if not w().close_works and app.processes():
+        return refused(Reason.CLOSE_FROM_HOME, f"{target} is still listed: close it from HOME (press HOME, tap Close, confirm)")
     if app.state == "fault" or w().kill_fails:
         return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list")
     if app.state in ("panic", "user_break"):
@@ -255,7 +258,9 @@ def make_store(tmp_path: Path) -> TemplateStore:
 
 def make_backend(world: World, r: Rigged, session: GateSession, tmp_path: Path, **cfg: Any) -> ConsoleBackend:
     config = ConsoleConfig(run_id="explore-1", clock=world.clock, sleep=world.sleep, **cfg)
-    return ConsoleBackend(r.gate, session, r.specs, FakeCatch(world), MANIFEST, make_store(tmp_path), config)
+    backend = ConsoleBackend(r.gate, session, r.specs, FakeCatch(world), MANIFEST, make_store(tmp_path), config)
+    backend.cold_start_by_hand = not world.close_works  # the real link route skips every test that needs a cold start
+    return backend
 
 
 def gen(seed: int, raw: dict[str, float], chords: list[str], *, buttons: tuple[str, ...] = NO_START_SELECT, gap: tuple[int, int] = (100, 1500)):
@@ -349,7 +354,7 @@ async def test_catch_loss_mid_run_is_unknown_latched_and_silent(isolated_env: An
 
 
 async def test_reset_is_kill_then_launch_catch(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
 
     async def body(r: Rigged, s: GateSession) -> None:
         be = make_backend(world, r, s, tmp_path)
@@ -363,7 +368,7 @@ async def test_reset_is_kill_then_launch_catch(isolated_env: Any, tmp_path: Path
 
 
 async def test_panic_reset_detaches_then_closes(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     run, _, _ = await explore_once(world, tmp_path, 300, gen(3, CHORDY, ["ZL+ZR+START"], buttons=DEFAULT_BUTTONS))
     assert run.stopped_by == "panic" and run.findings[0].signature == ("panic", 0, "kit_panic_here")
     assert run.outcome is not None and run.outcome.stop_class == "detachable"
@@ -376,7 +381,7 @@ async def test_panic_reset_detaches_then_closes(isolated_env: Any, tmp_path: Pat
 
 
 async def test_stuck_stop_mid_replay_ends_shrink(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     fault_chord = Action("chord", {"buttons": ["ZL", "ZR", "A"], "hold_ms": 100}, 200)
     log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (Sent(fault_chord, 500, "OK"),), ())
@@ -406,7 +411,7 @@ async def test_close_failed_ends_shrink_ok(isolated_env: Any, tmp_path: Path) ->
 
 
 async def test_launch_failed_after_reset_is_a_stop_not_a_failure(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
 
     async def body(r: Rigged, s: GateSession) -> None:
@@ -497,7 +502,7 @@ async def test_shots_use_route_link_only(isolated_env: Any, tmp_path: Path) -> N
 
 
 async def test_hang_found_by_probe_check_and_shrunk_to_the_chord(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     noise = [Action("press", {"buttons": [b], "hold_ms": 100}, 300) for b in ("A", "X", "UP", "L", "R", "Y", "DOWN", "A", "B", "X", "Y", "UP")]
     chord = Action("chord", {"buttons": ["ZL", "ZR", "B"], "hold_ms": 100}, 400)
@@ -524,7 +529,7 @@ async def test_hang_found_by_probe_check_and_shrunk_to_the_chord(isolated_env: A
 
 
 async def test_paced_replay_plays_recipe_steps(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     steps = [
         {"do": "press", "buttons": ["A"], "hold_ms": 100},
@@ -567,7 +572,7 @@ async def test_paced_replay_refuses_home_and_other_steps_before_anything_is_sent
 
 
 async def test_unknown_input_latches_the_replay(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (Sent(Action("press", {"buttons": ["A"], "hold_ms": 100}, 200), 500, "OK"),), ())
 
@@ -611,7 +616,7 @@ async def test_run_size_at_2000_actions(isolated_env: Any, tmp_path: Path) -> No
 
 async def test_replay_timing_comes_from_the_gaps_not_t_ms(isolated_env: Any, tmp_path: Path) -> None:
     """M3: a shrink that shortens gap_ms shortens the replay (t_ms stays the original run's time and is ignored)."""
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, float] = {}
 
     def press(gap_ms: int, t_ms: int) -> Sent:
@@ -630,3 +635,20 @@ async def test_replay_timing_comes_from_the_gaps_not_t_ms(isolated_env: Any, tmp
 
     await run_body(world, body)
     assert seen["long"] >= 12.0 and seen["short"] < 6.0, seen
+
+
+async def test_reset_on_the_link_route_is_a_close_failed_stop_after_one_refused_kill(isolated_env: Any, tmp_path: Path) -> None:
+    """The real n3ds_kill answer (REFUSED close_from_home while the app is listed): reset sends nothing more and the verdict is a stop."""
+    world = World()
+    seen: dict[str, Any] = {}
+
+    async def body(r: Rigged, s: GateSession) -> None:
+        be = make_backend(world, r, s, tmp_path)
+        await be.explore(20, gen(5, NOISE, []), seed=5)
+        before = len(world.names())
+        seen["verdict"] = await replay_verdict(be, ExploreLog(1, GEN_VERSION, "cold_launch_catch", (), ()), ("hang", "probe", ("x",)), 5.0)
+        seen["after"] = world.names()[before:]
+        seen["by_hand"] = be.cold_start_by_hand
+
+    await run_body(world, body)
+    assert (seen["verdict"].kind, seen["verdict"].stop) == ("stop", "close_failed") and seen["after"] == ["n3ds_kill"] and seen["by_hand"]
