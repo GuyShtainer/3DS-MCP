@@ -741,3 +741,43 @@ def test_m8_the_watch_judges_again_after_the_stat(world, monkeypatch):
     monkeypatch.setattr(autoupdate, "settle_by_stat", spy)
     ends_with(world, world.run(), ResultKind.FAILED, "restart_owed_new")
     assert world.ledger().open is not None and world.sim.count("REBOOT") == 1
+
+
+# AU4FIX2 step 9 (minors 6 and 7): the commit is for the checked start only; an UNKNOWN in the health check latches
+def restarted_again(s):
+    s.boot += 1
+
+
+@pytest.mark.parametrize("frame,modes,commits", [("FS_HASH", {}, 0), ("COMMIT", {"COMMIT": ["lost_pending"]}, 1)])
+def test_m9_a_restart_during_the_trial_stops_the_commit(world, frame, modes, commits):
+    world.sim.modes.update(modes)
+    world.sim.hooks[frame] = restarted_again
+    out = world.run()
+    assert out.kind is not ResultKind.OK and world.sim.count("COMMIT") == commits, (out, world.sim.seen)
+    assert world.ledger().open is not None or out.code == "rolled_back"
+
+
+@pytest.mark.parametrize("frame", ["ARM", "DISARM"])
+def test_m9_an_unknown_arm_or_disarm_latches_and_no_commit_follows(world, health_says, frame):
+    sim = world.sim
+    sim.modes[frame] = ["drop"]
+    sim.hooks[frame] = lambda s: setattr(s, "op_state", frames.OpState.UNKNOWN)
+
+    def back_after(s):  # the watch then ends FAILED, so only the health check can have latched
+        if frame in s.seen and s.state == int(S.PENDING):
+            went_back(s)
+
+    sim.hooks["STATUS"] = back_after
+    out = world.run()
+    assert health_says and health_says[0] is not None and sim.count("COMMIT") == 0, (out, sim.seen)
+    assert sim.count(frame) == 1 and world.latch() is not None  # never sent again after an UNKNOWN
+    ends_with(world, out, ResultKind.FAILED, "rolled_back")
+    assert autoupdate.LATCH_NOTE in out.text
+
+
+@pytest.mark.parametrize("modes", [[("err", frames.ErrorCode.IO, 0), "ok"], [("err", frames.ErrorCode.IO, 0)]])
+def test_m9_a_failed_disarm_is_sent_once_more_and_the_check_still_fails(world, health_says, modes):
+    world.sim.modes["DISARM"] = list(modes)
+    world.run()
+    assert health_says == ["the input disarm"]
+    assert world.sim.count("DISARM") == 2 and world.sim.count("COMMIT") == 0

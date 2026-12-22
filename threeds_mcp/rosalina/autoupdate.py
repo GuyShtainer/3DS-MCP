@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from threeds_mcp.config import ONE_CONSOLE_ID
@@ -336,6 +336,7 @@ HEALTH_FILE = "/3ds-mcp/au-health.tmp"
 HEALTH_BYTE = b"\x5a"
 TRIAL_NOT_APPLIED_DETAILS = (1, 2, 3, 5)  # ERR TRIAL detail: trial_open, no_trial, trial_ended, key_mismatch
 TRIAL_DUPLICATE = 4
+DISARM_CHECK = "the input disarm"
 SCREEN_SIZES = {"top": ((400, 240), (800, 240)), "bottom": ((320, 240),)}
 LATCH_NOTE = "The server is latched: clear it with c in the guard window after the check."
 
@@ -404,9 +405,17 @@ class _Run:
         self.started = 0.0
         self.restart_unknown = False  # the restart of step 6 ended UNKNOWN: send no other
         self.failed_check: str | None = None
+        self.trial_boot: int | None = None  # the boot count of the first TRIAL status: the commit is for that start only
+        self.latched: str | None = None  # the latch sentence of a health check that ended UNKNOWN while the run goes on
 
     # ---- small helpers ----
     def run(self) -> Outcome:
+        out = self._run_to_an_end()
+        if self.latched is None or self.latched in out.text:
+            return out
+        return replace(out, text=f"{out.text} {self.latched}")
+
+    def _run_to_an_end(self) -> Outcome:
         try:
             return self._run()
         except _Stop as stop:
@@ -422,13 +431,17 @@ class _Run:
                                                 "open. Wait 5 minutes, then `--settle`.")
 
     def _unknown(self, code: str, text: str) -> Outcome:
+        note = self._latch(code)
+        return Outcome(ResultKind.UNKNOWN, code, f"{text} {note}")
+
+    def _latch(self, code: str) -> str:
+        """Write the latch record; the sentence that says so, or that it could not be written."""
         try:
             with signals_held():  # a second Ctrl-C must not cut the write short
                 latchfiles.write_pending(f"rosalina update: {code}", self.store.directory, console_id=self.console_id)
-            note = LATCH_NOTE
+            return LATCH_NOTE
         except OSError as exc:
-            note = f"The latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
-        return Outcome(ResultKind.UNKNOWN, code, f"{text} {note}")
+            return f"The latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
 
     def _of_end(self, end: End) -> Outcome:
         if end.kind is ResultKind.UNKNOWN:
@@ -712,6 +725,8 @@ class _Run:
             view = self._view(status)
         if view is not View.TRIAL:
             return self._watch(t_restart)
+        assert status is not None
+        self.trial_boot = status.boot_count
         self.say("the new module runs on trial; checking it ...")
         self.failed_check = self._health(self.clock.now())
         if self.failed_check is not None:
@@ -756,17 +771,23 @@ class _Run:
             ("the test file delete", lambda: self.fs.delete(HEALTH_FILE), ok),
             ("the test file gone", lambda: self.fs.stat(HEALTH_FILE), lambda got: got.code == "not_found"),
             ("the input arm", lambda: self.lk.arm(1), ok),
-            ("the input disarm", lambda: self.lk.arm(1, disarm=True), ok),
+            (DISARM_CHECK, lambda: self.lk.arm(1, disarm=True), ok),
             ("the ping", lambda: self.lk.read_only(frames.ROLE_CONTROL, lambda c: c.ping()), ok),
         ]
         for name, call, passed in checks:
             if self.clock.now() > end:
                 return "the checks ran out of time (120 s)"
             try:
-                if not passed(again_if_busy(self.clock, call, end)):  # BUSY: the console did nothing, so asking again is safe
-                    return name
+                got = again_if_busy(self.clock, call, end)  # BUSY: the console did nothing, so asking again is safe
+                if passed(got):
+                    continue
+                if name == DISARM_CHECK and got.kind is ResultKind.FAILED:
+                    got = again_if_busy(self.clock, call, end)  # once more: input must not stay armed
+                if got.kind is ResultKind.UNKNOWN:  # never sent again; the console may have acted, so the server latches
+                    self.latched = self._latch(got.code)
             except LinkError:
-                return name
+                pass
+            return name
         return None
 
     def _shot_ok(self, got: Settled) -> bool:
@@ -787,6 +808,9 @@ class _Run:
     def _commit(self, t_restart: float) -> Outcome:
         self.say("the checks passed; keeping the new module ...")
         for attempt in range(2):  # a lost request that STATUS shows PENDING, or an answered BUSY, is sent once more; never a third
+            status = self._status_retried()
+            if self._view(status) is not View.TRIAL or status is None or status.boot_count != self.trial_boot:
+                return self._watch(t_restart)  # not the start that was checked (or nothing answers): no commit
             self._drain()
             got = self.fs.update_commit(self.sha4)
             # An answered BUSY is safe to send once more: exec_update_commit never answers it, so it comes from the dispatch, before
