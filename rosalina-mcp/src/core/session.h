@@ -27,7 +27,17 @@ enum {
     MCP_E_BAD_OP_ID = 21, MCP_E_NOT_OWNED = 22, MCP_E_NO_TITLE_DB = 23, MCP_E_AM_BUSY = 24, MCP_E_BAD_MODULE = 25,
     MCP_E_PROTECTED = 26, MCP_E_NOT_EMPTY = 27, MCP_E_NO_SPACE = 28, MCP_E_BAD_FB = 29,
     MCP_E_NO_CATCH = 30, MCP_E_NS = 31 /* LF-1: APP_LAUNCH (PROTOCOL 5 v3.8) */
+#ifdef MCP_AUTO_UPDATE
+    , MCP_E_TRIAL = 32 /* AU2a: UPDATE_APPLY and UPDATE_COMMIT; the detail is one of MCP_TRIAL_D_* below */
+#endif
 };
+#ifdef MCP_AUTO_UPDATE
+#define MCP_TRIAL_D_TRIAL_OPEN 1u  /* a trial record exists */
+#define MCP_TRIAL_D_NO_TRIAL 2u    /* commit: no trial */
+#define MCP_TRIAL_D_TRIAL_ENDED 3u /* commit: the trial is over (rolled back, or stuck) */
+#define MCP_TRIAL_D_DUPLICATE 4u   /* apply: the staged module is the running one */
+#define MCP_TRIAL_D_KEY_MISMATCH 5u /* apply: the request's key is not this module's frozen key, or this build has none */
+#endif
 
 /* Roles of AUTH (PROTOCOL.md section 1). */
 #define MCP_ROLE_CONTROL 1u

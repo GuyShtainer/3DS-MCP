@@ -67,6 +67,8 @@ TESTS += test_arm test_arm_off
 
 # LF-1: launching and closing an SD application (the fake launcher is in plat_posix.c) and the build without MCP_LAUNCH
 TESTS += test_app test_app_off test_app_glue
+# AU2a: the build without MCP_AUTO_UPDATE (every console set until AU3) answers 0x52 and 0x53 UNSUPPORTED, clears capability bit 16, keeps STATUS at 136 (120 without the radio)
+TESTS += test_update_off test_update_off_nr test_update_nokey
 
 # UPD-SWAP: the module file swap guard (src/glue/mcp_swap.h)
 TESTS += test_swap
@@ -120,8 +122,8 @@ $(BUILD)/test_policy: test_policy.c ../src/core/policy.c ../src/core/policy.h ..
 $(BUILD)/test_journal: test_journal.c ../src/core/journal.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_journal.c ../src/core/journal.c plat_mem.c
 
-$(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c plat_mem.c
+$(BUILD)/test_fsseq: test_fsseq.c ../src/core/trial.c ../src/core/trial.h plat_trial.c plat_trial.h ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/trial.c plat_trial.c plat_mem.c
 
 $(BUILD)/test_trial: test_trial.c ../src/core/trial.c ../src/core/trial.h ../src/core/sha256.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_trial.c ../src/core/trial.c ../src/core/sha256.c plat_mem.c
@@ -136,7 +138,9 @@ M1S1_CORE += ../src/core/cmd_title.c ../src/core/cia.c plat_am.c
 M1S1_CORE += ../src/core/cmd_app.c
 # M5-1: the peer filter of ARM (its body is behind MCP_ARM, the build without it links none of it)
 M1S1_CORE += ../src/core/arm_filter.c
-M1S1_DEPS := $(M1S1_CORE) plat_am.h plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
+# AU2a (A2-1): the update trial (behind MCP_AUTO_UPDATE) and its host card, plat_trial.c: TrialFs_* over plat_mem. test_trial keeps its own definitions
+M1S1_CORE += ../src/core/trial.c plat_trial.c
+M1S1_DEPS := $(M1S1_CORE) plat_trial.h ../src/core/trial.h plat_am.h plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
 ifeq ($(OS),Windows_NT)
 M1S1_LIBS := -lws2_32
 endif
@@ -149,6 +153,8 @@ M1S1_LIBS += -lm
 M1S1_CORE += ../src/core/lossless.c
 M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
 CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO -DMCP_LAUNCH -DMCP_AUTO_UPDATE
+# AU2a: the host key of the build (a fixed test value; build.sh passes the real one on the console build)
+CFLAGS += -DMCP_FROZEN_KEY_A=0x11223344u -DMCP_FROZEN_KEY_B=0x55667788u
 $(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_radio: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
@@ -210,6 +216,17 @@ M1S1_CORE_NOAPP := $(filter-out ../src/core/cmd_app.c,$(M1S1_CORE))
 $(BUILD)/test_app_off: CFLAGS += -UMCP_LAUNCH
 $(BUILD)/test_app_off: test_app_off.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app_off.c $(M1S1_CORE_NOAPP) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# AU2a (A2-1): no trial.c, no host card, switch off on every object (the global CFLAGS carry -DMCP_AUTO_UPDATE)
+M1S1_CORE_NOAU := $(filter-out ../src/core/trial.c plat_trial.c,$(M1S1_CORE))
+$(BUILD)/test_update_off: CFLAGS += -UMCP_AUTO_UPDATE
+$(BUILD)/test_update_off: test_update_off.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_update_off.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_update_nokey: CFLAGS += -UMCP_FROZEN_KEY_A -UMCP_FROZEN_KEY_B -DUPD_NOKEY
+$(BUILD)/test_update_nokey: test_update.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_update.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_update_off_nr: CFLAGS += -UMCP_AUTO_UPDATE -UMCP_RADIO
+$(BUILD)/test_update_off_nr: test_update_off.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_update_off.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_app: test_app.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # LF-2B: the console glue mcp_app.c compiled on the host against a model of the debugger contexts and PM (glue_stub/)
@@ -219,10 +236,13 @@ $(BUILD)/test_swap: test_swap.c ../src/glue/mcp_swap.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_swap.c
 $(BUILD)/test_title: test_title.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_title.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# AU2a: the fake console stays without MCP_AUTO_UPDATE until AU2b: the Mac decoder reads STATUS of 120 or 136 bytes (frames.py), test_shot.py expects 136
+$(BUILD)/fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
 
 # M8a. The vendored sources are compiled inside jpeg.c (it includes jpegenc.inl), so they are dependencies too.
 JPEG_SRC := ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/pixfmt.c ../src/core/pixfmt.h ../src/core/crc32.c ../src/core/crc32.h $(wildcard ../src/vendor/jpegenc/*)
