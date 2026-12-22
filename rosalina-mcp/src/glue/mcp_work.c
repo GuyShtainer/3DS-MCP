@@ -238,7 +238,11 @@ static bool start_link(bool from_page)
     memset(&g_journal, 0, sizeof g_journal);
     (void)journal_load(&g_journal, boot);
     memset(&rep, 0, sizeof rep);
-    (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
+    if (McpMain_SwapBegin()) /* UPD-SWAP: false = the console is going off; the journal stays and the next start recovers */
+    {
+        (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
+        McpMain_SwapEnd();
+    }
     cmd_update_stale(); /* M6d: a .new left over is never offered: deleted (only while the module is there) */
     McpBoot_Log("recover", 0, false);
     if (!McpStream_WaitIdle()) /* S1: mcp_enc may still be in a pass of the last link: wiping under it would crash it */
