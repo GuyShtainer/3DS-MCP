@@ -60,8 +60,9 @@ class LinkHbFiles:
 
     def __init__(self, link_files: LinkFiles, jobs: TreeJobs, *, stage_dir: Callable[[], Path], latched: Callable[[], str | None] | None = None,
                  on_unknown: Callable[[str], None] | None = None, poll_s: float = JOB_POLL_S, allowed: re.Pattern[str] = HB_PATH,
-                 where: str = f"{HB_FOLDER}/<sha256>.3dsx", tool: str = "n3ds_3dsx_run") -> None:
+                 where: str = f"{HB_FOLDER}/<sha256>.3dsx", tool: str = "n3ds_3dsx_run", kit_own: bool = True) -> None:
         self._files, self._jobs, self._stage_dir = link_files, jobs, stage_dir
+        self._kit_own = kit_own  # both users of this seam (the hbldr route's /3ds-mcp/kit/hb names, the kit's plugins and mods) write below the kit's inbox, and ``allowed`` has matched the exact name: the wall's kit-folder rule is skipped
         self._allowed, self._where, self._tool = allowed, where, tool
         self._latched, self._on_unknown, self._poll_s = latched, on_unknown, poll_s
 
@@ -91,13 +92,13 @@ class LinkHbFiles:
                     continue
                 if not (found.kind is link.ResultKind.FAILED and found.code == "not_found"):
                     return found
-                if (refusal := files.wall("mkdir", folder, None, files.runner.grants.folders)) is not None:
+                if (refusal := files.wall("mkdir", folder, None, files.runner.grants.folders, kit_own=self._kit_own)) is not None:
                     return refusal
                 session.mark_state_sent()  # a folder may exist from here: a later REFUSED is a FAILED (M1)
                 made = ops.mkdir(folder, budget_s)
                 if made.kind is not link.ResultKind.OK and not (made.kind is link.ResultKind.FAILED and made.code == "exists"):
                     return made
-            if (refusal := files.wall("write", path, None, files.runner.grants.folders)) is not None:
+            if (refusal := files.wall("write", path, None, files.runner.grants.folders, kit_own=self._kit_own)) is not None:
                 return refusal
             session.mark_state_sent()  # bytes may reach the card from here
             return ops.write(path, data, budget_s)
@@ -125,7 +126,7 @@ class LinkHbFiles:
                 raise Refused(Reason.BAD_ARGUMENT, f"the file cannot be staged: {'; '.join(problems[:3])}")
 
             def wall(op: str, target: str, grants: Any) -> link.Settled | None:
-                return files.wall(op, target, None, grants)
+                return files.wall(op, target, None, grants, kit_own=self._kit_own)
 
             disarmed: list[int] = []
             started: list[TreeJob] = []

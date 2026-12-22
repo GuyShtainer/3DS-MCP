@@ -29,10 +29,11 @@ from threeds_mcp.files import errfcheck
 from threeds_mcp.files.crashdecode import candidate_frames, report_data, summary
 from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
+from threeds_mcp.files.ftpconn import Absent, Done
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import basename, is_image_path, is_under, key
-from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_allows
+from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, in_kit_tree, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
@@ -49,8 +50,10 @@ from threeds_mcp.screens.image import ImageError, encode_png
 from threeds_mcp.screens.templates import TemplateError, TemplateStore
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.ftprun import FtpRunner, fault_result, with_route
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
+from threeds_mcp.server.routing import check_requested
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
@@ -192,6 +195,12 @@ def shown_entries(entries: Iterable[Any]) -> list[Any]:
     return scrub_title_names(entries)
 
 
+def holds_kit_tree(canon: str) -> bool:
+    """True when ``canon`` is a folder above (or is) the kit's inbox or state folder: renaming or deleting it would move the kit's data."""
+    path_key = key(canon)
+    return is_under(key(KIT_INBOX), path_key) or is_under(key(KIT_STATE), path_key)
+
+
 class LinkFiles:
     """The link route of the file tools (PLAN 6.2). Every change is checked against the Mac's wall and the console's granted
     folders first; a folder outside the roots is REFUSED ``not_granted`` with nothing sent (PLAN 6.3a)."""
@@ -218,9 +227,12 @@ class LinkFiles:
             return None  # the one extra file (KIT-PLAN K2): Rosalina's error log, exactly this name, never the folder or /luma/errdisp2.txt
         return link._refused("path_policy", f"the link reads only the policy read list, the folders list_scope in console.toml opens, and /luma/dumps; {path} is outside it")
 
-    def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
-        """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs
-        (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
+    def mac_refusal(self, op: str, path: str, path2: str | None, *, kit_own: bool = False) -> link.Settled | None:
+        """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree, the kit's folders and the protected evidence logs
+        (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule.
+
+        The kit's inbox and state folders (``in_kit_tree``) are STAT-only for every generic caller (FTP-F2a step 0). ``kit_own`` is for the
+        kit client's own put seam alone: it skips the two kit rules, and its caller has already matched the exact plugin or mod name."""
         if op == "rename" and path2 is not None and is_image_path(f"sdmc:{path}") and not is_image_path(f"sdmc:{path2}"):
             # KF1: an image renamed to a plain name would dodge every image rule of the readers (the names, not the bytes, are checked)
             return link._refused("path_policy", f"the policy never allows renaming a game image or package ({path}) to a name that is not one; {IMAGE_FIX}")
@@ -231,15 +243,17 @@ class LinkFiles:
             probe = f"{canon}/x" if op == "mkdir" else canon
             if never_write(probe) or in_probe_tree(canon) or self.policy.is_protected_log(canon):
                 return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
+            if not kit_own and (in_kit_tree(canon) or (op in ("rename", "delete", "write") and holds_kit_tree(canon))):
+                return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of the kit app, which generic tools may only stat")
             if op in ("rename", "delete", "write") and self.policy.holds_protected_tree(canon):
                 # "write" (M6 re-check 3 N6): a file put at a protected folder's own path, or above it, would stand where the app makes its folder
                 return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of evidence logs or of the test app")
         return None
 
-    def wall(self, op: str, path: str, path2: str | None, grants: Sequence[str]) -> link.Settled | None:
+    def wall(self, op: str, path: str, path2: str | None, grants: Sequence[str], *, kit_own: bool = False) -> link.Settled | None:
         """None when the walls allow it, else a REFUSED ``Settled`` (``not_granted`` or ``path_policy``). The Mac's own wall comes
-        first, then the console's mirror."""
-        if (mac := self.mac_refusal(op, path, path2)) is not None:
+        first, then the console's mirror. ``kit_own``: see :meth:`mac_refusal`."""
+        if (mac := self.mac_refusal(op, path, path2, kit_own=kit_own)) is not None:
             return mac
         if wall_allows(op, path, grants, path2):
             return None
@@ -594,9 +608,10 @@ def build_link_file_tools(
 
 def build_file_tools(
     console: Console, files: SdFiles, *, put_sources: Callable[[], Sequence[str]] = default_put_sources,
-    link_files: LinkFiles | None = None,
+    link_files: LinkFiles | None = None, ftp: FtpRunner | None = None,
 ) -> list[ToolSpec]:
-    """Return the file tool specs, bound to ``console`` and the real ``files`` service.
+    """Return the file tool specs, bound to ``console`` and the real ``files`` service. ``ftp`` is this console's FTP road
+    (FTP-PLAN; ``n3ds_exists`` is its first user): None builds none, and ``route="ftp"`` is then REFUSED.
 
     ``put_sources`` returns the host directories (besides the run folder) a put may read from; by default the
     ``put_sources`` list of ``console.toml``, read afresh on every call.
@@ -741,16 +756,54 @@ def build_file_tools(
 
         return await _link_run(session, "n3ds_ls", f"ls {path}", _read_call(lambda o, t, b: o.list(t, b), target, "list"), decision, done)
 
-    async def n3ds_exists(session: GateSession, path: str) -> ToolResult:
+    async def _ftp_exists(session: GateSession, path: str, requested: str) -> Any:
+        """The FTP road of ``exists``: an ``FtpOutcome`` (its ``result`` None: no ftpd, the caller goes on). The fence runs on the open
+        connection, before the one command that names the path."""
+        from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
+
+        def work(conn: Any, marks: Any) -> ToolResult:
+            fenced = read_fence(link_files, "stat", path)  # type: ignore[arg-type]
+            if fenced.refusal is not None:
+                return with_route(fenced.refusal)
+            shown = shown_path(link_files, fenced.path)  # type: ignore[arg-type]
+            got = conn.stat(fenced.path)
+            if isinstance(got, Done):
+                return ok(f"{shown} exists", exists=True, is_dir=got.value.is_dir, size=got.value.size)
+            if isinstance(got, Absent):
+                return ok(f"{shown} does not exist", exists=False)
+            return fault_result(got, f"exists {shown}")
+
+        return await ftp.run(session, "exists", work, forced=requested == "ftp")  # type: ignore[union-attr]
+
+    async def n3ds_exists(session: GateSession, path: str, route: str = "auto") -> ToolResult:
         """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows. On the link route the
-        scope is the same read list plus `/luma/dumps` (not the console's wider reach)."""
+        scope is the same read list plus `/luma/dumps` (not the console's wider reach). `route`: auto (default: link, then FTP,
+        then stock), link, ftp or stock; a road that is not there is REFUSED and never replaced. The reply names its road."""
+        try:
+            requested = check_requested(route)
+        except ValueError as exc:
+            return refused(Reason.BAD_ARGUMENT, str(exc))
         if (barred := image_refusal(path)) is not None:
             return barred
-        if link_files is not None and (road := await link_files.runner.decide("n3ds_exists")).route == "link" and road.refusal is None:
+        road = await link_files.runner.decide("n3ds_exists", requested=requested) if link_files is not None else None
+        if road is not None and requested == "link" and road.refusal is not None:
+            return road.refusal  # the named road is not there: nothing sent, no other road
+        if road is not None and road.route == "link" and road.refusal is None:
             return await _link_exists(session, path, road)
+        if requested == "link":
+            return refused(Reason.LINK_UNREACHABLE, "the link route is not set up on this server")
+        missed: Any = None  # an FtpOutcome whose look found no ftpd: its note goes on the stock answer
+        if road is not None and road.try_ftp and ftp is not None:
+            outcome = await _ftp_exists(session, path, requested)
+            if outcome.result is not None:
+                return outcome.result
+            missed = outcome
+        elif requested == "ftp":
+            return with_route(refused(Reason.FTP_UNREACHABLE, "exists over FTP: FTP is not set up for this console (no address)"))
         await session.require_gdb()  # the stock route needs the debugger (vFile); the link route does not
         found = await files.exists(path)
-        return ok(f"{path} {'exists' if found else 'does not exist'}", exists=found)
+        result = ok(f"{path} {'exists' if found else 'does not exist'}", exists=found, route="stock")
+        return missed.finish(result) if missed is not None else result
 
     async def n3ds_get(session: GateSession, path: str, offset: int | None = None, length: int | None = None) -> ToolResult:
         """Read a file from the SD card (manifest logs/saves/writable, sdmc:/3ds-mcp/, own shots, read_paths).
