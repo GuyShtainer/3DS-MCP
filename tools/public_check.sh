@@ -182,6 +182,19 @@ for f in README.md STATUS.md LICENSE; do
   have "$f" || report "missing $f"
 done
 
+# select_rows ROWS OUT EXTRA-NUMS GREP-OPTIONS...: the rows of ROWS (size TAB sha TAB path) whose path column matches the grep
+# options, plus the rows numbered in EXTRA-NUMS, in order, into OUT. A filter may let more rows through than the old per-row
+# test, never fewer: if cut or grep fails (grep exit above 1), every row goes through.
+select_rows() {
+  local rows=$1 out=$2 extra=$3 rc
+  shift 3
+  cut -f3 "$rows" >"$T/sel.paths" || { cp "$rows" "$out"; return; }
+  grep -n "$@" "$T/sel.paths" >"$T/sel.hits"; rc=$?
+  if [ "$rc" -gt 1 ]; then cp "$rows" "$out"; return; fi
+  { cut -d: -f1 "$T/sel.hits"; cat "$extra"; } | sort -un >"$T/sel.nums"
+  awk 'NR == FNR { w[$1] = 1; next } (FNR in w)' "$T/sel.nums" "$rows" >"$out" || cp "$rows" "$out"
+}
+
 # ---- 2. file list: $T/files = size TAB sha TAB path (sha empty in tree mode until needed) ----
 : >"$T/files"
 add_entry() {   # mode sha path size
@@ -197,19 +210,48 @@ add_entry() {   # mode sha path size
 }
 case "$mode" in
   staged)
-    while IFS= read -r -d '' rec; do
+    # one line per entry (NUL ends a record, a newline inside a name becomes \002: both stay control characters, so the
+    # name is withheld as before); the sizes come from one batch call, one answer line per sha
+    git ls-files -s -z | tr '\0\n' '\n\002' >"$T/slist"
+    awk -F'\t' '{ split($1, a, " "); print a[2] }' "$T/slist" | git cat-file --batch-check='%(objectsize)' 2>/dev/null >"$T/ssizes"
+    exec 3<"$T/ssizes"
+    while IFS= read -r rec; do
+      read -r sz <&3 || sz=0
+      case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
       meta=${rec%%$'\t'*}; path=${rec#*$'\t'}
+      # shellcheck disable=SC2086  # the three words of "mode sha stage" are split on purpose
       set -- $meta
-      sz=$(git cat-file -s "$2" 2>/dev/null || echo 0)
       add_entry "$1" "$2" "$path" "$sz"
-    done < <(git ls-files -s -z) ;;
+    done <"$T/slist"
+    exec 3<&- ;;
   tree)
     while IFS= read -r -d '' path; do
       if [ -L "$path" ]; then add_entry 120000 - "$path" 0; continue; fi
       if [ -d "$path" ]; then add_entry 160000 - "$path" 0; continue; fi
       [ -f "$path" ] || continue
-      add_entry 100644 - "$path" "$(wc -c <"$path" | tr -d ' ')"
-    done < <(git ls-files -co --exclude-standard -z) ;;
+      # sizes matter only above MAX_BYTES: a row gets 0 here and its real size below, for the few big files only.
+      # An unreadable file keeps the old empty size (the row is then skipped by the readers, as before).
+      case "$path" in *[[:cntrl:]]*) ;; *) if [ -r "$path" ]; then printf './%s\0' "$path" >>"$T/treefiles"; else add_entry 100644 - "$path" ""; continue; fi ;; esac
+      add_entry 100644 - "$path" 0
+    done < <(git ls-files -co --exclude-standard -z)
+    if [ -s "$T/treefiles" ]; then
+      # find on named files only (no walk); -size +Nc is exact bytes
+      # if the helpers fail, every file is sized the old way (never fewer rows than needed)
+      # shellcheck disable=SC2016  # the single quotes keep $@ and $MAXB for the inner shell on purpose
+      if MAXB=$MAX_BYTES xargs -0 sh -c 'find "$@" -type f -size +"$MAXB"c -print' sh <"$T/treefiles" >"$T/bigs.raw" 2>/dev/null; then
+        sed 's|^\./||' "$T/bigs.raw" >"$T/bigs"
+      else
+        tr '\0' '\n' <"$T/treefiles" | sed 's|^\./||' >"$T/bigs"
+      fi
+      if [ -s "$T/bigs" ]; then
+        : >"$T/bigsz"
+        while IFS= read -r bp; do
+          printf '%s\t%s\n' "$bp" "$(wc -c <"$bp" | tr -d ' ')" >>"$T/bigsz"
+        done <"$T/bigs"
+        awk -F'\t' 'NR == FNR { big[$1] = $2; next } ($3 in big) { $1 = big[$3] } { print $1 "\t" $2 "\t" $3 }' OFS='\t' "$T/bigsz" "$T/files" >"$T/files.n" \
+          && mv "$T/files.n" "$T/files"
+      fi
+    fi ;;
   history)
     : >"$T/pairs"
     state=meta; m=""; sha=""
@@ -243,11 +285,12 @@ case "$mode" in
 esac
 touch "$T/allow.raw"
 n=0
+allow_re='^.+ [0-9a-f]{40}( content)?[[:space:]]*$'
 while IFS= read -r line || [ -n "$line" ]; do
   n=$((n + 1)); line=${line%$'\r'}
   case "$line" in ""|"#"*) continue ;; esac
-  if printf '%s\n' "$line" | grep -Eq '^.+ [0-9a-f]{40}( content)?[[:space:]]*$'; then
-    line=$(printf '%s\n' "$line" | sed 's/[[:space:]]*$//')
+  if [[ $line =~ $allow_re ]]; then
+    line=${line%"${line##*[![:space:]]}"}
     case "$line" in
       *" content") line=${line% content}; printf '%s\n' "$line" >>"$T/allow.content" ;;
     esac
@@ -274,6 +317,10 @@ fi
 
 banned_ext='[.](gba|gb|gbc|nds|3ds|cci|cia|3dsx|sav|bin|bmp|tik|cetk|elf|png|jpe?g|gif|webp|heic|heif|avif|tga|tiff?|mp4|mov|webm|avi|mkv|zip|7z|tar|gz|xz|bz2|rar|pdf|pcap|pcapng|wav)$'
 shot_re='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.][0-9]{3}_(top|bot)'
+# one pass picks the rows worth the loop: the type or screenshot patterns, or a size over the limit (a filter may let
+# more through than needed, never fewer: the loop body still decides)
+awk -F'\t' -v m="$MAX_BYTES" '($1 + 0 > m) { print NR }' "$T/files" >"$T/extra.nums" || seq 1 "$(wc -l <"$T/files")" >"$T/extra.nums"
+select_rows "$T/files" "$T/cand.rows" "$T/extra.nums" -Ei -e "$banned_ext" -e "$shot_re"
 while IFS=$'\t' read -r sz sha path; do
   [ -n "$path" ] || continue
   needs_allow=0
@@ -287,7 +334,7 @@ while IFS=$'\t' read -r sz sha path; do
   printf '%s\n' "$path" | grep -Eiq -e "$banned_ext" && report "file of a banned type (original art only, via tools/public_allow.txt '<path> <git hash-object sha>'): $path"
   [ "$sz" -gt "$MAX_BYTES" ] 2>/dev/null && report "file over 512 KB ($sz bytes; needs a tools/public_allow.txt entry): $path"
   printf '%s\n' "$path" | grep -Eq -e "$shot_re" && report "screenshot-style file name (carries the console's local time): $path"
-done <"$T/files"
+done <"$T/cand.rows"
 
 # ---- 3. content patterns (all scopes; marker allowed) ----
 check_pattern "local path" -E '/Users/[A-Za-z0-9._-]+' '' 1
@@ -353,11 +400,25 @@ else
     entries=$((entries + 1))
     out=$(scan -F "$val" "$scope" 0 | sort -u)
     [ -n "$out" ] && report "private value (denylist line $n) found at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
-    while IFS=$'\t' read -r _ _ p; do
-      [ -n "$p" ] || continue
-      if [ "$kind" = app ] && ! printf '%s\n' "$p" | grep -Eq -e "$CODE_DIRS"; then continue; fi
-      printf '%s\n' "$p" | grep -qF -e "$val" && report "a file name matches private value (denylist line $n)"
-    done <"$T/files"
+    # one report per tracked path that holds the value (an app value only counts under the code folders): the path
+    # column, narrowed by the folder rule, then the fixed-string match, one pass each. If a helper fails the old loop runs.
+    dn_ok=1
+    cut -f3 "$T/files" >"$T/dn.all" || dn_ok=0
+    if [ "$kind" = app ]; then
+      grep -E -e "$CODE_DIRS" "$T/dn.all" >"$T/dn.paths"; [ $? -le 1 ] || dn_ok=0
+    else
+      cp "$T/dn.all" "$T/dn.paths" || dn_ok=0
+    fi
+    grep -F -e "$val" "$T/dn.paths" >"$T/dn.hits"; [ $? -le 1 ] || dn_ok=0
+    if [ "$dn_ok" -eq 1 ]; then
+      while IFS= read -r _; do report "a file name matches private value (denylist line $n)"; done <"$T/dn.hits"
+    else
+      while IFS=$'\t' read -r _ _ p; do
+        [ -n "$p" ] || continue
+        if [ "$kind" = app ] && ! printf '%s\n' "$p" | grep -Eq -e "$CODE_DIRS"; then continue; fi
+        printf '%s\n' "$p" | grep -qF -e "$val" && report "a file name matches private value (denylist line $n)"
+      done <"$T/files"
+    fi
   done <"$deny"
   if [ "$entries" -eq 0 ]; then
     if [ "$ci" -eq 1 ]; then warn "denylist has no entries (CI)"; else report "denylist has no entries: a truncated or wrong file would check nothing"; fi
@@ -425,6 +486,9 @@ out=$(scan -E '([0-9A-Fa-f]{128}){2}' '' 2 '' "$T/e_paths" | sort -u)
 [ -n "$out" ] && report "game data (R14 e): a run of 256 or more hex digits on one line at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
 # (b) cheats.txt, <16 hex>.txt, *.ips *.bps *.ups by file name, outside the two fixture folders;
 # (c) a file inside them must carry an own title id (name, parent folder, "# title <id>" first line), and one is required
+# (the loop runs only on the rows that can matter: a name of kind (b) at any depth, or a path in the fixture folders)
+: >"$T/none.nums"
+select_rows "$T/files" "$T/r14bc.rows" "$T/none.nums" -Ei -e '(^|/)(cheats[.]txt|[0-9a-f]{16}[.]txt|.*[.](ips|bps|ups))$' -e "$FIXD"
 while IFS=$'\t' read -r _ sha path; do
   [ -n "$path" ] || continue
   base=${path##*/}
@@ -442,7 +506,7 @@ while IFS=$'\t' read -r _ sha path; do
   for i in $ids; do found=1; own_has "$i" || okid=0; done
   if [ "$found" -eq 0 ]; then report "game data (R14 c): fixture with no title id (name, parent folder or '# title <id>' first line): $path"
   elif [ "$okid" -eq 0 ]; then report "game data (R14 c): fixture whose title id is not in tools/own_title_ids.txt: $path"; fi
-done <"$T/files"
+done <"$T/r14bc.rows"
 # (N3) a patch file renamed: line 1 of any file outside the two fixture folders starts like an IPS, BPS or UPS file
 out=$(scan -E '^(PATCH|BPS1|UPS1)' '' 2 "$FIXD" | grep ':1$' | sort -u)
 [ -n "$out" ] && report "game data (R14 b): a file that starts like an IPS/BPS/UPS patch (keep it local) at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
@@ -455,7 +519,8 @@ blobfile() { [ -f "$T/b/$1" ] || git cat-file blob "$1" >"$T/b/$1" 2>/dev/null; 
 case "$mode" in
   tree) git ls-files -co --exclude-standard -z -- '*.toml' | while IFS= read -r -d '' f; do [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\t%s\n' "$f" "$f"; done >"$T/dlist" ;;
   staged) git ls-files -s -z -- '*.toml' | while IFS= read -r -d '' rec; do
-            sha=$(printf '%s' "${rec%%$'\t'*}" | awk '{print $2}'); printf '%s\t%s\n' "${rec#*$'\t'}" "$(blobfile "$sha")"; done >"$T/dlist" ;;
+            # shellcheck disable=SC2086  # "mode sha stage" is split on purpose
+            set -- ${rec%%$'\t'*}; sha=$2; printf '%s\t%s\n' "${rec#*$'\t'}" "$(blobfile "$sha")"; done >"$T/dlist" ;;
   history) while IFS=$'\t' read -r _ sha path; do
              case "$path" in *.toml) printf '%s\t%s\n' "$path" "$(blobfile "$sha")" ;; esac; done <"$T/files" >"$T/dlist" ;;
 esac
