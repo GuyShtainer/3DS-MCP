@@ -154,6 +154,8 @@ def card_report(target: install.Target, out: TextIO, build_dir: Path | None = No
         return _open_trial_report(target, found, out)
     states = install.three_names(target)
     out.write("card:\n" + "\n".join(install.format_names(states)) + "\n")
+    if found.note:
+        out.write(found.note + "\n")
     ok = True
     if install.swap_was_cut(states):
         out.write("a swap was cut; run the install again\n")

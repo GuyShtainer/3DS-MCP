@@ -43,6 +43,11 @@ def frozen_key_ok(key: object) -> bool:
     return isinstance(key, str) and _KEY.fullmatch(key) is not None and key[:16] != "0" * 16
 
 
+def frozen_complete(manifest: dict[str, object] | None) -> bool:
+    """True when the manifest says no frozen file is missing (``frozen_missing`` is an empty list); the test of ``check_build``."""
+    return (manifest or {}).get("frozen_missing") == []
+
+
 def key_bytes(manifest: dict[str, object]) -> bytes:
     """The 8 key bytes sent to the module: the first 8 bytes of the frozen key, in that order. The key must have passed ``check_build``."""
     return bytes.fromhex(str(manifest["frozen_key"]))[:8]
@@ -62,7 +67,7 @@ def check_build(manifest: dict[str, object] | None, build_number: int) -> Refusa
     if not m.get("source_commit") or m.get("tree_clean") != "yes":
         return _no("not_committed_source", "this build is not from committed source with a clean tree; commit, merge to main, "
                                            "and build again.")
-    if m.get("frozen_missing") != [] or not frozen_key_ok(m.get("frozen_key")):
+    if not frozen_complete(m) or not frozen_key_ok(m.get("frozen_key")):
         return _no("frozen_missing", "this build has no usable frozen key (a frozen file is missing, or the key is not set), so it "
                                      "cannot fall back by itself; build again.")
     if not isinstance(build_number, int) or isinstance(build_number, bool) or build_number <= 0:

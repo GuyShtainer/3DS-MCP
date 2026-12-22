@@ -204,8 +204,8 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
                                  "console; not a lock either)")
     ledger_cmd.add_argument("--settle", action="store_true",
                             help="after an update was started: read the console's state once, say whether the new module runs and is kept, "
-                                 "went back, or is still waiting, and settle this Mac's update record; needs no typing and never clears "
-                                 "an UNKNOWN latch")
+                                 "went back, or is still waiting, and settle this Mac's update record; needs no typing; it never clears "
+                                 "an UNKNOWN latch, and an UNKNOWN end of it writes one (clear it in `3ds-mcp guard`, press c)")
     check = rsub.add_parser("check", help="go or no-go for the pinned Luma3DS (console on, debugger on); with a card, "
                                           "also the three-name report")
     check.add_argument("--console", metavar="ID", help=CONSOLE_HELP)

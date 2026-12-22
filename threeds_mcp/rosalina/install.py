@@ -791,7 +791,9 @@ def refuse_open_trial(target: Target) -> None:
         "a module update on this card is not finished; nothing was changed. Run `3ds-mcp rosalina check` with the same "
         "--sd or --ftp and do what it says; do not run the install before that")
     try:
-        if any(target.size(path) is not None for path in (trialcard.REC_PATH, trialcard.REC_TMP_PATH)):
+        if target.size(trialcard.REC_PATH) is not None:
+            raise refusal
+        if target.size(trialcard.REC_TMP_PATH) is not None and trialcard.read_record(target).kind != "none":  # a cut `.tmp` alone is "none" (m8)
             raise refusal
         if target.size(MODULE) is None and target.size(MODULE_BAD) is not None and target.size(MODULE_NEW) is not None:
             raise refusal
