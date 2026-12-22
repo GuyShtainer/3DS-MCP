@@ -14,8 +14,8 @@
 #        MCP_DEFINES=-DMCP_DEBUG plus one -D per switch of the set; read by patch P1)
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
 #        --measure-launch (size only: release + MCP_LAUNCH, named release-launch, never the install pair)
-#        --pack (release only, size only: the linked file's .code is repacked by the repack tool before the size
-#               check; named release-pack, never the install pair; OFF in every normal build until a console has booted it;
+#        --pack (release or --debug=auto only, size only: the linked file's .code is repacked by the repack tool before the size
+#               check; named release-pack, or debug-auto-pack, never the install pair; OFF in every normal build until a console has booted it;
 #               like --measure-launch it deletes an existing out/rosalina.cxi and MANIFEST.json and makes no new install pair)
 #        --measure-nocheats (size only: release + MCP_NO_CHEATS, named release-nocheats, never the install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
@@ -50,6 +50,7 @@ SET_full="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP
 SET_release="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_RADIO"                        # S2-1 (R1 takes it out if the size needs the room)
 SET_launch="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH"                      # LF-2 (LAUNCH-FIX-PLAN 6, 10): the launch sitting's debug set = release - MCP_RADIO + MCP_LAUNCH
 SET_launch_close="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH MCP_APP_CLOSE"                                 # CLOSE-SWITCH: the launch set + the old close, for a sitting that tries it (never a release, in no default set)
+SET_auto="$SET_release MCP_AUTO_UPDATE MCP_NO_CHEATS"                  # AU3a: the auto-update sitting's debug set = release + both switches (never a release, never in RELEASE_OK)
 SET_old="$SET_release MCP_OLD3DS_OK"                                   # the Old consoles set (MULTI-CONSOLE 5.1): never a release, never in RELEASE_OK
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"             # the only switches a release build may hold
 # MCP_LAUNCH is in no release: RELEASE_OK stays as it is until Guy picks G1 (LAUNCH-FIX-PLAN 10). `--measure-launch` builds release + MCP_LAUNCH
@@ -57,7 +58,7 @@ RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"             #
 # release + MCP_NO_CHEATS (CHEAT-OUT: patch P15 leaves Luma's cheat menu out). MCP_NO_CHEATS is in no release either, and a release
 # holds it exactly when it holds MCP_AUTO_UPDATE (NEEDS both ways, check_release_members).
 TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_OLD3DS_OK"
-KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch launch-close"
+KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch launch-close auto"
 SETS="h1c h1b full old"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
 NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST MCP_AUTO_UPDATE:MCP_NO_CHEATS MCP_APP_CLOSE:MCP_LAUNCH"
 
@@ -111,13 +112,14 @@ while [ $# -gt 0 ]; do
     shift
 done
 MODE=patched; [ "$STOCK" = 1 ] && MODE=stock
-[ "$PACK" = 0 ] || { [ "$STOCK" = 0 ] && [ "$DEBUG" = 0 ] && [ "$MEASURE" = 0 ] && [ "$DRILL" = 0 ] || die "--pack is for a plain release build only"; }
+# AU3a: --pack also goes with --debug=auto (the sitting build does not fit without it), never with another debug set
+[ "$PACK" = 0 ] || { [ "$STOCK" = 0 ] && [ "$MEASURE" = 0 ] && [ "$DRILL" = 0 ] && { [ "$DEBUG" = 0 ] || [ "$SETNAME" = auto ]; } || die "--pack is for a plain release build only (or --debug=auto)"; }
 [ "$DEBUG" = 0 ] || check_set "$SETNAME"
 # SET = what the stamp and the manifest call this build; MEMBERS = the -D switches it compiles with (patched builds only)
 MEMBERS=""
 if [ "$DRILL" != 0 ]; then NAME=drill; SET=drill
 elif [ "$STOCK" = 1 ]; then NAME=stock; SET=stock
-elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
+elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; [ "$PACK" = 0 ] || NAME="debug-$SETNAME-pack"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
 elif [ "$PACK" = 1 ]; then NAME=release-pack; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members
 elif [ "$MEASURE" = launch ]; then NAME=release-launch; SET=release-launch; MEMBERS="$SET_release MCP_LAUNCH"
 elif [ "$MEASURE" = nocheats ]; then NAME=release-nocheats; SET=release-nocheats; MEMBERS="$SET_release MCP_NO_CHEATS"
@@ -229,8 +231,9 @@ compute_frozen_key() {
     vars="$OUT/frozen-vars-$NAME.txt"
     make --no-print-directory -s -C "$SM/rosalina" -f Makefile -f "$RM/tools/frozen_vars.mk" frozen-vars > "$vars" ||
         die "the make probe for the frozen key failed (does the Luma Makefile still have CFLAGS and INCLUDE?)"
+    packflag=""; [ "$PACK" = 0 ] || packflag=1 # AU3a: a packed build's key also covers the packer's files
     fk=$(python3 "$RM/tools/frozen_key.py" key --rm "$RM" --src-root "$SM/rosalina/source/mcp" --make-vars "$vars" \
-        --cc arm-none-eabi-gcc --toolchain-line "$(toolchain_line)") || die "frozen key failed (reason above)"
+        --cc arm-none-eabi-gcc --toolchain-line "$(toolchain_line)" ${packflag:+--pack}) || die "frozen key failed (reason above)"
     FROZEN_KEY=$(printf '%s' "$fk" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["frozen_key"])') || die "frozen key output unreadable"
     FROZEN_MISSING=$(printf '%s' "$fk" | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["missing"], separators=(",", ":")))') || die "frozen key output unreadable"
     echo "frozen key $FROZEN_KEY (missing: $FROZEN_MISSING)"

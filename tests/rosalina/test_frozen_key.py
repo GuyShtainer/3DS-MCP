@@ -260,14 +260,14 @@ def test_the_cli_prints_one_json_line_and_exit_2_on_a_broken_tree(tmp_path, caps
 def test_the_real_frozen_list_parses_and_its_existing_files_preprocess_the_same_twice():
     rm = REPO / "rosalina-mcp"
     fl = fk.parse_list((rm / "frozen.list").read_text())
-    assert {e.path for e in fl.entries if not e.pending} == {"core/trial.c", "core/sha256.c", "core/autostart.c"}
+    assert {e.path for e in fl.entries if not e.pending} == {"core/trial.c", "core/sha256.c", "core/bootgate.c", "glue/mcp_trial.c", "glue/mcp_frozen.h"}
     mv = {"CURDIR": str(rm), "DEVKITPRO": "/opt/dkp", "CFLAGS": "-std=gnu11 -Os -D__3DS__ -DMCP_BUILD_NUMBER=3u",
           "INCLUDE": f"-I{rm}/src/core -I{rm}/src/glue"}
     a = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     b = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     assert a.key == b.key
-    assert a.missing == ["glue/mcp_early.c", "glue/mcp_frozen.h", "glue/mcp_trial.c"]
-    assert len(a.waived) == 2  # the two known waivers of frozen.list (autostart: ini.h and COLD_OBJS), until AU3
+    assert a.missing == ["glue/mcp_early.c"]  # only the early file is still to come (AU3b)
+    assert len(a.waived) == 0
 
 
 # C4: the key's first 8 bytes become two defines; both are stamps, so they cannot enter the key they carry
@@ -349,3 +349,42 @@ def test_au1c_a_pattern_on_the_cold_list_is_refused(tmp_path):
         key(rm)
     with pytest.raises(fk.FrozenError, match="not a plain"):
         fk.check_cold(fk.parse_list(LIST), rm)
+
+
+# AU3a G9b: the packing tools are part of the key only for a packed build
+def add_pack_files(rm: Path) -> Path:
+    d = rm.parent / "threeds_mcp" / "rosalina"
+    d.mkdir(parents=True)
+    for name in fk.PACK_FILES:
+        (d / name).write_text(f"# {name}\n")
+    return d
+
+
+def test_g9b_pack_on_and_off_give_different_keys_and_a_pack_file_edit_moves_only_the_packed_key(tmp_path):
+    rm = make_tree(tmp_path)
+    d = add_pack_files(rm)
+
+    def k(pack):
+        return fk.compute_key(rm, rm / "src", vars_for(rm), CC, "gcc 1;dkp 1", False, pack=pack).key
+
+    off, on = k(False), k(True)
+    assert off != on
+    (d / "blz.py").write_text("# blz.py\n# one byte more\n")
+    assert k(False) == off and k(True) != on
+
+
+def test_g9b_a_packed_key_with_a_missing_pack_file_is_an_error(tmp_path):
+    rm = make_tree(tmp_path)
+    d = add_pack_files(rm)
+    (d / "cxi.py").unlink()
+    with pytest.raises(fk.FrozenError):
+        fk.compute_key(rm, rm / "src", vars_for(rm), CC, "gcc 1;dkp 1", False, pack=True)
+
+
+# AU3a: a frozen file under glue/ may include a header of core/ even when the build's own -I list does not reach it
+def test_a_glue_file_finds_a_core_header_without_the_build_include_paths(tmp_path):
+    rm = make_tree(tmp_path)
+    (rm / "src/glue/early.c").write_text('#include "frozen.h"\n#include "seal.h"\nint early(void){ return seal() + LIMIT; }\n')
+    mv = vars_for(rm)
+    mv["INCLUDE"] = "-I/opt/dkp/libctru/include"
+    assert len(key(rm, mv).key) == 64

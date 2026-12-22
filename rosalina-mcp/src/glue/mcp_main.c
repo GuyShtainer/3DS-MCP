@@ -35,6 +35,17 @@
 #include "netctl.h"
 #include "lists.h"
 #include "mcp_swap.h"
+#ifdef MCP_AUTO_UPDATE
+#include "mcp_frozen.h"
+/* AU3a: the frozen header copies the Luma base numbers so frozen code never includes session.h (which changes); the path is
+ * compared by the host test */
+_Static_assert(MCP_FROZEN_LUMA_MAJOR == MCP_LUMA_MAJOR, "frozen Luma major");
+_Static_assert(MCP_FROZEN_LUMA_MINOR == MCP_LUMA_MINOR, "frozen Luma minor");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT0 == MCP_LUMA_COMMIT0, "frozen Luma commit 0");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT1 == MCP_LUMA_COMMIT1, "frozen Luma commit 1");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT2 == MCP_LUMA_COMMIT2, "frozen Luma commit 2");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT3 == MCP_LUMA_COMMIT3, "frozen Luma commit 3");
+#endif
 
 extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is on */
 
