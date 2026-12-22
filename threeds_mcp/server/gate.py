@@ -291,6 +291,12 @@ class GateSession:
         (``played`` itself stays sticky). The next play clears it."""
         self.settled, self.settled_reason = True, reason
 
+    async def fresh_neutral(self) -> bool:
+        """Ask the guard for one abort: it answers by sending neutral at once and starting its neutral tail again, also when
+        nothing plays. True only when it acknowledged within ``ABORT_ACK_S``. It latches nothing and sends no direct neutral:
+        the caller decides what a False means (``n3ds_hold`` raises UNKNOWN)."""
+        return await self._gate._abort_shielded()  # noqa: SLF001 - the gate's own shielded abort
+
     def _note_worst(self, cls: ResultClass, reason: Reason | None) -> None:
         if self.worst_child is None or _SEVERITY[cls] > _SEVERITY[self.worst_child]:
             self.worst_child, self.worst_reason = cls, reason

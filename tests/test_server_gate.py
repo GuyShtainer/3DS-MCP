@@ -6,6 +6,8 @@ import anyio
 import pytest
 
 from tests.server_helpers import build, console_specs
+from threeds_mcp.server.results import ok
+from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.deadlines import LEASE_MARGIN_S, ToolBudget, input_budget
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE
 from threeds_mcp.server.machinelock import MachineLock
@@ -399,3 +401,35 @@ async def test_tested_luma_flag_accepts_only_its_listed_versions(isolated_env):
     assert "REFUSED luma_version" in await h.text("n3ds_t_read")
     h.rig.gdb.check_result = LumaCheck(True, "v13.4", True)
     assert (await h.text("n3ds_t_read")).startswith("OK")
+
+
+# ---------------------------------------------------------------- AT1b.1: a fresh neutral
+def _fresh_neutral_harness():
+    async def n3ds_t_fresh(session) -> object:
+        """A test tool: ask the gate session for one fresh neutral and report the answer."""
+        acknowledged = await session.fresh_neutral()
+        return ok("acknowledged" if acknowledged else "not acknowledged")
+
+    return build(specs=[ToolSpec("n3ds_t_fresh", n3ds_t_fresh, Kind.CONSOLE, "test fresh neutral", ToolBudget.of(4.0))])
+
+
+async def test_a_fresh_neutral_is_one_acknowledged_abort_and_latches_nothing(isolated_env):
+    h = _fresh_neutral_harness()
+    result = await h.call("n3ds_t_fresh")
+    assert result.content[0].text == "OK: acknowledged"
+    assert h.rig.guard.aborts == 1 and h.rig.guard.plays == []
+    assert h.rig.guard.latch_calls == [] and h.gate.peek_latch() is None
+
+
+async def test_a_fresh_neutral_the_guard_does_not_acknowledge_is_false_and_the_caller_decides(isolated_env):
+    h = _fresh_neutral_harness()
+
+    async def silent_abort() -> bool:
+        h.rig.guard.aborts += 1
+        return False
+
+    h.rig.guard.abort = silent_abort
+    result = await h.call("n3ds_t_fresh")
+    assert result.content[0].text == "OK: not acknowledged"
+    assert h.rig.guard.aborts == 1 and h.rig.neutral_calls == []  # the helper sends no direct neutral either
+    assert h.rig.guard.latch_calls == [] and h.gate.peek_latch() is None
