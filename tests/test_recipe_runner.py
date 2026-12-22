@@ -477,3 +477,29 @@ async def test_a_wait_value_met_at_the_first_read_is_failed_unless_the_recipe_sa
     assert got.cls is want, got.text
     if want is ResultClass.FAILED:
         assert got.reason is Reason.EXPECT_FAILED and ("already there" in got.text or "does not say" in got.text)
+
+
+# ---- AT5b.2: a hold whose sample failed is FAILED, with or without a check -------------------------------------------
+HOLD_TEXT = MINI + ('[[step]]\ndo = "hold"\nsteps = [{ buttons = ["A"], ms = 2000 }]\n'
+                    'samples = [{ ms = 500, read = ["g_frame"] }, { ms = 1000, shot = "top" }]\n')
+
+
+def _hold_rows(**shot):
+    read = {"ms": 500, "kind": "read", "during": True, "values": {"g_frame": {"type": "u32", "value": 1}}}
+    return [read, {"ms": 1000, "kind": "shot", "during": True, "file": "hold-during.png", **shot}]
+
+
+@pytest.mark.parametrize("rows, want, words", [
+    (_hold_rows(), ResultClass.OK, ""),
+    (_hold_rows(error="torn"), ResultClass.FAILED, "1000 ms failed: torn"),
+    (_hold_rows(during=False), ResultClass.FAILED, "1000 ms failed"),
+    (_hold_rows()[:1], ResultClass.FAILED, "2 sample(s) asked, 1 answered"),
+])
+async def test_a_hold_with_a_bad_sample_is_failed(rows, want, words):
+    run, _, _ = make(HOLD_TEXT, ex=FakeExec(n3ds_hold=ok("held", samples=rows)))
+    while not (out := await run.next(FakeParent())).done:
+        pass
+    got = out.records[-1]
+    assert got.cls is want and words in got.text, got.text
+    if want is ResultClass.OK:
+        assert got.data["samples"][1]["file"] == "hold-during.png"

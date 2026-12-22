@@ -22,6 +22,7 @@ from typing import Any, Literal
 from threeds_mcp.files.paths import canonical, is_under
 from threeds_mcp.files.paths import key as path_key
 from threeds_mcp.guard import LEASE_MAX_MINUTES
+from threeds_mcp.input.samples import parse_samples
 from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.schema import (
     GDB_KILL,
@@ -37,6 +38,7 @@ from threeds_mcp.recipes.schema import (
 from threeds_mcp.recipes.steps import (
     ADVANCES,
     FSMATRIX_NAME,
+    HOLD_SAME_OPS,
     LITERAL_MAX,
     STEP_TYPES,
 )
@@ -53,6 +55,7 @@ from threeds_mcp.server.deadlines import (
 )
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.groups import TOOL_GROUP, Group
+from threeds_mcp.server.results import Refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.testapp import TEST_APP_TITLE_ID
 
@@ -310,6 +313,8 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
         return [("n3ds_wait_for_global", args)], 0.0
     if do == "wait_value":
         return [("n3ds_wait_value", _wait_value_args(ctx, step))], 0.0
+    if do == "hold":
+        return [("n3ds_hold", _hold_args(ctx, step))], 0.0
     if do == "home_back":
         return [("n3ds_home_and_back", {"app": app, **_only(p, "away_s")})], 0.0
     if do == "override":
@@ -449,6 +454,33 @@ def _wait_value_args(ctx: _Context, step: Step) -> dict[str, Any]:
         if not low <= p["value"] <= high:
             raise RecipeError("mismatch", f"{ctx.where(step)}: the value does not fit {symbol.name}'s {symbol.type} ({low} to {high})")
     return {"app": ctx.manifest.name, **_only(p, "name", "op", "value", "timeout_s", "poll_ms")}
+
+
+def _hold_args(ctx: _Context, step: Step) -> dict[str, Any]:
+    """The arguments of ``n3ds_hold``. ``check`` is the runner's key and is never sent. The samples are parsed with the
+    tool's own rules; a checked symbol must be read in a sample (in two for ``changed`` and ``same``)."""
+    p = step.params
+    total = sum(item["ms"] for item in p["steps"])
+    limit = int(ctx.manifest.max_hold_ms)
+    if limit and total > limit:
+        raise RecipeError("mismatch", f"{ctx.where(step)}: the steps add up to {total} ms; the manifest's max_hold_ms is {limit}")
+    try:
+        samples = parse_samples(p["samples"], total) if "samples" in p else ()
+    except Refused as exc:
+        raise RecipeError("invalid", f"{ctx.where(step)}: {exc.text}") from None
+    for sample in samples:
+        for name in sample.read:
+            _symbol(ctx, step, name)
+    check = p.get("check")
+    if check:
+        symbol = _symbol(ctx, step, check["symbol"])
+        need = 2 if check["op"] in HOLD_SAME_OPS else 1
+        have = sum(1 for sample in samples if symbol.name in sample.read)
+        if have < need:
+            raise RecipeError("invalid", f"{ctx.where(step)}: check {check['op']} needs {symbol.name} in at least {need} read sample(s), not {have}")
+        if need == 1:
+            _compatible(ctx, step, symbol, check)
+    return {"app": ctx.manifest.name, **_only(p, "steps", "samples")}
 
 
 def _compatible(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any]) -> None:

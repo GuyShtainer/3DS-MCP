@@ -90,6 +90,27 @@ def check_memory(check: Mapping[str, Any], first: Any, second: Any = None) -> Ch
     return CheckResult(ok_, first, f"{op} {expected!r}", "" if ok_ else f"observed {first!r}, expected {op} {expected!r}")
 
 
+def check_samples(check: Mapping[str, Any], samples: Any) -> CheckResult:
+    """``hold``'s check ``{symbol, op, value?}`` on the tool's sample records. Only a record with ``during`` true and no
+    error counts. ``changed``/``same`` compare the first and the last of those; a numeric operator uses the last."""
+    symbol, op = str(check.get("symbol", "")), str(check.get("op", ""))
+    seen: list[Any] = []
+    for record in samples or ():
+        if record.get("during") is True and not record.get("error") and symbol in (record.get("values") or {}):
+            seen.append(peek_value(record, symbol))
+    pair = op in ("changed", "same")
+    expected = f"{symbol} {op}" if pair else f"{symbol} {op} {check.get('value')!r}"
+    if len(seen) < (2 if pair else 1):
+        return CheckResult(False, seen, expected, f"no sample inside the hold ({len(seen)} of {2 if pair else 1} needed hold {symbol})")
+    if pair:
+        ok_ = (seen[0] == seen[-1]) is (op == "same")
+        observed: Any = [seen[0], seen[-1]]
+    else:
+        value, observed = check.get("value"), seen[-1]
+        ok_ = isinstance(observed, str) is isinstance(value, str) and compare(op, observed, value)
+    return CheckResult(ok_, observed, expected, "" if ok_ else f"observed {observed!r}, expected {expected}")
+
+
 def check_probe(check: Mapping[str, Any], data: Mapping[str, Any]) -> CheckResult:
     """``expect_probe``'s check: ``{field, op, value}`` with a dotted field of the probe tool's result data."""
     path = str(check.get("field", ""))

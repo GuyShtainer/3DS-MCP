@@ -263,6 +263,54 @@ def _sequence(value: Any) -> list[dict[str, Any]]:
     return [dict(item) for item in value]
 
 
+def _hold_steps(value: Any) -> list[dict[str, Any]]:
+    """``hold``'s ``steps``: like ``_sequence``, and a step may touch. HOME is never part of a hold. The manifest's
+    ``max_hold_ms`` is the plan's check."""
+    if type(value) is not list or not 1 <= len(value) <= SEQUENCE_MAX_STEPS or not all(type(s) is dict for s in value):
+        raise ParamError(f"must be a list of 1 to {SEQUENCE_MAX_STEPS} step tables")
+    total = 0
+    for item in value:
+        ms = item.get("ms")
+        if not _is_int(ms) or not STEP_MIN_MS <= ms <= STEP_MAX_MS:
+            raise ParamError(f"a step's ms must be a whole number from {STEP_MIN_MS} to {STEP_MAX_MS}")
+        try:
+            parsed = step_from_dict(item)
+        except ScriptError as exc:
+            raise ParamError(f"invalid step: {exc}") from exc
+        if any(name.upper() == "HOME" for name in parsed.buttons):
+            raise ParamError("the HOME button is never part of a hold; use the home step")
+        total += ms
+    if total > SCRIPT_MAX_MS:
+        raise ParamError(f"the steps add up to {total} ms; the tool's bound is {SCRIPT_MAX_MS}")
+    return [dict(item) for item in value]
+
+
+def _sample_tables(value: Any) -> list[dict[str, Any]]:
+    """``hold``'s ``samples``, the shape only: the plan runs the tool's own ``parse_samples`` with the steps' total."""
+    if type(value) is not list or not value or not all(type(s) is dict for s in value):
+        raise ParamError("must be a list of {ms, read} or {ms, shot} tables")
+    return [dict(item) for item in value]
+
+
+HOLD_SAME_OPS = ("changed", "same")  # they compare the first and the last sample and take no value
+
+
+def _hold_check(value: Any) -> dict[str, Any]:
+    """``hold``'s ``check``: ``{symbol, op, value?}``."""
+    table = _only(value, {"symbol", "op", "value"}, "check")
+    name = table.get("symbol")
+    if type(name) is not str or _IDENT.fullmatch(name) is None:
+        raise ParamError("check needs symbol, a C identifier")
+    op = _op(table, HOLD_SAME_OPS)
+    if op in HOLD_SAME_OPS:
+        if "value" in table:
+            raise ParamError(f"{op} takes no value")
+        return {"symbol": name, "op": op}
+    if "value" not in table:
+        raise ParamError("a check needs a value")
+    return {"symbol": name, "op": op, "value": _value(table["value"])}
+
+
 def _buttons_or_empty(value: Any) -> None:
     if type(value) is not list or len(value) > 8 or not all(type(n) is str and is_button(n) for n in value):
         raise ParamError("a step's buttons must be a list of button names")
@@ -537,6 +585,8 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
        params=(Param("x0", _int(0, 319), True), Param("y0", _int(0, 239), True), Param("x1", _int(0, 319), True),
                Param("y1", _int(0, 239), True), Param("ms", _int(100, 9800), True))),
     _t("home", ("n3ds_home",), "act", timed_ok=True),
+    _t("hold", ("n3ds_hold",), "act", overrun_s=GDB_OVERRUN_S,
+       params=(Param("steps", _hold_steps, True), Param("samples", _sample_tables), Param("check", _hold_check))),
     _t("health", ("n3ds_ir_health",), "observe", held=True, live_log=True),
     _t("sleep", (), "host", timed_ok=True, final_ok=True, params=(Param("seconds", _number(0.1, 60), True),)),
     _t("screenshot", ("n3ds_screenshot",), "observe", overrun_s=SCREEN_OVERRUN_S,
@@ -618,7 +668,7 @@ RETIRED_DO: Mapping[str, str] = MappingProxyType({"replay": "replay is retired: 
 ONLINE_DO = re.compile(r"online|multiplayer|matchmak|trade|leaderboard|netplay|friend", re.IGNORECASE)
 
 # The steps that change what is in front of the console or whether the app runs (PLAN 4.6.4: input at HOME can start a title).
-INPUT_STEPS = frozenset({"press", "sequence", "touch", "swipe", "home", "home_back"})
+INPUT_STEPS = frozenset({"press", "sequence", "touch", "swipe", "home", "home_back", "hold"})
 # After a proof, only these A or I steps may come before a held read (they cannot start the app; v4: close and install).
 PROOF_SAFE_STEPS = frozenset({"close", "install"})
 # A screen step needs a context set first by one of these (PLAN 4.6.1).

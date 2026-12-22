@@ -946,3 +946,42 @@ def test_the_ranges_the_step_table_copies_are_the_tools_own():
 
     assert steps_module.WAIT_VALUE_POLL_MS == (waitvalue.POLL_MS_MIN, waitvalue.POLL_MS_MAX)
     assert steps_module.AWAY_S == (comeback.AWAY_MIN_S, comeback.AWAY_MAX_S)
+
+
+# ---------------------------------------------------------------- AT5b.2: hold
+def _hold_text(body: str, ms: int = 2000) -> str:
+    return MINI + f'[[step]]\ndo = "hold"\nsteps = [{{ buttons = ["A"], ms = {ms} }}, {{ touch = [10, 10], ms = 50 }}]\n{body}\n'
+
+
+TWO_READS = 'samples = [{ ms = 500, read = ["g_frame"] }, { ms = 1500, read = ["g_frame"] }]\n'
+
+
+def test_a_hold_plans_and_never_sends_its_check():
+    got = run_plan(_hold_text(TWO_READS + 'check = { symbol = "g_frame", op = "changed" }'), "mini")
+    (call,) = got.main_steps[-1].calls
+    assert call.tool == "n3ds_hold" and "check" not in call.args and len(call.args["samples"]) == 2
+
+
+@pytest.mark.parametrize("body, code, words", [
+    ('check = { symbol = "g_frame", op = "==", value = 1 }', "invalid", "needs g_frame in at least 1"),
+    ('samples = [{ ms = 500, read = ["g_frame"] }]\ncheck = { symbol = "g_frame", op = "same" }', "invalid", "at least 2"),
+    (TWO_READS + 'check = { symbol = "g_frame", op = "==", value = "x" }', "mismatch", "must be a number"),
+    ('samples = [{ ms = 500, read = ["g_nothing"] }]', "mismatch", "not in the manifest"),
+    ('samples = [{ ms = 9000, read = ["g_frame"] }]', "invalid", "ms is a whole number"),
+])
+def test_a_hold_is_refused_at_plan_time(body, code, words):
+    refused(code, words, text=_hold_text(body), name="mini")
+
+
+def test_a_hold_over_the_manifests_max_hold_ms_is_refused_and_zero_means_no_plan_limit():
+    refused("mismatch", "max_hold_ms is 1000", text=_hold_text(""), name="mini", manifest=make_manifest(max_hold_ms=1000))
+    assert run_plan(_hold_text(""), "mini", manifest=make_manifest(max_hold_ms=0))
+
+
+@pytest.mark.parametrize("step, words", [
+    ('steps = [{ buttons = ["HOME"], ms = 100 }]', "HOME"),
+    ('steps = [{ buttons = ["A"], ms = 2001 }]', "from 17 to 2000"),
+    ('steps = [{ buttons = ["A"], ms = 100 }]\ncheck = { symbol = "g_frame", op = "same", value = 1 }', "takes no value"),
+])
+def test_a_bad_hold_step_does_not_parse(step, words):
+    refused("invalid", words, text=MINI + f'[[step]]\ndo = "hold"\n{step}\n', name="mini")

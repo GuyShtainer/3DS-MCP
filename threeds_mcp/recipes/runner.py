@@ -893,6 +893,8 @@ class Runner:
         """The check of an OK ``expect_memory``, ``expect_probe`` or ``var`` (predicates.py). A false check is FAILED
         ``EXPECT_FAILED``; a result the check cannot read (a ``var`` with no integer ``value``) is FAILED with the reason in the
         text (never a pass by default)."""
+        if step.do == "hold":
+            return Runner._hold_samples(step, text, data)
         if step.do == "wait_value":
             return Runner._met_by_old_value(step, text, data)
         check = step.params.get("check")
@@ -917,6 +919,28 @@ class Runner:
         if res.ok:
             return ResultClass.OK, None, text, data
         return ResultClass.FAILED, Reason.EXPECT_FAILED, res.text, data
+
+    @staticmethod
+    def _hold_samples(step: Any, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """An OK ``n3ds_hold``: every asked sample was taken, inside the hold and without an error, also when the step has
+        no ``check``; then the check."""
+        rows = data.get("samples") or []
+
+        def bad(why: str) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+            return ResultClass.FAILED, Reason.EXPECT_FAILED, f"{step.id}: {why}", data
+
+        asked = len(step.params.get("samples", ()))
+        if len(rows) != asked:
+            return bad(f"{asked} sample(s) asked, {len(rows)} answered")
+        for row in rows:
+            if row.get("error") or row.get("during") is not True:
+                return bad(f"the sample at {row.get('ms')} ms failed: {row.get('error') or 'it was not wholly inside the hold'}")
+        check = step.params.get("check")
+        if not check:
+            return ResultClass.OK, None, text, data
+        res = predicates.check_samples(check, rows)
+        data = {**data, "check": res.as_dict()}
+        return (ResultClass.OK, None, text, data) if res.ok else (ResultClass.FAILED, Reason.EXPECT_FAILED, f"{step.id}: {res.text}", data)
 
     @staticmethod
     def _met_by_old_value(step: Any, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
