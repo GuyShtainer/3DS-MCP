@@ -184,3 +184,70 @@ def test_two_writers_do_not_lose_each_others_rows(store):
     a.add_running(row(1, "01" * 32, KEY_A))
     b.add_running(row(2, "02" * 32, KEY_B))
     assert [r.build for r in store.read().builds] == [1, 2]
+
+
+# AU4FIX M2: --record-running closes an open update in the same write
+def test_a_third_build_closes_open_and_adds_one_unknown_rollback(store):
+    open_one(store)  # an update from the build "11"*32 to the build "22"*32
+    third = row(268, "33" * 32, at=NOW + 5)
+    ledger = store.add_running(third)
+    assert ledger.open is None and ledger.running == third
+    assert [(r.build, r.cause, r.sitting, r.at) for r in ledger.rollbacks] == [(267, "unknown", False, NOW + 5)]
+    assert store.read() == ledger
+
+
+def test_the_open_updates_own_new_build_closes_it_with_no_row(store):
+    open_one(store)
+    ledger = store.add_running(row(267, "22" * 32, at=NOW + 5))
+    assert ledger.open is None and ledger.rollbacks == () and ledger.running.build == 267
+
+
+def test_a_second_unknown_rollback_in_a_day_sets_the_stop_flag_and_a_sitting_does_not(store):
+    store.record_rollback("timer", NOW - HOUR, False)
+    open_one(store)
+    assert store.add_running(row(268, "33" * 32, at=NOW)).stop is not None
+    sitting_store = LedgerStore(store.directory.parent / "other")
+    sitting_store.record_rollback("timer", NOW - HOUR, False)
+    open_one(sitting_store, sitting=True)
+    assert sitting_store.add_running(row(268, "33" * 32, at=NOW)).stop is None
+
+
+def test_adding_a_running_build_with_nothing_open_changes_nothing_else(store):
+    assert store.add_running(row()).rollbacks == ()
+
+
+# m3: the result byte before the apply
+def test_before_trial_result_round_trips_and_an_old_ledger_without_it_still_reads(store):
+    store.open_update(new=row(267, "22" * 32), old=row(), old_sha4="11111111", now=NOW, step="applied", sitting=False, boot_count=7,
+                      result_file=2, before_trial_result=4)
+    assert store.read().open.before_trial_result == 4
+    path = store.directory / L.LEDGER_FILE
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["open"]["before_trial_result"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert store.read().open.before_trial_result is None
+    data["open"]["before_trial_result"] = 300
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(LedgerError):
+        store.read()
+
+
+# m4: what is written must read back
+def test_a_value_the_reader_would_refuse_is_not_written(store):
+    store.add_running(row())
+    before = (store.directory / L.LEDGER_FILE).read_bytes()
+    with pytest.raises(LedgerError):
+        store.open_update(new=row(267, "22" * 32), old=row(), old_sha4="11111111", now=NOW, step="", sitting=False, boot_count=7, result_file=2)
+    assert (store.directory / L.LEDGER_FILE).read_bytes() == before and store.read().open is None
+
+
+# m10: a time that is not finite
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+def test_a_time_that_is_not_finite_is_refused_when_read_and_when_written(store, bad):
+    with pytest.raises(LedgerError):
+        store.add_running(row(at=bad))
+    store.add_running(row())
+    path = store.directory / L.LEDGER_FILE
+    path.write_text(path.read_text(encoding="utf-8").replace(str(NOW - 10), "Infinity" if bad > 0 else "NaN"), encoding="utf-8")
+    with pytest.raises(LedgerError):
+        store.read()

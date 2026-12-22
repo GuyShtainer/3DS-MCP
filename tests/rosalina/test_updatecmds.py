@@ -35,7 +35,7 @@ def make_build(directory, number=NUMBER, frozen=FROZEN):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / cxi_name).write_bytes(data)
     manifest = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "size_cap": install.pinned_cap(), "debug_set": SET,
-                "build_number": number, "pack": {"saved": 1}, "frozen_key": frozen}
+                "build_number": number, "pack": {"saved": 1}, "frozen_key": frozen, "frozen_missing": []}
     (directory / manifest_name).write_text(json.dumps(manifest), encoding="utf-8")
     return directory, manifest["sha256"]
 
@@ -219,3 +219,54 @@ def test_the_real_command_line_needs_a_terminal(capsys):
     assert main(["rosalina", "update", "--clear-stop"]) == 2  # pytest's stdin is no Terminal
     assert "needs a person at a Terminal" in capsys.readouterr().err
     assert main(["rosalina", "update", "--record-running"]) == 2
+
+
+# AU4FIX M2: the command closes an open update (the repair road after a third build)
+def _open_update_to(build_row):
+    store().open_update(new=build_row, old=L.BuildRow(NUMBER - 5, "99" * 32, "88" * 32, SET, 1.0), old_sha4="99999999", now=2.0, step="apply",
+                        sitting=False, boot_count=3, result_file=None)
+
+
+def test_record_running_a_third_build_closes_open_says_so_and_the_guard_no_longer_says_ledger_open(tmp_path, consoles):
+    from threeds_mcp.rosalina import guards
+
+    build_dir, sha = make_build(tmp_path / "b")
+    _open_update_to(L.BuildRow(NUMBER + 1, "77" * 32, FROZEN, SET, 2.0))  # an update to some other build that went wrong
+    assert guards.check_ledger(store().read(), {"frozen_key": FROZEN}, 1_700_000_000.0, False).code == "ledger_open"
+    code, out, err, _ = record(consoles(sha), build_dir, typed=sha[:8])
+    assert code == 0, err
+    ledger = store().read()
+    assert f"the open update to build {NUMBER + 1} was closed" in out and ledger.open is None
+    assert [(r.build, r.cause) for r in ledger.rollbacks] == [(NUMBER + 1, "unknown")]
+    refusal = guards.check_ledger(ledger, {"frozen_key": FROZEN}, 1_700_000_000.0, False)
+    assert refusal is None or refusal.code != "ledger_open"
+
+
+def test_record_running_of_the_open_updates_own_build_closes_it_without_a_row(tmp_path, consoles):
+    build_dir, sha = make_build(tmp_path / "b")
+    _open_update_to(L.BuildRow(NUMBER, sha, FROZEN, SET, 2.0))
+    code, _out, err, _ = record(consoles(sha), build_dir, typed=sha[:8])
+    assert code == 0, err
+    assert store().read().open is None and store().read().rollbacks == ()
+
+
+def test_record_running_with_wrong_digits_leaves_open(tmp_path, consoles):
+    build_dir, sha = make_build(tmp_path / "b")
+    _open_update_to(L.BuildRow(NUMBER + 1, "77" * 32, FROZEN, SET, 2.0))
+    code, *_ = record(consoles(sha), build_dir, typed="00000000")
+    assert code == 2 and store().read().open is not None and store().read().rollbacks == ()
+
+
+# m9: a manifest that says a frozen file is missing
+@pytest.mark.parametrize("missing", [["boot.c"], None], ids=["named", "field absent"])
+def test_record_running_refuses_a_build_whose_frozen_key_is_incomplete(tmp_path, consoles, missing):
+    build_dir, sha = make_build(tmp_path / "b")
+    _cxi, manifest_name = install.set_files(SET)
+    data = json.loads((build_dir / manifest_name).read_text(encoding="utf-8"))
+    if missing is None:
+        del data["frozen_missing"]
+    else:
+        data["frozen_missing"] = missing
+    (build_dir / manifest_name).write_text(json.dumps(data), encoding="utf-8")
+    code, _out, err, asked = record(consoles(sha), build_dir, typed=sha[:8])
+    assert code == 2 and "frozen key is incomplete" in err and not asked and store().read() == L.Ledger()

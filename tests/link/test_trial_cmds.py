@@ -23,7 +23,10 @@ BOOT = 5
 
 
 def st(state: S | int, *, result: int = 0, boot: int = BOOT, staged: bytes | None = NEW, old: bytes = bytes(4), running: bytes = RUNNING) -> bytes:
-    """A 154-byte STATUS payload with the trial fields named."""
+    """A 154-byte STATUS payload with the trial fields named. The module sends a zero running sha while it applies (STATE 7), so this
+    does too (AU4 review, "tests that prove too little" 3)."""
+    if state == S.APPLYING:
+        running = bytes(4)
     tail = {"staged_update": 1, "staged_sha4": staged} if staged else {"staged_update": 0}
     trial = {"trial_state": int(state), "trial_result": result, "old_sha4": old, "running_sha4": running}
     return status_payload(boot=boot, tail=tail, trial=trial)
@@ -308,10 +311,41 @@ def test_a_lost_commit_reply_is_settled_by_each_row_of_the_status_table(make, ro
     console, ops = make(model)
     result = ops.update_commit(NEW)
     assert result.kind is kind and result.code == code and result.latches is (kind is ResultKind.UNKNOWN), result
-    assert model.commits == [NEW] and console.roles.count(frames.ROLE_BULK) == 2
+    asked_again = code == "not_committed"  # a pending trial is asked once more after a stat on a new bulk session (m2)
+    assert model.commits == [NEW] and console.roles.count(frames.ROLE_BULK) == (3 if asked_again else 2)
     assert model.after_the_loss(frames.T_UPDATE_COMMIT)[0] == (frames.ROLE_BULK, frames.T_PING)
+    assert (model.stats == 1) is asked_again
     if kind is ResultKind.OK:
         assert result.value == R.COMMITTED  # the result byte
+
+
+def test_a_commit_still_queued_that_lands_after_the_first_status_is_seen_by_the_second_read(make):
+    """m2: the first STATUS shows PENDING, the worker then runs the queued commit; the stat is answered after it, so the read after it decides."""
+    committed = st(S.NONE, result=R.COMMITTED, running=NEW, staged=None)
+    model = Trial(rows=[st(S.PENDING, running=NEW)], after_stat=[committed])
+    console, ops = make(model)
+    result = ops.update_commit(NEW)
+    assert result.kind is ResultKind.OK and result.code == "ok" and model.stats == 1 and model.commits == [NEW], result
+
+
+def test_a_commit_check_whose_stat_gets_no_answer_is_unknown_not_not_committed(make):
+    model = Trial(rows=[st(S.PENDING, running=NEW)], stat=[("drop",)])
+    console, ops = make(model)
+    result = ops.update_commit(NEW, budget_s=20.0)
+    assert result.kind is ResultKind.UNKNOWN and result.code == "commit_unsettled" and result.latches, result
+
+
+def test_settle_by_stat_reads_status_after_the_stat_and_gives_none_when_the_stat_is_not_answered(make):
+    from threeds_mcp.link.fsops import settle_by_stat
+
+    after = st(S.APPLIED, old=RUNNING, staged=None)
+    model = Trial(rows=[st(S.NONE)], after_stat=[after], stat=[("not_found",)])
+    console, ops = make(model)
+    got = settle_by_stat(ops.link, 20.0)
+    assert got is not None and got.trial_state == S.APPLIED and model.stats == 1
+    model = Trial(rows=[st(S.NONE)], stat=[("drop",)])
+    console, ops = make(model)
+    assert settle_by_stat(ops.link, 5.0) is None
 
 
 def test_a_lost_commit_reply_with_no_status_ever_is_unknown(make):

@@ -436,3 +436,111 @@ async def test_n3ds_kill_refuses_a_call_that_is_not_the_clients_own_and_sends_no
         with pytest.raises(Refused) as caught:
             await _kill_as(rig, CallSession(name, by_client))
         assert caught.value.reason is Reason.CLOSE_FROM_HOME and rig.closed == 0
+
+
+# ---- AU4FIX M4: a close we ordered is on record; an app gone after it is not "closed from HOME" ------------------------------
+async def _kill_twice(rig, first_exc, second: CallSession, *, leave_after_first: bool = True):
+    """First direct kill: ``hand_close`` ends the app (when asked) and raises ``first_exc``. Then ``second`` calls ``n3ds_kill``."""
+    from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
+
+    leave = rig.close_app()
+
+    async def hand_close(s, title):
+        if leave_after_first:
+            await leave()
+        if first_exc is not None:
+            raise first_exc
+
+    arming = await _hand_arming(rig, hand_close)
+    specs = {s.name: s for s in build_gdb_tools(rig.g.rig.console, rig.client, link_hooks=arming._hooks, arming=arming)}
+    with pytest.raises(type(first_exc)):
+        await specs["n3ds_kill"].fn(CallSession("n3ds_kill", True), target="testapp")
+    return await specs["n3ds_kill"].fn(second, target="testapp"), specs, arming
+
+
+async def test_m4a_a_close_that_failed_after_the_app_left_is_not_reported_as_closed_from_home(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.server.results import CLOSED_CARD_TEXT  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        result, _, _ = await _kill_twice(rig, Failed(Reason.LINK_ERROR, "APP_CLOSE: 0x4503"), CallSession("n3ds_kill", True))
+        assert not result.is_error and CLOSED_CARD_TEXT in result.text and "closed from HOME" not in result.text, result.text  # type: ignore[attr-defined]
+
+
+async def test_m4b_the_same_when_the_order_was_answered_but_the_list_still_showed_the_app(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.server.results import CLOSED_CARD_TEXT  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        leave = rig.close_app()
+
+        async def hand_close(s, title):
+            return None  # accepted; the app is still listed (a slow exit)
+
+        from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
+
+        arming = await _hand_arming(rig, hand_close)
+        specs = {s.name: s for s in build_gdb_tools(rig.g.rig.console, rig.client, link_hooks=arming._hooks, arming=arming)}
+        first = await specs["n3ds_kill"].fn(CallSession("n3ds_kill", True), target="testapp")
+        assert first.is_error  # type: ignore[attr-defined]  # "listed"
+        await leave()  # it ended a moment later
+        result = await specs["n3ds_kill"].fn(CallSession("n3ds_kill", True), target="testapp")
+        assert not result.is_error and CLOSED_CARD_TEXT in result.text and "closed from HOME" not in result.text, result.text  # type: ignore[attr-defined]
+
+
+async def test_m4c_the_second_call_from_an_automatic_caller_says_the_same(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.server.results import CLOSED_CARD_TEXT  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        result, _, _ = await _kill_twice(rig, Failed(Reason.LINK_ERROR, "APP_CLOSE: 0x4503"), CallSession("n3ds_kill", False))
+        assert not result.is_error and CLOSED_CARD_TEXT in result.text and "closed from HOME" not in result.text, result.text  # type: ignore[attr-defined]
+
+
+async def test_m4d_a_refusal_with_nothing_closed_then_a_person_closing_from_home_still_says_closed_from_home(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        leave = rig.close_app()
+
+        async def hand_close(s, title):
+            raise Refused(Reason.CLOSE_FROM_HOME, "the module refuses closes")
+
+        arming = await _hand_arming(rig, hand_close)
+        specs = {s.name: s for s in build_gdb_tools(rig.g.rig.console, rig.client, link_hooks=arming._hooks, arming=arming)}
+        with pytest.raises(Refused):
+            await specs["n3ds_kill"].fn(CallSession("n3ds_kill", True), target="testapp")
+        await leave()  # the person closes it from HOME
+        result = await specs["n3ds_kill"].fn(CallSession("n3ds_kill", True), target="testapp")
+        assert not result.is_error and "not running (closed from HOME)" in result.text, result.text  # type: ignore[attr-defined]
+
+
+async def test_m4e_a_new_launch_drops_the_old_close_mark(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        _, _, arming = await _kill_twice(rig, Failed(Reason.LINK_ERROR, "APP_CLOSE: 0x4503"), CallSession("n3ds_kill", True))
+        assert rig.client.close_was_ordered("testapp")
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        assert not rig.client.close_was_ordered("testapp")
+
+
+async def test_n3ds_kill_run_as_a_recipe_step_through_a_real_gate_never_sends_the_close(isolated_env, tmp_path, monkeypatch) -> None:
+    """AU4FIX item 8: the unit tests above fake the call marker; here the real ``Gate.run_step`` builds the token (``by_client`` False)."""
+    from tests.test_gate_run_step import Rigged, line_kind, sp  # noqa: PLC0415
+    from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        sent: list[str] = []
+
+        async def hand_close(s, title):
+            sent.append(title)
+
+        arming = await _hand_arming(rig, hand_close)
+        real = {s.name: s for s in build_gdb_tools(rig.g.rig.console, rig.client, link_hooks=arming._hooks, arming=arming)}["n3ds_kill"]
+        step = sp("n3ds_kill", lambda session: real.fn(session, target="testapp"))
+
+        async def body(r, session):
+            out = await r.step(session, "n3ds_kill")
+            assert out.result is not None and out.result.is_error, out
+            return out.result
+
+        r = Rigged([step], body)
+        await r.run()
+        assert sent == [] and rig.closed == 0
+        assert line_kind(r.child_lines()[-1])[1] == Reason.CLOSE_FROM_HOME.value, r.child_lines()

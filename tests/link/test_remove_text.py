@@ -120,3 +120,22 @@ def test_remove_with_no_trial_open_goes_ahead():
     types: list[int] = []
     code, out, err = remove_with(lambda c, f: c.ok(trial_status(frames.TrialState.NONE)), types)
     assert code == 0 and frames.T_SELF_REMOVE in types, (code, err)
+
+
+def test_a_status_without_the_trial_state_from_a_console_that_has_the_capability_sends_nothing(isolated_env):
+    """m12: the module would refuse by itself; the Mac does not send. A console without the capability (old module) goes on as before."""
+    for caps, sends in ((3 | link.CAP_TRIAL_UPDATE, False), (3, True)):
+        removed: list[int] = []
+        console = ScriptedConsole(KEY, lambda c: c.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload()),
+                                                          frames.T_SELF_REMOVE: lambda c, f: removed.append(1) or c.ok()}), caps=caps)
+        if caps & link.CAP_TRIAL_UPDATE:  # a payload too short for the trial bytes: the trial state reads as None
+            pass
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
+                              link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+            assert bool(removed) is sends, (caps, code, err.getvalue())
+            if not sends:
+                assert code == 2 and "update state could not be read" in err.getvalue()
+        finally:
+            console.stop()

@@ -21,6 +21,7 @@ RESULT_FILE = "/3ds-mcp/link/update-result"
 RESULT_FILE_CAP = 16
 FLAG_REBOOT_OWED = 1 << 4  # STATUS byte 152 bit 4
 TRIAL_BOOTS_OK = 1
+STUCK_TWO_COPIES = 6  # STATUS byte 139: two copies of the module were found
 
 # ledger steps (``LedgerStep.action``)
 KEEP_OPEN = "keep_open"
@@ -31,7 +32,8 @@ STUCK_STOP = "stuck"
 
 
 class View(str, Enum):
-    """What one STATUS says about an open update. ``SILENT`` is never returned by ``classify``: the caller uses it when no STATUS came."""
+    """What one STATUS says about an open update. ``SILENT`` and ``UNSETTLED`` are never returned by ``classify``: the caller uses
+    them when no STATUS came, or when the check after a possible lost apply got no answer."""
 
     UNREADABLE = "unreadable"
     STUCK = "stuck"
@@ -45,6 +47,7 @@ class View(str, Enum):
     NEW_RUNS = "new_runs"
     FOREIGN = "foreign"
     SILENT = "silent"
+    UNSETTLED = "unsettled"  # never returned by ``classify``: the caller uses it when the stat-then-STATUS check (m1, m2) got no answer
 
 
 @dataclass(frozen=True)
@@ -72,8 +75,10 @@ def _sha4(hex8: str) -> bytes:
 
 def classify(status: Status, open_row: OpenRow | None) -> View:
     """The first matching row of the table in AU4c step 1. With no ``open_row`` nothing says which build is old or new, so a
-    module that runs is ``foreign``; the states that need no sha (stuck, escaped, restart owed, applying) still read as themselves."""
-    if status.trial_state is None or status.running_sha4 is None:
+    module that runs is ``foreign``; the states that need no sha (stuck, escaped, restart owed, applying) still read as themselves,
+    because the module sends a zero sha while it applies and when it could not hash itself. Only the states that say which module
+    runs (NONE, PENDING, APPLIED) need ``running_sha4``."""
+    if status.trial_state is None:
         return View.UNREADABLE
     state = status.trial_state
     if state == TrialState.STUCK:
@@ -84,6 +89,8 @@ def classify(status: Status, open_row: OpenRow | None) -> View:
         return View.RESTART_OWED
     if state == TrialState.APPLYING:
         return View.APPLYING
+    if status.running_sha4 is None:
+        return View.UNREADABLE
     if open_row is None:
         return View.FOREIGN
     runs_old = status.running_sha4 == _sha4(open_row.old_sha4)
@@ -127,11 +134,14 @@ def old_runs_cause(status: Status, file_digit: int | None, open_row: OpenRow) ->
 
     Byte 137 lives in RAM and is 0 after one more restart. The file keeps its digit across updates, so an old digit proves
     nothing: it counts only when it was read now, differs from ``open_row.result_file`` and that was not ``UNREAD``.
-    ``file_digit`` is None when the file was not read, was missing or could not be read."""
+    ``file_digit`` is None when the file was not read, was missing or could not be read. A byte 137 equal to the one stored before the
+    apply (``open_row.before_trial_result``) is no evidence either: a restart of the link, not of the console, keeps it."""
     if status.boot_count == open_row.boot_count:
         return NOT_APPLIED  # no restart since: nothing ran
     result = status.trial_result
     if result is not None and result != int(TrialResult.NONE):
+        if open_row.before_trial_result is not None and result == open_row.before_trial_result:
+            return UNKNOWN_CAUSE  # a link restart in the same boot: byte 137 still holds an earlier trial's result (m3)
         return _cause_of_digit(result) or UNKNOWN_CAUSE
     if result == int(TrialResult.NONE) and file_digit is not None and open_row.result_file != UNREAD and file_digit != open_row.result_file:
         return _cause_of_digit(file_digit) or UNKNOWN_CAUSE
@@ -151,6 +161,9 @@ _STUCK_REASONS = {1: "a count could not be written", 2: "a file step failed", 3:
                   7: "the update record on the console is damaged"}
 _CAUSE_WORDS = {"timer": "the 3-minute timer ran out", "boots": "the console restarted during the trial", "page": "someone chose Go back"}
 _LATER = "wait 5 minutes, then `--settle`"
+_APPLYING = ("the console is replacing files now; do not turn it off. Wait 5 minutes, then `--settle`")
+_UNREAD = ("the console answers but does not say which module runs; try `--settle` again. If it stays like this, run "
+           "`rosalina check --sd`")
 _SILENT = ("nobody knows yet which module runs. If the screen is frozen or shows an error, hold POWER until it is off, then turn it on; "
            "wait 5 minutes; then `--settle`")
 
@@ -197,6 +210,11 @@ def end_of(view: View, status: Status | None, file_digit: int | None, open_row: 
         return _keep(ResultKind.FAILED, "restart_owed_new",
                      "the new module is in place and starts at the next restart. With nobody to confirm it then, it goes back by itself "
                      "in about 3 minutes. Restart, wait 5 minutes, then `--settle`.")
+    if view is View.STUCK and status is not None and status.stuck_reason == STUCK_TWO_COPIES:
+        # Keep and Go back have nothing to act on (no record on the card), and a restart clears the state; no stop flag (m6)
+        return _keep(ResultKind.FAILED, "trial_stuck_copies",
+                     "the console found two copies of the module and changes nothing by itself. Restart the console: hold POWER until it "
+                     "is off, then turn it on. Then `--settle`.")
     if view is View.STUCK:
         assert status is not None
         reason = stuck_reason_words(status)
@@ -206,10 +224,16 @@ def end_of(view: View, status: Status | None, file_digit: int | None, open_row: 
         return End(ResultKind.FAILED, "trial_stuck", text, LedgerStep(STUCK_STOP, reason=f"the console could not finish an update ({reason})"))
     if view is View.ESCAPED:
         return _keep(ResultKind.FAILED, "trial_escaped",
-                     "L+Y was held at start, so the trial waits for a person: MCP page, A keeps, X goes back.")
+                     "L+Y was held at start. Choose on the MCP page (A keeps, X goes back) before the next restart; after a restart "
+                     "without L+Y the console decides by itself.")
     if view is View.FOREIGN:
         return _keep(ResultKind.UNKNOWN, "other_module",
-                     "the console runs a module that is neither the old nor the new one; run `rosalina check --sd`.")
-    if view in (View.TRIAL, View.TRIAL_BAD, View.APPLYING):
+                     "the console runs a module that is neither the old nor the new one; run `rosalina check --sd`. When you know which "
+                     "build it is, run `3ds-mcp rosalina update --record-running --set NAME` (NAME is that build's set).")
+    if view is View.APPLYING:
+        return _keep(ResultKind.UNKNOWN, "unsettled", f"{_APPLYING}.")
+    if view is View.UNREADABLE:
+        return _keep(ResultKind.UNKNOWN, "state_unread", f"{_UNREAD}.")
+    if view in (View.TRIAL, View.TRIAL_BAD, View.UNSETTLED):
         return _keep(ResultKind.UNKNOWN, "unsettled", f"the update is not finished; {_LATER}.")
     return _keep(ResultKind.UNKNOWN, "silent", f"{_SILENT}.")

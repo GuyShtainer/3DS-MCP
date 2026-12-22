@@ -17,8 +17,8 @@ OLD = BuildRow(266, "ef" * 32, "22" * 32, "auto-pack", 0.5)
 NEW4, OLD4 = bytes.fromhex("cdcdcdcd"), bytes.fromhex("efefefef")
 
 
-def opened(*, boot=7, result_file=None, sitting=False):
-    return OpenRow("efefefef", NEW, OLD, 10.0, "apply", sitting, boot, result_file)
+def opened(*, boot=7, result_file=None, sitting=False, before_result=None):
+    return OpenRow("efefefef", NEW, OLD, 10.0, "apply", sitting, boot, result_file, before_result)
 
 
 def st(state=S.NONE, *, running=OLD4, build=266, boot=8, result=0, boots=0, flags=0, stuck=0):
@@ -35,13 +35,18 @@ def st(state=S.NONE, *, running=OLD4, build=266, boot=8, result=0, boots=0, flag
     (st(None), A.View.UNREADABLE),
     (st(S.NONE, running=bytes(4)), A.View.UNREADABLE),
     (st(0xFF), A.View.UNREADABLE),  # byte 136 holds "not read"
-    (st(S.STUCK, running=NEW4), A.View.STUCK),
-    (st(S.ESCAPED), A.View.ESCAPED),
-    (st(S.ROLLED_BACK), A.View.RESTART_OWED),
+    (st(S.NONE, running=bytes(4), build=266), A.View.UNREADABLE),  # NONE and PENDING with a zero sha stay unreadable
+    (st(S.PENDING, running=bytes(4)), A.View.UNREADABLE),
+    # the module sends a zero sha while it applies and when it could not hash itself: these states need no sha (AU4 review M1)
+    (st(S.STUCK, running=bytes(4)), A.View.STUCK),
+    (st(S.ESCAPED, running=bytes(4)), A.View.ESCAPED),
+    (st(S.ROLLED_BACK, running=bytes(4)), A.View.RESTART_OWED),
+    (st(S.ROLLBACK_OWED, running=bytes(4)), A.View.RESTART_OWED),
+    (st(S.NONE, running=bytes(4), flags=1 << 4), A.View.RESTART_OWED),
     (st(S.ROLLBACK_OWED, running=NEW4, build=267), A.View.RESTART_OWED),
     (st(S.NONE, flags=1 << 4), A.View.RESTART_OWED),  # flag bit 4 beats "old runs"
     (st(S.PENDING, running=NEW4, build=267, boots=1, flags=1 << 4), A.View.RESTART_OWED),
-    (st(S.APPLYING), A.View.APPLYING),
+    (st(S.APPLYING, running=bytes(4)), A.View.APPLYING),
     (st(S.APPLIED), A.View.NOT_RESTARTED),
     (st(S.APPLIED, running=NEW4, build=267), A.View.FOREIGN),
     (st(S.PENDING, running=NEW4, build=267, boots=1), A.View.TRIAL),
@@ -60,8 +65,8 @@ def test_classify_takes_the_first_matching_row(status, view):
 
 def test_without_an_open_row_a_running_module_is_foreign_and_the_states_that_need_no_sha_still_read():
     assert A.classify(st(S.NONE), None) is A.View.FOREIGN
-    assert A.classify(st(S.STUCK), None) is A.View.STUCK
-    assert A.classify(st(S.APPLYING), None) is A.View.APPLYING
+    assert A.classify(st(S.STUCK, running=bytes(4)), None) is A.View.STUCK
+    assert A.classify(st(S.APPLYING, running=bytes(4)), None) is A.View.APPLYING
 
 
 # c3
@@ -128,16 +133,21 @@ ROWS = [
      ["has not restarted, so the new module still runs", "hold POWER until it is off", "Then `--settle`."], A.LedgerStep(A.KEEP_OPEN)),
     ("not_restarted", st(S.APPLIED), None, FAILED, "restart_owed_new",
      ["starts at the next restart", "goes back by itself in about 3 minutes", "Restart, wait 5 minutes, then `--settle`"], A.LedgerStep(A.KEEP_OPEN)),
-    ("stuck", st(S.STUCK, running=NEW4, build=267, stuck=3), None, FAILED, "trial_stuck",
+    ("stuck", st(S.STUCK, running=bytes(4), build=267, stuck=3), None, FAILED, "trial_stuck",
      ["a read-back did not match", "A Keep this module, or X Go back", "rosalina check --sd", "Never run the install first", "until `--clear-stop`"],
      A.LedgerStep(A.STUCK_STOP, reason="the console could not finish an update (a read-back did not match)")),
-    ("escaped", st(S.ESCAPED), None, FAILED, "trial_escaped", ["L+Y was held at start", "A keeps, X goes back"], A.LedgerStep(A.KEEP_OPEN)),
+    ("stuck", st(S.STUCK, running=bytes(4), stuck=6), None, FAILED, "trial_stuck_copies",
+     ["two copies of the module", "Restart the console", "Then `--settle`"], A.LedgerStep(A.KEEP_OPEN)),  # m6: no stop flag, nothing to Keep
+    ("escaped", st(S.ESCAPED, running=bytes(4)), None, FAILED, "trial_escaped",
+     ["L+Y was held at start", "A keeps, X goes back", "before the next restart", "decides by itself"], A.LedgerStep(A.KEEP_OPEN)),
     ("foreign", st(S.NONE, running=bytes.fromhex("01020304")), None, UNKNOWN, "other_module",
-     ["neither the old nor the new one", "rosalina check --sd"], A.LedgerStep(A.KEEP_OPEN)),
+     ["neither the old nor the new one", "rosalina check --sd", "update --record-running --set NAME"], A.LedgerStep(A.KEEP_OPEN)),
     ("trial", st(S.PENDING, running=NEW4, build=267, boots=1), None, UNKNOWN, "unsettled", ["not finished", "wait 5 minutes, then `--settle`"], A.LedgerStep(A.KEEP_OPEN)),
     ("trial_bad", st(S.PENDING, running=NEW4, build=267, boots=2), None, UNKNOWN, "unsettled", ["not finished"], A.LedgerStep(A.KEEP_OPEN)),
-    ("applying", st(S.APPLYING), None, UNKNOWN, "unsettled", ["not finished"], A.LedgerStep(A.KEEP_OPEN)),
-    ("unreadable", st(None), None, UNKNOWN, "silent", ["nobody knows yet which module runs", "hold POWER until it is off", "then `--settle`"], A.LedgerStep(A.KEEP_OPEN)),
+    ("applying", st(S.APPLYING, running=bytes(4)), None, UNKNOWN, "unsettled",
+     ["replacing files now", "do not turn it off", "Wait 5 minutes, then `--settle`"], A.LedgerStep(A.KEEP_OPEN)),
+    ("unreadable", st(None), None, UNKNOWN, "state_unread", ["answers but does not say which module runs", "try `--settle` again", "rosalina check --sd"],
+     A.LedgerStep(A.KEEP_OPEN)),
     ("silent", None, None, UNKNOWN, "silent", ["nobody knows yet which module runs"], A.LedgerStep(A.KEEP_OPEN)),
 ]
 
@@ -153,6 +163,19 @@ def test_every_end_has_its_class_code_words_and_ledger_step(view, status, digit,
         assert word in end.text, (word, end.text)
     assert not re.search(r"\d+\.\d+\.\d+\.\d+|/Users|/home|/3ds-mcp|~/", end.text)  # no address, no path of the Mac
     assert end.kind is not ResultKind.REFUSED
+
+
+def test_the_applying_text_never_says_to_cut_the_power():
+    end = A.end_of(A.View.APPLYING, st(S.APPLYING, running=bytes(4)), None, opened())
+    assert "hold POWER" not in end.text and "turn it off" in end.text  # "do not turn it off"
+
+
+def test_a_result_byte_equal_to_the_one_before_the_apply_is_no_evidence():
+    """m3: a link restart in the same boot (the boot count went up in the ledger's view) keeps byte 137 of an earlier trial."""
+    row = opened(before_result=2)
+    assert A.old_runs_cause(st(boot=8, result=2), None, row) == "unknown"
+    assert A.old_runs_cause(st(boot=8, result=3), None, row) == "boots"  # a different byte is still a cause
+    assert A.old_runs_cause(st(boot=8, result=2), None, opened()) == "timer"  # an old ledger (no stored byte) reads as before
 
 
 def test_restart_owed_never_says_that_the_old_module_runs():
