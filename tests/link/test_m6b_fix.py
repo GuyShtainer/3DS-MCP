@@ -533,6 +533,52 @@ def test_the_cli_writes_the_pending_latch_when_a_revoke_is_unknown(isolated_env,
     assert "UNKNOWN" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("kind", ["pending", "guard", "unreadable"])
+def test_grants_revoke_at_a_set_latch_sends_nothing_and_leaves_the_latch_as_it_was(isolated_env, monkeypatch, capsys, kind):
+    """SITFIX M3: the revoke is refused before cli_grants is called; `grants list` still answers at the same latch."""
+    from tests.rosalina.test_consolehold import lock_is_free, plant
+    from threeds_mcp import cli
+    from threeds_mcp.config import state_dir
+
+    calls: list[str] = []
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda cmd, *a, **k: calls.append(cmd) or (0, "listed"))
+    path = plant(state_dir(), kind)
+    before = path.read_bytes()
+    assert cli.main(["grants", "revoke", "/stuff"]) == 2
+    err = capsys.readouterr().err
+    assert "locked after an unclear answer" in err and "Nothing was sent." in err and calls == []
+    assert path.read_bytes() == before and lock_is_free(state_dir())
+    assert cli.main(["grants", "list"]) == 0 and calls == ["list"]  # the way to the truth stays open
+    assert path.read_bytes() == before
+
+
+def test_grants_revoke_while_another_session_holds_the_console_sends_nothing(isolated_env, monkeypatch, capsys):
+    from threeds_mcp import cli
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.machinelock import MachineLock
+
+    calls: list[str] = []
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda cmd, *a, **k: calls.append(cmd) or (0, "x"))
+    other = MachineLock(state_dir())
+    assert other.acquire() is None
+    try:
+        assert cli.main(["grants", "revoke", "/stuff"]) == 2
+        assert "another session holds the console" in capsys.readouterr().err and calls == [] and other.held
+    finally:
+        other.release()
+
+
+def test_grants_revoke_frees_the_lock_after_an_ok_and_after_an_unknown_one(isolated_env, monkeypatch):
+    from tests.rosalina.test_consolehold import lock_is_free
+    from threeds_mcp import cli
+    from threeds_mcp.config import state_dir
+
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda *a, **k: (0, "revoked"))
+    assert cli.main(["grants", "revoke", "/stuff"]) == 0 and lock_is_free(state_dir())
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda *a, **k: (3, "UNKNOWN"))
+    assert cli.main(["grants", "revoke", "/stuff"]) == 3 and lock_is_free(state_dir())
+
+
 async def test_a_refused_decision_empties_the_view_so_a_stock_call_after_a_link_call_sees_no_grants():
     from threeds_mcp.server.results import Reason, refused
     from threeds_mcp.server.routing import RouteDecision

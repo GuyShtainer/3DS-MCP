@@ -3,6 +3,8 @@ say nothing was sent. Scripted console, throwaway key."""
 
 import io
 
+import pytest
+
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.rosalina.remove import run_remove
@@ -139,3 +141,84 @@ def test_a_status_without_the_trial_state_from_a_console_that_has_the_capability
                 assert code == 2 and "update state could not be read" in err.getvalue()
         finally:
             console.stop()
+
+
+# ---- SITFIX M3: a set latch or a console held elsewhere stops the removal before anything is sent ---------------------------------
+def _remove_scripted():
+    return ScriptedConsole(KEY, lambda c: c.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload()), frames.T_SELF_REMOVE: lambda c, f: c.ok()}))
+
+
+def _remove_run(console, **kw):
+    out, err = io.StringIO(), io.StringIO()
+    code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
+                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0), **kw)
+    return code, out.getvalue(), err.getvalue()
+
+
+@pytest.mark.parametrize("kind", ["pending", "guard", "unreadable"])
+def test_remove_at_a_set_latch_sends_nothing_and_leaves_the_latch_as_it_was(isolated_env, kind):
+    from tests.rosalina.test_consolehold import lock_is_free, plant
+    from threeds_mcp.config import state_dir
+
+    path = plant(state_dir(), kind)
+    before = path.read_bytes()
+    console = _remove_scripted()
+    try:
+        code, out, err = _remove_run(console)
+        assert code == 2 and "locked after an unclear answer" in err and "Nothing was sent." in err, (out, err)
+        assert console.connections == [] and path.read_bytes() == before and "done:" not in out and lock_is_free(state_dir())
+    finally:
+        console.stop()
+
+
+def test_remove_while_another_session_holds_the_console_sends_nothing(isolated_env):
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.machinelock import MachineLock
+
+    other = MachineLock(state_dir())
+    assert other.acquire() is None
+    console = _remove_scripted()
+    try:
+        code, out, err = _remove_run(console)
+        assert code == 2 and "another session holds the console" in err and console.connections == []
+        assert other.held
+    finally:
+        other.release()
+        console.stop()
+
+
+def test_remove_frees_the_lock_after_a_normal_run_an_unknown_one_and_ctrl_c(isolated_env, tmp_path):
+    from tests.rosalina.test_consolehold import lock_is_free
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.link.client import ResultKind, Settled
+
+    console = _remove_scripted()
+    try:
+        assert _remove_run(console)[0] == 0 and lock_is_free(state_dir())
+    finally:
+        console.stop()
+
+    class Fake:
+        def __init__(self, ending):
+            self.ending = ending
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read_only(self, role, call):
+            return Settled(ResultKind.OK, "ok", "console_reply", value=frames.decode_status(status_payload()))
+
+        def self_remove(self):
+            if self.ending is None:
+                raise KeyboardInterrupt
+            return self.ending
+
+    for number, ending in enumerate((None, Settled(ResultKind.UNKNOWN, "unsettled", "none", "no answer"))):
+        folder = tmp_path / f"round{number}"  # each round has its own state folder: no latch is ever removed to make room
+        err = io.StringIO()
+        code = run_remove(io.StringIO(), err, target=link.LinkTarget("127.0.0.1", KEY, 1), assume_yes=True,
+                          link_factory=lambda t, e=ending: Fake(e), latch_dir=folder)
+        assert code == 1 and "UNKNOWN" in err.getvalue() and lock_is_free(folder)
