@@ -289,3 +289,37 @@ def test_the_json_report_has_no_spaces_once_written_compact_because_build_sh_pas
     run(tmp_path, make_module(), "--json", str(report))
     compact = json.dumps(json.loads(report.read_text()), sort_keys=True, separators=(",", ":"))
     assert " " not in compact
+
+
+# ---------------------------------------------------------------- PACK-1-FIX: guards on input our build never makes
+
+def test_an_exefs_hashed_size_other_than_one_unit_is_refused(tmp_path):
+    refused(tmp_path, make_module(hashed=(0x1A8, struct.pack("<I", 2))))
+
+
+def test_a_media_unit_shift_other_than_zero_is_refused(tmp_path):
+    refused(tmp_path, make_module(shift=(0x188 + 6, b"\x01")))
+
+
+def test_a_module_without_the_nocrypto_flag_is_refused(tmp_path):
+    refused(tmp_path, make_module(flags=(0x188 + 7, b"\x00")))
+
+
+def test_a_json_path_that_cannot_be_written_refuses_and_leaves_out_untouched(tmp_path):
+    data = make_module()
+    source = write(tmp_path, data)
+    target = tmp_path / "out.cxi"
+    bad_json = str(tmp_path / "no-such-folder" / "pack.json")
+    assert repack._main([str(source), str(target), "--json", bad_json]) == 1
+    assert not target.exists()
+    target.write_bytes(b"keep me")
+    assert repack._main([str(source), str(target), "--json", bad_json]) == 1
+    assert target.read_bytes() == b"keep me"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_an_out_that_cannot_be_written_removes_the_json_this_run_wrote(tmp_path):
+    source = write(tmp_path, make_module())
+    report = tmp_path / "pack.json"
+    assert repack._main([str(source), str(tmp_path / "no-such-folder" / "out.cxi"), "--json", str(report)]) == 1
+    assert not report.exists()

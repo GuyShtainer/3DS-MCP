@@ -332,11 +332,20 @@ def _main(argv: list[str]) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return 2 if exc.code else 0
+    json_written = False
     try:
-        result = repack(Path(args.source), Path(args.target), args.cap)
+        source, target = Path(args.source), Path(args.target)
+        if source.resolve() == target.resolve():
+            raise RepackError("IN and OUT are the same file")
+        out, result = repack_bytes(source.read_bytes(), args.cap)
+        # The JSON goes first: if it cannot be written, OUT has not been touched ("Exit 1: refused, OUT untouched").
         if args.json:
             Path(args.json).write_text(json.dumps(result.as_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            json_written = True
+        write_atomic(target, out)
     except (RepackError, OSError) as exc:
+        if json_written:
+            Path(args.json).unlink(missing_ok=True)  # OUT failed after the JSON: leave no report for a file that is not there
         print(f"REFUSED {exc}", file=sys.stderr)
         return 1
     if result.packed:
