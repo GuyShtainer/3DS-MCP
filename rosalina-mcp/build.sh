@@ -14,6 +14,9 @@
 #        MCP_DEFINES=-DMCP_DEBUG plus one -D per switch of the set; read by patch P1)
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
 #        --measure-launch (size only: release + MCP_LAUNCH, named release-launch, never the install pair)
+#        --pack (release only, size only: the linked file's .code is repacked by the repack tool before the size
+#               check; named release-pack, never the install pair; OFF in every normal build until a console has booted it;
+#               like --measure-launch it deletes an existing out/rosalina.cxi and MANIFEST.json and makes no new install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
 # Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode (a debug
 # set is named debug-<set>):
@@ -80,7 +83,7 @@ check_release_members() {
     done
 }
 
-STEP=all; STOCK=0; DEBUG=0; MEASURE=0; DRILL=0; SETNAME=""; HOST_TESTS=1
+STEP=all; STOCK=0; DEBUG=0; MEASURE=0; PACK=0; DRILL=0; SETNAME=""; HOST_TESTS=1
 case "${1:-}" in fetch|build|number|lib|sets) STEP=$1; shift ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -88,6 +91,7 @@ while [ $# -gt 0 ]; do
         --debug) DEBUG=1; SETNAME=full ;;
         --debug=*) DEBUG=1; SETNAME=${1#--debug=}; check_set "$SETNAME" ;;
         --measure-launch) MEASURE=1 ;;
+        --pack) PACK=1 ;;
         --no-host-tests) HOST_TESTS=0 ;;
         --drill) [ $# -ge 2 ] || die "--drill needs a size"; DRILL=$2; STOCK=1; shift ;;
         *) die "unknown flag $1" ;;
@@ -95,12 +99,14 @@ while [ $# -gt 0 ]; do
     shift
 done
 MODE=patched; [ "$STOCK" = 1 ] && MODE=stock
+[ "$PACK" = 0 ] || { [ "$STOCK" = 0 ] && [ "$DEBUG" = 0 ] && [ "$MEASURE" = 0 ] && [ "$DRILL" = 0 ] || die "--pack is for a plain release build only"; }
 [ "$DEBUG" = 0 ] || check_set "$SETNAME"
 # SET = what the stamp and the manifest call this build; MEMBERS = the -D switches it compiles with (patched builds only)
 MEMBERS=""
 if [ "$DRILL" != 0 ]; then NAME=drill; SET=drill
 elif [ "$STOCK" = 1 ]; then NAME=stock; SET=stock
 elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
+elif [ "$PACK" = 1 ]; then NAME=release-pack; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members
 elif [ "$MEASURE" = 1 ]; then NAME=release-launch; SET=release-launch; MEMBERS="$SET_release MCP_LAUNCH"
 else NAME=release; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members; fi
 # shellcheck disable=SC2086 # $MEMBERS is a word list on purpose
@@ -229,7 +235,7 @@ frozen_key_defines() {
 
 # Delete this mode's outputs (M0 SF-10), so a failed build cannot leave a stale file behind.
 clear_outputs() {
-    rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt"
+    rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt" "$OUT/prepack-$NAME.cxi" "$OUT/pack-$NAME.json"
     rm -rf "$OUT/obj-$NAME"
 }
 
@@ -334,6 +340,15 @@ do_build() {
             cat "$OUT/stack-$NAME.txt"; die "stack check failed"
         fi
     fi
+    packfields=""
+    if [ "$PACK" = 1 ]; then
+        # PACK-1: repack only after the link, before the size check; the tool writes nothing unless two unpackers read the
+        # new code back to the exact original. The pre-pack file stays beside the result as the proof's other half.
+        cp "$BASE" "$OUT/prepack-$NAME.cxi"
+        python3 -m threeds_mcp.rosalina.repack "$OUT/prepack-$NAME.cxi" "$OUT/pack-$NAME.cxi.tmp" --cap "$SIZE_CAP" --json "$OUT/pack-$NAME.json" || die "repack refused; nothing was packed"
+        mv "$OUT/pack-$NAME.cxi.tmp" "$BASE"
+        packfields="--json-field pack=$(python3 -I -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),sort_keys=True,separators=(",",":")))' "$OUT/pack-$NAME.json")"
+    fi
     python3 -m threeds_mcp.rosalina.cxi check "$BASE" --cap "$SIZE_CAP"
     [ "$MODE" != patched ] || check_build_marker "$SM/rosalina/rosalina.elf" "$STAMP_BUILD"
     # M8a: what the JPEG writer costs (object size), and whether the linker kept it (nothing calls it before M8b)
@@ -362,12 +377,12 @@ do_build() {
         drillfields="--json-field drill_size=$dsize --field drill_sha256=$dsha"
     fi
     numfields=""; [ "$MODE" != patched ] || numfields="--json-field build_number=$STAMP_BUILD"
-    # shellcheck disable=SC2086 # $drillfields, $numfields and $frozenfields are flag lists on purpose (no spaces inside a value)
+    # shellcheck disable=SC2086 # $drillfields, $numfields, $frozenfields and $packfields are flag lists on purpose (no spaces inside a value)
     python3 -m threeds_mcp.rosalina.cxi manifest "$BASE" --cap "$SIZE_CAP" --out "$OUT/MANIFEST-$NAME.json" \
         --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$(case $NAME in debug-*) echo debug ;; *) echo "$NAME" ;; esac)" --field "debug=$DEBUG" \
         --field "host_tests=$([ "$HOST_TESTS" = 1 ] && echo ran || echo skipped)" --field "debug_set=$SET" --json-field "debug_switches=$SWITCHES_JSON" \
         --field "build_name=$([ "$STOCK" = 1 ] && echo "stock-$LUMA_TAG" || echo "$BUILD_NAME")" \
-        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields $frozenfields
+        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields $packfields $frozenfields
 }
 
 do_pc() {
@@ -377,7 +392,7 @@ do_pc() {
         rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
-    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-launch"
+    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-launch"; [ "$PACK" = 0 ] || flags="$flags --pack"
     [ "$HOST_TESTS" = 1 ] || flags="$flags --no-host-tests"
     [ "$DRILL" = 0 ] || flags="$flags --drill $DRILL"
     # S2-1: the lossless host fixture is generated (git-ignored, 895 KB), here on the Mac, before the tree goes to the PC; the list
@@ -391,7 +406,7 @@ do_pc() {
         --into "$OUT/pc" --devkitpro "${DEVKITPRO_PC_OVERRIDE:-$DEVKITPRO_PC}" --env "SIZE_CAP_OVERRIDE=$SIZE_CAP" \
         --pull 'rosalina-mcp/out/**' -- "sh rosalina-mcp/build.sh build$flags" || return $?
     # only this mode's files: the PC tree persists and holds other modes' and legacy files
-    for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt" "nm-$NAME.txt"; do
+    for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt" "nm-$NAME.txt" "prepack-$NAME.cxi" "pack-$NAME.json"; do
         [ ! -f "$OUT/pc/rosalina-mcp/out/$f" ] || cp "$OUT/pc/rosalina-mcp/out/$f" "$OUT/$f"
     done
     # SZ-3: the objects too (clear_outputs above removed the old copy; out/pc is wiped on the next run)
@@ -399,7 +414,7 @@ do_pc() {
     [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
     if [ "$DRILL" = 0 ]; then
         PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina-$NAME.cxi" --cap "$SIZE_CAP"
-        if [ "$MEASURE" = 0 ]; then
+        if [ "$MEASURE" = 0 ] && [ "$PACK" = 0 ]; then
             cp "$OUT/rosalina-$NAME.cxi" "$OUT/rosalina.cxi"
             cp "$OUT/MANIFEST-$NAME.json" "$OUT/MANIFEST.json"
         fi
