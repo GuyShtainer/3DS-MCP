@@ -32,7 +32,7 @@ from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.ftpconn import Absent, Done, Fault
 from threeds_mcp.files.ftpls import sanitise_name
 from threeds_mcp.files.grants import console_folder
-from threeds_mcp.files.local import default_put_sources, read_local
+from threeds_mcp.files.local import BULK_HINT, default_put_sources, read_local
 from threeds_mcp.files.paths import (  # noqa: F401 - TITLE_NAME stays importable from here
     IMAGE_EXTENSIONS, TITLE_MASK, TITLE_NAME, PathError, basename, canonical, is_image_path, is_under, key, title_mask,
 )
@@ -52,9 +52,9 @@ from threeds_mcp.screens.image import ImageError, encode_png
 from threeds_mcp.screens.templates import TemplateError, TemplateStore
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.ftprun import FtpRunner, fault_result, with_route
+from threeds_mcp.server.ftprun import FtpOutcome, FtpRunner, fault_result, with_route
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
-from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
+from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok, refused
 from threeds_mcp.server.routing import check_requested
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -94,9 +94,11 @@ def _preview(data: bytes) -> dict[str, str]:
         return {"preview_hex": data[:64].hex()}
 
 
-def _check_local(local: str, cap: int, *, run_folder: Path | None = None, sources: Iterable[str] = (), one_pass: bool = False) -> bytes:
-    """The bytes of the host file a put reads (allowlist, denylist and inode-checked read: see the local module)."""
-    return read_local(local, cap, run_folder=run_folder, sources=sources, one_pass=one_pass)
+def _check_local(local: str, cap: int, *, run_folder: Path | None = None, sources: Iterable[str] = (), one_pass: bool = False,
+                 hint: str = BULK_HINT) -> bytes:
+    """The bytes of the host file a put reads (allowlist, denylist and inode-checked read: see the local module). ``hint`` ends a
+    too-large refusal; the FTP put passes none (its own limit is the one named)."""
+    return read_local(local, cap, run_folder=run_folder, sources=sources, one_pass=one_pass, hint=hint)
 
 
 def remove_tree(link_files: LinkFiles, ops: FsOps, root: str, budget_s: float) -> link.Settled:
@@ -982,20 +984,74 @@ def build_file_tools(
         )  # fmt: skip
         return missed.finish(result) if missed is not None else result
 
-    async def n3ds_put(session: GateSession, local: str, path: str) -> ToolResult:
-        """Copy a host file to the SD card (below a manifest writable directory or sdmc:/3ds-mcp/ only; never
-        sdmc:/luma/, the console's system data folder, card-root files or boot.firm/boot.3dsx). The host file must be in the
-        current run folder or a directory listed in put_sources in console.toml. Backs up an existing file into the
-        run folder, reads back and compares SHA-1, restores on a mismatch. A save file is refused while its app runs.
-        Budget: ONE 30 s / byte meter for the whole put (stat, back-up read, write, read-back, restore), lease 32 s;
-        bytes are reserved so a restore fits: back-up + 2 x new + 2 x old <= cap (default 240 KB, so a new file may
-        be 120 KB). Past 30 s it stops: worst case 31.2 s (1 s close grace + 0.2 s reconnect pause). A restore that
+    async def _ftp_put(session: GateSession, local: str, path: str, requested: str) -> Any:
+        """The FTP road of ``put`` (FTP-PLAN 4.3): an ``FtpOutcome`` (its ``result`` None: no ftpd, the caller goes on). Order: the fence
+        on X (nothing is opened yet), the host file (twice 4 MiB, two passes), and only then the connection."""
+        from threeds_mcp.files.ftpfence import change_fence, shown_path, shown_text  # noqa: PLC0415 - ftpfence imports this module
+        from threeds_mcp.files.ftpput import FTP_PUT_CAP_BYTES, PutEnv, ftp_put  # noqa: PLC0415 - ftpput stays out of the module's import cycle
+
+        target = link_files.path(path)  # type: ignore[union-attr]
+        if (refusal := change_fence(link_files, "write", target)) is not None:  # type: ignore[arg-type]
+            return FtpOutcome(with_route(refusal))
+        data = await anyio.to_thread.run_sync(
+            partial(_check_local, local, 2 * FTP_PUT_CAP_BYTES, run_folder=run_folder(), sources=put_sources(), one_pass=False, hint="")
+        )
+
+        def work(conn: Any, marks: Any) -> ToolResult:
+            env = PutEnv(
+                reopen=ftp.reopen,  # type: ignore[union-attr]
+                fence=lambda op, one, other: change_fence(link_files, op, one, other),  # type: ignore[arg-type]
+                state_sent=marks.state_sent, effect=marks.effect,
+                show=lambda text, *paths: shown_text(link_files, text, *paths),  # type: ignore[arg-type]
+            )  # fmt: skip
+            return ftp_put(conn, env, target, data)
+
+        outcome = await ftp.run(session, "put", work, forced=requested == "ftp", change=True)  # type: ignore[union-attr]
+        done = outcome.result
+        if done is not None and done.cls is not ResultClass.REFUSED:  # something was sent: one `put` line, whatever the outcome
+            console.run.record({"event": "put", "path": shown_path(link_files, target), "outcome": done.cls.value, "size": len(data),  # type: ignore[arg-type]
+                                "sha256": hashlib.sha256(data).hexdigest(), "route": "ftp"})
+        return outcome
+
+    async def n3ds_put(session: GateSession, local: str, path: str, route: str = "auto") -> ToolResult:
+        """Copy a host file to the SD card. `route`: auto (default: link, then FTP when ftpd is open, then stock), link, ftp or stock;
+        a road that is not there is REFUSED and never replaced, and a fault on one road is never retried on another. The reply names its road.
+        Stock route: below a manifest writable directory or sdmc:/3ds-mcp/ only (never sdmc:/luma/, the system data folder, card-root
+        files or boot.firm/boot.3dsx); needs the debugger. The host file must be in the current run folder or a directory listed in
+        put_sources in console.toml. Backs up an existing file into the run folder, reads back and compares SHA-1, restores on a
+        mismatch. A save file is refused while its app runs. Budget: ONE 30 s / byte meter for the whole put (stat, back-up read, write,
+        read-back, restore), lease 32 s; bytes are reserved so a restore fits: back-up + 2 x new + 2 x old <= cap (default 240 KB,
+        so a new file may be 120 KB). Past 30 s it stops: worst case 31.2 s (1 s close grace + 0.2 s reconnect pause). A restore that
         cannot finish inside the budget is UNKNOWN and latches; the back-up path is in every Unknown text.
         Link route: at most 1 MiB, below /3ds-mcp, /3ds or a granted folder (never the probe tree or the evidence logs); the
-        console checks the SHA-256 before it replaces the target."""
-        road = await link_files.runner.decide("n3ds_put") if link_files is not None else None
+        console checks the SHA-256 before it replaces the target.
+        FTP route (ftpd open on the console; no debugger needed): at most 4 MiB. The bytes go to a temporary name beside the target
+        (`<name>.mcp-ftp-<six hex>`), are read back and compared (length and SHA-256), and only then replace the old file: the old file is
+        renamed to `<name>.mcp-ftp-old`, the new one renamed into place, checked, and the old copy deleted. OK only when every step
+        answered. A cut ends FAILED with the state named, or UNKNOWN (latched) when it cannot be found out. A leftover `.mcp-ftp-old`
+        beside a target means an earlier put stopped half way: the next put is REFUSED until you look (it holds the old file; rename it
+        back with `n3ds_rename` or delete it with `n3ds_rm`). Over FTP, save files and the folders of a manifest's saves are refused
+        (use `route="stock"` with the app closed), and so is a folder that only a grant opens (a grant can only be checked over
+        the link). With two consoles configured no change goes over FTP. ftpd has no password by default: the first reply says so."""
+        try:
+            requested = check_requested(route)
+        except ValueError as exc:
+            return refused(Reason.BAD_ARGUMENT, str(exc))
+        road = await link_files.runner.decide("n3ds_put", requested=requested) if link_files is not None else None
+        if road is not None and requested == "link" and road.refusal is not None:
+            return road.refusal  # the named road is not there: nothing sent, no other road
         on_link = road is not None and road.route == "link" and road.refusal is None
+        if requested == "link" and not on_link:
+            return refused(Reason.LINK_UNREACHABLE, "the link route is not set up on this server")
+        missed: Any = None  # an FtpOutcome whose look found no ftpd: its note goes on the stock answer
         if not on_link:
+            if road is not None and road.try_ftp and ftp is not None:
+                outcome = await _ftp_put(session, local, path, requested)
+                if outcome.result is not None:
+                    return outcome.result
+                missed = outcome
+            elif requested == "ftp":
+                return with_route(refused(Reason.FTP_UNREACHABLE, "put over FTP: FTP is not set up for this console (no address)"))
             await session.require_gdb()
         # read_local counts a put's bytes twice (cap // 2 is the largest file); the link sends them once, so it gets twice its limit (KF1)
         data = await anyio.to_thread.run_sync(
@@ -1009,12 +1065,13 @@ def build_file_tools(
         except FilesFailed as exc:
             return failed(exc.reason, exc.text, cap_bytes=files.cap_bytes)
         detail = files.last_put
-        return ok(
+        result = ok(
             f"wrote {info.size} bytes to {info.path}, read back SHA-1 {info.sha1}", path=info.path, size=info.size,
             sha1=info.sha1, created=detail.created, backup=detail.backup or None, backup_sha1=detail.backup_sha1 or None,
             moved_bytes=detail.moved_bytes, cap_bytes=files.cap_bytes, tail_unverified=detail.tail_unverified,
-            backup_tail=detail.backup_tail or None,
+            backup_tail=detail.backup_tail or None, route="stock",
         )  # fmt: skip
+        return missed.finish(result) if missed is not None else result
 
     async def n3ds_rm(session: GateSession, path: str, recursive: bool = False) -> ToolResult:
         """Stock route: delete a file this server created in this run (nothing else, ever). Link route: delete a file or an empty

@@ -33,6 +33,7 @@ import anyio.to_thread
 
 from threeds_mcp.config import ConfigError, read_console_config
 from threeds_mcp.files.asklog import AskEntry
+from threeds_mcp.files.local import BULK_HINT
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
 from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, ListSettings, Policy, in_probe_tree, shot_paths, valid_stem
@@ -433,7 +434,7 @@ class SdFiles:
         return Refused(
             Reason.BAD_ARGUMENT,
             f"{canon} is larger than the transfer cap of {meter.cap} bytes "
-            f"(30 s x {self._cal.param('vfile_throughput_bps'):g} B/s); bulk files go over ftpd",
+            f"(30 s x {self._cal.param('vfile_throughput_bps'):g} B/s){BULK_HINT}",
         )
 
     def _get_sync(self, canon: str) -> bytes:
@@ -571,7 +572,7 @@ class SdFiles:
                     Reason.BAD_ARGUMENT,
                     f"{len(data)} bytes is too big for one transfer: a put moves its bytes twice (write and read-back) "
                     f"and the cap is {cap} bytes (30 s x {self._cal.param('vfile_throughput_bps'):g} B/s), "
-                    f"so the largest put is {cap // 2} bytes; bulk files go over ftpd",
+                    f"so the largest put is {cap // 2} bytes{BULK_HINT}",
                 )
             info = self._run.current()
             folder = info.folder if info else None

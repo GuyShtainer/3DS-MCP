@@ -177,6 +177,24 @@ def test_t13_a_stored_file_that_ftpd_says_is_complete_but_is_short_is_caught_by_
         assert "RNFR" not in fake.verbs
 
 
+def test_t13b_a_read_back_of_the_right_length_with_one_changed_byte_is_caught_by_the_hash_alone():
+    """The length check cannot see this one: the hash compare is the only guard (it must go red with the hash compare removed)."""
+    box: list[ModelFtpd] = []
+
+    def flip(verb: str, arg: str) -> None:
+        if verb == "RETR" and arg.endswith(TEMP) and TEMP in box[0].files:
+            stored = bytearray(box[0].files[TEMP])
+            stored[1234] ^= 0x01
+            box[0].files[TEMP] = bytes(stored)
+
+    with ModelFtpd(card(), on_command=flip) as fake:
+        box.append(fake)
+        result = put(fake)
+        assert result.cls is ResultClass.FAILED and "was not touched" in result.text and "copy was removed" in result.text, result.text
+        assert fake.files == {X: OLDB}  # X untouched, Temp gone
+        assert "RNFR" not in fake.verbs
+
+
 # ---- T14: ten cuts -------------------------------------------------------------------------------------------------------------------
 def at(name: str):
     return lambda arg: arg.endswith(name) and (name != X or not arg.endswith(OLD))
