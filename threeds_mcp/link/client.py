@@ -98,6 +98,10 @@ class Clock:
         """The real seconds that ``seconds`` of clock time take (for a socket timeout)."""
         return max(seconds, 0.0) / self.scale
 
+    def waited(self, seconds: float) -> None:
+        """Called when a socket wait of ``seconds`` clock seconds ended with nothing to read. Real time has passed by itself, so there
+        is nothing to do; a test's clock that does not run on real time moves here."""
+
 
 SYSTEM_CLOCK = Clock()
 
@@ -413,6 +417,7 @@ class LinkClient:
             try:
                 chunk = sock.recv(min(left, 65536))
             except TimeoutError:
+                self._clock.waited(poll)
                 if deadline is not None and self._clock.now() > deadline:  # only an empty socket ends at the deadline (r3-n1)
                     self.close()
                     raise LinkLost("deadline passed")
