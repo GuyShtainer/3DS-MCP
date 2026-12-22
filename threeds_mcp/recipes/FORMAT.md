@@ -145,3 +145,30 @@ do = "soak_summary"
   p99 per pass, the heap high-water mark and its slope per 10 minutes, the battery drop, hang verdicts, late and missed
   passes. `results.json` carries one `repeat` entry (its worst class), `summary.json` a `repeat` block of counts and the SHA-256
   of the two files.
+
+## The sheet file
+
+An app's test sheet is `<app>.sheet.toml`, beside the app's recipe folder (the loader ignores it). Each `[[row]]` is one
+recipe. `n3ds_sheet` reads the stored runs and says per row `passed`, `failed` or `open`, and which row comes next; it
+sends nothing to the console. The newest run of the row on the sheet's build decides. A row with a `person` is never
+`passed` by the machine: the verdict is `open` until a person judges. A row has exactly one of `recipe` and `blocked`.
+Row keys: `id` (a-z 0-9 -, unique), `title`, `recipe`, `person`, `blocked`, `evidence`. Evidence kinds name what the run
+folder must hold: `log` (transcript.jsonl), `shots` (the run's screenshots), `values` (results.json), `hash`
+(recipe/recipe.sha256); a pass with a kind missing is `open`. At most 40 rows; an unknown key is an error that names it.
+
+```toml
+schema = 1
+app = "demo"
+
+[[row]]
+id = "cstick-turn"
+title = "The C-stick turns the camera"
+recipe = "cstick_turn"
+person = "The turn looks smooth and goes the right way"
+evidence = ["values", "shots"]
+
+[[row]]
+id = "second-menu"
+title = "The second menu opens"
+blocked = "needs the test save"
+```
