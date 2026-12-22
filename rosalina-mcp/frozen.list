@@ -7,9 +7,9 @@
 #   allow <name-or-pattern>   a libctru/Luma function (fnmatch pattern) the early file may call
 #   waive include|cold <path> a known violation (the offending header / the .c file) accepted until AU3; a waive that
 #                             waives nothing is itself an error, so it cannot outlive its fix
-# AU3b: mcp_early.c written (still pending until AU3b2; build.sh refuses an auto set while it is).
+# AU3b2: mcp_early.c is joined to the build; no line is pending any more (build.sh check_early_lock refuses an auto set if one is).
 # AU3a: only mcp_early.c is still pending; the start gate moved out of autostart.c into bootgate.c (no ini.h, not cold).
-early  glue/mcp_early.c   pending
+early  glue/mcp_early.c
 source glue/mcp_trial.c
 source core/trial.c
 source core/sha256.c
@@ -40,3 +40,4 @@ allow MAKERESULT
 allow CTR_ALIGN
 allow isServiceUsable
 allow __atomic_*
+allow gdbServer

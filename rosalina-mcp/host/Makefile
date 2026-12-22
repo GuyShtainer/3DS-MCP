@@ -73,6 +73,8 @@ TESTS += test_app_close test_app_glue_close
 
 # UPD-SWAP: the module file swap guard (src/glue/mcp_swap.h)
 TESTS += test_swap
+# AU3b2: Mcp_OnPreTerm and gap_wait (src/glue/mcp_preterm.inc), with the guard and without
+TESTS += test_preterm test_preterm_off
 # AU2a: the build without MCP_AUTO_UPDATE (every console set until AU3) answers 0x52 and 0x53 UNSUPPORTED, clears capability bit 16, keeps STATUS at 136 (120 without the radio)
 TESTS += test_update_off test_update_off_nr test_update_nokey
 
@@ -257,6 +259,10 @@ $(BUILD)/test_app_glue: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h gl
 	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
 $(BUILD)/test_swap: test_swap.c ../src/glue/mcp_swap.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_swap.c
+$(BUILD)/test_preterm: test_preterm.c ../src/glue/mcp_preterm.inc ../src/glue/mcp_swap.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_preterm.c
+$(BUILD)/test_preterm_off: test_preterm.c ../src/glue/mcp_preterm.inc ../src/glue/mcp_swap.h | $(BUILD)
+	$(CC) $(CFLAGS) -UMCP_AUTO_UPDATE -o $@ test_preterm.c
 $(BUILD)/test_title: test_title.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_title.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
