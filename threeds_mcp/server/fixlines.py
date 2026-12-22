@@ -251,7 +251,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.FTP_UNREACHABLE: ("Nothing on port 5000 greeted like ftpd; open ftpd on the console, or use another route, then ask again.", R_ONLY),
     Reason.FTP_LOGIN: ("ftpd did not accept the login; check the FTP login in the settings, or turn the password off in ftpd, then ask again.", R_ONLY),
     Reason.FTP_LOST: ("The FTP connection dropped or ran out of time; look at the console, then ask again.", F_ONLY),
-    Reason.FTP_ERROR: ("ftpd answered with an error (its number is in the data); change the request or ask again.", F_ONLY),
+    Reason.FTP_ERROR: ("Read the text: it says what is on the card now; change the request or ask again. An ftpd number, when there is one, is in the data.", F_ONLY),
     Reason.FTP_UNSETTLED: ("FTP could not prove what happened; look at the console; the human clears the latch.", U_ONLY),
     Reason.FTP_NOT_PROVEN: ("FTP cannot prove it reached this console; use the link (pair it), or the stock route, or read only.", R_ONLY),
 }

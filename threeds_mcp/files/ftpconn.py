@@ -20,6 +20,7 @@ After any fault the connection is dead (``alive`` is false); a caller that wants
 from __future__ import annotations
 
 import ftplib
+import select
 import socket
 import time
 from collections.abc import Callable
@@ -27,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 from threeds_mcp.config import ConfigError, read_ftp_login
+from threeds_mcp.files.paths import key
 
 FTPD_PORT = 5000
 BANNER = "220 Hello!"
@@ -55,6 +57,46 @@ SILENT = "silent"
 T = TypeVar("T")
 
 
+class _Replies:
+    """The control connection's reply reader, in place of ``ftplib``'s buffered file (FTPFIX m1, m3). It keeps its own bytes, so
+    :meth:`pending` can tell an extra line from the answer to the next command, and every line has its own time limit (``cap``, set by
+    the caller) that never runs past the connection's one deadline: a server that sends one byte at a time cannot stretch a call."""
+
+    def __init__(self, sock: socket.socket, left: Callable[[], float], clock: Callable[[], float]) -> None:
+        self._sock, self._left, self._clock = sock, left, clock
+        self._buf = bytearray()
+        self.cap = BANNER_S
+
+    def pending(self) -> bool:
+        """True when bytes wait that no command asked for (kept here, or readable on the socket, or the peer has closed)."""
+        if self._buf:
+            return True
+        try:
+            return bool(select.select([self._sock], [], [], 0)[0])
+        except (OSError, ValueError):
+            return True
+
+    def readline(self, size: int = -1) -> str:
+        line_end = self._clock() + self.cap
+        while b"\n" not in self._buf and (size < 0 or len(self._buf) < size):
+            wait = min(line_end - self._clock(), self._left())
+            if wait <= 0:
+                raise TimeoutError("reply line took too long")
+            self._sock.settimeout(max(0.05, wait))
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                break
+            self._buf += chunk
+        cut = self._buf.find(b"\n") + 1 or len(self._buf)
+        if size >= 0:
+            cut = min(cut, size)
+        line, self._buf = bytes(self._buf[:cut]), self._buf[cut:]
+        return line.decode("utf-8")
+
+    def close(self) -> None:
+        self._buf.clear()
+
+
 @dataclass(frozen=True)
 class Entry:
     """One name from ``MLST`` or ``MLSD``. ``name`` is raw (never cleaned); ``size`` is None for a folder."""
@@ -70,6 +112,7 @@ class Listing:
 
     entries: tuple[Entry, ...]
     truncated: bool = False
+    unread: int = 0  # lines of the listing that could not be read (no type, a type that is neither file nor folder): they are not in ``entries``
 
 
 @dataclass(frozen=True)
@@ -115,6 +158,7 @@ class FtpConn:
         self._deadline = deadline
         self._clock = clock
         self._data: socket.socket | None = None
+        self._replies: _Replies | None = None
         self.alive = True
 
     def __repr__(self) -> str:
@@ -158,12 +202,16 @@ class FtpConn:
             return self._die(Fault("deadline", "no time left to connect to ftpd"))
         try:
             ftp.sock = socket.create_connection((host, port), timeout=left)
+        except UnicodeError:  # a badly formed name in the settings (never put the name in a text)
+            return self._die(Fault("config", "the console's address in the settings cannot be used as a name; check the address in console.toml"))
         except (TimeoutError, OSError):
             return self._die(Fault("unreachable", "nothing answered on the FTP port"))
         ftp.af = ftp.sock.family
         ftp.host, ftp.port = host, port
         ftp.sock.settimeout(max(0.05, min(BANNER_S, self._left(BANNER_S))))
-        ftp.file = ftp.sock.makefile("r", encoding=ftp.encoding)
+        self._replies = _Replies(ftp.sock, self.remaining, self._clock)
+        self._replies.cap = max(0.05, self._left(BANNER_S))
+        ftp.file = self._replies  # type: ignore[assignment]
         try:
             banner = ftp.getresp()
         except TimeoutError:
@@ -211,6 +259,8 @@ class FtpConn:
         return min(cap, self.remaining())
 
     def _arm(self, cap: float) -> None:
+        if self._replies is not None:
+            self._replies.cap = max(0.05, self._left(cap))  # one time limit per reply line, never past the deadline
         if self._ftp.sock is not None:
             self._ftp.sock.settimeout(max(0.05, self._left(cap)))
         self._ftp.timeout = max(0.05, self._left(cap))
@@ -283,6 +333,8 @@ class FtpConn:
             return Fault("lost", "the connection to ftpd is closed")
         if self.remaining() <= 0:
             return self._die(Fault("deadline", "no time left"))
+        if self._replies is not None and self._replies.pending():  # a line nobody asked for must never be taken as the next answer (m1)
+            return self._die(Fault("lost", "ftpd sent a reply that no command asked for; the connection was dropped"))
         return None
 
     def _command(self, verb: str, arg: str = "") -> Result[str]:
@@ -315,7 +367,10 @@ class FtpConn:
             if line.startswith(" "):
                 entry = _parse_facts(line.strip(), with_name=False)
                 if entry is not None:
-                    return Done(Entry(path.rstrip("/").rsplit("/", 1)[-1], entry.is_dir, entry.size))
+                    last = path.rstrip("/").rsplit("/", 1)[-1]
+                    if entry.name and path != "/" and key(entry.name) not in (key(path), key(last)):  # m2: the answer must be about this name
+                        return self._die(Fault("error", "ftpd answered MLST about another name than the one asked"))
+                    return Done(Entry(last, entry.is_dir, entry.size))
         return self._die(Fault("error", "ftpd answered MLST with a line that is not understood"))
 
     def size(self, path: str) -> Result[int]:
@@ -337,6 +392,7 @@ class FtpConn:
         entries: list[Entry] = []
         pending = b""
         truncated = False
+        unread = 0
         try:
             while not truncated:
                 chunk = self._recv(data)
@@ -345,8 +401,10 @@ class FtpConn:
                 pending += chunk
                 *lines, pending = pending.split(b"\n")
                 for raw in lines:
-                    entry = _parse_facts(raw.decode("utf-8").strip("\r"), with_name=True)
+                    text = raw.decode("utf-8").strip("\r")
+                    entry = _parse_facts(text, with_name=True)
                     if entry is None:
+                        unread += 1 if _unreadable(text) else 0
                         continue
                     if len(entries) >= MAX_ENTRIES:
                         truncated = True
@@ -358,8 +416,8 @@ class FtpConn:
             return self._die(Fault("short", "ftpd ended the listing in the middle of an entry"))
         if truncated:  # ftpd's 226 would still be coming; close instead of sending anything (fact 7)
             self.hard_close()
-            return Done(Listing(tuple(entries), True))
-        return self._finish_transfer(data, "MLSD", Listing(tuple(entries)))
+            return Done(Listing(tuple(entries), True, unread))
+        return self._finish_transfer(data, "MLSD", Listing(tuple(entries), False, unread))
 
     # --- reading -----------------------------------------------------------------------------------------------------
     def read_all(self, path: str, *, limit: int) -> Result[bytes]:
@@ -439,19 +497,28 @@ class FtpConn:
 
     # --- transfers ---------------------------------------------------------------------------------------------------
     def _transfer(self, verb: str, path: str) -> Result[socket.socket]:
+        """``PASV``, the data connection (to the console's own address, whatever the answer names), then the verb. A fault of the control
+        connection is ``lost`` or its ftpd error; only a data connection that cannot be made is ``data_port`` (FTPFIX m12)."""
         assert verb in VERBS, verb
         if (fault := self._check()) is not None:
             return fault
         self._arm(WAIT_S)
         try:
-            conn = self._ftp.transfercmd(f"{verb} {path}")
-        except (ftplib.error_perm, ftplib.error_temp, ValueError, UnicodeError) as exc:
-            return self._failure(verb, exc)
-        except (TimeoutError, ConnectionRefusedError):
+            _, port = ftplib.parse227(self._ftp.sendcmd("PASV"))
+        except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError) as exc:
+            return self._failure("PASV", exc)
+        try:
+            conn = socket.create_connection((self._ftp.host, port), timeout=max(0.05, self._left(WAIT_S)))
+        except (TimeoutError, OSError):
             return self._die(Fault("data_port", "the data connection to ftpd could not be made (is its data port blocked?)"))
-        except (OSError, EOFError, ftplib.Error) as exc:
-            return self._failure(verb, exc)
         self._data = conn
+        self._arm(WAIT_S)
+        try:
+            reply = self._ftp.sendcmd(f"{verb} {path}")
+            if not reply.startswith("1"):
+                raise ftplib.error_reply(reply)
+        except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError) as exc:
+            return self._failure(verb, exc)
         return Done(conn)
 
     def _recv(self, sock: socket.socket) -> bytes:
@@ -472,6 +539,15 @@ class FtpConn:
         except (ftplib.Error, OSError, EOFError, UnicodeError) as exc:
             return self._failure(verb, exc, sent_change=verb == "STOR")
         return Done(value)
+
+
+def _unreadable(line: str) -> bool:
+    """True for a listing line that is not blank, not the folder's own ``cdir`` / ``pdir`` line and was not read as an entry."""
+    if not line.strip():
+        return False
+    facts_text = line.partition(" ")[0]
+    kinds = {item.partition("=")[2].lower() for item in facts_text.split(";") if item.partition("=")[0].lower() == "type"}
+    return not kinds & {"cdir", "pdir"}
 
 
 def _parse_facts(line: str, *, with_name: bool) -> Entry | None:
