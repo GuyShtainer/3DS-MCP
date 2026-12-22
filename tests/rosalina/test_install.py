@@ -715,3 +715,81 @@ def test_sf13_ftp_needs_an_existing_luma_folder():
     ftp.dirs.discard("/luma")
     with pytest.raises(install.InstallError, match="/luma"):
         install.open_target(None, "192.0.2.9:5000", lambda h, p: ftp)
+
+
+# ---- AU4a2: the install refuses while a module update on the card is not finished (P11)
+from tests.rosalina.test_trialcard import NEW as TRIAL_NEW, OLD as TRIAL_OLD, STUCK as TRIAL_STUCK, make_record  # noqa: E402
+
+REFUSED_TEXT = "a module update on this card is not finished; nothing was changed"
+TRIAL_REC = "3ds-mcp/link/update-trial"
+
+
+def _trial_files(card, files, record=None, tmp_record=None):
+    for name, data in files.items():
+        module(card, name).parent.mkdir(parents=True, exist_ok=True)
+        module(card, name).write_bytes(data)
+    (card / "3ds-mcp" / "link").mkdir(parents=True)
+    if record is not None:
+        (card / TRIAL_REC).write_bytes(record)
+    if tmp_record is not None:
+        (card / (TRIAL_REC + ".tmp")).write_bytes(tmp_record)
+
+
+def _everything(card):
+    return {str(p.relative_to(card)): p.read_bytes() for p in card.rglob("*") if p.is_file()}
+
+
+TRIAL_CARDS = {
+    "record": dict(files={"": TRIAL_NEW, ".bak": TRIAL_OLD}, record=make_record(TRIAL_STUCK)),
+    "only the tmp": dict(files={".bak": TRIAL_OLD}, tmp_record=make_record(TRIAL_STUCK)),
+    "bad and new, no module": dict(files={".bad": b"bad", ".new": TRIAL_OLD}),
+}
+
+
+@pytest.mark.parametrize("case", TRIAL_CARDS)
+def test_e3_the_install_over_sd_refuses_and_changes_nothing(card, build, case):
+    spec = TRIAL_CARDS[case]
+    _trial_files(card, spec["files"], spec.get("record"), spec.get("tmp_record"))
+    before = _everything(card)
+    code, out, err = run(install.FolderTarget(card), build)
+    assert code == 1 and REFUSED_TEXT in err and "3ds-mcp rosalina check" in err and "do not run the install before that" in err
+    assert "installed:" not in out and _everything(card) == before
+
+
+def test_e3_the_install_over_ftp_refuses_with_the_record_and_changes_nothing(build):
+    ftp = FakeFtp({"/" + TRIAL_REC: make_record(TRIAL_STUCK), "/luma/sysmodules/rosalina.cxi.bak": TRIAL_OLD})
+    ftp.dirs.update({"/luma/sysmodules", "/3ds-mcp", "/3ds-mcp/link"})
+    before = dict(ftp.files)
+    code, _, err = run(install.FtpTarget(ftp), build)
+    assert code == 1 and REFUSED_TEXT in err
+    assert ftp.files == before and ftp.log == []
+
+
+def test_e3_a_card_that_cannot_be_asked_is_refused_not_installed_onto(card, build):
+    class Mute(install.FolderTarget):
+        def size(self, path):
+            if path == TRIAL_REC:
+                raise install.TargetError("cannot stat: I/O error")
+            return super().size(path)
+
+    code, _, err = run(Mute(card), build)
+    assert code == 1 and REFUSED_TEXT in err and "I/O error" in err and not list(card.rglob("*.cxi*"))
+
+
+def test_e3_the_new_key_install_is_refused_too_before_anything_is_asked(card, build):
+    from tests.rosalina.test_install_newkey import run_new
+
+    _trial_files(card, {".bak": TRIAL_OLD}, make_record(TRIAL_STUCK))
+    before = _everything(card)
+    code, _, err = run_new(install.FolderTarget(card), build, new_key=True)
+    assert code == 1 and REFUSED_TEXT in err and _everything(card) == before
+
+
+def test_e3_the_state_unknown_text_never_says_install_again_while_a_record_is_there(card, build):
+    cause = install.TargetError("power cut")
+    _trial_files(card, {".bak": TRIAL_OLD}, make_record(TRIAL_STUCK))
+    text = str(install.state_unknown(install.FolderTarget(card), cause))
+    assert "then the install again" not in text and "never the install while the update record is there" in text
+    other = card.parent / "plain"
+    (other / "luma" / "sysmodules").mkdir(parents=True)
+    assert "then the install again" in str(install.state_unknown(install.FolderTarget(other), cause))

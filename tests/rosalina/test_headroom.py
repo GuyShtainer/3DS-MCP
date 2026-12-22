@@ -139,3 +139,14 @@ def test_the_card_report_names_the_first_manifest_with_the_cards_sha(tmp_path):
     put(directory, "MANIFEST.json", make_file(), 7)
     put(directory, "MANIFEST-release.json", make_file(), 7)
     assert "(MANIFEST.json)" in report(card_with(tmp_path, make_file()), directory)
+
+
+def test_the_packed_releases_headroom_is_found_from_its_own_manifest(tmp_path):
+    """AU4a2: `build.sh --pack` leaves only MANIFEST-release-pack.json; the glob of the debug manifests never found it."""
+    directory = tmp_path / "out"
+    directory.mkdir()
+    packed = make_file()
+    put(directory, "MANIFEST-release-pack.json", packed, 9)
+    assert install.manifest_names(directory)[:4] == ["MANIFEST.json", "MANIFEST-release.json", "MANIFEST-debug.json", "MANIFEST-release-pack.json"]
+    assert str(CAP - len(packed)) in described(directory, 9)["module_headroom"]
+    assert str(CAP - len(packed)) in report(card_with(tmp_path, packed), directory)

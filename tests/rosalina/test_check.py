@@ -214,3 +214,65 @@ def test_sf12_cut_swap_without_a_host_is_still_exit_1(tmp_path):
     out = io.StringIO()
     assert check.run_check(args(sd=str(card)), out, io.StringIO(), None, PINS) == 1
     assert "a swap was cut" in out.getvalue()
+
+
+# ---- AU4a2: a card with an update record, and a card with .bad and .new but no module
+def _trial_card(tmp_path, files, record):
+    from tests.rosalina.test_trialcard import card as trial_card
+
+    return trial_card(tmp_path, files, record)
+
+
+def test_e6_a_record_gives_its_state_and_the_advice_and_is_false(tmp_path):
+    from tests.rosalina.test_trialcard import NEW, OLD, STUCK, make_record
+
+    root, target = _trial_card(tmp_path, {"cxi": NEW, "new": OLD}, make_record(STUCK))
+    out = io.StringIO()
+    assert check.card_report(target, out) is False
+    text = out.getvalue()
+    assert "update record: state STUCK" in text and "new build 22, old build 21" in text
+    assert "rosalina.cxi.new: sha256 " in text and "rosalina.cxi.bad: absent" in text
+    assert "rename rosalina.cxi.new to rosalina.cxi" in text and "never run the install: it would delete that file" in text
+    assert "install again" not in text and "run the install again" not in text
+    out = io.StringIO()  # over the CLI route too: exit 1
+    assert check.run_check(args(sd=str(root)), out, io.StringIO(), None, PINS) == 1
+
+
+def test_e6_a_damaged_record_says_row_9_and_never_install_again(tmp_path):
+    from tests.rosalina.test_trialcard import OLD, STUCK, make_record
+
+    broken = bytearray(make_record(STUCK))
+    broken[20] ^= 1
+    _, target = _trial_card(tmp_path, {"cxi": OLD}, bytes(broken))
+    out = io.StringIO()
+    assert check.card_report(target, out) is False
+    text = out.getvalue()
+    assert "update record: damaged" in text and "the record is damaged" in text and "no file here is provably the old module" not in text
+    assert "run the install with a build you trust" in text and "install again" not in text
+
+
+def test_e6_no_record_with_bad_and_new_but_no_module_is_false_and_names_the_new_set(tmp_path):
+    from tests.rosalina.test_trialcard import FILES
+
+    from tests.rosalina.test_sets import put_set
+
+    build = tmp_path / "build"
+    put_set(build, "release", make_file(), 5)  # MANIFEST-release.json describes make_file()
+    card = tmp_path / "card"
+    (card / "luma" / "sysmodules").mkdir(parents=True)
+    (card / "luma" / "sysmodules" / FILES["new"]).write_bytes(make_file())
+    (card / "luma" / "sysmodules" / FILES["bad"]).write_bytes(b"bad")
+    out = io.StringIO()
+    assert check.card_report(install.FolderTarget(card), out, build) is False
+    text = out.getvalue()
+    assert "rename rosalina.cxi.new to rosalina.cxi if `check` names its set, else copy both files to the Mac first" in text
+    assert "rosalina.cxi.new is set release" in text
+    assert "update record" not in text
+
+
+def test_e6_no_record_and_no_cut_keeps_todays_text(tmp_path):
+    build = manifest_dir(tmp_path)
+    out = io.StringIO()
+    assert check.card_report(install.FolderTarget(healthy_card(tmp_path)), out, build) is True
+    text = out.getvalue()
+    assert "matches MANIFEST.json" in text and "update record" not in text and "rosalina.cxi.bad: absent" in text
