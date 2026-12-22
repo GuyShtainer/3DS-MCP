@@ -19,6 +19,9 @@
 #include "menu.h"
 #include "minisoc.h"
 #include "mcp_glue.h"
+#ifdef MCP_AUTO_UPDATE
+#include "mcp_frozen.h"
+#endif
 
 typedef struct {
     u32 addr;
@@ -39,15 +42,21 @@ static Arena g_arena[MCP_ARENA_COUNT] = {
 static volatile u32 g_floor = MCP_FLOOR_DEFAULT;
 static volatile u32 g_cap; /* the total-held cap, 0 = none */
 static int g_burst_which = -1; /* the arena a burst holds (its own, or the shot arena as the fallback), else -1 */
+#ifdef MCP_AUTO_UPDATE
+#define g_lock g_mcp_mem_lock /* AU3b2: the lock is made in the frozen mcp_early.c */
+#else
 static LightLock g_lock;
+#endif
 #ifdef MCP_TOOL_HOLD
 static bool g_held;
 #endif
 
+#ifndef MCP_AUTO_UPDATE
 void McpMem_Init(void)
 {
     LightLock_Init(&g_lock); /* Mcp_Init, before any thread of ours exists */
 }
+#endif
 
 static void lock(void)
 {

@@ -28,6 +28,9 @@
 #include "lists.h"
 #include "rngfb.h"
 #include "autostart.h"
+#ifdef MCP_AUTO_UPDATE
+#include "mcp_frozen.h"
+#endif
 
 #define IDLE_WAIT_NS 250000000ll
 #define BUSY_WAIT_NS 20000000ll
@@ -340,8 +343,15 @@ static void stop_check(void)
     g_started = false;
 }
 
+#ifdef MCP_AUTO_UPDATE
+/* AU3b2: the frozen McpWork_ThreadMain (mcp_early.c) ends with this call, after the trial check; the loop below is the same. */
+void Mcp_StartWork(void)
+{
+    McpStream_StartThread(); /* moved here from Mcp_Init: no unfrozen thread runs before the check (AU3-READ 3e) */
+#else
 void McpWork_ThreadMain(void)
 {
+#endif
     if (McpMain_Boot())
     {
         bool ok = start_link(false);

@@ -522,13 +522,14 @@ def object_symbols(nm: str, obj: Path) -> tuple[set[str], set[str], bool]:
     return defined, undefined, lto
 
 
-def check_objects(fl: FrozenList, obj_dir: Path, nm: str) -> tuple[list[str], list[str]]:
+def check_objects(fl: FrozenList, obj_dir: Path, nm: str, require_all: bool = False) -> tuple[list[str], list[str]]:
     """C2: the calls of every frozen object that was built, read from the object and not from the text.
 
     Each undefined name must be defined by a frozen object, match an ``allow`` line or be a compiler helper; the object of
     the ``early`` entry may also call the ``handoff`` names (it is the one place that starts the unfrozen side). An object with
     only LTO bytecode cannot be read: an error, except for a file with a ``waive cold`` line (skipped, and said so).
-    Returns (violations, notes). A listed file with no object (pending, or empty in this build) is not an error.
+    Returns (violations, notes). A listed file with no object (pending, or empty in this build) is not an error, unless
+    ``require_all`` (an auto-update build, AU3b2): then every listed compiled file must have been built.
     """
     objs = {e.path: obj_dir / (Path(e.path).stem + ".o") for e in fl.compiled()}
     syms: dict[str, tuple[set[str], set[str]]] = {}
@@ -536,6 +537,8 @@ def check_objects(fl: FrozenList, obj_dir: Path, nm: str) -> tuple[list[str], li
     notes: list[str] = []
     for path, obj in objs.items():
         if not obj.is_file():
+            if require_all:
+                bad.append(f"{path}: no object was built for this frozen file")
             continue
         defined, undefined, lto = object_symbols(nm, obj)
         if lto:
@@ -600,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--obj-dir", type=Path, help="objects: the folder of the built .o files")
     ap.add_argument("--nm", default="arm-none-eabi-nm", help="objects: the nm to read them with")
     ap.add_argument("--pack", action="store_true", help="key: the build is packed, so the packer's files enter the key")
+    ap.add_argument("--require-all", action="store_true", help="objects: every listed compiled file must have an object (an auto-update build)")
     ap.add_argument("--strict", action="store_true", help="a pending file that is missing is an error too")
     ap.add_argument("--explain", action="store_true", help="print each component's digest on stderr")
     args = ap.parse_args(argv)
@@ -615,7 +619,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "objects":
             if args.obj_dir is None:
                 raise FrozenError("objects needs --obj-dir")
-            bad, notes = check_objects(parse_list((args.rm / "frozen.list").read_text()), args.obj_dir, args.nm)
+            bad, notes = check_objects(parse_list((args.rm / "frozen.list").read_text()), args.obj_dir, args.nm,
+                                       args.require_all)
             for line in notes:
                 print(f"frozen_key: {line}", file=sys.stderr)
             if bad:

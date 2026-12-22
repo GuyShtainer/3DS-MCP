@@ -339,8 +339,9 @@ do_build() {
         cp "$SM"/rosalina/build/*.o "$OUT/obj-$NAME/"
         # AU1b C2: the calls of every frozen object, read from the object (a patched build only; stock has none)
         if [ "$MODE" = patched ]; then
+            REQ_ALL=""; case " $MEMBERS " in *" MCP_AUTO_UPDATE "*) REQ_ALL=1 ;; esac # AU3b2: an auto build must have built every listed frozen file
             python3 "$RM/tools/frozen_key.py" objects --rm "$RM" --src-root "$SM/rosalina/source/mcp" --obj-dir "$OUT/obj-$NAME" \
-                --nm arm-none-eabi-nm > /dev/null || die "a frozen object breaks the call rule (reason above)"
+                --nm arm-none-eabi-nm ${REQ_ALL:+--require-all} > /dev/null || die "a frozen object breaks the call rule (reason above)"
         fi
     fi
     if [ "$STOCK" = 0 ]; then
