@@ -98,6 +98,17 @@
  *                            REBOOT (the next boot runs the clean-up). Pair with --cut-after n (file calls) for the journal
  *     --drop-on-finish       the connection is cut when the install's finish ran and before the reply to INSTALL_END is delivered
  *                            (a lost reply; OP_QUERY on the next connection then settles it from the journal)
+ * Update trial (AU2b; the second binary fakeconsole_au, built with MCP_AUTO_UPDATE and without MCP_LAUNCH; every option below is refused by
+ * the other binary with a message and exit 2; the trial is the real src/core/trial.c over the in-memory card, exit 4 = no module on the card):
+ *     --build N              the build number of the module on the card at start (default 1); the build that runs afterwards follows the hash
+ *                            of rosalina.cxi on the card (the module at start, and each staged module once it was seen)
+ *     --trial-health-fail    while the trial state is PENDING every SHOT is refused (BAD_FB, through a bad framebuffer address)
+ *     --trial-silence        the first boot into a PENDING trial ends the program (exit 0): nothing answers again
+ *     --drop-apply-reply <applied|lost>   once: the reply to 0x52 is lost. lost: the connections close before the worker takes the command
+ *                            (it never runs); applied: after the worker ran it, before the OK went out
+ *     --drop-commit-reply <applied|lost>  the same for 0x53
+ *     --trial-stuck          at start a valid PENDING record names the module on the card as the new one, and no .bak or .new exists: STUCK 4
+ *     --app-in-trial <hex>   the first time the state is PENDING, the running title becomes this id and stays: no reboot is taken while one runs
  * AM error at finish is --am-finish-fails; power cut before the journal's end line is --cut-after (file calls) or --am-cut-after. A rename onto an existing name always
  * refuses (plat_mem.c). Set MCP_SELFTEST to build the SELFTEST fake jobs the long-job switches use.
  * Up to four sockets at once, all through session_open / session_wipe like the console glue (N5): three authenticated
@@ -123,6 +134,12 @@
 #include "../src/core/pixfmt.h"
 #include "plat_mem.h"
 #include "plat_posix.h"
+#ifdef MCP_AUTO_UPDATE
+#include "../src/core/fsseq.h"
+#include "../src/core/sha256.h"
+#include "../src/core/trial.h"
+#include "plat_trial.h"
+#endif
 
 #define OPT_SEEDS 64u
 
@@ -205,6 +222,12 @@ typedef struct {
     long long am_write_fail_at;
     long am_cut_after;
     int drop_on_finish;
+    /* AU2b: the update trial (only fakeconsole_au runs them; the other binary refuses the options) */
+    long build;             /* --build, -1 = not given */
+    int trial_health_fail, trial_silence, trial_stuck;
+    int drop_apply, drop_commit; /* 0 off, 1 applied, 2 lost */
+    int have_app_in_trial;
+    uint64_t app_in_trial;
 } Opts;
 
 static CmdCtx g_cmd;
@@ -218,6 +241,24 @@ static uint32_t g_stall_until;
 static int g_stalling;
 static int g_fs_dropped; /* --fs-drop-at fired */
 static int g_upd_dropped; /* --drop-update-end fired */
+#ifdef MCP_AUTO_UPDATE
+/* AU2b: the update trial of the fake (fakeconsole_au). One Trial, like the glue's one static; g_fake_build is what HELLO and STATUS report. */
+#define AU_BUILDS 4u
+#define AU_BAD_FB_ADDR 0x17FFFFFFu /* outside the screens' memory: SHOT answers BAD_FB (the same address --top-addr tests) */
+unsigned g_fake_build = 1u;
+typedef struct {
+    uint8_t sha[32];
+    unsigned build;
+} AuBuild;
+static Trial g_trial;
+static AuBuild g_au_tab[AU_BUILDS]; /* which build the module with this hash is */
+static unsigned g_au_n;
+static int g_au_first;              /* the first pass of this boot has not run */
+static int g_au_app_set;            /* --app-in-trial fired */
+static int g_au_apply_dropped, g_au_commit_dropped;
+static uint32_t g_au_good_addr;
+static int g_au_good_set;
+#endif
 #ifdef MCP_TITLES
 static CmdTitle g_title; /* static: about 40 KB */
 static unsigned long g_finishes_seen; /* --drop-on-finish */
@@ -330,6 +371,7 @@ static int parse_opts(int argc, char **argv, Opts *o)
     o->am_cut_after = -1;
     o->radio_hand_on_after = -1;
     o->radio_reboot_after = -1;
+    o->build = -1;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
@@ -397,8 +439,45 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->drop_update_end = 2;
         } else if (strcmp(a, "--drop-on-finish") == 0) {
             o->drop_on_finish = 1;
+        } else if (strcmp(a, "--trial-health-fail") == 0) {
+            o->trial_health_fail = 1;
+        } else if (strcmp(a, "--trial-silence") == 0) {
+            o->trial_silence = 1;
+        } else if (strcmp(a, "--trial-stuck") == 0) {
+            o->trial_stuck = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--build") == 0) {
+            char *end;
+            unsigned long n = strtoul(v, &end, 10);
+            if (*v == '\0' || *end != '\0' || n < 1ul || n > 65535ul) {
+                return -1; /* HELLO and STATUS carry the build in 16 bits */
+            }
+            o->build = (long)n;
+            i++;
+        } else if (strcmp(a, "--drop-apply-reply") == 0 || strcmp(a, "--drop-commit-reply") == 0) {
+            int mode;
+            if (strcmp(v, "applied") == 0) {
+                mode = 1;
+            } else if (strcmp(v, "lost") == 0) {
+                mode = 2;
+            } else {
+                return -1;
+            }
+            if (a[7] == 'a') {
+                o->drop_apply = mode;
+            } else {
+                o->drop_commit = mode;
+            }
+            i++;
+        } else if (strcmp(a, "--app-in-trial") == 0) {
+            char *end;
+            o->app_in_trial = strtoull(v, &end, 16);
+            if (*v == '\0' || *end != '\0' || o->app_in_trial == 0u) {
+                return -1;
+            }
+            o->have_app_in_trial = 1;
+            i++;
         } else if (strcmp(a, "--radio-hand-on-after") == 0 || strcmp(a, "--radio-reboot-after") == 0) {
             char *end;
             unsigned long n = strtoul(v, &end, 10);
@@ -631,6 +710,17 @@ static int parse_opts(int argc, char **argv, Opts *o)
                       o->radio_by_hand != 0u || o->radio_forced || o->radio_reboot_after >= 0 || o->radio_on_fail != 0)) {
         return -1; /* the --radio-* switches need --radio, or a test would pass for the wrong reason */
     }
+#ifndef MCP_AUTO_UPDATE
+    if (o->build >= 0 || o->trial_health_fail || o->trial_silence || o->trial_stuck || o->drop_apply != 0 || o->drop_commit != 0 ||
+        o->have_app_in_trial) {
+        fprintf(stderr, "fakeconsole: the update trial options need the build with MCP_AUTO_UPDATE (fakeconsole_au)\n");
+        return -1;
+    }
+#else
+    if ((o->trial_health_fail || o->trial_silence || o->drop_apply != 0 || o->drop_commit != 0 || o->have_app_in_trial) && o->trial_stuck) {
+        return -1; /* a stuck start has no trial to fail, drop or open an app in */
+    }
+#endif
     return (o->fmt < PIX_FORMATS) ? 0 : -1;
 }
 
@@ -727,6 +817,10 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     am.job_cap = o->fs_arena;
 #endif
     cmd_fs_attach(&g_cmd, &g_fs, o->no_write ? 0u : 1u); /* S2: as the console does at every link start: the per-job arena, grants.txt loaded */
+#ifdef MCP_AUTO_UPDATE
+    fsseq_set_trial(&g_trial); /* the early check ran before this (au_boot); no recovery call here: today's fake runs none */
+    cmd_fs_set_trial(&g_cmd, &g_trial, 1);
+#endif
     plat_mem_fail_write_at(o->fs_fail_write_at);
     g_stalling = 0;
     if (o->stream || o->jpeg) {
@@ -892,6 +986,162 @@ static void close_conn(int i)
     g_used[i] = 0;
 }
 
+#ifdef MCP_AUTO_UPDATE
+/* The table of which module is which build (the hash of rosalina.cxi decides what runs); the first build told for a hash stays. */
+static void au_learn(const uint8_t sha[32], unsigned build)
+{
+    unsigned i;
+    for (i = 0; i < g_au_n; i++) {
+        if (memcmp(g_au_tab[i].sha, sha, 32u) == 0) {
+            return; /* the first build told for a hash stays */
+        }
+    }
+    i = (g_au_n < AU_BUILDS) ? g_au_n++ : AU_BUILDS - 1u;
+    memcpy(g_au_tab[i].sha, sha, 32u);
+    g_au_tab[i].build = build;
+}
+
+static int au_set_build(const uint8_t sha[32])
+{
+    unsigned i;
+    for (i = 0; i < g_au_n; i++) {
+        if (memcmp(g_au_tab[i].sha, sha, 32u) == 0) {
+            g_fake_build = g_au_tab[i].build;
+            return 1;
+        }
+    }
+    g_fake_build = 0u;
+    fprintf(stderr, "fakeconsole: the module on the card is not one the fake knows: build 0\n");
+    return 0;
+}
+
+/* The card at start: the module's hash and build in the table; --trial-stuck: a valid PENDING record that names this module as the new one,
+ * with no .bak and no .new, so the early check finds no good copy of the old build (STUCK 4). */
+static void au_seed(const Opts *o)
+{
+    uint8_t sha[32];
+    unsigned build = (o->build > 0) ? (unsigned)o->build : 1u;
+    plat_mem_mkdirs("/3ds-mcp/link");
+    if (TrialFs_Hash(TRIAL_PATH_CXI, sha) != TRIAL_FS_OK) {
+        return; /* au_boot reports it */
+    }
+    au_learn(sha, build);
+    if (o->trial_stuck) {
+        TrialRecord r;
+        uint8_t rec[TRIAL_REC_MAX];
+        memset(&r, 0, sizeof r);
+        r.state = TRIAL_PENDING;
+        memcpy(r.new_sha, sha, 32u);
+        memset(r.bak_sha, 0xBB, 32u);
+        r.new_build = build;
+        r.bak_build = (build > 1u) ? build - 1u : 0u;
+        if (trial_rec_format(&r, rec, sizeof rec) == TRIAL_REC_MAX) {
+            (void)TrialFs_Write(TRIAL_PATH_REC, rec, TRIAL_REC_MAX);
+        }
+    }
+}
+
+/* One boot of the console's early file (plan 4.6): hash rosalina.cxi, find its build, run the early check. A taken reset is another boot
+ * (the card stays), at most four in a row. 0 = go on, -1 = no module on the card. */
+static int au_boot(void)
+{
+    unsigned round;
+    uint8_t sha[32];
+    for (round = 0; round < 4u; round++) {
+        trial_init(&g_trial);
+        g_au_first = 1;
+        if (TrialFs_Hash(TRIAL_PATH_CXI, sha) != TRIAL_FS_OK) {
+            return -1;
+        }
+        (void)au_set_build(sha);
+        if (trial_early_check(&g_trial, sha, 1, 0, 1, plat_now_ms()) != TRIAL_ACT_REBOOTED) {
+            return 0;
+        }
+        g_boot++;
+        plat_mem_power_back();
+    }
+    trial_init(&g_trial); /* four resets in a row: the last one is the boot we stay in, with whatever module it left */
+    g_au_first = 1;
+    if (TrialFs_Hash(TRIAL_PATH_CXI, sha) != TRIAL_FS_OK) {
+        return -1;
+    }
+    (void)au_set_build(sha);
+    return 0;
+}
+
+static void au_close_all(void)
+{
+    unsigned i;
+    for (i = 0; i < PX_CONNS; i++) {
+        if (g_used[i]) {
+            close_conn((int)i);
+        }
+    }
+}
+
+static int au_pend(unsigned type, unsigned state, int unsent_ok)
+{
+    unsigned i;
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        const CmdPend *p = &g_cmd.pend[i];
+        if (p->type == type && p->state == state && (!unsent_ok || (p->delivered == 0u && p->code == 0u))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Before the worker: the staged module's hash and build go into the table (an apply can run in this pass), and a 0x52 or 0x53 that has not
+ * run yet may be lost: the connections close, cmd_session_gone removes the queued entry, it never runs. */
+static void au_before_work(const Opts *o)
+{
+    if (g_fs.upd_ready) {
+        au_learn(g_fs.upd_sha, g_fs.upd_build);
+    }
+    if (o->drop_apply == 2 && !g_au_apply_dropped && au_pend(CMD_T_UPDATE_APPLY, PEND_QUEUED, 0)) {
+        g_au_apply_dropped = 1;
+        au_close_all();
+    }
+    if (o->drop_commit == 2 && !g_au_commit_dropped && au_pend(CMD_T_UPDATE_COMMIT, PEND_QUEUED, 0)) {
+        g_au_commit_dropped = 1;
+        au_close_all();
+    }
+}
+
+/* After the worker: an applied command whose OK has not gone out may be lost (the state stays: APPLIED, or the record gone); then the
+ * trial's own timer, the work loop's tick on the console: READY once per boot, then the deadline decision. */
+static void au_after_work(const Opts *o)
+{
+    uint32_t now = plat_now_ms();
+    if (o->drop_apply == 1 && !g_au_apply_dropped && g_trial.state == TRIAL_APPLIED && au_pend(CMD_T_UPDATE_APPLY, PEND_REPLY, 1)) {
+        g_au_apply_dropped = 1;
+        au_close_all();
+    }
+    if (o->drop_commit == 1 && !g_au_commit_dropped && !g_trial.have_rec && au_pend(CMD_T_UPDATE_COMMIT, PEND_REPLY, 1)) {
+        g_au_commit_dropped = 1;
+        au_close_all();
+    }
+    if (g_au_first) {
+        g_au_first = 0;
+        trial_set_ready(&g_trial, now);
+    }
+    if (o->have_app_in_trial && !g_au_app_set && g_trial.state == TRIAL_PENDING) {
+        g_au_app_set = 1;
+        px.running_title = o->app_in_trial; /* someone opened an app during the trial: it stays */
+    }
+    if (o->trial_health_fail) { /* a health check that fails: while PENDING no screen can be read */
+        if (!g_au_good_set) {
+            g_au_good_addr = px.regs[0].addr1;
+            g_au_good_set = 1;
+        }
+        px.regs[0].addr1 = (g_trial.state == TRIAL_PENDING) ? AU_BAD_FB_ADDR : g_au_good_addr;
+    }
+    if (trial_deadline_step(&g_trial, now) == TRIAL_ACT_REBOOT_ASK && px.running_title == 0u) {
+        px.reboot_pending = 1; /* with an app running the ask is refused; the next one comes 30 s later */
+    }
+}
+#endif
+
 /* A new socket: the glue's admit step. S4: when the slots are full and one session has not finished AUTH, close it and ask
  * again; all three authenticated: session_open sent BUSY and the socket is closed. Returns 1 when admitted. */
 static int admit(PxSock c)
@@ -1037,7 +1287,13 @@ static int serve_all(PxSock *lp, const Opts *o, unsigned port)
                 close_conn((int)i);
             }
         }
+#ifdef MCP_AUTO_UPDATE
+        au_before_work(o);
+#endif
         int worked = work(o);
+#ifdef MCP_AUTO_UPDATE
+        au_after_work(o);
+#endif
 #ifdef MCP_TITLES
         if (o->drop_on_finish && am.finishes != g_finishes_seen) {
             g_finishes_seen = am.finishes;
@@ -1114,6 +1370,15 @@ static int serve_all(PxSock *lp, const Opts *o, unsigned port)
             }
             g_boot++;
             plat_mem_power_back();
+#ifdef MCP_AUTO_UPDATE
+            if (au_boot() != 0) {
+                fprintf(stderr, "fakeconsole: NO MODULE ON THE CARD\n");
+                return 4;
+            }
+            if (o->trial_silence && g_trial.state == TRIAL_PENDING) {
+                return 0; /* the first boot into a trial: nothing answers again */
+            }
+#endif
 #ifdef MCP_RADIO
             if (o->radio) {
                 px_radio_reboot(); /* N2: this boot's radio bytes start over */
@@ -1152,18 +1417,27 @@ int main(int argc, char **argv)
     Opts o;
     PxSock l;
     unsigned port = 0;
+    int rc;
     if (parse_opts(argc, argv, &o) != 0 || px_net_startup() != 0) {
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
                         "       [--arm] [--radio] [--arm-state N] [--arm-hand BITS] [--arm-byte-input V] [--arm-byte-debugger V] [--status-len N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
                         "       [--drop-after-frame N] [--drop-update-end|--drop-update-end-gone] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
                         "       [--titles] [--delete-setting N] [--app] [--launch-setting N] [--app-ns-err HEX] [--app-no-launch] [--app-other-title HEX] [--app-home-route] [--app-close-stuck] [--app-no-debugger] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
-                        "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n");
+                        "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n"
+                        "       [--build N] [--trial-health-fail] [--trial-silence] [--trial-stuck] [--drop-apply-reply applied|lost] [--drop-commit-reply applied|lost] [--app-in-trial HEX]  (only fakeconsole_au)\n");
         return 2;
     }
     apply_opts(&o);
     plat_mem_reset();
     plat_mem_put(SELF_REMOVE_CXI, "module", 6u);
+#ifdef MCP_AUTO_UPDATE
+    au_seed(&o);
+    if (au_boot() != 0) {
+        fprintf(stderr, "fakeconsole: NO MODULE ON THE CARD\n");
+        return 4;
+    }
+#endif
 #ifdef MCP_TITLES
     if (o.titles) {
         seed_titles(&o);
@@ -1180,9 +1454,9 @@ int main(int argc, char **argv)
     }
     printf("port %u\n", port);
     (void)fflush(stdout);
-    (void)serve_all(&l, &o, port);
+    rc = serve_all(&l, &o, port);
     if (l != PX_NOSOCK) {
         px_close(l);
     }
-    return 0;
+    return rc;
 }

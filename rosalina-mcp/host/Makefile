@@ -77,8 +77,8 @@ TESTS += test_swap
 TESTS += test_update_off test_update_off_nr test_update_nokey
 
 .PHONY: test clean tsan bench
-test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole $(BUILD)/fakeconsole_close
-	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || { echo "FAIL $$t: exit $$?"; exit 1; }; done
+test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole $(BUILD)/fakeconsole_close $(BUILD)/fakeconsole_au
+	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole $(BUILD)/fakeconsole_au; else $(BUILD)/$$t; fi || { echo "FAIL $$t: exit $$?"; exit 1; }; done
 	@echo "host tests green"
 
 $(BUILD)/%: %.c | $(BUILD)
@@ -158,7 +158,7 @@ M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
 CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO -DMCP_LAUNCH -DMCP_AUTO_UPDATE
 # AU2a: the host key of the build (a fixed test value; build.sh passes the real one on the console build)
 CFLAGS += -DMCP_FROZEN_KEY_A=0x11223344u -DMCP_FROZEN_KEY_B=0x55667788u
-$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
+$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole fakeconsole_au): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_radio: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_radio_lock: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
@@ -251,10 +251,15 @@ $(BUILD)/test_title: test_title.c $(M1S1_DEPS) | $(BUILD)
 $(BUILD)/test_fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
-# AU2a: the fake console stays without MCP_AUTO_UPDATE until AU2b: the Mac decoder reads STATUS of 120 or 136 bytes (frames.py), test_shot.py expects 136
+# AU2a: the fake console stays without MCP_AUTO_UPDATE: it is today's release, and the Mac decoder reads STATUS of 120 or 136 bytes (frames.py), test_shot.py expects 136
 $(BUILD)/fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# AU2b: the second fake console, the one that runs trials: the same source with the switch on, the build number a variable (fake_build.h),
+# and no MCP_LAUNCH, as the console's auto set has none (no cmd_app.c, HELLO without capability bit 15, STATUS bytes 94 to 101 all 0xFF)
+$(BUILD)/fakeconsole_au: CFLAGS += -DMCP_AUTO_UPDATE -DMCP_BUILD_NUMBER=g_fake_build -include fake_build.h -DMCP_FROZEN_KEY_A=0x11223344u -DMCP_FROZEN_KEY_B=0x55667788u -UMCP_LAUNCH
+$(BUILD)/fakeconsole_au: fakeconsole.c fake_build.h $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE_NOAPP) plat_posix.c plat_mem.c $(M1S1_LIBS)
 
 # M8a. The vendored sources are compiled inside jpeg.c (it includes jpegenc.inl), so they are dependencies too.
 JPEG_SRC := ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/pixfmt.c ../src/core/pixfmt.h ../src/core/crc32.c ../src/core/crc32.h $(wildcard ../src/vendor/jpegenc/*)
