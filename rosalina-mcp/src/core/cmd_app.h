@@ -33,12 +33,12 @@
 #define APP_BUSY_DISARM 0x4405u /* LF-6b: the disarm task did not end in 2 s; the arm may still stand (the real code is in the journal) */
 #define APP_NOT_FOUND 0x4501u
 #define APP_IO_GONE 0x4502u /* reserved since LF-7a: never sent, never reused */
-#define APP_IO_ORDERED 0x4503u /* reserved since LF-CLOSE: never sent, never reused (LF-7a: the APT close order was accepted and the app was not gone) */
-#define APP_REFUSE_HOME 0x4504u /* closes are refused: close the app from HOME (LAUNCH-FIX-PLAN 4.4) */
+#define APP_IO_ORDERED 0x4503u /* sent only with MCP_APP_CLOSE (LF-7a: the APT close order was accepted and the app was not gone in 5 s); otherwise reserved, never sent, never reused */
+#define APP_REFUSE_HOME 0x4504u /* closes are refused: close the app from HOME (LAUNCH-FIX-PLAN 4.4); without MCP_APP_CLOSE every APP_CLOSE gets it */
 #define APP_LAUNCH_LEN 36u
 #define APP_CLOSE_LEN 24u
 #define APP_LAUNCH_REPLY 15u
-#define APP_CLOSE_REPLY 10u /* reserved since LF-CLOSE: never sent, never reused */
+#define APP_CLOSE_REPLY 10u /* sent only with MCP_APP_CLOSE; otherwise reserved, never sent, never reused */
 
 #ifdef MCP_LAUNCH
 

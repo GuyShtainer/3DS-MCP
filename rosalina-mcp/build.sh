@@ -42,14 +42,15 @@ SET_h1c_net="MCP_TOOL_PROBE MCP_PROBE_NETLEVERS"                               #
 SET_full="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_PROBE_SENSE MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"
 SET_release="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_RADIO"                        # S2-1 (R1 takes it out if the size needs the room)
 SET_launch="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH"                      # LF-2 (LAUNCH-FIX-PLAN 6, 10): the launch sitting's debug set = release - MCP_RADIO + MCP_LAUNCH
+SET_launch_close="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH MCP_APP_CLOSE"                                 # CLOSE-SWITCH: the launch set + the old close, for a sitting that tries it (never a release, in no default set)
 SET_old="$SET_release MCP_OLD3DS_OK"                                   # the Old consoles set (MULTI-CONSOLE 5.1): never a release, never in RELEASE_OK
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"             # the only switches a release build may hold
 # MCP_LAUNCH is in no release: RELEASE_OK stays as it is until Guy picks G1 (LAUNCH-FIX-PLAN 10). `--measure-launch` builds release + MCP_LAUNCH
 # only to record its size (out/*-release-launch.*; never copied to the install pair).
 TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_OLD3DS_OK"
-KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch"
+KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch launch-close"
 SETS="h1c h1b full old"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
-NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST"
+NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST MCP_APP_CLOSE:MCP_LAUNCH"
 
 die() { printf 'build.sh: FAIL: %s\n' "$*" >&2; exit 1; }
 

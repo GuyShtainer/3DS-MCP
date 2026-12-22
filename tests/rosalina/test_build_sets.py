@@ -78,3 +78,32 @@ def test_no_set_defines_a_switch_with_a_value():
     text = (RM / "build.sh").read_text(encoding="utf-8")
     assert not re.search(r"-D\$?\{?[A-Za-z_]*\}?=1", text)
     assert subprocess.run(["grep", "-q", "MCP_DEBUG", str(RM / "build.sh")]).returncode == 0
+
+
+def test_launch_close_is_the_launch_set_plus_the_close_switch_and_never_a_release_member(env, tmp_path):
+    """CLOSE-SWITCH: `launch-close` = `launch` + MCP_APP_CLOSE; the switch needs MCP_LAUNCH; a release that holds it is refused."""
+    tree = make_tree(tmp_path / "t")
+    script = (
+        'set -eu; set -- lib; . "$0"; '
+        'printf "LAUNCH=%s\n" "$(set_members launch)"; printf "CLOSE=%s\n" "$(set_members launch-close)"; '
+        'printf "RELEASE_OK=%s\n" "$RELEASE_OK"; check_set launch-close; echo CHECK_OK; '
+        'SET_release="$SET_release MCP_APP_CLOSE"; check_release_members; echo RELEASE_ACCEPTED'
+    )
+    done = subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+    got = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+    assert "CHECK_OK" in done.stdout, done.stderr
+    assert got["CLOSE"].split() == got["LAUNCH"].split() + ["MCP_APP_CLOSE"]
+    assert "MCP_APP_CLOSE" not in got["RELEASE_OK"].split()
+    assert done.returncode != 0 and "RELEASE_ACCEPTED" not in done.stdout and "MCP_APP_CLOSE" in done.stderr  # the release check died
+
+
+def test_the_close_switch_without_the_launch_switch_is_refused(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    script = (
+        'set -eu; set -- lib; . "$0"; '
+        'SET_launch_close="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_APP_CLOSE"; check_set launch-close; echo CHECK_ACCEPTED'
+    )
+    done = subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode != 0 and "CHECK_ACCEPTED" not in done.stdout and "MCP_LAUNCH" in done.stderr

@@ -1140,6 +1140,44 @@ int plat_app_taken(void)
     plat_mem_nolock("plat_app_taken");
     return px.app.taken ? 1 : 0;
 }
+
+#ifdef MCP_APP_CLOSE
+int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
+{
+    plat_mem_nolock("plat_app_close");
+    px.app.close_calls++;
+    px.app.launch_tid = tid;
+    *ns = 0;
+    *pm = 0;
+    *gone_ms = 0u;
+    if (px.app.ns_busy) {
+        return PLAT_E_BUSY;
+    }
+    if (px.app.close_ns_err != 0) {
+        *ns = px.app.close_ns_err; /* APT refused the order (no HOME in front): nothing is touched, no kill */
+        return px.app.close_ns_err;
+    }
+    if (!px.app.home_route) { /* LF-7c1 B6, as the module: the order needs HOME in front; with the app in front APT refuses it, nothing is touched */
+        *ns = (int32_t)0xC8A0CFF0;
+        return (int)*ns;
+    }
+    if (px.app.close_stuck) {
+        *gone_ms = 5000u;
+        if (px.manual_time) {
+            px.now_ms += 5000u;
+        }
+        return PLAT_E_IO;
+    }
+    px.running_title = 0u;
+    px.app.armed = 0;
+    px.app.caught = 0;
+    *gone_ms = 120u;
+    if (px.manual_time) {
+        px.now_ms += 120u;
+    }
+    return PLAT_OK;
+}
+#endif /* MCP_APP_CLOSE */
 #endif
 
 int plat_stop_link(void)
