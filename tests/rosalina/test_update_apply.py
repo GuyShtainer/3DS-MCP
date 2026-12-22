@@ -300,3 +300,34 @@ def test_m5_a_run_outside_the_main_thread_sets_no_handler_and_still_runs(made):
     worker.start()
     worker.join(120)
     assert codes == [0]
+
+
+# AU4FIX2 M4: the latch is looked at under the console's lock
+def test_m4_a_latch_written_just_before_the_lock_was_taken_stops_the_run(made, monkeypatch):
+    w = made()
+    real = updatecmds._locked
+
+    def another_run_ended_unknown(cid):  # it held the lock, wrote its latch and let go, just before this run takes it
+        latchfiles.write_pending("another run", config.console_state_dir(cid), console_id=cid)
+        return real(cid)
+
+    monkeypatch.setattr(updatecmds, "_locked", another_run_ended_unknown)
+    code, _out, err, asked = apply(w)
+    assert code == 2 and "another run" in err and "Nothing was sent" in err and asked == [] and w.sim.seen == []
+    probe = MachineLock(config.console_state_dir(config.ONE_CONSOLE_ID))
+    assert probe.acquire() is None  # the refusal let the lock go
+    probe.release()
+
+
+def test_m4_the_consoles_lock_is_held_to_the_last_ledger_write(made, monkeypatch):
+    w = made()
+    real = autoupdate.write_end
+    refused: list[bool] = []
+
+    def spy(*a, **k):
+        refused.append(MachineLock(config.console_state_dir(config.ONE_CONSOLE_ID)).acquire() is not None)
+        return real(*a, **k)
+
+    monkeypatch.setattr(autoupdate, "write_end", spy)
+    assert apply(w)[0] == 0
+    assert refused == [True]

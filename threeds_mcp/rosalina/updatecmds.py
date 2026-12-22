@@ -315,17 +315,16 @@ def run_apply(
     if target is None:
         print(f"{name}: no link key is stored; pair first (`3ds-mcp pair`). Nothing was sent.", file=err)
         return 2
-    state_dir = config.console_state_dir(cid)
-    latch = latchfiles.read_latch(state_dir)
-    if latch is not None:
-        print(f"{name}: a past update or restart ended without a known result ({latch}). Check the console, then use "
-              f"`3ds-mcp rosalina update --settle` and clear the latch by hand. Nothing was sent.", file=err)
-        return 2
     lock, held = _locked(cid)
     if lock is None:
         print(f"{name}: {held.replace('Nothing was changed.', 'Nothing was sent.')}", file=err)
         return 2
     try:
+        latch = latchfiles.read_latch(config.console_state_dir(cid))  # under the lock: a run that just ended has written its own
+        if latch is not None:
+            print(f"{name}: a past update or restart ended without a known result ({latch}). Check the console, then use "
+                  f"`3ds-mcp rosalina update --settle` and clear the latch by hand. Nothing was sent.", file=err)
+            return 2
         with stop_signals_raise():  # a closed Terminal ends like Ctrl-C: UNKNOWN, latch, the update record kept
             return _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now)
     finally:
