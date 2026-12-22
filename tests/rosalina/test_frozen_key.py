@@ -307,3 +307,45 @@ def test_c4_a_missing_frozen_file_gives_zeros_and_a_bad_key_stops(env, tmp_path)
     assert done.returncode == 0 and done.stdout == "-DMCP_FROZEN_KEY_A=0x0u -DMCP_FROZEN_KEY_B=0x0u"
     for n, bad in enumerate(("", "ABCD" * 16, HEX[:-1])):  # empty, not lower-case hex, 63 characters
         assert key_defines(env, tmp_path / f"bad{n}", bad, "[]").returncode != 0
+
+
+def test_au1c_an_index_line_of_a_patch_does_not_move_the_key(tmp_path):
+    """F8: an unrelated file added to P1 brings a new `index` line; the key must not change."""
+    rm = make_tree(tmp_path)
+    p1 = rm / "patches/P1-makefile-mcp-sources.patch"
+    p2 = rm / "patches/P2-menu.patch"
+    p1.write_text("index 1111111..2222222 100644\n" + P1_TEXT)
+    p2.write_text("index 3333333..4444444 100644\nmenu patch\n")
+    before = key(rm).key
+    p1.write_text("index 1111111..9999999 100644\n" + P1_TEXT)
+    p2.write_text("index aaaaaaa..bbbbbbb\nmenu patch\n")
+    assert key(rm).key == before
+    p2.write_text("index aaaaaaa..bbbbbbb\nmenu patch, changed\n")
+    assert key(rm).key != before  # a real change still moves it
+
+
+def test_au1c_a_frozen_object_on_the_cold_list_and_the_waive_lines_enter_the_key(tmp_path):
+    """F9: a waived frozen object on the cold list and the waive lines are key components of their own."""
+    rm = make_tree(tmp_path)
+    (rm / "frozen.list").write_text(LIST + "waive cold core/seal.c\n")
+    p1 = rm / "patches/P1-makefile-mcp-sources.patch"
+    p1.write_text(P1_TEXT.replace("page.o", "page.o seal.o"))
+    on = key(rm)
+    assert fk.cold_frozen(fk.parse_list((rm / "frozen.list").read_text()), rm) == ["core/seal.c"]
+    assert on.components["cold:frozen"] != fk._digest(b"")  # the name is in the key
+    assert on.components["waive"] != fk._digest(b"")  # so is the waive line
+    p1.write_text(P1_TEXT)  # seal.o taken off the cold list: the waive is now stale, so the key refuses
+    with pytest.raises(fk.FrozenError, match="stale"):
+        key(rm)
+    (rm / "frozen.list").write_text(LIST)
+    assert key(rm).components["cold:frozen"] == fk._digest(b"")  # nothing on the list: the component is empty
+
+
+def test_au1c_a_pattern_on_the_cold_list_is_refused(tmp_path):
+    """F10: `%.o` could hide any frozen object; it is refused, not dropped."""
+    rm = make_tree(tmp_path)
+    (rm / "patches/P1-makefile-mcp-sources.patch").write_text(P1_TEXT.replace("page.o", "%.o"))
+    with pytest.raises(fk.FrozenError, match="not a plain"):
+        key(rm)
+    with pytest.raises(fk.FrozenError, match="not a plain"):
+        fk.check_cold(fk.parse_list(LIST), rm)

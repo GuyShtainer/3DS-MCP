@@ -234,9 +234,10 @@ def series_parts(rm: Path) -> list[tuple[str, bytes]]:
         if not patch.is_file():
             raise FrozenError(f"patches/series names {name}, which does not exist")
         data = patch.read_bytes()
+        text = _INDEX_LINE.sub("", data.decode())  # F8: git's blob ids change with any file a patch touches
         if name in COMPILE_LINE_ONLY:
-            data = p1_key_bytes(data.decode()).encode()
-        parts.append((name, data))
+            text = p1_key_bytes(text)
+        parts.append((name, text.encode()))
     return parts
 
 
@@ -278,6 +279,8 @@ def compute_key(rm: Path, src_root: Path, make_vars: dict[str, str], cc: str, to
     for name, data in series_parts(rm):
         comps[f"patch:{name}"] = data
     comps["pins"] = pin_part(rm)
+    comps["cold:frozen"] = "\n".join(cold_frozen(fl, rm)).encode()  # F9: a frozen object put on or off the cold list
+    comps["waive"] = "\n".join(sorted(f"{rule} {path}" for rule, path in fl.waive)).encode()  # F9: accepted violations
     comps["toolchain"] = toolchain_line.encode()
     forbidden = [str(src_root), str(rm)] + [make_vars["CURDIR"]]
     for entry in fl.compiled():
@@ -419,13 +422,19 @@ def check_early_calls(fl: FrozenList, src_root: Path) -> tuple[list[str], list[s
 
 _COLD_LIST = re.compile(r"^\+COLD_OBJS\s*:=(.*?)(?=^\+\$\(COLD_OBJS\))", re.M | re.S)
 _HUNK_HEAD = re.compile(r"^@@ [^@\n]*@@", re.M)
+_INDEX_LINE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-9]+)?\n", re.M)
+_PLAIN_OBJ = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*\.o$")
 
 
 def _cold_words(p1_text: str) -> tuple[re.Match[str], list[str]]:
     match = _COLD_LIST.search(p1_text)
     if match is None:
         raise FrozenError("patch P1 has no COLD_OBJS list: the Makefile assumption of AUTO-UPDATE-PLAN 4.2 broke")
-    return match, re.sub(r"^\+", "", match.group(1), flags=re.M).replace("\\", " ").split()
+    words = re.sub(r"^\+", "", match.group(1), flags=re.M).replace("\\", " ").split()
+    bad = [w for w in words if not _PLAIN_OBJ.match(w)]
+    if bad:  # F10: a pattern or variable could hide a frozen object from the key and from check_cold
+        raise FrozenError("patch P1's COLD_OBJS list holds a word that is not a plain 'name.o': " + ", ".join(bad))
+    return match, words
 
 
 def cold_objs(p1_text: str) -> set[str]:
@@ -443,6 +452,12 @@ def p1_key_bytes(p1_text: str) -> str:
     kept = " ".join(w for w in words if not w.endswith(".o"))
     text = p1_text[: match.start(1)] + (" " + kept if kept else "") + "\n" + p1_text[match.end(1):]
     return _HUNK_HEAD.sub("@@", text)
+
+
+def cold_frozen(fl: FrozenList, rm: Path) -> list[str]:
+    """F9: the frozen files whose object is on P1's cold list (sorted), so the key moves when one goes on or off."""
+    cold = cold_objs((rm / "patches" / COMPILE_LINE_ONLY[0]).read_text())
+    return sorted(e.path for e in fl.compiled() if Path(e.path).name in cold)
 
 
 def check_cold(fl: FrozenList, rm: Path) -> list[str]:
