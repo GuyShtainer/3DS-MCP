@@ -162,3 +162,76 @@ def test_d1_a_good_run_ends_with_the_new_build_one_apply_one_commit_and_a_ledger
     assert ledger.open is None and ledger.running.build == NEW_BUILD and a.latch() is None
     assert (a.sent["UPDATE_APPLY"], a.sent["UPDATE_COMMIT"], a.sent["SELF_UPDATE"]) == (1, 1, 1), a.sent
     assert a.asked == [(OLD_BUILD, NEW_BUILD)] and a.neutral.calls >= 1  # a title of None is no refusal: an auto build never shows it
+
+
+def test_d2_a_failed_check_goes_back_by_the_timer_and_is_settled_by_a_real_stat_answer(au):
+    a = au("--trial-health-fail")
+    a.wait_uptime()
+    out = a.run()
+    assert (out.kind, out.code) == (ResultKind.FAILED, "rolled_back"), out
+    assert "3-minute timer" in out.text and a.sent["UPDATE_COMMIT"] == 0
+    hello, status = read_after(a)
+    assert hello.build == OLD_BUILD and status.running_sha4 == a.first_sha4 and status.trial_result == TrialResult.ROLLED_BACK_TIMER
+    assert a.store.read().open is None
+    with new_link(a) as lk:  # settle_by_stat, answered by the module's own stat queue and not by a stub
+        settled = settle_by_stat(lk)
+    assert settled is not None and settled.running_sha4 == a.first_sha4 and settled.build == OLD_BUILD
+
+
+def test_d3_silence_after_the_restart_is_unknown_keeps_the_record_open_and_latches(au):
+    a = au("--trial-silence")
+    a.wait_uptime()
+    out = a.run()
+    assert out.kind is ResultKind.UNKNOWN, out
+    assert a.store.read().open is not None and a.latch() is not None
+    assert "127.0.0.1" not in out.text and str(a.fake.port) not in out.text
+
+
+@pytest.mark.parametrize(("how", "kind", "code"), [("applied", ResultKind.OK, "updated"), ("lost", ResultKind.FAILED, "not_applied")])
+def test_d4_a_lost_apply_reply_is_settled_by_reading_and_the_apply_is_sent_once(au, how, kind, code):
+    a = au("--drop-apply-reply", how)
+    a.wait_uptime()
+    out = a.run()
+    assert (out.kind, out.code) == (kind, code), out
+    assert a.sent["UPDATE_APPLY"] == 1
+
+
+@pytest.mark.parametrize(("how", "commits"), [("applied", 1), ("lost", 2)])
+def test_d5_a_lost_commit_reply_ends_ok_and_the_commit_is_sent_at_most_twice(au, how, commits):
+    a = au("--drop-commit-reply", how)
+    a.wait_uptime()
+    out = a.run()
+    assert (out.kind, out.code) == (ResultKind.OK, "updated"), out
+    assert a.sent["UPDATE_COMMIT"] == commits
+    assert read_after(a)[1].build == NEW_BUILD
+
+
+def test_d6_an_app_the_mac_cannot_see_is_refused_by_the_module_and_no_restart_is_sent(au):
+    a = au("--running-title", "000400000F3DE7E0")  # a made-up id (tools/r14_fake_ids.txt)
+    a.wait_uptime()
+    assert FsOps(a.lk).status().value.running_title is None  # the auto build shows no title: the guard cannot see the app
+    out = a.run()
+    assert (out.kind, out.code) == (ResultKind.FAILED, "running_title"), out
+    assert a.sent["SELF_UPDATE"] == 1 and a.sent["REBOOT"] == 0 and a.store.read().open is None
+    assert read_after(a)[1].trial_state == TrialState.NONE
+
+
+def test_d7_a_trial_stuck_at_start_refuses_the_run_before_anything_is_sent_and_settle_says_so(au):
+    a = au("--trial-stuck")
+    a.wait_uptime()
+    out = a.run()
+    assert (out.kind, out.code) == (ResultKind.REFUSED, "trial_open"), out
+    assert a.sent["SELF_UPDATE"] == 0 and a.sent["UPDATE_APPLY"] == 0
+    shown, err = io.StringIO(), io.StringIO()
+    code = updatecmds.run_settle(shown, err, target=a.target, link_factory=lambda t: new_link(a), now=time.time)
+    assert code == 0 and "STUCK" in shown.getvalue(), (shown.getvalue(), err.getvalue())
+
+
+def test_d8_a_wrong_key_is_refused_by_the_module_and_the_old_module_keeps_running(au):
+    a = au(key="aabbccddeeff0011" + "0" * 48)
+    a.wait_uptime()
+    out = a.run()
+    assert (out.kind, out.code) == (ResultKind.FAILED, "trial") and "old module runs" in out.text, out  # the module's TRIAL 5, key_mismatch
+    assert a.sent["UPDATE_APPLY"] == 1 and a.sent["REBOOT"] == 0
+    hello, status = read_after(a)
+    assert hello.build == OLD_BUILD and status.running_sha4 == a.first_sha4 and a.store.read().open is None
