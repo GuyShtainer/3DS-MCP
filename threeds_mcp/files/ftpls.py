@@ -10,10 +10,11 @@ dropped, the listing stops at ``MAX_ENTRIES`` (and says so), and the whole read 
 from __future__ import annotations
 
 import ftplib
-import re
 import time
 from collections.abc import Iterable
 from typing import Protocol
+
+from threeds_mcp.files.paths import strip_unprintable
 
 FTPD_PROCESS = "ftpd"
 FTPD_PORT = 5000
@@ -22,8 +23,6 @@ MAX_NAME_CHARS = 255
 LS_DEADLINE_S = 10.0  # total, for the whole listing (the socket timeout alone is per call)
 NAME_ALTERED = " [name altered]"
 FTP_ERRORS = (ftplib.Error, EOFError)
-
-_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
 
 
 class Listing(list):
@@ -38,7 +37,7 @@ def sanitise_name(raw: str) -> str | None:
     name = raw.rsplit("/", 1)[-1]
     if name in ("", ".", ".."):
         return None
-    cleaned = "".join(char for char in _ANSI.sub("", name) if char.isprintable())
+    cleaned = strip_unprintable(name)
     if cleaned in (".", ".."):
         return None
     if cleaned == "":

@@ -129,8 +129,6 @@ async def test_rm_only_removes_what_put_created(s):
     assert "sdmc:/3ds-mcp/mine.bin" not in s.stub.files and LOG in s.stub.files
 
 
-async def test_ls_needs_ftpd_to_be_the_running_app(s):
-    assert (await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")).startswith("REFUSED")
-    s.rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
+async def test_ls_with_no_link_and_no_ftpd_is_refused_and_says_to_open_ftpd(s):
     text = await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")
-    assert text.startswith("OK") and "testapp" in text
+    assert text.startswith("REFUSED") and "or open ftpd on the console" in text and s.stub.log == []

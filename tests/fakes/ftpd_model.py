@@ -19,7 +19,7 @@ Switches (all keyword arguments):
 ``login=(user, password)`` required; anything else answers ``login_code`` (default 430)
 ``cut_at=(verb, when[, match])`` once: ``when`` is ``"before"`` (control closed, nothing done), ``"after"`` (done, no reply,
                           control closed) or ``"data"`` (a ``STOR``: control closed after ``cut_bytes`` arrived and the file
-                          saved short, the rest held until :meth:`release_tail`; a ``RETR``: half the bytes, then an orderly
+                          saved short, the rest held until :meth:`release_tail`; a ``RETR`` or ``MLSD``: half the bytes, then an orderly
                           close and ``226``). ``match`` is a substring or a predicate of the argument
 ``fail_at=[(verb, code[, match])]`` each answers ``<code> <text>`` once, with no effect
 ``lose_tail``             a ``STOR`` ends with ``226`` but its last 256 KiB (or all of a smaller file) never reaches the file
@@ -357,7 +357,12 @@ class _Session:
         for name in self.server.children(path):
             full = path.rstrip("/") + "/" + name
             lines.append(f"{self.server.facts(full, self.server.kind_of(full) or 'file')} {name}")
-        self.xfer = _Xfer("list", path, payload=("".join(line + "\r\n" for line in lines)).encode("utf-8", "surrogateescape"))
+        payload = ("".join(line + "\r\n" for line in lines)).encode("utf-8", "surrogateescape")
+        cut = self.server.cut_rule
+        if cut is not None and not cut.used and cut.verb == "MLSD" and cut.when == "data" and _matches(cut.match, arg):
+            cut.used = True
+            payload = payload[: len(payload) // 2]  # half the bytes, then an orderly close and 226, as RETR has
+        self.xfer = _Xfer("list", path, payload=payload)
         self.reply("150 Ready")
         if self.data is not None:
             self.start_xfer()

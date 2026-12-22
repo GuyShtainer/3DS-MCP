@@ -39,6 +39,8 @@ LOOK_MIN_LEFT_S = 3.0  # fewer than this left after the look: REFUSED deadline, 
 FBI_NOTE = ("something on port 5000 did not greet like ftpd. If FBI's Receive URLs screen is open, it now shows an error: "
             "press A there.")
 OVER_FTP = "over FTP"
+NO_LOGIN_NOTICE = ("ftpd has no password by default. While it is open, anyone on the same Wi-Fi can read, change and delete everything on "
+                   "the SD card. Even with a password, everything is sent unencrypted. Open it only while you need it, and close it with START.")
 
 _UNREACHABLE_KINDS = frozenset({"unreachable", "silent", "not_ftpd"})
 _LOOK_KINDS = frozenset({"unreachable", "silent", "not_ftpd"})  # the kinds ``FtpLook.record`` remembers as "no ftpd"
@@ -116,6 +118,8 @@ class FtpRunner:
         self.host, self.port, self.look, self.routes = host, port, look, routes
         self._holds_key, self._consoles = holds_key, consoles
         self._login, self._console_id, self._clock = login, console_id, clock
+        self._notice_made = False  # the first reply of this server run carries NO_LOGIN_NOTICE
+        routes.attach_ftp(look, NO_LOGIN_NOTICE)  # ``describe`` shows it once the look found ftpd (it never connects itself)
 
     async def run(self, session: GateSession, what: str, work: Callable[[FtpConn, FtpMarks], ToolResult], *, forced: bool = False,
                   change: bool = False) -> FtpOutcome:
@@ -163,9 +167,18 @@ class FtpRunner:
             shown = fault_result(fault, what)
             if fault.kind == "silent":  # a forced look says it every time: the person may have FBI's screen open again
                 shown = dataclasses.replace(shown, text=f"{shown.text}. {FBI_NOTE}", data={**shown.data, "notice": FBI_NOTE})
-            return FtpOutcome(shown)
+            return FtpOutcome(shown if fault.kind in _LOOK_KINDS or fault.kind in ("config", "deadline") else self._first_notice(shown))
         assert result is not None
-        return FtpOutcome(self._shown(result, standing.read_note if not change else ""))
+        return FtpOutcome(self._first_notice(self._shown(result, standing.read_note if not change else "")))
+
+    def _first_notice(self, result: ToolResult) -> ToolResult:
+        """``result`` with ``NO_LOGIN_NOTICE`` (FTP-PLAN 4.5) when it is the first reply of this server run that ftpd itself was
+        reached for, a failed one too; every later reply is returned as it is."""
+        if self._notice_made:
+            return result
+        self._notice_made = True
+        text = f"{result.text}. {NO_LOGIN_NOTICE}" if result.text else NO_LOGIN_NOTICE
+        return dataclasses.replace(result, text=text, data={**result.data, "ftp_notice": NO_LOGIN_NOTICE})
 
     @staticmethod
     def _shown(result: ToolResult, read_note: str) -> ToolResult:

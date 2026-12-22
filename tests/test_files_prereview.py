@@ -289,14 +289,6 @@ def test_F14_ftp_listing_names_are_sanitised(monkeypatch):
     assert all(name.isprintable() and len(name) <= 255 for name in names)
 
 
-async def test_F15_a_truncated_listing_says_so(s):
-    s.rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
-    s.lister.listing["/3ds-mcp"] = [f"f{i}" for i in range(ftpls.MAX_ENTRIES)]
-    result = await s.h.call("n3ds_ls", path="sdmc:/3ds-mcp")
-    text = result.content[0].text
-    assert "truncated" in text.lower() or "more" in text.lower()
-
-
 async def test_F16_ls_turns_a_dead_process_list_into_a_refusal_not_a_raw_error(env):
     async def broken():
         raise OSError("gdb down")

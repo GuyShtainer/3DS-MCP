@@ -346,6 +346,8 @@ class FtpConn:
                     entries.append(entry)
         except (OSError, EOFError, UnicodeError) as exc:
             return self._failure("MLSD", exc)
+        if pending and not truncated:  # the data ended in the middle of a line: a shorter list is not the folder's list
+            return self._die(Fault("short", "ftpd ended the listing in the middle of an entry"))
         if truncated:  # ftpd's 226 would still be coming; close instead of sending anything (fact 7)
             self.hard_close()
             return Done(Listing(tuple(entries), True))

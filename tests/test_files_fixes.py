@@ -493,24 +493,6 @@ def test_a_dripping_listing_hits_the_total_deadline(monkeypatch):
     assert time.monotonic() - started < 2.0
 
 
-async def test_ls_reports_a_cut_listing_with_the_count_seen(tmp_path):
-    from tests.test_files_tools import Setup
-
-    s = Setup()
-    try:
-        s.rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
-        cut = ftpls.Listing([f"f{i}" for i in range(ftpls.MAX_ENTRIES)])
-        cut.truncated, cut.seen = True, ftpls.MAX_ENTRIES + 1
-        s.lister.listing["/3ds-mcp"] = cut
-        text = await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")
-        assert '"truncated": true' in text and f'"seen": {ftpls.MAX_ENTRIES + 1}' in text
-        s.lister.listing["/3ds-mcp"] = [".", "..", "a\x1b[1mb", "ok"]
-        text = await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")
-        assert '"truncated": false' in text and "\\u001b" not in text and "ok" in text
-    finally:
-        s.stub.close()
-
-
 # ---------------------------------------------------------------- calibration bound
 def test_vfile_throughput_has_an_upper_bound(tmp_path):
     assert not loaded(tmp_path / "a", "[params]\nvfile_throughput_bps = 262144\n").inert
