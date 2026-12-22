@@ -1009,6 +1009,7 @@ class KeyHandler:
         self.mode = ""  # "" | "choose" | "grant" | "bind" | "clear" | "clear_id"
         self.prompt_text = ""
         self.message = ""
+        self.notice = ""  # a "wait" text shown after an open key prompt's question; it never replaces the question
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
         self._bell_at: float | None = None  # handler clock when the window last rang (the reflex guard)
         self._key_ask: KeyAsk | None = None  # the open key prompt's drawn mark (a grant's is renewed by every digit)
@@ -1058,7 +1059,7 @@ class KeyHandler:
         if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
             self.discarded += 1  # typed before the question was on screen: never an answer
             if key in ANSWER_KEYS:
-                self.message = "wait: the question is not on screen yet"
+                self._say_wait("wait: the question is not on screen yet")
             return False
         return True
 
@@ -1066,15 +1067,27 @@ class KeyHandler:
         """``_may_answer`` for a key prompt's y or Enter, plus the reflex guard: nothing counts just after a bell."""
         if self._bell_at is not None and self._clock() < self._bell_at + BELL_REFLEX_S:
             self.discarded += 1
-            self.message = "wait: the window just rang, press again in a second"
+            self._say_wait("wait: the window just rang, press again in a second")
             return False
         return self._may_answer(self._key_ask, key)
 
-    def prompt_line(self) -> str:
-        """Return the prompt text for the window (key prompt, else the asked confirm)."""
+    def _say_wait(self, text: str) -> None:
+        """Say why a key was dropped: in the notice while a key prompt is open (its question stays), else in the message."""
+        if self.prompting:
+            self.notice = text
+        else:
+            self.message = text
+
+    def prompt_line(self, with_notice: bool = True) -> str:
+        """Return the prompt text for the window (key prompt, else the asked confirm).
+
+        A key prompt's line is its question, then the notice of a dropped key (left out with ``with_notice``
+        False: the painter does that when question plus notice do not fit, so the notice gives way, never the question).
+        """
         if self.prompting:
             waits = " [a CONFIRM waits: Esc]" if self.engine.pending_confirms() else ""
-            return self.message + (self.prompt_text if self.mode in ("grant", "clear_id") else "") + waits
+            notice = f" {self.notice}" if with_notice and self.notice else ""
+            return self.message + (self.prompt_text if self.mode in ("grant", "clear_id") else "") + notice + waits
         request = self.active_confirm()
         if request is None:
             return self.message
@@ -1200,12 +1213,14 @@ class KeyHandler:
                 self._ask_clear(target)
 
     def _open(self, mode: str) -> None:
+        self.notice = ""
         self.prompting = True
         self.mode = mode
         self.prompt_text = ""
         self._key_ask = KeyAsk()
 
     def _close_prompt(self) -> None:
+        self.notice = ""
         self.prompting = False
         self.mode = ""
         self._target = None
@@ -1222,6 +1237,7 @@ class KeyHandler:
             self.message = f"confirmed: {request.question}"
 
     def _prompt_key(self, key: str) -> None:
+        self.notice = ""  # a new key: the old "wait" text is stale (a dropped key sets it again)
         if self.mode == "choose":
             self._choose_key(key)
         elif self.mode == "grant":
@@ -1997,8 +2013,10 @@ def compose_frame(
     if size is None:
         rows = [BANNER, "", *[t for _, t in lines], "", "last actions:", *actions, "", KEYS_LINE, prompt]
     else:
-        rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size,
-                                 handler.asked() is not None or handler.prompting)  # fmt: skip
+        asked = handler.asked() is not None or handler.prompting
+        rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size, asked)
+        if not fits and handler.prompting and handler.notice:  # the notice gives way, never the question
+            rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, handler.prompt_line(with_notice=False), size, asked)
     frame = FRAME_HOME + "".join(row + ERASE_LINE + "\r\n" for row in rows[:-1]) + rows[-1] + ERASE_LINE + ERASE_BELOW
     return frame, fits
 
