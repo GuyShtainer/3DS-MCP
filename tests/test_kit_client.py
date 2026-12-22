@@ -18,6 +18,7 @@ import pytest
 
 from threeds_mcp.kit.client import KitClient, parse_result
 from threeds_mcp.kit.tools import build_kit_tools
+from threeds_mcp.rosalina.ledger import LEDGER_FILE, BuildRow, LedgerStore
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.server.facade import Manifest, ProcessInfo
 from threeds_mcp.server.results import Failed, Reason, Refused, ResultClass, Unknown
@@ -688,3 +689,30 @@ async def test_n2_the_menu_name_of_the_kit_still_matches_the_name_osdata_lists(t
     with pytest.raises(Unknown) as caught:
         await client.status(SESSION)
     assert caught.value.reason is Reason.KIT_NO_RESULT and "60 s" in caught.value.text
+
+
+def open_module_update(directory, kind):
+    """A module update left open in ``directory`` (``open``), or an update record that cannot be read (``unreadable``)."""
+    store = LedgerStore(directory)
+    if kind == "open":
+        row = BuildRow(267, "cd" * 32, "ef" * 32, "auto-pack", 1.0)
+        store.open_update(new=row, old=row, old_sha4="abababab", now=10.0, step="apply", sitting=False, boot_count=5, result_file=None)
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / LEDGER_FILE).write_text("{ not json", encoding="utf-8")
+    return directory / LEDGER_FILE
+
+
+@pytest.mark.parametrize("kind", ["open", "unreadable"])
+async def test_no_ack_unsure_while_a_module_update_is_open(tmp_path, kind):
+    client, fake = make(tmp_path, unsure_script, latch_clear=None)  # the client's own look at the latch
+    with pytest.raises(Unknown):
+        await client.locale(SESSION, TITLE, clear=True)
+    record = open_module_update(tmp_path, kind)
+    before = record.read_bytes()
+    fake.script = _echoing
+    await client.status(SESSION)
+    assert "ack_unsure" not in parse_request(fake.writes[-1][1]) and record.read_bytes() == before
+    record.unlink()
+    await client.status(SESSION)
+    assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5"

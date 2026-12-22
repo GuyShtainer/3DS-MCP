@@ -28,7 +28,7 @@ from threeds_mcp.run.transcript import OPEN_MARKER, _safe_pid
 from threeds_mcp.runcli import lease
 from threeds_mcp.runcli.fence import RecipeRunnerFence
 from threeds_mcp.server.facade import GUARD_PROTOCOL
-from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.server.gate import ServerIdentity, module_update_latch
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.results import Refused
 from threeds_mcp.stress.fence import NoTty, require_tty
@@ -196,6 +196,9 @@ async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mappin
         raise HwRefusal(4, "guard", "the guard is not running or is too old; start the guard window (3ds-mcp guard)")
     if status.latch or slot.gate.status_latch(status) or read_latch(slot.gate.directory):
         raise HwRefusal(3, "latch", "a latch is set; clear it with c in the guard window, then start again")
+    if module_update_latch(slot.gate.directory):  # its reason may name a file, so it is not printed
+        raise HwRefusal(3, "latch", "a module update is open or its record cannot be read; run `3ds-mcp rosalina update --settle`, "
+                                    "then start again")
     text = lease.takeover_refusal(status, take_over)
     if text is not None:
         raise HwRefusal(4, "lease_other", text)
