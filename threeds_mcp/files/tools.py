@@ -256,7 +256,7 @@ class LinkFiles:
     folders first; a folder outside the roots is REFUSED ``not_granted`` with nothing sent (PLAN 6.3a)."""
 
     def __init__(self, runner: LinkRunner, policy: Policy | None = None,
-                 save_check: Callable[..., Awaitable[None]] | None = None) -> None:
+                 save_check: Callable[..., Awaitable[bool]] | None = None) -> None:
         self.runner = runner
         self.save_check = save_check  # ``SdFiles.check_saves``; None: no running-app check (a test without one)
         # The Mac's first wall (PLAN 6.3): the same Policy the stock route uses, built WITHOUT grants (they widen the link wall only).
@@ -270,11 +270,13 @@ class LinkFiles:
     async def check_saves(self, session: GateSession, what: str, *targets: str, **words: str) -> None:
         """The running-app check before a change on the link road. ``targets`` are console paths as :meth:`path` returns them;
         the save rules compare ``sdmc:`` paths, so the scheme is added here. The check has time of its own, so the link call
-        after it keeps the time it had."""
+        after it keeps the time it had. A check that ran may have used part of the lease the human gave, so the guard is asked again."""
         if self.save_check is None:
             return
         async with session.extra_time(SAVE_CHECK_ROOM_S):
-            await self.save_check([f"sdmc:{target}" for target in targets], what, session, **words)
+            checked = await self.save_check([f"sdmc:{target}" for target in targets], what, session, **words)
+        if checked:
+            await session.recheck()  # as after an ARM (gate N-3): the window may have closed meanwhile
 
     def read_refusal(self, kind: str, path: str) -> link.Settled | None:
         """None when the link may read ``path``, else REFUSED ``path_policy`` (nothing is sent). The scope is the Mac's Policy read

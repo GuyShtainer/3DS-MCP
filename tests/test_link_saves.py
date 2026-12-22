@@ -47,11 +47,13 @@ class World:
         self.gdb.process_list = [ProcessInfo(11, "menu"), *([ProcessInfo(42, "demo")] if listed else [])]
         self.lists = 0
         self.list_delay_s = 0.0
+        self.during_list = lambda: None
         real = self.gdb.processes
 
         async def processes():
             self.lists += 1
             await anyio.sleep(self.list_delay_s)
+            self.during_list()
             return await real()
 
         self.gdb.processes = processes
@@ -201,6 +203,36 @@ async def test_the_check_does_not_take_the_link_calls_time(world):
     w.t.runner.run = run  # type: ignore[method-assign]
     assert (await w.call("n3ds_put", local="@source", path=SAVE)).startswith("OK")
     assert w.lists == 1 and spent[0] < 2.5, spent
+
+
+@pytest.mark.parametrize(("name", "attr", "value", "reason"), [("put", "lease_s", None, Reason.LEASE_NONE), ("tree_put", "lease_s", None, Reason.LEASE_NONE),
+                                                              ("rename_from", "reachable", False, Reason.GUARD_UNREACHABLE)])  # fmt: skip
+async def test_a_guard_window_that_ends_during_the_save_check_stops_the_change(world, name, attr, value, reason):
+    w = world(listed=False)
+    w.during_list = lambda: setattr(w.t.rig.guard, attr, value)
+    tool, args = CHANGES[name]
+    before = len(w.t.links)
+    text = await w.call(tool, **args)
+    assert w.lists == 1 and text.startswith("REFUSED") and reason.value in text, text
+    assert len(w.t.links) == before and w.t.jobs.get(None) is None
+    assert w.card(SAVE) and not w.card("/3ds/demo/state.old")
+
+
+async def test_a_change_that_names_no_save_reads_the_guard_no_more_than_without_the_check(world, monkeypatch):
+    w = world()
+    reads: list[None] = []
+    real = w.t.rig.guard.status
+
+    async def status():
+        reads.append(None)
+        return await real()
+
+    monkeypatch.setattr(w.t.rig.guard, "status", status)
+    assert (await w.call("n3ds_put", local="@source", path=README)).startswith("OK")
+    with_check, w.t.link_files.save_check = len(reads), None
+    reads.clear()
+    assert (await w.call("n3ds_put", local="@source", path=README)).startswith("OK")
+    assert with_check == len(reads) > 0
 
 
 async def test_after_a_copy_released_the_debugger_the_next_save_asks_again(world, monkeypatch):

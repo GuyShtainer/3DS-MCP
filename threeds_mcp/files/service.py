@@ -600,9 +600,10 @@ class SdFiles:
             })  # fmt: skip
 
     async def check_saves(self, canons: str | Sequence[str], what: str = "save-file put", session: Any = None, *,
-                          off_fix: str = "switch the debugger on") -> None:
+                          off_fix: str = "switch the debugger on") -> bool:
         """Refuse ``what`` while an app that owns one of ``canons`` (``sdmc:`` paths, see ``Policy.change_owners``) runs;
-        an app whose state we cannot read counts as running. No owner: returns at once, nothing is asked or sent.
+        an app whose state we cannot read counts as running. No owner: returns False at once, nothing
+        is asked or sent. True: the running apps were read.
 
         With a ``session`` (the link road, which does not ask for the debugger itself) ``require_gdb`` comes first, since
         the process list needs it; its ``Refused`` gets ``off_fix`` added, and a ``Failed`` or ``Unknown`` of an ARM
@@ -614,7 +615,7 @@ class SdFiles:
         paths = [canons] if isinstance(canons, str) else canons
         owners = {m.name: m for canon in paths for m in self.policy.change_owners(canon)}
         if not owners:
-            return
+            return False
         if session is not None:
             try:
                 await session.require_gdb()
@@ -624,6 +625,7 @@ class SdFiles:
         for manifest in owners.values():
             if manifest.process_name.casefold()[:OSDATA_NAME_CHARS] in running:
                 raise Refused(Reason.BAD_ARGUMENT, f"{what} refused: {manifest.name} ({manifest.process_name}) is running")
+        return True
 
     @staticmethod
     def _backup_dir(folder: str | None) -> Path:
