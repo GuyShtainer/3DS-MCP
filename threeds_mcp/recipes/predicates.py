@@ -165,7 +165,7 @@ def log_region(data: bytes, since: str, mark: Mark | None) -> Region:
 
 
 def check_log(check: Mapping[str, Any], region: Region) -> CheckResult:
-    """Evaluate ``contains`` / ``absent`` / ``lines`` / ``csv_count`` on ``region``. Exactly one key is given (the planner checked)."""
+    """Evaluate ``contains`` / ``absent`` / ``lines`` / ``csv_count`` / ``number`` on ``region``. Exactly one key is given (the planner checked)."""
     notes = tuple(region.notes)
     if region.error:
         return CheckResult(False, None, None, region.error, notes)
@@ -185,6 +185,8 @@ def check_log(check: Mapping[str, Any], region: Region) -> CheckResult:
         return CheckResult(ok_, n, f"{op} {value!r}", "" if ok_ else f"{n} complete line(s), expected {op} {value!r}", notes)
     if "csv_count" in check:
         return _csv_count(check["csv_count"], region, notes)
+    if "number" in check:
+        return _number(check["number"], lines, notes)
     return CheckResult(False, None, None, "the check names no known key", notes)
 
 
@@ -207,3 +209,39 @@ def _csv_count(spec: Mapping[str, Any], region: Region, notes: tuple[str, ...]) 
             count += 1
     ok_ = compare(op, count, value)
     return CheckResult(ok_, count, f"{op} {value!r}", "" if ok_ else f"{count} matching row(s), expected {op} {value!r}", notes)
+
+
+NUMBER_RE = re.compile(r"-?[0-9]+(\.[0-9]+)?")
+
+
+def _number(spec: Mapping[str, Any], lines: list[str], notes: tuple[str, ...]) -> CheckResult:
+    """The figure right after ``after`` in each line that holds it, minus the first ``skip_first`` and last ``skip_last`` of those lines."""
+    after, op, value = str(spec.get("after", "")), str(spec.get("op", "")), spec.get("value")
+    which, first, last = str(spec.get("which", "all")), int(spec.get("skip_first", 0)), int(spec.get("skip_last", 0))
+    expected = f"{which} {op} {value!r}"
+    held = [line for line in lines if after and after in line]
+    if not held:
+        return CheckResult(False, None, expected, f"no line contains {after!r}", notes)
+    kept = held[first : len(held) - last] if last else held[first:]
+    if not kept:
+        return CheckResult(False, None, expected, f"nothing left of {len(held)} line(s) after skipping {first} and {last}", notes)
+    numbers: list[float] = []
+    for line in kept:
+        match = NUMBER_RE.match(line, line.index(after) + len(after))
+        if match is None:
+            return CheckResult(False, None, expected, f"a line has no number after {after!r}: {line[:80]!r}", notes)
+        text = match.group()
+        numbers.append(float(text) if "." in text else int(text))
+    if which == "last":
+        deciding = numbers[-1]
+        ok_ = compare(op, deciding, value)
+    elif which == "any":
+        hits = [n for n in numbers if compare(op, n, value)]
+        ok_ = bool(hits)
+        deciding = hits[0] if hits else numbers[0]
+    else:
+        bad = [n for n in numbers if not compare(op, n, value)]
+        ok_ = not bad
+        deciding = bad[0] if bad else numbers[0]
+    text = "" if ok_ else f"{which}: {deciding!r} is not {op} {value!r} (of {len(numbers)} value(s))"
+    return CheckResult(ok_, deciding, expected, text, notes)

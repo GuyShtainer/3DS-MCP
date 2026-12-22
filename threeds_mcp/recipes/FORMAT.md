@@ -100,6 +100,21 @@ kind and keep this paragraph true.
 its list (`close`, `install`, or `processes` with the app absent), and between the proof and the step only `close` and
 `install` may act. `health` needs the flag `log_read_running`; `fsmatrix.csv` is always held.
 
+## The `expect_log` number check
+
+`check = { number = { after, op, value, which, skip_first, skip_last } }` reads the number right after the text `after`
+in each complete line of the window that holds it (`-12`, `29.8`). `op` is one of the `lines` operators, `value` a whole
+or decimal number, `which` is `all` (default), `any` or `last`; `skip_first` and `skip_last` (0 to 100, default 0) drop
+that many of THOSE lines from each end before reading. No such line, no line left, or a left line with no number there is
+false, never a pass. Example, the speed holds 29 or more:
+
+```toml
+check = { number = { after = "fps ", op = ">=", value = 29, skip_first = 1, skip_last = 1 } }
+```
+
+In a speed window use `mark`, then the hold, then `expect_log` with the skips: the debugger's reads before and after a
+hold disturb the first and last lines.
+
 ## Timed windows
 
 Consecutive steps with the same `timed` label are one window: only `press`, `sequence`, `touch`, `swipe`, `home`,

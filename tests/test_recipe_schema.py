@@ -311,3 +311,50 @@ def test_a_valid_wait_global_step_parses_with_every_op():
     for op in ("eq", "ne", "ge", "le", "changed"):
         assert parse(with_steps('do = "catch"', f'do = "wait_global"\nname = "g_frame"\nvalue = 2\nop = "{op}"\ntimeout_s = 5\npoll_ms = 100',
                                 final=CATCH_FINALLY))
+
+
+# ---------------------------------------------------------------- AT5a: the number check of expect_log
+def number_step(body: str) -> str:
+    return held(
+        'do = "close"',
+        f'do = "expect_log"\nlog = "{EDGES}"\nsince = "file"\ncheck = {{ number = {body} }}',
+    )
+
+
+FULL_NUMBER = '{ after = "fps ", op = ">=", value = 29.5, which = "any", skip_first = 2, skip_last = 3 }'
+
+
+def test_the_number_check_parses_whole_and_fills_its_defaults():
+    recipe = parse(number_step(FULL_NUMBER))
+    step = next(s for s in recipe.steps if s.do == "expect_log")
+    assert step.params["check"] == {
+        "number": {"after": "fps ", "op": ">=", "value": 29.5, "which": "any", "skip_first": 2, "skip_last": 3}
+    }
+    short = parse(number_step('{ after = "fps ", op = "<", value = 3 }'))
+    step = next(s for s in short.steps if s.do == "expect_log")
+    assert step.params["check"]["number"] == {
+        "after": "fps ", "op": "<", "value": 3, "which": "all", "skip_first": 0, "skip_last": 0
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        ('{ after = "a", op = "<", value = 1, extra = 1 }', "unknown key 'extra'"),
+        ('{ after = "a", op = "<", value = 1, which = "some" }', "which"),
+        ('{ after = "a", op = "<", value = 1, skip_first = -1 }', "skip_first"),
+        ('{ after = "a", op = "<", value = 1, skip_last = 101 }', "skip_last"),
+        ('{ after = "a", op = "<", value = true }', "value"),
+        ('{ after = "a", op = "<", value = "x" }', "value"),
+        ('{ after = "a", op = "~", value = 1 }', "op must be"),
+        ('{ after = "", op = "<", value = 1 }', "after"),
+        ('{ op = "<", value = 1 }', "after"),
+        ('{ after = "a", op = "<" }', "value"),
+    ],
+)
+def test_the_number_check_refuses_a_bad_table(body, match):
+    refused(number_step(body), match)
+
+
+def test_a_check_names_five_keys_and_exactly_one():
+    refused(number_step('{ after = "a", op = "<", value = 1 }').replace("check = {", 'check = { contains = "x",'), "exactly one of contains, absent, lines, csv_count, number")

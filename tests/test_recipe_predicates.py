@@ -146,3 +146,55 @@ def test_csv_count_errors():
     assert "no complete header" in pred.check_log(CSV_Y, no_header).text
     ragged = pred.log_region(HEADER + b"1,1,Y\n1,1,Y,down\n", "file", None)
     assert pred.check_log(CSV_Y, ragged).ok  # the short row cannot be matched to the header and is ignored
+
+
+# ---- AT5a: the number check (T17) ------------------------------------------------------------------
+FPS_LOG = b"".join(
+    f"t {i} fps {v} slider 40\n".encode() for i, v in enumerate(["5.0", "29.8", "30", "29.6", "30.2", "1.5"])
+)
+
+
+def _num(**spec):
+    spec.setdefault("after", "fps ")
+    spec.setdefault("op", ">=")
+    spec.setdefault("value", 29)
+    return {"number": spec}
+
+
+def _fps(check):
+    return pred.check_log(check, pred.log_region(FPS_LOG, "file", None))
+
+
+def test_t17_all_needs_the_skips_to_drop_the_disturbed_edges():
+    assert not _fps(_num()).ok  # the first and last values are bad
+    bad = _fps(_num())
+    assert bad.observed == 5.0
+    assert _fps(_num(skip_first=1, skip_last=1)).ok
+
+
+def test_t17_any_and_last():
+    assert _fps(_num(which="any", op="<", value=2)).ok  # 1.5 is under 2
+    assert not _fps(_num(which="any", op="<", value=2, skip_last=1)).ok
+    last = _fps(_num(which="last", op="<", value=2))
+    assert last.ok and last.observed == 1.5
+    last = _fps(_num(which="last", skip_last=1))
+    assert last.ok and last.observed == 30.2
+
+
+def test_t17_no_line_nothing_left_and_a_line_without_a_number_are_false():
+    none = _fps(_num(after="zzz "))
+    assert not none.ok and "no line" in none.text
+    left = _fps(_num(skip_first=3, skip_last=3))
+    assert not left.ok and "nothing left" in left.text
+    assert not _fps(_num(skip_first=6)).ok
+    data = FPS_LOG + b"t 7 fps off slider 40\n"
+    res = pred.check_log(_num(skip_first=1, skip_last=0, value=0), pred.log_region(data, "file", None))
+    assert not res.ok and "no number" in res.text
+    skipped = pred.check_log(_num(skip_first=1, skip_last=1, op=">", value=0), pred.log_region(b"fps x\nfps 3\nfps y\n", "file", None))
+    assert skipped.ok  # bad lines inside the skipped ones do not matter
+
+
+def test_t17_the_first_place_of_the_text_counts_and_negatives_read():
+    region = pred.log_region(b"a fps -4.5 fps 99\n", "file", None)
+    res = pred.check_log(_num(op="<", value=0), region)
+    assert res.ok and res.observed == -4.5
