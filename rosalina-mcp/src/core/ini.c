@@ -18,7 +18,7 @@ void ini_defaults(McpIni *c)
     c->allow_write = 1;
     c->allow_install = 1;
     c->allow_delete = INI_DELETE_OWN;
-    c->allow_launch = INI_DELETE_ANY; /* LF-1: who APP_LAUNCH may start (APP_CLOSE is always refused since LF-CLOSE); off / own / any; default any (G2, Guy 2026-12-03) */
+    c->allow_launch = INI_DELETE_ANY; /* LF-1: who APP_LAUNCH may start (APP_CLOSE is always refused since LF-CLOSE, without MCP_APP_CLOSE; with it, this also decides who may be closed); off / own / any; default any (G2, Guy 2026-12-03) */
     c->protect_count = 0;
     c->stream_quality = 2;
     c->stream_fps = 10;

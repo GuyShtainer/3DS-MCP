@@ -87,6 +87,7 @@ def test_launch_close_is_the_launch_set_plus_the_close_switch_and_never_a_releas
         'set -eu; set -- lib; . "$0"; '
         'printf "LAUNCH=%s\n" "$(set_members launch)"; printf "CLOSE=%s\n" "$(set_members launch-close)"; '
         'printf "RELEASE_OK=%s\n" "$RELEASE_OK"; check_set launch-close; echo CHECK_OK; '
+        'for s in $KNOWN_SETS; do printf "SET %s=%s\n" "$s" "$(set_members "$s")"; done; printf "SETS=%s\n" "$SETS"; '
         'SET_release="$SET_release MCP_APP_CLOSE"; check_release_members; echo RELEASE_ACCEPTED'
     )
     done = subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
@@ -95,6 +96,11 @@ def test_launch_close_is_the_launch_set_plus_the_close_switch_and_never_a_releas
     assert "CHECK_OK" in done.stdout, done.stderr
     assert got["CLOSE"].split() == got["LAUNCH"].split() + ["MCP_APP_CLOSE"]
     assert "MCP_APP_CLOSE" not in got["RELEASE_OK"].split()
+    members_of = {key[4:]: value.split() for key, value in got.items() if key.startswith("SET ")}
+    assert "launch-close" in members_of and len(members_of) >= 8, members_of.keys()  # the loop printed every known set
+    holders = [name for name, members in members_of.items() if "MCP_APP_CLOSE" in members]
+    assert holders == ["launch-close"], holders  # no other set can hold the switch (CLOSE-SWITCH-REVIEW 4a)
+    assert "launch-close" not in got["SETS"].split()  # the merged gate's build list does not name it
     assert done.returncode != 0 and "RELEASE_ACCEPTED" not in done.stdout and "MCP_APP_CLOSE" in done.stderr  # the release check died
 
 

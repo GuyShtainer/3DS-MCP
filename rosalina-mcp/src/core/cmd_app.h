@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * LF-1: launching an SD application, and (since LF-CLOSE) refusing to close one (LAUNCH-FIX-PLAN rev 2, 4.1 and 4.2; PROTOCOL.md 4, 5, 7, 10, 11). Pure C over
+ * LF-1: launching an SD application, and (since LF-CLOSE) refusing to close one, without MCP_APP_CLOSE (LAUNCH-FIX-PLAN rev 2, 4.1 and 4.2; PROTOCOL.md 4, 5, 7, 10, 11). Pure C over
  * plat.h (the plat_app_* calls). Both frames are control-role S commands: every payload starts with the 16 byte op id.
  *
  *   APP_LAUNCH 0x44  op_id(16), u64 title id @16, u8 media @24 (1 = SD), u8 mode @25 (0 NS launch, 1 wait for another's launch),
  *                    u8 flags @26 (bit 0 catch), u8 pad @27, u32 ns launch flags @28, u16 wait_ms @32 (1000..30000), u16 pad @34
  *                    -> OK u8 caught, u32 pid, u32 PM launch flags, u32 NS result, u16 waited_ms (15 bytes).
- *   APP_CLOSE  0x45  op_id(16), u64 title id @16 -> always ERR POLICY detail 0x4504 (the app is closed from HOME); the old OK reply (10 bytes) is never sent.
+ *   APP_CLOSE  0x45  op_id(16), u64 title id @16 -> without MCP_APP_CLOSE: always ERR POLICY detail 0x4504 (the app is closed from HOME); the old OK reply (10 bytes) is then never sent. With it: begin, terminate, done.
  *
  * Journal: both are `defer` entries (CmdPend.defer): cmd.c writes no line for them, this file writes them (target = the 16 hex
- * digits of the title id): APP_LAUNCH begin, arm (catch only), launch (mode 0 only), done. APP_CLOSE writes no journal line (refused before begin).
+ * digits of the title id): APP_LAUNCH begin, arm (catch only), launch (mode 0 only), done. APP_CLOSE writes no journal line without MCP_APP_CLOSE (refused before begin); with it: begin, terminate, done.
  * Every refusal of PROTOCOL 4.2 comes BEFORE `begin`: it leaves the journal exactly as it was. A refusal after `begin` (arm, NS,
  * wait) ends with a `done` line that carries the error code.
  *

@@ -400,6 +400,6 @@ void McpWork_ThreadMain(void)
                 break;
         }
         SD_FREE_POLL(); /* STATUS byte 74: link start, every 5 s with no job, after each command */
-        TITLE_POLL();   /* STATUS byte 94 (launch builds): the same beat; APP_LAUNCH reads it again at its end (APP_CLOSE is refused and reads nothing) */
+        TITLE_POLL();   /* STATUS byte 94 (launch builds): the same beat; APP_LAUNCH reads it again at its end (APP_CLOSE, without MCP_APP_CLOSE, is refused and reads nothing) */
     }
 }
