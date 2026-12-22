@@ -565,7 +565,7 @@ class SdFiles:
             if not self.policy.can_write(canon):
                 raise self._deny(canon, "put")
             self._shape(canon, "put")
-            await self._check_saves(canon)
+            await self.check_saves(canon)
             cap = self.cap_bytes
             if 2 * len(data) > cap:
                 raise Refused(
@@ -599,21 +599,33 @@ class SdFiles:
                 "created": state.created, "tail_unverified": state.tail_unverified, "backup_tail": state.backup_tail,
             })  # fmt: skip
 
-    async def _check_saves(self, canon: str) -> None:
-        """A save file is never written while its app runs; an app whose state we cannot read counts as running.
+    async def check_saves(self, canons: str | Sequence[str], what: str = "save-file put", session: Any = None, *,
+                          off_fix: str = "switch the debugger on") -> bool:
+        """Refuse ``what`` while an app that owns one of ``canons`` (``sdmc:`` paths, see ``Policy.change_owners``) runs;
+        an app whose state we cannot read counts as running. No owner: returns False at once, nothing
+        is asked or sent. True: the running apps were read.
 
-        A save file is a ``.sav`` or anything under a manifest's ``saves`` path. Process names are at most 8
-        characters, so the manifest name is cut to 8 and compared (case-folded) with each running name cut the same way.
+        With a ``session`` (the link road, which does not ask for the debugger itself) ``require_gdb`` comes first, since
+        the process list needs it; its ``Refused`` gets ``off_fix`` added, and a ``Failed`` or ``Unknown`` of an ARM
+        passes unchanged. The check looks once, before the change: an app that starts in that moment is not seen.
+
+        Process names are at most 8 characters, so the manifest name is cut to 8 and compared (case-folded) with each
+        running name cut the same way.
         """
-        owners = self.policy.save_owners(canon)
+        paths = [canons] if isinstance(canons, str) else canons
+        owners = {m.name: m for canon in paths for m in self.policy.change_owners(canon)}
         if not owners:
-            return
-        running = {name.casefold()[:OSDATA_NAME_CHARS] for name in await self._running_names("save-file put")}
-        for manifest in owners:
+            return False
+        if session is not None:
+            try:
+                await session.require_gdb()
+            except Refused as exc:
+                raise Refused(exc.reason, f"{exc.text}; the running apps cannot be listed, so a save is not touched; {off_fix}") from exc
+        running = {name.casefold()[:OSDATA_NAME_CHARS] for name in await self._running_names(what)}
+        for manifest in owners.values():
             if manifest.process_name.casefold()[:OSDATA_NAME_CHARS] in running:
-                raise Refused(
-                    Reason.BAD_ARGUMENT, f"save-file put refused: {manifest.name} ({manifest.process_name}) is running"
-                )
+                raise Refused(Reason.BAD_ARGUMENT, f"{what} refused: {manifest.name} ({manifest.process_name}) is running")
+        return True
 
     @staticmethod
     def _backup_dir(folder: str | None) -> Path:
