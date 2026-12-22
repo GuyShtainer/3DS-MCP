@@ -10,8 +10,10 @@ THE FORMAT, with its sources
 Sources: (M) makerom's packer, `makerom/deps/libblz/src/blz.c` (Project_CTR, commit d52c2b0e, an MIT-licensed tool; its
 file header is "blz.c - Bottom LZ coding for Nintendo GBA/DS, Copyright (C) 2011 CUE", GPLv3-or-later) and the same
 folder's `blz.h`; (L) Luma3DS v13.4 (commit b3282131), `arm9/source/firm.c:317-387` and
-`sysmodules/loader/source/loader.c:56-126`, function `lzss_decompress` (a decompiled copy of the console's own routine;
-Luma3DS is GPLv3, as this project is); (3) 3dbrew pages "ExeFS" and "NCCH" and "NCCH/Extended Header". `unpack_in_place`
+`sysmodules/loader/source/loader.c:56-126`, function `lzss_decompress` (Luma's own copy of the routine; firm.c's copy runs
+only for the stock TwlBg and the loader's for titles, neither for an external rosalina.cxi, which the ARM11 kernel unpacks;
+the kernel's code was not read, so this matches Luma's routine and is not proof of the kernel's; Luma3DS is GPLv3, as this
+project is); (3) 3dbrew pages "ExeFS" and "NCCH" and "NCCH/Extended Header". `unpack_in_place`
 is a port of (L); `unpack_reference` follows the disabled `BLZ_Decode` in (M) (not in place, forward over a reversed
 copy); `pack` is a new optimal-parse packer that writes what `BLZ_Code` in (M) writes.
 
@@ -41,8 +43,8 @@ The stream (M `BLZ_Code`, L `lzss_decompress`):
                 length = (hi >> 4) + 3, so 3 to 18 (M `BLZ_F` = 0x12; L: `v16 = v12 + 32`, one copy per -16 step);
                 distance = (((hi & 0x0F) << 8) | lo) + 3, so 3 to 4098 (M `BLZ_N` = 0x1002; L: `& 0xFFFF0FFF) + 2`);
                 copy `length` bytes one at a time: `dst -= 1; out[dst] = out[dst + distance]`.
-  * The input and the output are the SAME buffer (the kernel copies the file to its final place and unpacks over it,
-    the output ending `extra` bytes after the file's end). So at the end of every token `dst >= src` must hold, or a
+  * The input and the output are the SAME buffer (as Luma's routine and makerom's packer assume; that the kernel
+    does the same was not read: it is [inferred], the boot is the proof; the output ends `extra` bytes after the file's end). So at the end of every token `dst >= src` must hold, or a
     write lands on a byte not yet read. M's packer keeps this by choosing where to stop packing (`pak_tmp`, `raw_tmp`);
     the unpackers here check it and refuse a stream that breaks it.
   * makerom's packer never writes a match longer than its distance (`if (len >= pos) break;` in `SEARCH`), so it never

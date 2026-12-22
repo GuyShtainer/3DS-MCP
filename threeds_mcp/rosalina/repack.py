@@ -48,7 +48,7 @@ from pathlib import Path
 
 from threeds_mcp.rosalina import blz, cxi
 
-# The makerom "test PKI" key (makerom/src/pki/test.h, GPLv3, published in the makerom source). Public data, not a secret.
+# The makerom "test PKI" key (makerom/src/pki/test.h, MIT licence, published in the makerom source). Public data, not a secret.
 TEST_MODULUS = int(
     "cac588c7f12a092b7649c0a835751082c2b5e5b2e9c81888f39889bf9de6e40b"
     "715ddd3f138271f2ed318699d947fec57a7593e1f86dc63d9be11599e1c2e05c"

@@ -15,7 +15,8 @@
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
 #        --measure-launch (size only: release + MCP_LAUNCH, named release-launch, never the install pair)
 #        --pack (release only, size only: the linked file's .code is repacked by the repack tool before the size
-#               check; named release-pack, never the install pair; OFF in every normal build until a console has booted it)
+#               check; named release-pack, never the install pair; OFF in every normal build until a console has booted it;
+#               like --measure-launch it deletes an existing out/rosalina.cxi and MANIFEST.json and makes no new install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
 # Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode (a debug
 # set is named debug-<set>):
