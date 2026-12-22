@@ -160,7 +160,7 @@ def test_an_address_change_does_not_change_the_widening_digest_but_changes_the_f
 
 def test_widening_fields_constant_covers_what_the_plan_names() -> None:
     assert {"writable", "logs", "saves", "symbols", "combo_inert"} <= set(WIDENING_FIELDS)
-    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind", "app_folder"}  # `probe` is in the snapshot only when the manifest has one
+    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind", "app_folder", "max_hold_ms"}  # `probe` is in the snapshot only when the manifest has one
 
 
 # ---------------------------------------------------------------- registry loading
@@ -236,3 +236,25 @@ def test_break_names_change_the_full_digest_only_when_named_and_never_the_wideni
     plain, named = ok(BASE), ok(BASE + '[break_at]\nnames = ["mcp_break_target"]\n')
     assert plain.digest != named.digest and plain.widening_digest == named.widening_digest
     assert to_facade(named)["break_names"] == ("mcp_break_target",)
+
+
+# ---------------------------------------------------------------- AT1a: max_hold_ms
+@pytest.mark.parametrize("value", [0, 200, 1000, 9800])
+def test_max_hold_ms_parses_zero_and_the_200_to_9800_range(value: int) -> None:
+    model = ok(f"max_hold_ms = {value}\n" + BASE)
+    assert model.max_hold_ms == value
+    assert to_facade(model)["max_hold_ms"] == value
+    assert ("max_hold_ms" in model.widening) is bool(value)
+
+
+@pytest.mark.parametrize("value", [1, 199, 9801, -5])
+def test_max_hold_ms_outside_the_range_is_refused(value: int) -> None:
+    refused(f"max_hold_ms = {value}\n" + BASE, "max_hold_ms must be")
+
+
+def test_an_absent_or_zero_max_hold_ms_leaves_the_snapshot_and_digest_unchanged() -> None:
+    plain = ok(BASE)
+    zero = ok("max_hold_ms = 0\n" + BASE)
+    assert plain.max_hold_ms == 0 and "max_hold_ms" not in plain.widening
+    assert zero.widening == plain.widening and zero.widening_digest == plain.widening_digest and zero.digest == plain.digest
+    assert ok("max_hold_ms = 200\n" + BASE).widening_digest != plain.widening_digest
