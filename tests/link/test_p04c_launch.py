@@ -547,6 +547,52 @@ def test_r4_closes_the_debugger_client_before_the_hand_close_is_asked_for(monkey
     assert order == ["cont", "client closed", "hand close"], order
 
 
+def _r4_stubs(monkeypatch, order, launched=None):
+    class Rsp:
+        def cont(self):
+            order.append("cont")
+
+        def close(self):
+            order.append("client closed")
+
+    def launch(self, name, **kw):
+        if launched is not None:
+            launched.append(kw["ns_flags"])
+        return types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", detail=0, latches=False,
+                                     value=types.SimpleNamespace(caught=True, pm_flags=0))
+
+    monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: Rsp())
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
+    monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: True)
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: order.append("hand close") or True)
+    monkeypatch.setattr(p04c_launch.Row, "launch", launch)
+
+
+def test_r4_lets_the_app_run_on_before_the_foreground_question_is_asked(monkeypatch, tmp_path):
+    # M2: the module lets an uncollected catch go after ~15 s, so a slow answer ended the row with an error
+    order: list[str] = []
+    _r4_stubs(monkeypatch, order)
+    real_yes = c.Probe.yes
+
+    def yes(self, text):
+        order.append("asked" if "FOREGROUND" in text else "other question")
+        return real_yes(self, text)
+
+    monkeypatch.setattr(c.Probe, "yes", yes)
+    run_main(tmp_path, "R4")
+    assert order == ["cont", "client closed", "asked", "hand close"], order
+
+
+def test_r4_goes_on_to_the_next_flag_value_when_the_app_is_not_in_front(monkeypatch, tmp_path):
+    order: list[str] = []
+    launched: list[int] = []
+    _r4_stubs(monkeypatch, order, launched)
+    run_main(tmp_path, "R4", deps=deps_for(answers={"FOREGROUND": "n"}))
+    assert launched == list(p04c_launch.FLAG_TRIES), launched
+    assert order.count("cont") == len(p04c_launch.FLAG_TRIES) and not (tmp_path / "ns_flags.txt").exists()
+    assert json.loads((tmp_path / "p04c_r4.json").read_text())["pass"] is False
+
+
 def test_r8_leaves_the_app_stopped_then_detach_then_the_hand_close(monkeypatch, tmp_path, close_spy):
     client = FakeRsp({"D;*": "OK"})
     patch_caught(monkeypatch, client, [0])

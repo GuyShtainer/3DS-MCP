@@ -412,14 +412,14 @@ def row_r4(r: Row) -> None:
             continue
         if r.running() is not True:
             raise c.StopProbe("a reply that shows a non-app launch stops the sweep: reboot the console")
-        foreground = r.probe.yes(f"NS flags {flags:#x}: is the app in the FOREGROUND (SHOT or by eye)?")
         client = r.caught_session()
         try:
-            client.cont()
-            moves = r.g_frame_moves(client) if foreground else None
+            client.cont()   # M2: the app runs on first; an uncollected catch goes after ~15 s, so a slow answer must not come before this
+            moves = r.g_frame_moves(client)
             r.probe.note("pm_flags_read_back", result.value.pm_flags)
         finally:
             client.close()  # review minor 11: an open BASE+3 client would give the next try BUSY 0x4402
+        foreground = r.probe.yes(f"NS flags {flags:#x}: is the app in the FOREGROUND (SHOT or by eye)?")
         closed = r.close_by_hand("close")   # LF-CLOSE-FIX2 K: asked for only after the debugger client has let go (HOME's Close with a client on the port is a different case)
         if not closed:
             r.probe.note("tries", tries)
