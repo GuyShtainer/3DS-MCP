@@ -17,6 +17,9 @@ saves = []
 # Route K (n3ds_close) may kill it: it only counts and writes its own logs, so a kill loses nothing.
 kill_safe = true
 
+# for n3ds_hold; the user accepts it once in the guard window
+max_hold_ms = 9800
+
 # The test app writes a build id into boot.txt, which proves an install (other apps default to FBI's notify).
 install_proof = "build_id"
 

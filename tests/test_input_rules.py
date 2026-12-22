@@ -245,3 +245,12 @@ def test_I7_the_scan_catches_every_spelling(tmp_path):
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 hits.append(node.value)
         assert any("input._macro" in h for h in hits), source
+
+
+def test_at1a_a_long_hold_passes_only_with_a_larger_hard_limit_and_the_refusal_names_the_real_one() -> None:
+    long_hold = (Step(("A",), 1000), neutral_step())
+    check(long_hold, cap=1000, hard_max_ticks=60)  # 1000 ms = 60 ticks
+    with pytest.raises(Refused, match="under 200 ms"):
+        check(long_hold, cap=1000)  # the default tick limit
+    with pytest.raises(Refused, match="at most 60 ticks"):
+        check((Step(("A",), 1100), neutral_step()), cap=2000, hard_max_ticks=60)

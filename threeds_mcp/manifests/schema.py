@@ -72,7 +72,13 @@ WIDENING_FIELDS = (
     # HF-AF: the app's own top-level folder (saves, optional_saves, backup and transient may lie below it: reads only, never ``writable``).
     # In the snapshot ONLY when set, so manifests accepted before HF-AF keep their digest and stay accepted.
     "app_folder",
+    # AT1a: the longest the assistant may HOLD a button, the circle pad or the touch screen in this app (n3ds_hold). In the
+    # snapshot ONLY when not 0, so manifests accepted before AT1a keep their digest and stay accepted.
+    "max_hold_ms",
 )
+
+MIN_MAX_HOLD_MS = 200  # a hold key below the short cap's own 200 ms is never useful: 1..199 is refused
+MAX_MAX_HOLD_MS = 9800
 
 HOST_KIND = "hbldr_host"
 _KINDS = frozenset({"", HOST_KIND})
@@ -81,7 +87,7 @@ _HOST_KEYS = frozenset({"kind", "title", "title_id", "process_name", "media"})  
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
      "symbols", "symbol", "build_id_symbol", "frame_symbol",
-     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at", "kind", "app_folder"}  # fmt: skip
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at", "kind", "app_folder", "max_hold_ms"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
 # title_list: after a link install, TITLE_LIST shows the title id with the TMD's version (request X7).
@@ -152,6 +158,7 @@ class ManifestModel:
     break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (``[break_at] names``); never a data symbol
     kind: str = ""  # K4b: "" an app, "hbldr_host" the title the loader runs a .3dsx in (no ELF, no regions)
     app_folder: str = ""  # HF-AF: "sdmc:/<Name>", the app's own top-level folder (reads only); "" = none
+    max_hold_ms: int = 0  # AT1a: the longest n3ds_hold may hold in this app; 0 = no hold, else 200..9800
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -282,6 +289,14 @@ def _bounded_int(table: dict[str, Any], key: str, default: int, low: int, high: 
     return value
 
 
+def _max_hold_ms(table: dict[str, Any]) -> int:
+    """``max_hold_ms``: 0 (the default, no hold) or ``MIN_MAX_HOLD_MS`` to ``MAX_MAX_HOLD_MS``; 1 to 199 is refused."""
+    value = _bounded_int(table, "max_hold_ms", 0, 0, MAX_MAX_HOLD_MS)
+    if 0 < value < MIN_MAX_HOLD_MS:
+        raise ManifestError(f"max_hold_ms must be 0 or {MIN_MAX_HOLD_MS} to {MAX_MAX_HOLD_MS}")
+    return value
+
+
 def _symbols(table: dict[str, Any]) -> tuple[SymbolSpec, ...]:
     names = _expect(table, "symbols", list, default=[])
     tables = _expect(table, "symbol", dict, default={})
@@ -350,6 +365,10 @@ def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
         if key == "app_folder":
             if model["app_folder"]:
                 snapshot["app_folder"] = model["app_folder"]
+            continue
+        if key == "max_hold_ms":
+            if model["max_hold_ms"]:
+                snapshot["max_hold_ms"] = model["max_hold_ms"]
             continue
         value = model[key]
         if key in ("writable", "logs", "saves", "backup", "transient", "optional_saves"):
@@ -544,6 +563,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "break_names": _break_names(table, symbols),
         "kind": kind,
         "app_folder": app_folder,
+        "max_hold_ms": _max_hold_ms(table),
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
@@ -599,5 +619,6 @@ def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -
         "repo": model.repo,
         "break_names": model.break_names,
         "kind": model.kind,
+        "max_hold_ms": model.max_hold_ms,
         "symbols": model.symbols,  # SymbolSpec: name, address, size, type (the probe and n3ds_peek read name, size, type)
     }

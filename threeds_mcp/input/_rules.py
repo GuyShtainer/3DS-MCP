@@ -117,12 +117,16 @@ def check_script(
     cap_ms: int,
     allow_touch: bool,
     touch_drag: bool = False,
+    hard_max_ticks: int = HARD_MAX_TICKS,
 ) -> tuple[Step, ...]:
     """Return the script if every rule holds, else raise ``Refused`` (``MENU_COMBO`` for a combo, else
     ``BAD_ARGUMENT``); nothing is sent.
 
     ``touch_drag`` is for the swipe builder only: its touch steps are short by construction, and the
     finger stays down across them.
+
+    ``hard_max_ticks`` is the longest hold in 60 Hz ticks; only a hold tool whose app manifest carries ``max_hold_ms``
+    passes a larger one than :data:`HARD_MAX_TICKS`.
     """
     try:
         script = validate_script(steps)
@@ -153,10 +157,11 @@ def check_script(
         for name in digital:
             run_ms[name] = run_ms.get(name, 0) + gap_ms.pop(name, 0) + step.ms
             run_ticks[name] = run_ticks.get(name, 0) + gap_ticks.pop(name, 0) + ticks
-            if run_ms[name] > cap_ms or run_ticks[name] > HARD_MAX_TICKS:
+            if run_ms[name] > cap_ms or run_ticks[name] > hard_max_ticks:
+                limit = "under 200 ms" if hard_max_ticks == HARD_MAX_TICKS else f"at most {hard_max_ticks} ticks"
                 raise _refuse(
                     f"step {index}: {name} would be held {run_ms[name]} ms "
                     f"({run_ticks[name]} ticks, gaps under {RELEASE_TICKS} ticks included); "
-                    f"the limit is {cap_ms} ms and under 200 ms"
+                    f"the limit is {cap_ms} ms and {limit}"
                 )
     return script
