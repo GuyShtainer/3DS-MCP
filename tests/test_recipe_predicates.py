@@ -198,3 +198,35 @@ def test_t17_the_first_place_of_the_text_counts_and_negatives_read():
     region = pred.log_region(b"a fps -4.5 fps 99\n", "file", None)
     res = pred.check_log(_num(op="<", value=0), region)
     assert res.ok and res.observed == -4.5
+
+
+# ---- AT-FIX1 M3, m5, m15: a number followed by something that makes it another number is no number --------------------
+def _line(text: str, **spec):
+    return pred.check_log(_num(after="state ", **spec), pred.log_region(f"state {text}\n".encode(), "file", None))
+
+
+@pytest.mark.parametrize(
+    "text", ["0x2", "1e5", "29abc", "30,5", "1.2.3", "5-30", "12_3", "7x", "2E3", "40ms"],
+)
+def test_m3_a_figure_with_more_after_it_is_never_read_by_its_front_part(text):
+    res = _line(text, op="==", value=int(text[0]) if text[0] != "4" else 40)
+    assert not res.ok and "not a plain number" in res.text, (text, res)
+    assert not _line(text, op="<=", value=100).ok
+
+
+@pytest.mark.parametrize(("text", "want"), [("0", 0), ("0 ", 0), ("60.", 60), ("60, then", 60), ("-4.5)", -4.5), ("3 ms", 3)])
+def test_m3_a_figure_that_ends_cleanly_still_reads(text, want):
+    res = _line(text, op="==", value=want)
+    assert res.ok and res.observed == want, (text, res)
+
+
+def test_m5_a_figure_of_thousands_of_digits_is_a_false_check_not_an_error():
+    res = _line("9" * 4400, op=">", value=0)
+    assert not res.ok and "not a plain number" in res.text
+
+
+def test_m15_all_looks_at_every_line_not_the_first_only():
+    log = pred.log_region(b"fps 30\nfps 30\nfps 12\nfps 30\n", "file", None)
+    res = pred.check_log(_num(op=">=", value=29), log)
+    assert not res.ok and res.observed == 12
+    assert pred.check_log(_num(op=">=", value=12), log).ok

@@ -106,7 +106,9 @@ its list (`close`, `install`, or `processes` with the app absent), and between t
 in each complete line of the window that holds it (`-12`, `29.8`). `op` is one of the `lines` operators, `value` a whole
 or decimal number, `which` is `all` (default), `any` or `last`; `skip_first` and `skip_last` (0 to 100, default 0) drop
 that many of THOSE lines from each end before reading. No such line, no line left, or a left line with no number there is
-false, never a pass. Example, the speed holds 29 or more:
+false, never a pass. So is a figure with more behind it that would make it another number: a letter, digit, `_` or `-`
+(`0x2`, `1e5`, `29abc`, `5-30`), a `.` or `,` with a digit after it (`1.2.3`, `30,5`), or one over 40 characters; put a space
+before a unit (`3 ms`). Example, the speed holds 29 or more:
 
 ```toml
 check = { number = { after = "fps ", op = ">=", value = 29, skip_first = 1, skip_last = 1 } }
