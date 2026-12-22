@@ -21,6 +21,15 @@ from threeds_mcp.server import latchfiles
 ASK = "Rename the module on the console to rosalina.cxi.off (stock Rosalina from the next boot)? [y/N] "
 
 
+def _has_trial_cap(lk: link.Link) -> bool:
+    """True when the console's HELLO says it has the trial-update capability (so a STATUS without the trial state is a misread)."""
+    try:
+        hello = lk.client().hello
+    except (AttributeError, link.LinkError):
+        return False
+    return hello is not None and bool(hello.caps & link.CAP_TRIAL_UPDATE)
+
+
 def run_remove(
     out: TextIO,
     err: TextIO,
@@ -52,6 +61,9 @@ def run_remove(
             if read.kind is not ResultKind.OK:
                 print(f"3ds-mcp rosalina remove: the console's state could not be read ({read.code}); nothing was sent. "
                       f"Try again.", file=err)
+                return 2
+            if read.value.trial_state is None and _has_trial_cap(lk):  # the module would refuse by itself; the Mac does not send (m12)
+                print("3ds-mcp rosalina remove: the console's update state could not be read; nothing was sent. Try again.", file=err)
                 return 2
             if read.value.trial_state not in (None, TrialState.NONE):
                 print(f"3ds-mcp rosalina remove: {TRIAL_TEXT} Nothing was sent.", file=err)

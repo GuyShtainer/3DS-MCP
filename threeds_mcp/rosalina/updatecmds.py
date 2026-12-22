@@ -1,17 +1,17 @@
 """``3ds-mcp rosalina update --record-running``, ``--clear-stop`` (AUTO-UPDATE-PLAN 6.3 "Ledger and state", AU4b) and ``--settle`` (AU4c).
 
-Both change the update ledger (``ledger.py``) and neither sends anything that changes a console: ``--record-running`` makes one STATUS
-read, ``--clear-stop`` reads no console. Both want a person at a Terminal who types the build's first 8 SHA digits (or ``clear``);
+``--record-running`` and ``--clear-stop`` change the update ledger (``ledger.py``) and neither sends anything that changes a console:
+``--record-running`` makes one STATUS read, ``--clear-stop`` reads no console. Both want a person at a Terminal who types the build's first 8 SHA digits (or ``clear``);
 there is no ``--yes`` and no environment switch. What that check is worth: it stops accidents, not an agent that sets out to pass it
 (a pseudo-terminal satisfies it, and the ledger is a plain file of the same user). It is not a lock. The real lock is the auto-update
 switch on the console, off by default and turned on only by a real press on its MCP page.
 
 ``--settle`` (AU4c, plan 8.2) needs no typing: it sends STATUS and at most one file read, says where the open update ended and settles
-the ledger (``autoupdate.end_of`` holds the words). It works while the UNKNOWN latch is set and never clears it.
+the ledger (``autoupdate.end_of`` holds the words). It works while the UNKNOWN latch is set and never clears it; every UNKNOWN end of it writes the latch (the rule has no exception).
 
-All three take the machine lock of the console's own state folder. Exit codes: 0 done (``--settle``: the new module runs, or nothing is open), 1 the console could not be read (``--settle``: any other
-end), 2 refused or not a Terminal or the lock is held
-(nothing was changed), 1 the console could not be read.
+All three take the machine lock of the console's own state folder. Exit codes: 0 done (``--settle``: the new module runs, or nothing is
+open), 1 the console could not be read (``--settle``: any other end), 2 refused or not a Terminal or the lock is held (nothing was
+changed).
 """
 
 from __future__ import annotations
@@ -25,10 +25,11 @@ from threeds_mcp import config
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.frames import Status, TrialState
-from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.link.fsops import FsOps, settle_by_stat
 from threeds_mcp.rosalina import autoupdate, install
-from threeds_mcp.rosalina.guards import frozen_key_ok
+from threeds_mcp.rosalina.guards import frozen_complete, frozen_key_ok
 from threeds_mcp.rosalina.ledger import BuildRow, Ledger, LedgerError, LedgerStore, OpenRow
+from threeds_mcp.server import latchfiles
 from threeds_mcp.server.machinelock import MachineLock
 
 NO_TERMINAL = "needs a person at a Terminal; nothing was changed."
@@ -88,9 +89,12 @@ def _record_running(out, err, name, target, set_name, build_dir, cid, ask, link_
     if not build.build_number or not frozen_key_ok(key):
         print(f"{name}: this build carries no build number or no usable frozen key; build it again. Nothing was changed.", file=err)
         return 2
+    if not frozen_complete(build.manifest):
+        print(f"{name}: this build's frozen key is incomplete (a frozen file is missing); build it again. Nothing was changed.", file=err)
+        return 2
     store = LedgerStore(config.console_state_dir(cid))
     try:
-        store.read()
+        before = store.read()
     except LedgerError as exc:
         print(f"{name}: {exc}. Nothing was changed.", file=err)
         return 2
@@ -112,10 +116,12 @@ def _record_running(out, err, name, target, set_name, build_dir, cid, ask, link_
         return 2
     row = BuildRow(build.build_number, build.sha256, key, set_name, now())
     try:
-        store.add_running(row)
+        store.add_running(row, now())
     except (LedgerError, OSError) as exc:
         print(f"{name}: the record could not be written ({exc.__class__.__name__}). Nothing was changed.", file=err)
         return 2
+    if before.open is not None:  # the read above and the write are two steps: the file may have changed between them, so say what we saw
+        print(f"the open update to build {before.open.new.build} was closed.", file=out)
     print(f"recorded: build {row.build} ({set_name}), sha {build.sha256[:8]}, as the build this Mac knows runs, with its frozen key. "
           f"This is a check against slips, not a lock: the lock is the auto-update switch on the console's MCP page.", file=out)
     return 0
@@ -216,6 +222,28 @@ def run_settle(
         lock.release()
 
 
+def _view_and_digit(fs: FsOps, status: Status | None, open_row: OpenRow) -> tuple[autoupdate.View, int | None]:
+    """The view of ``status``, and the result file's digit when ``old_runs_cause`` needs it (a failed read is "no digit", never UNKNOWN)."""
+    if status is None:
+        return autoupdate.View.SILENT, None
+    view = autoupdate.classify(status, open_row)
+    if view is autoupdate.View.OLD_RUNS and autoupdate.needs_result_file(status, open_row):
+        got = fs.get(autoupdate.RESULT_FILE, autoupdate.RESULT_FILE_CAP)
+        if got.kind is ResultKind.OK and isinstance(got.value, bytes):
+            return view, autoupdate.parse_result_file(got.value)
+    return view, None
+
+
+def _latch_unknown(err: TextIO, name: str, end: autoupdate.End, cid: str) -> None:
+    """Every UNKNOWN end writes the console's latch (plan 8.2, rules.md); ``--settle`` never clears one. It says how a person does."""
+    try:
+        latchfiles.write_pending(f"rosalina update --settle: {end.code}", config.console_state_dir(cid), console_id=cid)
+    except OSError as exc:
+        print(f"{name}: the latch record could not be written ({exc.__class__.__name__}); latch the server by hand.", file=err)
+        return
+    print("the server is latched. After a later `--settle` gives a clear end, run `3ds-mcp guard` and press c to clear it.", file=err)
+
+
 def _settle(out, err, name, target, cid, link_factory, now) -> int:
     store = LedgerStore(config.console_state_dir(cid))
     try:
@@ -225,21 +253,26 @@ def _settle(out, err, name, target, cid, link_factory, now) -> int:
         return 2
     open_row = ledger.open
     file_digit = None
+    unsettled = False
     with link_factory(target) as lk:
         fs = FsOps(lk)
         read = fs.status()
         status = read.value if read.kind is ResultKind.OK else None
-        if status is not None and open_row is not None and autoupdate.classify(status, open_row) is autoupdate.View.OLD_RUNS \
-                and autoupdate.needs_result_file(status, open_row):
-            got = fs.get(autoupdate.RESULT_FILE, autoupdate.RESULT_FILE_CAP)
-            if got.kind is ResultKind.OK and isinstance(got.value, bytes):  # a failed read is "no digit", never UNKNOWN
-                file_digit = autoupdate.parse_result_file(got.value)
+        if open_row is not None:
+            view, file_digit = _view_and_digit(fs, status, open_row)
+            if view is autoupdate.View.OLD_RUNS and autoupdate.old_runs_cause(status, file_digit, open_row) == autoupdate.NOT_APPLIED:
+                # one STATUS is not enough: an apply still queued on the console would be called harmless (m1)
+                status = settle_by_stat(lk)
+                unsettled = status is None
+                if not unsettled:
+                    view, file_digit = _view_and_digit(fs, status, open_row)
     if open_row is None:
         print(_no_open_text(status, ledger), file=out)
         return 0 if status is not None else 1
-    view = autoupdate.View.SILENT if status is None else autoupdate.classify(status, open_row)
-    end = autoupdate.end_of(view, status, file_digit, open_row)
+    end = autoupdate.end_of(autoupdate.View.UNSETTLED if unsettled else view, status, file_digit, open_row)
     print(f"{end.kind.value} {end.code}: {end.text}", file=out if end.kind is ResultKind.OK else err)
+    if end.kind is ResultKind.UNKNOWN:
+        _latch_unknown(err, name, end, cid)
     try:
         _write_end(store, end, open_row, now())
     except (LedgerError, OSError) as exc:

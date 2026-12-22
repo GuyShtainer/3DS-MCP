@@ -589,6 +589,7 @@ class FsOps:
         if state == TrialState.STUCK:
             return _failed("trial_stuck", "status:stuck", "the console reports the trial STUCK")
         if state == TrialState.NONE:
+            # A defence: in the module as built, no lost apply of the same boot leads to NONE with result 5 (AU4 review m11).
             if status.trial_result == TrialResult.NOT_APPLIED and before.trial_result != TrialResult.NOT_APPLIED:
                 return _failed("not_applied", "status:result_5", "the console reports the apply was not done")
             if status.staged_update and status.staged_sha4 == sha4:
@@ -623,7 +624,14 @@ class FsOps:
                 bulk = self._reopen_bulk(end)
             status = self._poll_status() if bulk is not None else None
             if status is not None:
-                return self._commit_row(status, sha4)
+                row = self._commit_row(status, sha4)
+                if row.proof != "status:pending":
+                    return row
+                # A commit still in the worker's queue would land after this STATUS: ask the worker first, then read again (m2)
+                again = settle_by_stat(self.link, max(end - self.link.clock.now(), 0.0))
+                if again is None:
+                    return _unknown("commit_unsettled", "UPDATE_COMMIT went out and the worker did not answer the check after it")
+                return self._commit_row(again, sha4)
             if not self._wait_or_end(end):
                 return _unknown("commit_unsettled", "UPDATE_COMMIT went out and the console could not be asked in time")
 
@@ -644,3 +652,32 @@ class FsOps:
     def status(self) -> Settled:
         """``value`` is the console's ``Status`` (read-only; a lost reply is FAILED ``link_lost``)."""
         return self.link.read_only(frames.ROLE_CONTROL, lambda c: c.status_info())
+
+
+SETTLE_STAT_BUDGET_S = 30.0
+
+
+def settle_by_stat(link: Link, budget_s: float = SETTLE_STAT_BUDGET_S) -> frames.Status | None:
+    """One ``stat`` on a new bulk session, then STATUS again; the STATUS, or None when the console did not answer in ``budget_s``.
+
+    The worker answers the stat only after the command it is running (an apply or a commit sent before, whose reply was lost or never
+    awaited), so a STATUS read after it shows what that command did. The new session's AUTH ends the old one. Reads and sends nothing
+    that changes the console. A missing ``/3ds-mcp`` is an answer too. Used by ``--settle`` for ``not_applied`` (m1), by the lost
+    commit before ``not_committed`` (m2) and, later, by the update run before it sends a second file."""
+    ops = FsOps(link)
+    end = link.clock.now() + budget_s
+    bulk = ops._reopen_bulk(end)
+    while bulk is not None:
+        try:
+            bulk.call_s(frames.T_FS_STAT, frames.encode_path(DRAIN_PATH), silence_s=ops._silence(end), deadline=end)
+        except ConsoleError as exc:
+            if exc.code == frames.ErrorCode.BUSY and ops._wait_or_end(end):
+                continue
+            if exc.code != frames.ErrorCode.NOT_FOUND:
+                link.close_role(frames.ROLE_BULK)
+                return None
+        except LinkError:
+            link.close_role(frames.ROLE_BULK)
+            return None
+        return ops._poll_status()
+    return None

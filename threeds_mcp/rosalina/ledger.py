@@ -19,6 +19,7 @@ import contextlib
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import stat
@@ -68,7 +69,8 @@ class BuildRow:
 @dataclass(frozen=True)
 class OpenRow:
     """An update that was started and not settled. ``boot_count`` is STATUS just before the apply; ``result_file`` the digit in
-    the console's update-result file before the apply (None: the file was missing; ``UNREAD``: it could not be read)."""
+    the console's update-result file before the apply (None: the file was missing; ``UNREAD``: it could not be read);
+    ``before_trial_result`` is the result byte (STATUS 137) of that same STATUS, or None when it was not read."""
 
     old_sha4: str
     new: BuildRow
@@ -78,10 +80,12 @@ class OpenRow:
     sitting: bool
     boot_count: int
     result_file: int | str | None
+    before_trial_result: int | None = None  # STATUS byte 137 just before the apply; an old ledger without the field reads as None
 
     def as_json(self) -> dict[str, object]:
         return {"old_sha4": self.old_sha4, "new": self.new.as_json(), "old": self.old.as_json(), "at": self.at, "step": self.step,
-                "sitting": self.sitting, "boot_count": self.boot_count, "result_file": self.result_file}
+                "sitting": self.sitting, "boot_count": self.boot_count, "result_file": self.result_file,
+                "before_trial_result": self.before_trial_result}
 
 
 @dataclass(frozen=True)
@@ -143,7 +147,7 @@ def _int(value: object, what: str, *, low: int = 0) -> int:
 
 
 def _num(value: object, what: str) -> float:
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or value != value:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
         raise _bad(f"{what} is not a time")
     return float(value)
 
@@ -173,13 +177,18 @@ def _build_row(value: object, what: str) -> BuildRow:
 
 
 def _open_row(value: object) -> OpenRow:
-    row = _obj(value, ("old_sha4", "new", "old", "at", "step", "sitting", "boot_count", "result_file"), "open")
+    if isinstance(value, dict) and "before_trial_result" not in value:  # a ledger written before AU4FIX
+        value = {**value, "before_trial_result": None}
+    row = _obj(value, ("old_sha4", "new", "old", "at", "step", "sitting", "boot_count", "result_file", "before_trial_result"), "open")
     result = row["result_file"]
+    before = row["before_trial_result"]
+    if not (before is None or (isinstance(before, int) and not isinstance(before, bool) and 0 <= before <= 255)):
+        raise _bad("before_trial_result is not valid")
     if not (result is None or result == UNREAD or (isinstance(result, int) and not isinstance(result, bool) and 0 <= result <= 9)):
         raise _bad("result_file is not valid")
     return OpenRow(_text(row["old_sha4"], "old_sha4", _HEX8), _build_row(row["new"], "open.new"), _build_row(row["old"], "open.old"),
                    _num(row["at"], "open.at"), _text(row["step"], "open.step"), _flag(row["sitting"], "open.sitting"),
-                   _int(row["boot_count"], "boot_count"), result)
+                   _int(row["boot_count"], "boot_count"), result, before)
 
 
 def parse(data: object) -> Ledger:
@@ -282,7 +291,18 @@ def _lock(directory: Path, wait_s: float) -> Iterator[None]:
 
 
 def _last_day(rows: tuple[Apply, ...] | tuple[Rollback, ...], now: float) -> int:
+    """Rows in the last 24 hours by the wall clock. A clock moved forward makes the counts forget (a clock moved back keeps them): these
+    counts stop slips, they are not a lock."""
     return sum(1 for r in rows if now - r.at < DAY_S)
+
+
+def _with_rollback(ledger: Ledger, build: int, cause: str, now: float, sitting: bool) -> Ledger:
+    """``ledger`` with one more rollback row; the second one within 24 hours sets the stop flag, except in a sitting."""
+    rows = (*ledger.rollbacks, Rollback(build, now, cause, sitting))
+    stop = ledger.stop
+    if stop is None and not sitting and _last_day(rows, now) >= 2:
+        stop = Stop(STOP_TWO_ROLLBACKS, now)
+    return replace(ledger, rollbacks=rows, stop=stop)
 
 
 @dataclass(frozen=True)
@@ -300,22 +320,34 @@ class LedgerStore:
     def _change(self, change: Callable[[Ledger], Ledger]) -> Ledger:
         with _lock(self.directory, self.wait_s):
             ledger = change(self.read())
+            parse(json.loads(json.dumps(ledger.as_json())))  # what is written must read back; a bad value raises and the old file stays
             _write_file(self.directory, ledger)
             return ledger
 
-    def add_running(self, row: BuildRow) -> Ledger:
-        """``--record-running``: put the build's row on (one row per SHA-256) and make it the build this Mac saw running."""
+    def add_running(self, row: BuildRow, now: float | None = None) -> Ledger:
+        """``--record-running``: put the build's row on (one row per SHA-256) and make it the build this Mac saw running.
+
+        It also closes an open update, in the same write: the person has typed the digits and STATUS showed state NONE with this build,
+        so nothing is in doubt. When the row is the open update's own new build, ``open`` just clears (it worked). Any other build
+        clears it and adds one ``unknown`` rollback row for the open update's new build, with the two-in-24-hours stop rule of
+        ``record_rollback``. ``now`` defaults to the row's own time."""
         def change(ledger: Ledger) -> Ledger:
             rows = tuple(b for b in ledger.builds if b.sha256 != row.sha256) + (row,)
-            return replace(ledger, builds=rows, running=row)
+            changed = replace(ledger, builds=rows, running=row)
+            opened = ledger.open
+            if opened is None:
+                return changed
+            if opened.new.sha256 == row.sha256:
+                return replace(changed, open=None)
+            return _with_rollback(replace(changed, open=None), opened.new.build, "unknown", row.at if now is None else now, opened.sitting)
         return self._change(change)
 
     def open_update(self, *, new: BuildRow, old: BuildRow, old_sha4: str, now: float, step: str, sitting: bool, boot_count: int,
-                    result_file: int | str | None) -> Ledger:
+                    result_file: int | str | None, before_trial_result: int | None = None) -> Ledger:
         """Open an update and count the apply against the daily cap. AU4c2 calls it before the apply frame is sent, so a killed Mac
-        leaves a trace."""
+        leaves a trace. ``before_trial_result`` is STATUS byte 137 of the STATUS read just before the apply (m3)."""
         def change(ledger: Ledger) -> Ledger:
-            opened = OpenRow(old_sha4, new, old, now, step, sitting, boot_count, result_file)
+            opened = OpenRow(old_sha4, new, old, now, step, sitting, boot_count, result_file, before_trial_result)
             return replace(ledger, open=opened, applies=(*ledger.applies, Apply(new.build, now, sitting)))
         return self._change(change)
 
@@ -330,12 +362,7 @@ class LedgerStore:
             raise ValueError(f"cause must be one of {ROLLBACK_CAUSES}")
 
         def change(ledger: Ledger) -> Ledger:
-            build = ledger.open.new.build if ledger.open else 0
-            rows = (*ledger.rollbacks, Rollback(build, now, cause, sitting))
-            stop = ledger.stop
-            if stop is None and not sitting and _last_day(rows, now) >= 2:
-                stop = Stop(STOP_TWO_ROLLBACKS, now)
-            return replace(ledger, open=None, rollbacks=rows, stop=stop)
+            return _with_rollback(replace(ledger, open=None), ledger.open.new.build if ledger.open else 0, cause, now, sitting)
         return self._change(change)
 
     def record_stuck(self, reason: str, now: float) -> Ledger:
