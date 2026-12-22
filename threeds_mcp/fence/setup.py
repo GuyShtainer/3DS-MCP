@@ -185,13 +185,13 @@ def run_setup(
     out: TextIO,
     is_tty: bool,
     ask: Callable[[str], str],
-    version: Callable[[], tuple[int, ...] | None] = claude_version,
+    version: Callable[[], tuple[int, ...] | None] | None = None,
     python: str | None = None,
     which_claude: Callable[[], str | None] = claude_path,
 ) -> int:
     """Run ``setup --claude-code``; return the exit code (0 printed or written, 1 refused, 2 bad settings)."""
     block = hook_block(python)
-    found = version()
+    found = (version or claude_version)()  # looked up at call time, so a test's monkeypatch of claude_version holds
     print(f"checked claude binary: {which_claude() or 'none on PATH'} "
           "(the VS Code extension may run another one; check its version too)", file=out)
     print(json.dumps(block, indent=2), file=out)

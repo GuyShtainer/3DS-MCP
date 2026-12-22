@@ -8,6 +8,10 @@
 #define MCP_LOG_DIR "sdmc:/3ds-mcp/fixture"
 #define MCP_SCREEN_TITLE "0MCPFIX"
 #define MCP_PEER_PENDING() 0   // the fixture never starts a peer session (the run file belongs to the test app)
+#elif defined(MCP_NETFIX)
+#define MCP_LOG_DIR "sdmc:/3ds-mcp/netfix"   // B5 N5: the netfix title (netfixapp/) keeps its own folder, net.txt and net.csv included
+#define MCP_SCREEN_TITLE "0MCPNET"
+#define MCP_PEER_PENDING() 0   // no peer session either
 #else
 #define MCP_LOG_DIR "sdmc:/3ds-mcp/testapp"
 #define MCP_SCREEN_TITLE "0MCPTEST"

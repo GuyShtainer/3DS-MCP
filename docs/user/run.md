@@ -18,7 +18,7 @@ that load cleanly match; an empty glob, a wrong name or a name found in two plac
 |---|---|---|
 | `--emulator` | Runs each recipe on the headless emulator, one after another. | An accepted manifest for the app, and the emulator build (`MCP_EMU_BUILD`). No console, no guard, no machine lock. |
 | `--report RUN...` | Reads run folders that are already finished (made by the `n3ds_recipe_*` tools) and writes the reports. | Nothing: no guard, no socket, no console. Works inside Claude Code too. |
-| `--hardware` | Would run on the console. **Not built in this version**: it parses, prints "hardware mode is not built in this version" and exits 2. | - |
+| `--hardware` | Runs each recipe on the console, one after another, in its own binding: it asks the guard for `g` only, for at most 120 min (`--bind-wait S`, at most 900, is how long it waits for you to press it). `--console ID` picks the console when several are set up; `--take-over` lets it bind over another client's lease. A terminal only, never inside Claude Code. Never bind a `3ds-mcp run` you did not start. | The guard window running, a console that is set up with its calibration accepted, and nobody else holding it. |
 
 The emulator mode never proves timing: the reports say "Not judged: timing". A step the emulator cannot do is skipped and
 the recipe is UNPROVEN, never PASS. Whether a recipe really passes on the console is a console run's answer, not the emulator's.
@@ -32,7 +32,7 @@ the recipe is UNPROVEN, never PASS. Whether a recipe really passes on the consol
 |---|---|
 | 0 | Every recipe PASS (UNPROVEN counts as PASS only with `--allow-unproven`). |
 | 1 | At least one FAIL, or a difference with `--fail-on-diff`. |
-| 2 | Usage, or refused before any recipe ran: a bad name, a glob that matches an ambiguous recipe, a recipe that cannot be planned, a bad `--baseline`, hardware mode, or `--report` given an emulator run folder ("run <name> is an emulator run; report mode takes console runs only"). |
+| 2 | Usage, or refused before any recipe ran: a bad name, a glob that matches an ambiguous recipe, a recipe that cannot be planned, a bad `--baseline`, `--hardware` inside Claude Code or without a terminal, `--host` with `--hardware`, `--console` with another mode, or `--report` given an emulator run folder ("run <name> is an emulator run; report mode takes console runs only"). |
 | 3 | UNKNOWN: a latch was set, or any step of a run ended UNKNOWN (report mode reads each step's row, not only the run's verdict; on the emulator nothing latches but the batch stops all the same). `--allow-unproven` never passes it. A person clears a latch in the guard; nothing here does. |
 | 4 | Not run, for infrastructure: no emulator build, the emulator is busy or gone, a report file, the batch index or the runs folder could not be written, SIGINT or SIGTERM. |
 | 5 | Only UNPROVEN besides PASS, without `--allow-unproven`. |

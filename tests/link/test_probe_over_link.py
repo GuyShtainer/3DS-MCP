@@ -350,7 +350,7 @@ class AppTime:
         self.app()
 
 
-def _transport_rig(r: Rig, route: str):  # noqa: ANN001, ANN202
+def _transport_rig(r: Rig, route: str, cal=None):  # noqa: ANN001, ANN202
     from tests.appprobe_support import PCal  # noqa: PLC0415
     from threeds_mcp.appprobe.clock import ClockFit  # noqa: PLC0415
     from threeds_mcp.appprobe.request import CMD_HELLO, encode_response, response_name  # noqa: PLC0415
@@ -376,7 +376,7 @@ def _transport_rig(r: Rig, route: str):  # noqa: ANN001, ANN202
             assert FsOps(r.files._open(OPEN_BUDGET_S)).write(f"/3ds-mcp/probe/{PROC}/{rsp}", data).kind is link.ResultKind.OK  # noqa: SLF001
         answered.append(rsp)
 
-    transport = FilesTransport(r.files, PCal({"probe_put_s": 30.0}), AppTime(app), session=session)
+    transport = FilesTransport(r.files, cal or PCal({"probe_put_s": 30.0}), AppTime(app), session=session)
     app_link = AppLink("tapp", FOLDER, 42, ClockFit(50.0, 5.0))
     effect = Effect(lambda _text: None, lambda: None, lambda: 1e9)
     return transport, app_link, effect, CMD_HELLO, answered
@@ -812,3 +812,52 @@ async def test_a_delete_that_could_not_start_writes_a_skipped_note(rig, monkeypa
     assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is False
     (note,) = skipped_lines(r)
     assert "could not be started" in note["error"]
+
+
+# ---- the 5 s probe put budget at the real clock (the fake rig's clock is 200x fast and hid this) -----------------------
+@pytest.mark.parametrize("cap_s", [5.0, 2.0])
+@pytest.mark.parametrize("path, data", [(REQ, b"R" * 64), (GO, b"\0\0\0\0")])
+async def test_a_request_and_a_marker_put_inside_a_short_budget_at_the_real_clock(rig, monkeypatch, path, data, cap_s):
+    import tests.link.test_probe_over_link as me  # noqa: PLC0415
+
+    monkeypatch.setattr(me, "SCALE", 1.0)
+    r = rig()
+    done = await r.files.put_new(path, data, **{**KW, "time_cap_s": cap_s})
+    assert done.size == len(data) and r.peek(path[5:]).value == data and r.files.last_route == "link"
+
+
+async def test_the_short_budget_put_sends_a_data_piece(rig, monkeypatch):
+    import tests.link.test_probe_over_link as me  # noqa: PLC0415
+
+    monkeypatch.setattr(me, "SCALE", 1.0)
+    r = rig()
+    seen: list[int] = []
+    real = FsOps._upload_once  # noqa: SLF001
+
+    def spy(self, client, *a, **k):  # noqa: ANN001, ANN002, ANN003, ANN202
+        orig = client.send_data
+
+        def send(piece, **kw):  # noqa: ANN001, ANN003, ANN202
+            seen.append(len(piece))
+            return orig(piece, **kw)
+
+        client.send_data = send
+        try:
+            return real(self, client, *a, **k)
+        finally:
+            client.send_data = orig
+
+    monkeypatch.setattr(FsOps, "_upload_once", spy)
+    await r.files.put_new(REQ, b"R" * 64, **{**KW, "time_cap_s": 5.0})
+    assert seen and sum(seen) == 64
+
+
+async def test_a_transport_round_works_with_the_default_calibration_at_the_real_clock(rig, monkeypatch):
+    import tests.link.test_probe_over_link as me  # noqa: PLC0415
+    from tests.appprobe_support import PCal  # noqa: PLC0415
+
+    monkeypatch.setattr(me, "SCALE", 1.0)
+    r = rig()
+    transport, app_link, effect, cmd, answered = _transport_rig(r, "link", PCal({}))
+    answer = await transport.exchange(app_link, cmd, effect=effect, answer_bytes=64)
+    assert answered and answer.response.payload == b"hello" and transport.writes == 2
