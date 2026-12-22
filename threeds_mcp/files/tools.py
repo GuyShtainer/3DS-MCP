@@ -32,7 +32,7 @@ from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import IMAGE_EXTENSIONS, PathError, basename, canonical, is_image_path, is_under, key
-from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_allows
+from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, in_kit_tree, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
@@ -195,6 +195,12 @@ def shown_entries(policy: Policy, canon: str, entries: Iterable[Any]) -> list[An
     return hide_game_files(shown) if policy.hides_images(canon) else shown
 
 
+def holds_kit_tree(canon: str) -> bool:
+    """True when ``canon`` is a folder above (or is) the kit's inbox or state folder: renaming or deleting it would move the kit's data."""
+    path_key = key(canon)
+    return is_under(key(KIT_INBOX), path_key) or is_under(key(KIT_STATE), path_key)
+
+
 class LinkFiles:
     """The link route of the file tools (PLAN 6.2). Every change is checked against the Mac's wall and the console's granted
     folders first; a folder outside the roots is REFUSED ``not_granted`` with nothing sent (PLAN 6.3a)."""
@@ -221,9 +227,12 @@ class LinkFiles:
             return None  # the one extra file (KIT-PLAN K2): Rosalina's error log, exactly this name, never the folder or /luma/errdisp2.txt
         return link._refused("path_policy", f"the link reads only the policy read list, the folders list_scope in console.toml opens, and /luma/dumps; {path} is outside it")
 
-    def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
-        """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs
-        (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
+    def mac_refusal(self, op: str, path: str, path2: str | None, *, kit_own: bool = False) -> link.Settled | None:
+        """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree, the kit's folders and the protected evidence logs
+        (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule.
+
+        The kit's inbox and state folders (``in_kit_tree``) are STAT-only for every generic caller (FTP-F2a step 0). ``kit_own`` is for the
+        kit client's own put seam alone: it skips the two kit rules, and its caller has already matched the exact plugin or mod name."""
         if op == "rename" and path2 is not None and is_image_path(f"sdmc:{path}") and not is_image_path(f"sdmc:{path2}"):
             # KF1: an image renamed to a plain name would dodge every image rule of the readers (the names, not the bytes, are checked)
             return link._refused("path_policy", f"the policy never allows renaming a game image or package ({path}) to a name that is not one; {IMAGE_FIX}")
@@ -234,15 +243,17 @@ class LinkFiles:
             probe = f"{canon}/x" if op == "mkdir" else canon
             if never_write(probe) or in_probe_tree(canon) or self.policy.is_protected_log(canon):
                 return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
+            if not kit_own and (in_kit_tree(canon) or (op in ("rename", "delete", "write") and holds_kit_tree(canon))):
+                return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of the kit app, which generic tools may only stat")
             if op in ("rename", "delete", "write") and self.policy.holds_protected_tree(canon):
                 # "write" (M6 re-check 3 N6): a file put at a protected folder's own path, or above it, would stand where the app makes its folder
                 return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of evidence logs or of the test app")
         return None
 
-    def wall(self, op: str, path: str, path2: str | None, grants: Sequence[str]) -> link.Settled | None:
+    def wall(self, op: str, path: str, path2: str | None, grants: Sequence[str], *, kit_own: bool = False) -> link.Settled | None:
         """None when the walls allow it, else a REFUSED ``Settled`` (``not_granted`` or ``path_policy``). The Mac's own wall comes
-        first, then the console's mirror."""
-        if (mac := self.mac_refusal(op, path, path2)) is not None:
+        first, then the console's mirror. ``kit_own``: see :meth:`mac_refusal`."""
+        if (mac := self.mac_refusal(op, path, path2, kit_own=kit_own)) is not None:
             return mac
         if wall_allows(op, path, grants, path2):
             return None
