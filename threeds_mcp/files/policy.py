@@ -170,6 +170,7 @@ def in_kit_tree(canon: str) -> bool:
 
 
 LIST_NEVER = tuple(key(p) for p in ("sdmc:/luma", "sdmc:/Nintendo 3DS"))  # trees `ls` never lists; the probe and kit trees too
+LUMA_DUMPS = "sdmc:/luma/dumps"
 LIST_NEVER_SEGMENTS = ("saves", "extdata")  # a folder of this name at any depth is never listed (when segments=True)
 
 
@@ -353,6 +354,8 @@ class Policy:
         if is_under(path_key, key(SHOT_DIR)):
             return True
         own = is_under(path_key, key("sdmc:/3ds")) or is_under(path_key, key(OWN_DIR))
+        if is_under(path_key, key(LUMA_DUMPS)):  # crash dumps: the one part of Luma's tree the user's own list still opens (plan C1, 4.1)
+            return any(is_under(path_key, p) for p in self.read_prefixes())
         return any(is_under(path_key, p) for p in self.read_prefixes()) and not list_never(path_key, segments=not own)
 
     def can_list_roots(self, canon: str) -> bool:
