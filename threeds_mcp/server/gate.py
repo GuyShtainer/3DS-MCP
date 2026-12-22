@@ -377,6 +377,10 @@ class GateSession:
             await self._gate.check_gdb(self)
             self._gdb_checked = True
 
+    def debugger_was_released(self) -> None:
+        """The link stopped the debugger in this call: the next :meth:`require_gdb` asks the gate again."""
+        self._gdb_checked = False
+
     async def recheck(self, lease_required_s: float | None = None) -> GuardStatus:
         """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget."""
         required = self.budget.lease_required_s if lease_required_s is None else lease_required_s

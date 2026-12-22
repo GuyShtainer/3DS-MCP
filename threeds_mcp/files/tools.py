@@ -64,6 +64,7 @@ SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
 PREVIEW_CHARS = 2000
 RM_MIN_STEP_S = 3.0  # a recursive rm starts no delete with less than this left (about one settle window): the end is FAILED partial, not a latch
 LINK_BUDGET = ToolBudget.of(30.0)  # the link-only file tools: 24 s of work after the margin
+SAVE_CHECK_ROOM_S = 20.0  # the running-app check of a save change on the link: the debugger check and one process list, at most 10 s each (rsp_timeout_s)
 LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vFile throughput)
 FTP_GET_CAP_BYTES = 4 * 1024 * 1024  # one get over FTP: the whole file, read into memory, then checked against ftpd's announced size
 FTP_HASH_CAP_BYTES = 8 * 1024 * 1024  # one hash over FTP (nothing is saved)
@@ -254,8 +255,10 @@ class LinkFiles:
     """The link route of the file tools (PLAN 6.2). Every change is checked against the Mac's wall and the console's granted
     folders first; a folder outside the roots is REFUSED ``not_granted`` with nothing sent (PLAN 6.3a)."""
 
-    def __init__(self, runner: LinkRunner, policy: Policy | None = None) -> None:
+    def __init__(self, runner: LinkRunner, policy: Policy | None = None,
+                 save_check: Callable[..., Awaitable[None]] | None = None) -> None:
         self.runner = runner
+        self.save_check = save_check  # ``SdFiles.check_saves``; None: no running-app check (a test without one)
         # The Mac's first wall (PLAN 6.3): the same Policy the stock route uses, built WITHOUT grants (they widen the link wall only).
         self.policy = policy or Policy(lambda: [], lambda: [], lambda: [])
         self.errdisp_size: int | None = None  # the file's length at the last errf check (its mtime is always 0, so growth is the "newer")
@@ -263,6 +266,15 @@ class LinkFiles:
     @staticmethod
     def path(text: str) -> str:
         return console_folder(text)
+
+    async def check_saves(self, session: GateSession, what: str, *targets: str, **words: str) -> None:
+        """The running-app check before a change on the link road. ``targets`` are console paths as :meth:`path` returns them;
+        the save rules compare ``sdmc:`` paths, so the scheme is added here. The check has time of its own, so the link call
+        after it keeps the time it had."""
+        if self.save_check is None:
+            return
+        async with session.extra_time(SAVE_CHECK_ROOM_S):
+            await self.save_check([f"sdmc:{target}" for target in targets], what, session, **words)
 
     def read_refusal(self, kind: str, path: str) -> link.Settled | None:
         """None when the link may read ``path``, else REFUSED ``path_policy`` (nothing is sent). The scope is the Mac's Policy read
@@ -453,7 +465,8 @@ def build_link_file_tools(
         rename it to another name first. Save files and the folders of a manifest's saves, a folder that only a grant opens and the
         protected places are REFUSED over FTP, and so is a game image renamed to a plain name. A save over FTP is a path with a segment `saves` or `extdata`, a name ending `.sav`, `.srm`, `.dsv` or `.sav.<anything>`, or a
         manifest's save; a save is REFUSED, and so is the rename of `/3ds/Checkpoint`, `/3ds/JKSM` or `/3ds/JKSV` themselves. A folder rename does not
-        look inside for other saves. A folder is never moved into itself (REFUSED bad_argument, both roads). With two consoles configured no change goes over FTP. The reply names its road."""
+        look inside for other saves. A folder is never moved into itself (REFUSED bad_argument, both roads). With two consoles configured no change goes over FTP. The reply names its road.
+        A save of an app (its manifest's saves, optional_saves and backup, a folder that holds one, a `.sav`) is not changed while that app runs."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -466,6 +479,7 @@ def build_link_file_tools(
         decision, result = await _change_road(session, "n3ds_rename", "rename", requested, over_ftp)
         if result is not None:
             return result
+        await link_files.check_saves(session, "save-file rename", src, dst)
         return await link_files.change(session, "n3ds_rename", "rename", src, dst, lambda ops, b: ops.rename(src, dst, b), f"rename {src} to {dst}", decision=decision)
 
     async def _ftp_change(session: GateSession, what: str, requested: str, path: str, path2: str | None, act: Callable[..., ToolResult]) -> Any:
@@ -881,6 +895,7 @@ def build_file_tools(
 
     async def _link_put(session: GateSession, data: bytes, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
+        await link_files.check_saves(session, "save-file put", target)  # type: ignore[union-attr]
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             refusal = link_files.wall("write", target, None, link_files.runner.grants.folders)  # type: ignore[union-attr]
@@ -897,6 +912,7 @@ def build_file_tools(
 
     async def _link_rm(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
+        await link_files.check_saves(session, "save-file rm", target)  # type: ignore[union-attr]
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             refusal = link_files.wall("delete", target, None, link_files.runner.grants.folders)  # type: ignore[union-attr]
@@ -915,6 +931,8 @@ def build_file_tools(
         """``n3ds_rm recursive``: the Mac walks the folder and sends one delete per entry, deepest first (PLAN 6.6). Nothing is
         sent until the root has passed ``holds_protected_tree`` and every entry has passed the wall (M6 re-check 3 N5)."""
         target = link_files.path(path)  # type: ignore[union-attr]
+
+        await link_files.check_saves(session, "save-file rm", target)  # type: ignore[union-attr] - before: the walk lists and deletes in one call
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             return remove_tree(link_files, FsOps(lk), target, budget_s)  # type: ignore[arg-type]
@@ -1150,7 +1168,9 @@ def build_file_tools(
         Stock route: below a manifest writable directory or sdmc:/3ds-mcp/ only (never sdmc:/luma/, the system data folder, card-root
         files or boot.firm/boot.3dsx); needs the debugger. The host file must be in the current run folder or a directory listed in
         put_sources in console.toml. Backs up an existing file into the run folder, reads back and compares SHA-1, restores on a
-        mismatch. A save file is refused while its app runs. Budget: ONE 30 s / byte meter for the whole put (stat, back-up read, write,
+        mismatch.
+        A save of an app (its manifest's saves, optional_saves and backup, a folder that holds one, a `.sav`) is not changed while that app runs.
+        Budget: ONE 30 s / byte meter for the whole put (stat, back-up read, write,
         read-back, restore), lease 32 s; bytes are reserved so a restore fits: back-up + 2 x new + 2 x old <= cap (default 240 KB,
         so a new file may be 120 KB). Past 30 s it stops: worst case 31.2 s (1 s close grace + 0.2 s reconnect pause). A restore that
         cannot finish inside the budget is UNKNOWN and latches; the back-up path is in every Unknown text.
@@ -1224,7 +1244,8 @@ def build_file_tools(
         folder that only a grant opens and the protected places are REFUSED; ftpd open widens auto: stock deletes only what this server made, FTP
         anything below /3ds and /3ds-mcp that is not one of these, and with two consoles configured no change goes over FTP. A run that stops half way is
         FAILED `partial` with the count: call again. Over FTP a folder walk reads at most 300 entries. Leftover copies of an interrupted
-        FTP put (`<name>.mcp-ftp-<six hex>` and `<name>.mcp-ftp-old`) are found with `n3ds_ls` and cleared with this tool. The reply names its road."""
+        FTP put (`<name>.mcp-ftp-<six hex>` and `<name>.mcp-ftp-old`) are found with `n3ds_ls` and cleared with this tool. The reply names its road.
+        A save of an app (its manifest's saves, optional_saves and backup, a folder that holds one, a `.sav`) is not changed while that app runs."""
         try:
             requested = check_requested(route)
         except ValueError as exc:

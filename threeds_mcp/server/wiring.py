@@ -369,7 +369,7 @@ def build_wiring(
         connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")),
         record_reader=run_record_reader(run),
     )  # fmt: skip
-    link_files = LinkFiles(runner, files.policy)  # the Mac's first wall and read list; grants widen the link wall only
+    link_files = LinkFiles(runner, files.policy, save_check=files.check_saves)  # the Mac's first wall and read list; grants widen the link wall only
     ftp = _ftp_runner(host, console_id, routes, luma_version)  # FTP-F2a: this console's FTP road and its look at port 5000
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
