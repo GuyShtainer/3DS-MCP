@@ -217,6 +217,10 @@ def test_remove_unknown_writes_the_latch_into_the_given_folder(tmp_path):
         def __init__(self, target): pass
         def __enter__(self): return self
         def __exit__(self, *a): return False
+        def read_only(self, role, call):  # run_remove reads STATUS first (AU4a): an idle console
+            from threeds_mcp.link.client import ResultKind, Settled
+            return Settled(ResultKind.OK, "ok", "console_reply", value=SimpleNamespace(trial_state=None))
+
         def self_remove(self):
             from threeds_mcp.link.client import ResultKind, Settled
             return Settled(ResultKind.UNKNOWN, "lost", "x")

@@ -72,6 +72,8 @@ T_STREAM_STOP = 0x2A
 T_FRAME = 0x2B
 T_SELF_UPDATE = 0x50
 T_SELF_REMOVE = 0x51
+T_UPDATE_APPLY = 0x52  # AUTO-UPDATE-PLAN 4.10: apply the staged module as a trial: u32 sha4 + 8 key bytes
+T_UPDATE_COMMIT = 0x53  # keep the module on trial: u32 sha4 of the running build
 T_SELFTEST = 0x60  # debug builds and the fake console only
 T_DATA = 0x70
 T_END = 0x71
@@ -112,6 +114,7 @@ FORMAT_LOSSLESS_BASE = 32  # SHOT format 2: the image header's format is 32 + th
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}
 STATUS_MIN_LEN = 72  # bytes 0 to 71: what every console sends (PROTOCOL.md 8.1)
 STATUS_TABLE_LEN = 136  # the whole table: PROTOCOL.md 8.1 to byte 119, 120 to 129 the filler, 130 to 135 the radio off (WIRELESS-OFF.md 26.5)
+STATUS_TRIAL_LEN = 154  # the table with the trial bytes 136 to 153 (AUTO-UPDATE-PLAN 4.10); read only with capability bit 16
 STATUS_BASE_LEN = 120  # the table before the radio bytes; a build without the radio_off bit may send this
 RADIO_END_MAX = 9  # byte 130: 0 none, 1 timer, 2 hand, 3 page, 4 not confirmed, 5 reboot, 6 hand-off, 7 held, 8 park, 9 note
 STATUS_LEN = STATUS_MIN_LEN  # the length of the base part (``cmd.h`` CMD_STATUS_LEN)
@@ -156,6 +159,19 @@ RADIO_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ...
     ("radio_count", 131, "B", None, lambda v: True),  # 255 is a real count; it is "not read" only when byte 130 is (see decode_status)
     ("radio_ms", 132, "I", _U32, lambda v: True),
 )  # fmt: skip
+# Bytes 136 to 152, read only when the console's ``trial_update`` bit (16) is set and the payload is 154 bytes (byte 153 is reserved).
+TRIAL_STATE_MAX = 7
+TRIAL_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ...] = (
+    ("trial_state", 136, "B", _U8, _upto(TRIAL_STATE_MAX)),
+    ("trial_result", 137, "B", None, _upto(TRIAL_STATE_MAX)),
+    ("trial_boots", 138, "B", None, lambda v: True),  # saturates at 255: a real count
+    ("stuck_reason", 139, "B", None, _upto(7)),
+    ("trial_seconds_left", 140, "H", _U16, lambda v: True),
+    ("old_build", 142, "H", None, lambda v: True),
+    ("old_sha4", 144, "4s", None, lambda v: True),
+    ("running_sha4", 148, "4s", bytes(4), lambda v: True),  # four zeros: the console's own hash failed
+    ("trial_flags", 152, "B", None, lambda v: True),
+)  # fmt: skip
 STATUS_FIELD_ENDS = frozenset(off + struct.calcsize("<" + code) for _, off, code, _, _ in STATUS_FIELDS)
 
 
@@ -193,6 +209,36 @@ class ErrorCode(IntEnum):
     BAD_FB = 29
     NO_CATCH = 30  # APP_LAUNCH with catch did not catch the title (detail 1 no launch, 2 not caught, 3 other title, 4 debugger off)
     NS = 31  # the NS launch or close failed; detail = the NS result code
+    TRIAL = 32  # a module trial refused the command; detail is a TRIAL_DETAILS key
+
+
+TRIAL_DETAILS = {1: "trial_open", 2: "no_trial", 3: "trial_ended", 4: "duplicate", 5: "key_mismatch"}  # ERR TRIAL detail words
+
+
+class TrialState(IntEnum):
+    """STATUS byte 136 (AUTO-UPDATE-PLAN 4.10)."""
+
+    NONE = 0
+    APPLIED = 1
+    PENDING = 2
+    ROLLBACK_OWED = 3
+    ROLLED_BACK = 4
+    STUCK = 5
+    ESCAPED = 6
+    APPLYING = 7
+
+
+class TrialResult(IntEnum):
+    """STATUS byte 137: how the last trial ended."""
+
+    NONE = 0
+    COMMITTED = 1
+    ROLLED_BACK_TIMER = 2
+    ROLLED_BACK_BOOTS = 3
+    ROLLED_BACK_PAGE = 4
+    NOT_APPLIED = 5
+    STALE_DROPPED = 6
+    KEPT_BY_PAGE = 7
 
 
 def error_name(code: int) -> str:
@@ -653,6 +699,16 @@ class Status:
     radio_count: int | None = None  # byte 131 offs confirmed this boot (wraps at 255)
     radio_ms: int | None = None  # bytes 132 to 135 ms the last off lasted; None when none
     enc_core: int | None = None  # 3, or 1 (the fallback); None while the encoder thread is not running
+    # Bytes 136 to 152, only with capability bit 16 and 154 bytes (a ``TrialState`` / ``TrialResult`` value, or None when not read or out of range).
+    trial_state: int | None = None  # byte 136; 0xFF is not read
+    trial_result: int | None = None  # byte 137
+    trial_boots: int | None = None  # byte 138 boots in the trial; 255 is a real count
+    stuck_reason: int | None = None  # byte 139
+    trial_seconds_left: int | None = None  # bytes 140 to 141; 0xFFFF is none
+    old_build: int | None = None  # bytes 142 to 143, the build of the .bak
+    old_sha4: bytes | None = None  # bytes 144 to 147
+    running_sha4: bytes | None = None  # bytes 148 to 151; None when the console's own hash failed (four zeros)
+    trial_flags: int | None = None  # byte 152: bit 0 auto_update, 1 L+Y this boot, 2 boot marker, 3 .bad present, 4 reboot owed
     carried: frozenset[str] = frozenset()  # fields the payload holds whole
     unread: frozenset[str] = frozenset()  # carried fields that hold their "not read" value
     anomalies: tuple[str, ...] = ()  # carried fields out of range (R-S4): decoded as not read, named here
@@ -664,9 +720,9 @@ class Status:
         return LOW_MEMORY_TEXT if self.free_system < self.floor else None
 
 
-def decode_status(payload: bytes, radio: bool = False) -> Status:
+def decode_status(payload: bytes, radio: bool = False, trial: bool = False) -> Status:
     """Parse a STATUS payload: 72 bytes or more, PROTOCOL.md 8.1. Under 72 bytes, or a length that ends inside a field, is a
-    ``FrameError``; bytes 120 to 129 are the filler and ignored; bytes 130 to 135 are read only with ``radio`` (the console's radio_off bit) and a 136-byte table. Bytes 0 to 71 are strict. For each field of bytes 72 to 119 that the payload
+    ``FrameError``; bytes 120 to 129 are the filler and ignored; bytes 130 to 135 are read only with ``radio`` (the console's radio_off bit) and a 136-byte table; bytes 136 to 152 only with ``trial`` (capability bit 16) and a 154-byte table (a length of 137 to 153 is a ``FrameError`` with or without the bit). Bytes 0 to 71 are strict. For each field of bytes 72 to 119 that the payload
     holds whole: the "not read" value gives None (and the name goes in ``unread``); a value outside the field's range gives
     None and a name in ``anomalies`` (R-S4: one odd glue reading must not take the link down)."""
     n = len(payload)
@@ -676,6 +732,8 @@ def decode_status(payload: bytes, radio: bool = False) -> Status:
         raise FrameError(f"STATUS of {n} bytes ends inside a field")
     if STATUS_BASE_LEN < n < STATUS_TABLE_LEN:
         raise FrameError(f"STATUS of {n} bytes: the table is {STATUS_BASE_LEN} or {STATUS_TABLE_LEN} bytes")
+    if STATUS_TABLE_LEN < n < STATUS_TRIAL_LEN:
+        raise FrameError(f"STATUS of {n} bytes: the table is {STATUS_TABLE_LEN} or {STATUS_TRIAL_LEN} bytes")
     build, major, minor = struct.unpack_from("<HBB", payload, 0)
     uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor = struct.unpack_from("<IIQHIIIIII", payload, 8)
     job, done, total, call = struct.unpack_from("<BQQH", payload, 50)
@@ -684,7 +742,9 @@ def decode_status(payload: bytes, radio: bool = False) -> Status:
     carried: set[str] = set()
     unread: set[str] = set()
     anomalies: list[str] = []
-    for name, off, code, not_read, allowed in STATUS_FIELDS + (RADIO_FIELDS if radio and n >= STATUS_TABLE_LEN else ()):
+    read_radio = RADIO_FIELDS if radio and n >= STATUS_TABLE_LEN else ()
+    read_trial = TRIAL_FIELDS if trial and n >= STATUS_TRIAL_LEN else ()
+    for name, off, code, not_read, allowed in STATUS_FIELDS + read_radio + read_trial:
         if off + struct.calcsize("<" + code) > n:
             break
         (raw,) = struct.unpack_from("<" + code, payload, off)
@@ -779,6 +839,21 @@ def encode_self_update(op_id: bytes, size: int, sha256: bytes, build_number: int
     if len(sha256) != SHA256_LEN or size < 0 or not 0 <= build_number < 2**32:
         raise FrameError("SELF_UPDATE needs a size, a 32-byte SHA-256 and a u32 build number")
     return _op_id(op_id) + struct.pack("<Q", size) + sha256 + struct.pack("<I", build_number)
+
+
+def encode_update_apply(sha4: bytes, key8: bytes) -> bytes:
+    """UPDATE_APPLY (0x52): the 4 raw bytes of the staged file's sha4, then the 8 key bytes (no op id, no byte swap): 12 bytes.
+    A key of eight zero bytes is refused here: the console's own zero key is a refusal of its own."""
+    if len(sha4) != 4 or len(key8) != 8 or not any(key8):
+        raise FrameError("UPDATE_APPLY needs a 4-byte sha4 and an 8-byte key that is not all zero")
+    return bytes(sha4) + bytes(key8)
+
+
+def encode_update_commit(sha4: bytes) -> bytes:
+    """UPDATE_COMMIT (0x53): the 4 raw bytes of the running build's sha4."""
+    if len(sha4) != 4:
+        raise FrameError("UPDATE_COMMIT needs a 4-byte sha4")
+    return bytes(sha4)
 
 
 def decode_write_begin_reply(payload: bytes) -> tuple[int, bytes]:

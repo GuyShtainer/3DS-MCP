@@ -198,3 +198,66 @@ def test_status_low_memory_text_under_the_floor_and_not_at_it():
 
     assert frames.decode_status(status_payload(free_system=1023, floor=1024)).low_memory == "low memory (an applet may be open)"
     assert frames.decode_status(status_payload(free_system=1024, floor=1024)).low_memory is None
+
+
+# ---------------------------------------------------------------- the trial update (AUTO-UPDATE-PLAN 4.10): AU4a
+TRIAL_ALL = {"trial_state": 2, "trial_result": 5, "trial_boots": 255, "stuck_reason": 4, "trial_seconds_left": 300, "old_build": 0x1234,
+             "old_sha4": bytes.fromhex("0a0b0c0d"), "running_sha4": bytes.fromhex("11223344"), "trial_flags": 0b10101}
+
+
+def test_the_trial_bytes_are_read_only_with_the_bit_and_154_bytes():
+    from tests.link.scripted import status_payload
+
+    payload = status_payload(trial=TRIAL_ALL)
+    assert len(payload) == frames.STATUS_TRIAL_LEN == 154
+    status = frames.decode_status(payload, trial=True)
+    assert (status.trial_state, status.trial_result, status.trial_boots, status.stuck_reason) == (frames.TrialState.PENDING, frames.TrialResult.NOT_APPLIED, 255, 4)
+    assert (status.trial_seconds_left, status.old_build, status.old_sha4, status.running_sha4, status.trial_flags) == (300, 0x1234, bytes.fromhex("0a0b0c0d"), bytes.fromhex("11223344"), 21)
+    assert not status.anomalies and "running_sha4" not in status.unread
+    off = frames.decode_status(payload)  # the same bytes without the bit: nothing of bytes 136 on is read
+    assert (off.trial_state, off.trial_result, off.trial_boots, off.running_sha4, off.trial_flags) == (None, None, None, None, None)
+    assert not {name for name, *_ in frames.TRIAL_FIELDS} & off.carried
+    assert frames.decode_status(payload[:120], trial=True).trial_state is None  # a 120-byte table is as it was
+    assert frames.decode_status(payload[:136], radio=True, trial=True).trial_state is None  # a 136-byte table with radio is as it was
+
+
+@pytest.mark.parametrize("length", [145, 153])
+@pytest.mark.parametrize("trial", [True, False])
+def test_a_status_between_136_and_154_bytes_is_a_frame_error(length, trial):
+    from tests.link.scripted import status_payload
+
+    with pytest.raises(frames.FrameError):
+        frames.decode_status(status_payload(trial=TRIAL_ALL)[:length], trial=trial)
+
+
+def test_trial_sentinels_and_out_of_range_values():
+    from tests.link.scripted import status_payload
+
+    nothing = frames.decode_status(status_payload(trial={"trial_state": 0xFF}), trial=True)
+    assert nothing.trial_state is None and "trial_state" in nothing.unread and not nothing.anomalies
+    assert nothing.trial_seconds_left is None and "trial_seconds_left" in nothing.unread  # 0xFFFF: none
+    assert nothing.running_sha4 is None and "running_sha4" in nothing.unread  # four zeros: the console's own hash failed
+    odd = frames.decode_status(status_payload(trial={"trial_state": 8, "trial_result": 9}), trial=True)
+    assert odd.trial_state is None and odd.trial_result is None
+    assert odd.anomalies == ("trial_state_out_of_range", "trial_result_out_of_range")
+
+
+def test_update_requests_are_the_plain_bytes():
+    sha4, key = bytes.fromhex("a1b2c3d4"), bytes.fromhex("1122334455667788")
+    assert frames.encode_update_apply(sha4, key) == bytes.fromhex("a1b2c3d4" "1122334455667788")
+    assert frames.encode_update_commit(sha4) == bytes.fromhex("a1b2c3d4")
+    for bad in ((sha4[:3], key), (sha4 + b"\0", key), (sha4, key[:7]), (sha4, key + b"\0"), (sha4, bytes(8))):
+        with pytest.raises(frames.FrameError):
+            frames.encode_update_apply(*bad)
+    for bad in (sha4[:3], sha4 + b"\0", b""):
+        with pytest.raises(frames.FrameError):
+            frames.encode_update_commit(bad)
+
+
+def test_trial_constants_are_the_plan_values():
+    assert (frames.T_UPDATE_APPLY, frames.T_UPDATE_COMMIT) == (0x52, 0x53)
+    assert frames.max_len(frames.T_UPDATE_APPLY) == frames.MAX_LEN_CMD
+    assert frames.ErrorCode.TRIAL == 32 and frames.error_name(32) == "TRIAL"
+    assert frames.TRIAL_DETAILS == {1: "trial_open", 2: "no_trial", 3: "trial_ended", 4: "duplicate", 5: "key_mismatch"}
+    assert [state.name for state in frames.TrialState] == ["NONE", "APPLIED", "PENDING", "ROLLBACK_OWED", "ROLLED_BACK", "STUCK", "ESCAPED", "APPLYING"]
+    assert [state.value for state in frames.TrialState] == list(range(8)) and [r.value for r in frames.TrialResult] == list(range(8))

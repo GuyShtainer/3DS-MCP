@@ -21,6 +21,7 @@ from dataclasses import replace
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import (
     LOST_S,
+    POLL_S,
     ConsoleError,
     Link,
     LinkBadKey,
@@ -40,12 +41,14 @@ from threeds_mcp.link.client import (
     settle_connect_error,
     settle_console_error,
 )
-from threeds_mcp.link.frames import FrameError, FsEntry
+from threeds_mcp.link.frames import FrameError, FsEntry, TrialResult, TrialState
 
 MAX_RESUMES = 3
 RESUMABLE = frozenset({"cancelled", "not_in_place", "not_received"})  # the target is unchanged and the part file may be kept
 BUSY_RETRY_S = 10.0  # a role still held by a dead session answers BUSY for a moment
 MAX_LIST_ENTRIES = 20000
+IO_STUCK_BIT = 0x100  # ERR IO detail bit: the step failed and the console's trial state is now STUCK (AUTO-UPDATE-PLAN 4.10)
+DRAIN_PATH = "/3ds-mcp"  # the drain check's stat: the bulk worker answers it only after an apply that is still running
 UPLOAD_END_MARGIN_S = 5.0  # the time FS_WRITE_END (the console's hash and replace) and a settle need before the budget ends
 
 
@@ -467,6 +470,176 @@ class FsOps:
             return _unknown("internal_after_send", f"SELF_UPDATE may have run; unexpected {type(exc).__name__} after the send")
         return replace(_ok("console_reply", "the module is staged and read back by the console"),
                        value={"size": source.size, "sha256": source.sha.hex()})
+
+    # ---- the trial update commands (AUTO-UPDATE-PLAN 4.10, 6.2): neither frame is ever sent twice -------------------------
+    def update_apply(self, sha4: bytes, key8: bytes, before: frames.Status, budget_s: float = 60.0) -> Settled:
+        """UPDATE_APPLY (0x52): apply the staged module as a trial. ``before`` is a STATUS the caller read just now. One attempt
+        on the bulk role, no op id. REFUSED (nothing sent) unless ``before`` shows the trial state NONE and the running sha4.
+        A lost reply is settled by STATUS after a fresh bulk session (its AUTH ends the old one), never by sending again; a
+        STATUS that still reads NONE with the stage in place is checked once more after a ``stat`` on the new bulk session,
+        because the worker answers it only after an apply that is still running (the ``job`` byte does not show that apply)."""
+        if budget_s <= 0:
+            return _refused("no_budget", "UPDATE_APPLY was not sent: the time is used up")
+        if before.trial_state != TrialState.NONE or before.running_sha4 is None:
+            return _refused("not_ready", "UPDATE_APPLY was not sent: the console shows no idle trial state and its running build")
+        try:
+            body = frames.encode_update_apply(sha4, key8)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        end = self.link.clock.now() + budget_s
+        sent = self._trial_send("UPDATE_APPLY", frames.T_UPDATE_APPLY, body, end)
+        if sent is not None:
+            return sent
+        return self._settle_apply(bytes(sha4), before, end)
+
+    def update_commit(self, sha4: bytes, budget_s: float = 30.0) -> Settled:
+        """UPDATE_COMMIT (0x53): keep the module on trial. One attempt on the bulk role. A lost reply is settled by STATUS after a
+        fresh bulk session: NONE with the running sha4 equal is OK (``value`` is the result byte). Never sent twice."""
+        if budget_s <= 0:
+            return _refused("no_budget", "UPDATE_COMMIT was not sent: the time is used up")
+        try:
+            body = frames.encode_update_commit(sha4)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        end = self.link.clock.now() + budget_s
+        sent = self._trial_send("UPDATE_COMMIT", frames.T_UPDATE_COMMIT, body, end)
+        if sent is not None:
+            return sent
+        return self._settle_commit(bytes(sha4), end)
+
+    def _trial_send(self, name: str, frame_type: int, body: bytes, end: float) -> Settled | None:
+        """Send one trial frame on the bulk role. A Settled for every outcome but a lost reply, which is None (the frame went out)."""
+        clock = self.link.clock
+        try:
+            client = self._bulk_client(min(clock.now() + 30.0, end))
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        if client is None:
+            return _failed("link_lost", "nothing_sent", "no bulk connection")
+        try:
+            reply = client.call_s(frame_type, body, silence_s=self._silence(end), deadline=end)
+        except ConsoleError as exc:
+            self.link.close_role(frames.ROLE_BULK)
+            settled = settle_console_error(exc)
+            if exc.code == frames.ErrorCode.IO and exc.detail & IO_STUCK_BIT:
+                return replace(settled, code="trial_stuck", message=f"{name} failed and the console reports the trial STUCK")
+            return settled
+        except (LinkLost, LinkProtocolError):
+            self.link.close_role(frames.ROLE_BULK)
+            return None
+        except Exception as exc:  # noqa: BLE001 - the frame went out: never FAILED
+            self.link.close_role(frames.ROLE_BULK)
+            return _unknown("internal_after_send", f"{name} may have run; unexpected {type(exc).__name__} after the send")
+        return _ok("console_reply", reply=reply)
+
+    def _reopen_bulk(self, end: float):  # noqa: ANN202
+        """After a lost reply: close the bulk role and open it again with a PING. The new AUTH ends the old session, and the
+        console drops what that session had queued. None when it cannot be done now."""
+        self.link.close_role(frames.ROLE_BULK)
+        try:
+            client = self._bulk_client(min(self.link.clock.now() + BUSY_RETRY_S, end))
+            if client is not None:
+                client.ping()
+            return client
+        except LinkError:
+            self.link.close_role(frames.ROLE_BULK)
+            return None
+
+    def _poll_status(self) -> frames.Status | None:
+        """One STATUS on the control role; None when it cannot be read now."""
+        try:
+            return self.link.client(frames.ROLE_CONTROL).status_info()
+        except LinkError:
+            self.link.close_role(frames.ROLE_CONTROL)
+            return None
+
+    def _wait_or_end(self, end: float) -> bool:
+        """Wait ``POLL_S``; False (without waiting) when another poll no longer fits in the budget."""
+        clock = self.link.clock
+        if clock.now() + POLL_S > end:
+            return False
+        clock.sleep(POLL_S)
+        return True
+
+    def _settle_apply(self, sha4: bytes, before: frames.Status, end: float) -> Settled:
+        bulk = None
+        while True:
+            if bulk is None:
+                bulk = self._reopen_bulk(end)
+            status = self._poll_status() if bulk is not None else None
+            if status is not None:
+                row = self._apply_row(status, sha4, before)
+                if row == "drain":
+                    row = self._drain_check(bulk, sha4, before, end)
+                if isinstance(row, Settled):
+                    return row
+            if not self._wait_or_end(end):
+                return _unknown("apply_unsettled", "UPDATE_APPLY went out and the console did not show what became of it in time")
+
+    @staticmethod
+    def _apply_row(status: frames.Status, sha4: bytes, before: frames.Status) -> Settled | str:
+        """The STATUS table of a lost UPDATE_APPLY reply: a Settled, ``wait`` (read again) or ``drain`` (the drain check)."""
+        if status.boot_count != before.boot_count:
+            return _unknown("restarted", "the console restarted after UPDATE_APPLY was sent; what it did is not known")
+        state = status.trial_state
+        if state == TrialState.APPLYING:
+            return "wait"
+        if state == TrialState.APPLIED and status.old_sha4 == before.running_sha4:
+            return _ok("status:applied", "the console shows the trial applied over the build that was running")
+        if state == TrialState.STUCK:
+            return _failed("trial_stuck", "status:stuck", "the console reports the trial STUCK")
+        if state == TrialState.NONE:
+            if status.trial_result == TrialResult.NOT_APPLIED and before.trial_result != TrialResult.NOT_APPLIED:
+                return _failed("not_applied", "status:result_5", "the console reports the apply was not done")
+            if status.staged_update and status.staged_sha4 == sha4:
+                return "drain"
+        return _unknown("apply_unsettled", "UPDATE_APPLY went out and the console shows a state that does not settle it")
+
+    def _drain_check(self, bulk, sha4: bytes, before: frames.Status, end: float) -> Settled | str:  # noqa: ANN001
+        """A ``stat`` on the new bulk session, then STATUS once more: a Settled, or ``wait`` (BUSY, or STATUS not readable)."""
+        try:
+            bulk.call_s(frames.T_FS_STAT, frames.encode_path(DRAIN_PATH), silence_s=self._silence(end), deadline=end)
+        except ConsoleError as exc:
+            if exc.code == frames.ErrorCode.BUSY:
+                return "wait"
+            if exc.code != frames.ErrorCode.NOT_FOUND:
+                self.link.close_role(frames.ROLE_BULK)
+                return _unknown("apply_unsettled", "UPDATE_APPLY went out and the worker answered the check after it with an error")
+        except LinkError:
+            self.link.close_role(frames.ROLE_BULK)
+            return _unknown("apply_unsettled", "UPDATE_APPLY went out and the worker did not answer the check after it")
+        again = self._poll_status()
+        if again is None:
+            return "wait"
+        row = self._apply_row(again, sha4, before)
+        if row == "drain":  # still NONE, the same boot, the same stage, and the worker has answered: it was not applied
+            return _failed("not_applied", "status:drained", "the console answered after any running apply and shows nothing applied")
+        return row
+
+    def _settle_commit(self, sha4: bytes, end: float) -> Settled:
+        bulk = None
+        while True:
+            if bulk is None:
+                bulk = self._reopen_bulk(end)
+            status = self._poll_status() if bulk is not None else None
+            if status is not None:
+                return self._commit_row(status, sha4)
+            if not self._wait_or_end(end):
+                return _unknown("commit_unsettled", "UPDATE_COMMIT went out and the console could not be asked in time")
+
+    @staticmethod
+    def _commit_row(status: frames.Status, sha4: bytes) -> Settled:
+        """The STATUS table of a lost UPDATE_COMMIT reply."""
+        state = status.trial_state
+        if state == TrialState.NONE and status.running_sha4 == sha4:
+            return replace(_ok("status:committed", "the console shows no trial open and the new build running"), value=status.trial_result)
+        if state == TrialState.PENDING:
+            return _failed("not_committed", "status:pending", "the console still shows the trial pending")
+        if state in (TrialState.ROLLBACK_OWED, TrialState.ROLLED_BACK):
+            return _failed("rolled_back", "status:rolled_back", "the console shows the trial rolled back")
+        if state == TrialState.STUCK:
+            return _failed("trial_stuck", "status:stuck", "the console reports the trial STUCK")
+        return _unknown("commit_unsettled", "UPDATE_COMMIT went out and the console shows a state that does not settle it")
 
     def status(self) -> Settled:
         """``value`` is the console's ``Status`` (read-only; a lost reply is FAILED ``link_lost``)."""

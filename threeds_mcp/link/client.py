@@ -64,6 +64,7 @@ CAP_JPEG_SHOT = 1 << 9  # capability bit 9: SHOT format 1 (JPEG); a console with
 CAP_LOSSLESS_SHOT = 1 << 13  # capability bit 13: SHOT format 2 (lossless); a console without it answers UNSUPPORTED
 CAP_RADIO_OFF = 1 << 14  # capability bit 14: RADIO_OFF and STATUS bytes 130 to 135 (WIRELESS-OFF.md 26.2)
 CAP_APP_LAUNCH = 1 << 15  # capability bit 15: APP_LAUNCH and APP_CLOSE (PROTOCOL.md v3.8)
+CAP_TRIAL_UPDATE = 1 << 16  # capability bit 16: UPDATE_APPLY, UPDATE_COMMIT and STATUS bytes 136 to 153 (AUTO-UPDATE-PLAN 4.10)
 APP_LAUNCH_ASK_EXTRA_S = 10.0  # PROTOCOL.md 11: a started APP_LAUNCH is asked again until wait_ms plus this, then UNKNOWN
 APP_CLOSE_ASK_S = 15.0  # PROTOCOL.md 11: a started APP_CLOSE is asked again for this long, then UNKNOWN
 RADIO_FIRST_TRY_S = 10.0  # the first try after a RADIO_OFF reply: not earlier, the console is still draining its connections (S10)
@@ -504,7 +505,8 @@ class LinkClient:
     def status_info(self) -> frames.Status:
         """STATUS, parsed (boot count and journal line for op ids, the job and the seconds in its current call)."""
         try:
-            return frames.decode_status(self.status(), radio=self.hello is not None and bool(self.hello.caps & CAP_RADIO_OFF))
+            caps = 0 if self.hello is None else self.hello.caps
+            return frames.decode_status(self.status(), radio=bool(caps & CAP_RADIO_OFF), trial=bool(caps & CAP_TRIAL_UPDATE))
         except FrameError as exc:
             raise self._violation(str(exc)) from exc
 

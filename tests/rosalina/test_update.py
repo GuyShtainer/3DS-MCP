@@ -32,7 +32,7 @@ class Staging:
     """The console's side of SELF_UPDATE: it keeps what it was sent, then runs the read-back checks of the console core."""
 
     def __init__(self, *, drop_at_data=False, lose_end_reply=False, op_state=None, corrupt=False, running=0, after="match",
-                 err_code=None):
+                 err_code=None, err_detail=0):
         self.size = self.sha = self.build = None
         self.begin_len = 0
         self.data = bytearray()
@@ -40,6 +40,7 @@ class Staging:
         self.drop_at_data, self.lose_end_reply, self.op_state, self.corrupt = drop_at_data, lose_end_reply, op_state, corrupt
         self.staged: bytes | None = None
         self.deleted = False
+        self.err_detail = err_detail
         self.running, self.after, self.err_code = running, after, err_code  # after: match | none | other | fail
         self.status_calls = 0
 
@@ -59,7 +60,7 @@ class Staging:
         def begin(c, f):
             self.types.append(f.type)
             if self.err_code is not None:
-                c.err(self.err_code, 0)
+                c.err(self.err_code, self.err_detail)
                 return
             self.size = int.from_bytes(f.payload[16:24], "little")
             self.sha = f.payload[24:56]
@@ -186,6 +187,28 @@ def test_low_memory_gets_the_close_the_menu_hint_and_other_failures_do_not(tmp_p
     assert code == 1 and "shut the Rosalina menu" not in err
 
 
+def test_a_trial_in_progress_refuses_the_stage_and_nothing_is_deleted(tmp_path, stage):
+    """AU4a a7: ERR TRIAL at SELF_UPDATE: the console kept its module and any earlier stage, so no text may say "deleted"."""
+    model, console = stage(err_code=frames.ErrorCode.TRIAL, err_detail=1)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "still being tried on the console" in err and "nothing was replaced" in err, (out, err)
+    assert "A keeps this module, X goes back" in err and "deleted" not in err and "UNKNOWN" not in err
+    assert not (tmp_path / "st" / PENDING_LATCH_FILE).exists()  # FAILED never latches
+
+
+def test_a_busy_console_says_try_again_and_an_earlier_stage_is_unchanged(tmp_path, stage):
+    model, console = stage(err_code=frames.ErrorCode.BUSY)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "busy with another job" in err and "staged earlier is unchanged" in err and "try again" in err, (out, err)
+    assert "deleted" not in err
+
+
+def test_any_other_console_error_does_not_claim_the_stage_was_deleted(tmp_path, stage):
+    model, console = stage(err_code=frames.ErrorCode.NO_SPACE)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "did not stage it (no_space)" in err and "deleted" not in err, (out, err)
+
+
 def test_the_number_sent_is_the_manifests_and_zero_without_one(tmp_path, stage):
     model, console = stage()
     code, out, err = run(console, write_build(tmp_path / "a", staged_build(), build_number=4242))
@@ -234,6 +257,7 @@ def test_a_connection_that_drops_mid_stage_is_failed_and_the_file_is_gone(tmp_pa
     assert code == 1 and "staged:" not in out, (out, err)
     assert model.staged is None and model.deleted and frames.T_FS_WRITE_END not in model.types
     assert "did not stage it" in err and "UNKNOWN" not in err
+    assert "staged file is deleted" in err  # a cut upload: the console removed the half file
 
 
 def test_a_lost_end_reply_that_the_console_cannot_vouch_for_latches(tmp_path, stage, isolated_env):

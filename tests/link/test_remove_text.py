@@ -35,6 +35,9 @@ def test_refused_text_says_nothing_was_sent(isolated_env):
         def __exit__(self, *a):
             return False
 
+        def read_only(self, role, call):  # run_remove reads STATUS first (AU4a)
+            return Settled(ResultKind.OK, "ok", "console_reply", value=frames.decode_status(status_payload()))
+
         def self_remove(self):
             return Settled(ResultKind.REFUSED, "link_not_paired", "none", "no key")
 
@@ -45,6 +48,7 @@ def test_refused_text_says_nothing_was_sent(isolated_env):
 
 def test_ctrl_c_during_the_settle_latches_and_prints_unknown(isolated_env):
     from threeds_mcp.config import state_dir
+    from threeds_mcp.link.client import ResultKind, Settled
     from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE
 
     class Fake:
@@ -54,6 +58,9 @@ def test_ctrl_c_during_the_settle_latches_and_prints_unknown(isolated_env):
         def __exit__(self, *a):
             return False
 
+        def read_only(self, role, call):  # run_remove reads STATUS first (AU4a)
+            return Settled(ResultKind.OK, "ok", "console_reply", value=frames.decode_status(status_payload()))
+
         def self_remove(self):
             raise KeyboardInterrupt
 
@@ -61,3 +68,55 @@ def test_ctrl_c_during_the_settle_latches_and_prints_unknown(isolated_env):
     code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, 1), assume_yes=True, link_factory=lambda t: Fake())
     assert code == 1 and "UNKNOWN" in err.getvalue() and "interrupted" in err.getvalue(), err.getvalue()
     assert (state_dir() / PENDING_LATCH_FILE).exists() and KEY.hex() not in err.getvalue()
+
+
+# ---- AU4a a7: a trial in progress, or a STATUS that cannot be read, sends nothing ------------------------------------------
+TRIAL_KEY = KEY
+CAPS_TRIAL = 3 | 1 << 16
+
+
+def remove_with(status_handler, types):
+    """run_remove against a console with the trial bit; ``types`` collects the type of every frame it receives."""
+    def seen(handler):
+        def wrapped(c, f):
+            types.append(f.type)
+            handler(c, f)
+        return wrapped
+
+    console = ScriptedConsole(KEY, lambda c: c.serve({frames.T_STATUS: seen(status_handler), frames.T_SELF_REMOVE: seen(lambda c, f: c.ok()),
+                                                      frames.T_OP_QUERY: lambda c, f: c.ok(bytes([2]))}), caps=CAPS_TRIAL)
+    try:
+        out, err = io.StringIO(), io.StringIO()
+        code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
+                          link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+        return code, out.getvalue(), err.getvalue()
+    finally:
+        console.stop()
+
+
+def trial_status(state, **kw):
+    return status_payload(trial={"trial_state": int(state), **kw})
+
+
+def test_remove_in_a_trial_sends_nothing_and_says_what_to_do():
+    types: list[int] = []
+    code, out, err = remove_with(lambda c, f: c.ok(trial_status(frames.TrialState.PENDING)), types)
+    assert code == 2 and frames.T_SELF_REMOVE not in types, (code, types)
+    assert "still being tried on the console" in err and "A keeps this module, X goes back" in err and "done" not in out
+
+
+def test_remove_with_a_status_that_cannot_be_read_sends_nothing():
+    types: list[int] = []
+
+    def lost(c, f):
+        raise ConnectionError
+
+    code, out, err = remove_with(lost, types)
+    assert code == 2 and frames.T_SELF_REMOVE not in types, (code, types)
+    assert "could not be read" in err and "nothing was sent" in err
+
+
+def test_remove_with_no_trial_open_goes_ahead():
+    types: list[int] = []
+    code, out, err = remove_with(lambda c, f: c.ok(trial_status(frames.TrialState.NONE)), types)
+    assert code == 0 and frames.T_SELF_REMOVE in types, (code, err)

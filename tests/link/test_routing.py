@@ -492,7 +492,7 @@ def test_remove_ok(make):
 
 
 def test_remove_failed(make):
-    console = make(lambda c: c.serve({frames.T_SELF_REMOVE: lambda c, f: c.err(int(frames.ErrorCode.RUNNING_TITLE), 0)}))
+    console = make(lambda c: c.serve({frames.T_SELF_REMOVE: lambda c, f: c.err(int(frames.ErrorCode.RUNNING_TITLE), 0), frames.T_STATUS: lambda c, f: c.ok(status_payload())}))  # remove reads STATUS first (AU4a)
     assert _remove(console, assume_yes=True)[0] == 1
 
 
