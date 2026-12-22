@@ -17,6 +17,7 @@
 #        --pack (release only, size only: the linked file's .code is repacked by the repack tool before the size
 #               check; named release-pack, never the install pair; OFF in every normal build until a console has booted it;
 #               like --measure-launch it deletes an existing out/rosalina.cxi and MANIFEST.json and makes no new install pair)
+#        --measure-nocheats (size only: release + MCP_NO_CHEATS, named release-nocheats, never the install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
 # Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode (a debug
 # set is named debug-<set>):
@@ -51,11 +52,13 @@ SET_launch="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH"                      # L
 SET_old="$SET_release MCP_OLD3DS_OK"                                   # the Old consoles set (MULTI-CONSOLE 5.1): never a release, never in RELEASE_OK
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"             # the only switches a release build may hold
 # MCP_LAUNCH is in no release: RELEASE_OK stays as it is until Guy picks G1 (LAUNCH-FIX-PLAN 10). `--measure-launch` builds release + MCP_LAUNCH
-# only to record its size (out/*-release-launch.*; never copied to the install pair).
+# only to record its size (out/*-release-launch.*; never copied to the install pair). `--measure-nocheats` does the same for
+# release + MCP_NO_CHEATS (CHEAT-OUT: patch P15 leaves Luma's cheat menu out). MCP_NO_CHEATS is in no release either, and a release
+# holds it exactly when it holds MCP_AUTO_UPDATE (NEEDS both ways, check_release_members).
 TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_OLD3DS_OK"
 KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch"
 SETS="h1c h1b full old"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
-NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST"
+NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST MCP_AUTO_UPDATE:MCP_NO_CHEATS"
 
 die() { printf 'build.sh: FAIL: %s\n' "$*" >&2; exit 1; }
 
@@ -65,22 +68,29 @@ set_members() {
     eval "printf '%s' \"\${SET_$var:-}\""
 }
 
+# A list of switches that holds a switch of NEEDS but not the one it needs fails. $1 = a name for the message, $2 = the switches.
+check_needs() {
+    for pair in $NEEDS; do
+        have=${pair%%:*}; need=${pair##*:}
+        case " $2 " in *" $have "*) case " $2 " in *" $need "*) ;; *) die "$1 holds $have but not $need" ;; esac ;; esac
+    done
+}
+
 # Fails before any fetch on an unknown or empty set name, or a set whose switch lacks the one it needs.
 check_set() { # $1 = set name
     case "$1" in ''|*[!a-z0-9-]*) die "debug set '$1' is not a name of [a-z0-9-]+ (known: $KNOWN_SETS)" ;; esac
     case " $KNOWN_SETS " in *" $1 "*) ;; *) die "unknown debug set '$1' (known: $KNOWN_SETS)" ;; esac
-    members=$(set_members "$1")
-    for pair in $NEEDS; do
-        have=${pair%%:*}; need=${pair##*:}
-        case " $members " in *" $have "*) case " $members " in *" $need "*) ;; *) die "set $1 holds $have but not $need" ;; esac ;; esac
-    done
+    check_needs "set $1" "$(set_members "$1")"
 }
 
-# A release build holds only what RELEASE_OK allows.
+# A release build holds only what RELEASE_OK allows. MCP_NO_CHEATS and MCP_AUTO_UPDATE go in together (CHEAT-OUT decision 1):
+# NEEDS covers auto-update without the cut; the second loop covers the cut without auto-update.
 check_release_members() {
     for m in $SET_release; do
         case " $RELEASE_OK " in *" $m "*) ;; *) die "SET_release holds $m, which a release build may not (RELEASE_OK: $RELEASE_OK)" ;; esac
     done
+    check_needs "SET_release" "$SET_release"
+    case " $SET_release " in *" MCP_NO_CHEATS "*) case " $SET_release " in *" MCP_AUTO_UPDATE "*) ;; *) die "SET_release holds MCP_NO_CHEATS but not MCP_AUTO_UPDATE" ;; esac ;; esac
 }
 
 STEP=all; STOCK=0; DEBUG=0; MEASURE=0; PACK=0; DRILL=0; SETNAME=""; HOST_TESTS=1
@@ -90,7 +100,8 @@ while [ $# -gt 0 ]; do
         --stock) STOCK=1 ;;
         --debug) DEBUG=1; SETNAME=full ;;
         --debug=*) DEBUG=1; SETNAME=${1#--debug=}; check_set "$SETNAME" ;;
-        --measure-launch) MEASURE=1 ;;
+        --measure-launch) [ "$MEASURE" = 0 ] || die "two --measure flags"; MEASURE=launch ;;
+        --measure-nocheats) [ "$MEASURE" = 0 ] || die "two --measure flags"; MEASURE=nocheats ;;
         --pack) PACK=1 ;;
         --no-host-tests) HOST_TESTS=0 ;;
         --drill) [ $# -ge 2 ] || die "--drill needs a size"; DRILL=$2; STOCK=1; shift ;;
@@ -107,7 +118,8 @@ if [ "$DRILL" != 0 ]; then NAME=drill; SET=drill
 elif [ "$STOCK" = 1 ]; then NAME=stock; SET=stock
 elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
 elif [ "$PACK" = 1 ]; then NAME=release-pack; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members
-elif [ "$MEASURE" = 1 ]; then NAME=release-launch; SET=release-launch; MEMBERS="$SET_release MCP_LAUNCH"
+elif [ "$MEASURE" = launch ]; then NAME=release-launch; SET=release-launch; MEMBERS="$SET_release MCP_LAUNCH"
+elif [ "$MEASURE" = nocheats ]; then NAME=release-nocheats; SET=release-nocheats; MEMBERS="$SET_release MCP_NO_CHEATS"
 else NAME=release; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members; fi
 # shellcheck disable=SC2086 # $MEMBERS is a word list on purpose
 SWITCHES_JSON=$(printf '%s\n' $MEMBERS | sort | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
@@ -321,6 +333,11 @@ do_build() {
         # a release build carries no probe code: #ifdef and the unset above are the means, this is the proof (M1s-2 review nit 9)
         if [ "$DEBUG" = 0 ] && grep -q 'McpProbe_' "$OUT/nm-$NAME.txt"; then die "release build carries McpProbe_ symbols"; fi
         check_tags "$OUT/nm-$NAME.txt"
+        # CHEAT-OUT: with MCP_NO_CHEATS no engine symbol may stay (the linker drops what nothing calls); without it the menu must be there
+        case " $MEMBERS " in
+            *" MCP_NO_CHEATS "*) if grep -q -E ' (Cheat_|RosalinaMenu_Cheats|cheatBuffer)' "$OUT/nm-$NAME.txt"; then die "MCP_NO_CHEATS build still carries cheat symbols"; fi ;;
+            *) grep -q ' RosalinaMenu_Cheats' "$OUT/nm-$NAME.txt" || die "build without MCP_NO_CHEATS has lost RosalinaMenu_Cheats" ;;
+        esac
     fi
     if [ "$STOCK" = 0 ]; then
         # stack check (PLAN 12, glue rule): worst path per thread entry from the call-graph files patch P1 asks GCC for
@@ -392,7 +409,7 @@ do_pc() {
         rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
-    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-launch"; [ "$PACK" = 0 ] || flags="$flags --pack"
+    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-$MEASURE"; [ "$PACK" = 0 ] || flags="$flags --pack"
     [ "$HOST_TESTS" = 1 ] || flags="$flags --no-host-tests"
     [ "$DRILL" = 0 ] || flags="$flags --drill $DRILL"
     # S2-1: the lossless host fixture is generated (git-ignored, 895 KB), here on the Mac, before the tree goes to the PC; the list

@@ -1,0 +1,58 @@
+diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main.c
+index cfaac9d..9abb339 100644
+--- a/sysmodules/rosalina/source/main.c
++++ b/sysmodules/rosalina/source/main.c
+@@ -285,7 +285,9 @@ int main(void)
+         svcBreak(USERBREAK_ASSERT);
+ 
+     Draw_Init();
++#ifndef MCP_NO_CHEATS
+     Cheat_SeedRng(svcGetSystemTick());
++#endif
+     ScreenFiltersMenu_LoadConfig();
+     SysConfigMenu_LoadConfig();
+     Mcp_Init(); // Rosalina-MCP (patch P3)
+diff --git a/sysmodules/rosalina/source/menu.c b/sysmodules/rosalina/source/menu.c
+index 218b947..45f0535 100644
+--- a/sysmodules/rosalina/source/menu.c
++++ b/sysmodules/rosalina/source/menu.c
+@@ -375,7 +375,9 @@ void menuThreadMain(void)
+         if (menuShouldExit)
+             continue;
+ 
++#ifndef MCP_NO_CHEATS
+         Cheat_ApplyCheats();
++#endif
+ 
+         u32 kHeld = scanHeldKeys();
+ 
+diff --git a/sysmodules/rosalina/source/menus.c b/sysmodules/rosalina/source/menus.c
+index 84577de..be7601d 100644
+--- a/sysmodules/rosalina/source/menus.c
++++ b/sysmodules/rosalina/source/menus.c
+@@ -53,7 +53,9 @@ Menu rosalinaMenu = {
+     {
+         { "Take screenshot", METHOD, .method = &RosalinaMenu_TakeScreenshot },
+         { "Screen filters...", MENU, .menu = &screenFiltersMenu },
++#ifndef MCP_NO_CHEATS
+         { "Cheats...", METHOD, .method = &RosalinaMenu_Cheats },
++#endif
+         { "", METHOD, .method = PluginLoader__MenuCallback},
+         { "New 3DS menu...", MENU, .menu = &N3DSMenu, .visibility = &menuCheckN3ds },
+         { "Process list", METHOD, .method = &RosalinaMenu_ProcessList },
+diff --git a/sysmodules/rosalina/source/plugin/plgloader.c b/sysmodules/rosalina/source/plugin/plgloader.c
+index c560a05..5e3420d 100644
+--- a/sysmodules/rosalina/source/plugin/plgloader.c
++++ b/sysmodules/rosalina/source/plugin/plgloader.c
+@@ -87,7 +87,11 @@ void        PluginLoader__UpdateMenu(void)
+         "Plugin Loader: [Enabled]"
+     };
+ 
++#ifdef MCP_NO_CHEATS
++    rosalinaMenu.items[2].title = status[PluginLoaderCtx.isEnabled]; /* the Cheats row is not there: the plugin loader row moves up */
++#else
+     rosalinaMenu.items[3].title = status[PluginLoaderCtx.isEnabled];
++#endif
+ }
+ 
+ static ControlApplicationMemoryModeOverrideConfig g_memorymodeoverridebackup = { 0 };

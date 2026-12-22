@@ -78,3 +78,51 @@ def test_no_set_defines_a_switch_with_a_value():
     text = (RM / "build.sh").read_text(encoding="utf-8")
     assert not re.search(r"-D\$?\{?[A-Za-z_]*\}?=1", text)
     assert subprocess.run(["grep", "-q", "MCP_DEBUG", str(RM / "build.sh")]).returncode == 0
+
+
+# CHEAT-OUT C1-C4: a release holds MCP_NO_CHEATS exactly when it holds MCP_AUTO_UPDATE (one rule, four outcomes).
+def tree_with_release(tmp_path, extra: str):
+    """A scratch build.sh whose SET_release and RELEASE_OK also hold `extra` (RELEASE_OK must not be what refuses it)."""
+    from tests.rosalina.test_build_number import make_tree
+
+    tree = make_tree(tmp_path / "t")
+    path = tree / "rosalina-mcp" / "build.sh"
+    text = path.read_text(encoding="utf-8")
+    for name in ("SET_release", "RELEASE_OK"):
+        text, count = re.subn(rf'^({name}=")([^"]*)"', rf'\g<1>\g<2> {extra}"', text, count=1, flags=re.M)
+        assert count == 1, name
+    path.write_text(text, encoding="utf-8")
+    return tree
+
+
+def check_members(env, tree):
+    script = 'set -eu; set -- lib; . "$0"; check_release_members; echo MEMBERS_OK'
+    return subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_c1_a_release_with_auto_update_but_the_cheat_menu_in_is_refused(env, tmp_path):
+    tree = tree_with_release(tmp_path, "MCP_AUTO_UPDATE")
+    done = sh(env, tree, "build")
+    assert done.returncode != 0 and "MCP_AUTO_UPDATE" in done.stderr and "MCP_NO_CHEATS" in done.stderr, done.stderr
+    assert check_members(env, tree).returncode != 0
+
+
+def test_c2_a_release_cannot_lose_the_cheat_menu_without_auto_update(env, tmp_path):
+    tree = tree_with_release(tmp_path, "MCP_NO_CHEATS")
+    done = sh(env, tree, "build")
+    assert done.returncode != 0 and "MCP_AUTO_UPDATE" in done.stderr and "MCP_NO_CHEATS" in done.stderr, done.stderr
+    assert check_members(env, tree).returncode != 0
+
+
+def test_c3_both_switches_together_pass_the_release_rule(env, tmp_path):
+    tree = tree_with_release(tmp_path, "MCP_AUTO_UPDATE MCP_NO_CHEATS")
+    done = check_members(env, tree)
+    assert done.returncode == 0 and "MEMBERS_OK" in done.stdout, done.stderr
+
+
+def test_c4_todays_release_holds_neither_switch():
+    release = table_value("SET_release").split()
+    assert "MCP_AUTO_UPDATE" not in release and "MCP_NO_CHEATS" not in release
+    assert set(release) <= set(table_value("RELEASE_OK").split())
+    assert not {"MCP_AUTO_UPDATE", "MCP_NO_CHEATS"} & set(table_value("RELEASE_OK").split())
