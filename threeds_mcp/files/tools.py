@@ -171,6 +171,20 @@ def scrub_path(path: str) -> str:
     return "/".join(TITLE_MASK if TITLE_NAME.fullmatch(part) else part for part in path.split("/"))
 
 
+def _find_incomplete(state: dict[str, Any]) -> str:
+    """The ``incomplete: <reason>; `` text a find reply starts with when something was not read, else an empty text."""
+    reasons: list[str] = []
+    if state["unread"]:
+        reasons.append(f"{state['unread']} folder(s) could not be listed (first: {state['error']})")
+    if state["link_lost"]:
+        reasons.append("the walk's time ran out in a folder's listing" if state["budget_end"] else f"the link dropped ({state['error']})")
+    elif state["budget_end"]:
+        reasons.append("the walk's time ran out")
+    elif state["truncated"]:
+        reasons.append("stopped at max_entries, more entries or folders are left")
+    return f"incomplete: {'; '.join(reasons)}; " if reasons else ""
+
+
 def shown_entries(policy: Policy, canon: str, entries: Iterable[Any]) -> list[Any]:
     """The entries of a listing of ``canon`` as the user may see them: title ids scrubbed; game file names hidden in a folder
     that only the list scope opened."""
@@ -346,7 +360,8 @@ def build_link_file_tools(
         if decision.refusal is None and (barred := link_files.read_refusal("list", target)) is not None:
             return render(barred, f"find under {scrub_path(root)}")
         needle = pattern.casefold()
-        state: dict[str, Any] = {"matches": [], "seen": 0, "skipped": 0, "truncated": False, "budget_end": False, "error": None}
+        state: dict[str, Any] = {"matches": [], "seen": 0, "skipped": 0, "truncated": False, "budget_end": False, "error": None,
+                 "unread": 0, "link_lost": False}
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             ops = FsOps(lk)
@@ -363,10 +378,19 @@ def build_link_file_tools(
                     break
                 got = ops.list(folder, left)
                 if got.kind is not link.ResultKind.OK:
+                    out_of_time = lk.clock.now() >= end
+                    if got.code == "link_lost":
+                        if folder == target and not out_of_time:
+                            return got  # the link really dropped at the root: FAILED, and only then is the route marked lost
+                        state["truncated"] = state["link_lost"] = True
+                        state["budget_end"] = out_of_time
+                        state["error"] = state["error"] or f"{scrub_path(folder)}: {got.code}"
+                        break
                     if folder == target:
                         return got
-                    state["error"] = f"{scrub_path(folder)}: {got.code}"
-                    break
+                    state["unread"] += 1  # one folder the console could not list (gone mid walk, ...): the walk goes on
+                    state["error"] = state["error"] or f"{scrub_path(folder)}: {got.code}"
+                    continue
                 hide = link_files.policy.hides_images(f"sdmc:{folder}")
                 for entry in got.value:  # type: ignore[union-attr]
                     if state["seen"] >= max_entries:
@@ -380,8 +404,8 @@ def build_link_file_tools(
                         state["matches"].append({"path": scrub_path(child), "size": entry.size, "is_dir": entry.is_dir, "mtime": entry.mtime})
                     if entry.is_dir and depth < max_depth:
                         queue.append((child, depth + 1))
-                if state["seen"] >= max_entries:
-                    state["truncated"] = True
+                if state["seen"] >= max_entries and queue:
+                    state["truncated"] = True  # a folder is still queued; an entry left out was marked above
             return link.Settled(link.ResultKind.OK, "ok", "console_reply")
 
         def done(settled: link.Settled) -> ToolResult:
@@ -389,9 +413,9 @@ def build_link_file_tools(
             if settled.kind is not link.ResultKind.OK:
                 return render(settled, f"find under {shown}")
             extra = {"error": state["error"]} if state["error"] else {}
-            return ok(f"{len(state['matches'])} matches in {state['seen']} entries under {shown}", matches=state["matches"],
-                      seen=state["seen"], skipped=state["skipped"], truncated=state["truncated"], budget_end=state["budget_end"],
-                      route="link", **extra)
+            return ok(f"{_find_incomplete(state)}{len(state['matches'])} matches in {state['seen']} entries under {shown}",
+                      matches=state["matches"], seen=state["seen"], skipped=state["skipped"], unread=state["unread"],
+                      truncated=state["truncated"], budget_end=state["budget_end"], route="link", **extra)
 
         return await runner.run(session, "n3ds_find", f"find under {scrub_path(root)}", call, decision=decision, render_with=done,
                                 margin_s=FILE_MARGIN_S)
