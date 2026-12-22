@@ -283,6 +283,12 @@ def test_a_screen_step_needs_a_context_first():
     assert parse(with_steps('do = "catch"', 'do = "screenshot"', final=CATCH_FINALLY))
 
 
+@pytest.mark.parametrize("step", ['do = "home_back"', 'do = "hold"\nsteps = [{ buttons = ["A"], ms = 100 }]'])
+def test_home_back_and_hold_are_actions_that_end_the_closed_proof(step):
+    mark = f'do = "mark"\nlog = "{EDGES}"'
+    refused(held('do = "close"', step, mark), "proven closed")
+
+
 def test_step_ids_are_unique_slugs():
     refused(with_steps('do = "sleep"\nseconds = 1\nid = "a"', 'do = "sleep"\nseconds = 1\nid = "a"'), "used twice")
     refused(with_steps('do = "sleep"\nseconds = 1\nid = "A b"'), "id must be")
@@ -328,12 +334,12 @@ def test_the_number_check_parses_whole_and_fills_its_defaults():
     recipe = parse(number_step(FULL_NUMBER))
     step = next(s for s in recipe.steps if s.do == "expect_log")
     assert step.params["check"] == {
-        "number": {"after": "fps ", "op": ">=", "value": 29.5, "which": "any", "skip_first": 2, "skip_last": 3}
+        "number": {"after": "fps ", "op": ">=", "value": 29.5, "which": "any", "skip_first": 2, "skip_last": 3, "min_lines": 1}
     }
     short = parse(number_step('{ after = "fps ", op = "<", value = 3 }'))
     step = next(s for s in short.steps if s.do == "expect_log")
     assert step.params["check"]["number"] == {
-        "after": "fps ", "op": "<", "value": 3, "which": "all", "skip_first": 0, "skip_last": 0
+        "after": "fps ", "op": "<", "value": 3, "which": "all", "skip_first": 0, "skip_last": 0, "min_lines": 1
     }  # fmt: skip
 
 
@@ -358,3 +364,8 @@ def test_the_number_check_refuses_a_bad_table(body, match):
 
 def test_a_check_names_five_keys_and_exactly_one():
     refused(number_step('{ after = "a", op = "<", value = 1 }').replace("check = {", 'check = { contains = "x",'), "exactly one of contains, absent, lines, csv_count, number")
+
+
+@pytest.mark.parametrize("bad", ["0", "1001", "1.5", "true"])
+def test_min_lines_is_a_whole_number_from_1_to_1000(bad):
+    refused(number_step(f'{{ after = "fps ", op = ">=", value = 29, min_lines = {bad} }}'), "min_lines")

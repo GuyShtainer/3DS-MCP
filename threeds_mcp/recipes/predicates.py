@@ -90,6 +90,27 @@ def check_memory(check: Mapping[str, Any], first: Any, second: Any = None) -> Ch
     return CheckResult(ok_, first, f"{op} {expected!r}", "" if ok_ else f"observed {first!r}, expected {op} {expected!r}")
 
 
+def check_samples(check: Mapping[str, Any], samples: Any) -> CheckResult:
+    """``hold``'s check ``{symbol, op, value?}`` on the tool's sample records. Only a record with ``during`` true and no
+    error counts. ``changed``/``same`` compare the first and the last of those; a numeric operator uses the last."""
+    symbol, op = str(check.get("symbol", "")), str(check.get("op", ""))
+    seen: list[Any] = []
+    for record in samples or ():
+        if record.get("during") is True and not record.get("error") and symbol in (record.get("values") or {}):
+            seen.append(peek_value(record, symbol))
+    pair = op in ("changed", "same")
+    expected = f"{symbol} {op}" if pair else f"{symbol} {op} {check.get('value')!r}"
+    if len(seen) < (2 if pair else 1):
+        return CheckResult(False, seen, expected, f"no sample inside the hold ({len(seen)} of {2 if pair else 1} needed hold {symbol})")
+    if pair:
+        ok_ = (seen[0] == seen[-1]) is (op == "same")
+        observed: Any = [seen[0], seen[-1]]
+    else:
+        value, observed = check.get("value"), seen[-1]
+        ok_ = isinstance(observed, str) is isinstance(value, str) and compare(op, observed, value)
+    return CheckResult(ok_, observed, expected, "" if ok_ else f"observed {observed!r}, expected {expected}")
+
+
 def check_probe(check: Mapping[str, Any], data: Mapping[str, Any]) -> CheckResult:
     """``expect_probe``'s check: ``{field, op, value}`` with a dotted field of the probe tool's result data."""
     path = str(check.get("field", ""))
@@ -226,7 +247,8 @@ def _plain_number(line: str, start: int) -> re.Match[str] | None:
 
 
 def _number(spec: Mapping[str, Any], lines: list[str], notes: tuple[str, ...]) -> CheckResult:
-    """The figure right after ``after`` in each line that holds it, minus the first ``skip_first`` and last ``skip_last`` of those lines."""
+    """The figure right after ``after`` in each line that holds it, minus the first ``skip_first`` and last ``skip_last`` of those lines.
+    Fewer than ``min_lines`` left is false."""
     after, op, value = str(spec.get("after", "")), str(spec.get("op", "")), spec.get("value")
     which, first, last = str(spec.get("which", "all")), int(spec.get("skip_first", 0)), int(spec.get("skip_last", 0))
     expected = f"{which} {op} {value!r}"
@@ -236,6 +258,9 @@ def _number(spec: Mapping[str, Any], lines: list[str], notes: tuple[str, ...]) -
     kept = held[first : len(held) - last] if last else held[first:]
     if not kept:
         return CheckResult(False, None, expected, f"nothing left of {len(held)} line(s) after skipping {first} and {last}", notes)
+    least = int(spec.get("min_lines", 1))
+    if len(kept) < least:
+        return CheckResult(False, len(kept), expected, f"{len(kept)} line(s) left, {least} needed", notes)
     numbers: list[float] = []
     for line in kept:
         at = line.index(after) + len(after)

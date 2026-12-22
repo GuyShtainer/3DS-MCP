@@ -74,7 +74,7 @@ def test_each_overrun_equals_its_named_constants():
     assert (gdb, screen) == (11.0, 4.0)
     expected = {
         **dict.fromkeys(["expect_memory", "build", "processes", "launch", "catch", "catch_end", "close", "context", "clock", "hang",
-                         "break", "watchpoint", "var", "crash_check"], gdb),
+                         "break", "watchpoint", "var", "crash_check", "wait_value", "home_back", "hold"], gdb),
         **dict.fromkeys(["screenshot", "wait_change", "expect_screen"], screen),
         "install": steps_module.INSTALL_OVERRUN_S,
         **dict.fromkeys(["press", "sequence", "touch", "swipe", "home", "health", "mark", "expect_log", "pull", "list",
@@ -89,7 +89,8 @@ def test_each_overrun_equals_its_named_constants():
 def test_every_step_type_names_its_tools_and_kind_as_the_table_does():
     kinds = {t.do: t.kind for t in STEP_TYPES.values()}
     assert kinds["install"] == "irreversible" and kinds["close"] == "irreversible" and kinds["sleep"] == "host"
-    assert all(kinds[d] == "act" for d in ("launch", "catch", "context", "press", "sequence", "touch", "swipe", "home", "hang"))
+    assert all(kinds[d] == "act" for d in ("launch", "catch", "context", "press", "sequence", "touch", "swipe", "home", "hang", "home_back", "hold"))
+    assert kinds["wait_value"] == "observe"
     assert STEP_TYPES["mark"].tools == ("n3ds_exists", "n3ds_get")
     assert {d for d, t in STEP_TYPES.items() if t.held} == {"health", "mark", "expect_log", "pull"}
     assert {d for d, t in STEP_TYPES.items() if t.proves_closed} == {"install", "close", "processes"}
@@ -899,3 +900,89 @@ def test_the_test_doubles_wait_price_equals_the_real_wait_budget():
     for timeout in (1, 30, 120):
         args = {"timeout_s": timeout}
         assert _wait_budget(args).deadline_s == real.budget_for(args).deadline_s == timeout + 22
+
+
+# ---------------------------------------------------------------- AT5b.1: wait_value and home_back
+def _typed_manifest():
+    base = make_manifest()
+    return dataclasses.replace(base, symbols=(*base.symbols, SymbolSpec("g_score", 0x123000, 4, "i32"), SymbolSpec("g_flag", 0x123004, 1, "u8"),
+                                              SymbolSpec("g_name", 0x123008, 8, "char[8]")))
+
+
+def _wait_text(body: str) -> str:
+    return MINI + f'[[step]]\ndo = "wait_value"\n{body}\n'
+
+
+def test_wait_value_takes_a_negative_value_of_a_signed_symbol_and_never_sends_already_ok():
+    got = run_plan(_wait_text('name = "g_score"\nop = "ge"\nvalue = -1\nalready_ok = true'), "mini", manifest=_typed_manifest())
+    (call,) = got.main_steps[-1].calls
+    assert call.tool == "n3ds_wait_value" and "already_ok" not in call.args
+    assert {k: call.args[k] for k in ("app", "name", "op", "value")} == {"app": "testapp", "name": "g_score", "op": "ge", "value": -1}
+
+
+@pytest.mark.parametrize("body, words", [
+    ('name = "g_flag"\nvalue = 256', "does not fit"),
+    ('name = "g_flag"\nop = "ge"\nvalue = -1', "does not fit"),
+    ('name = "g_name"\nvalue = 1', "takes an integer symbol.*a hold with check op changed or same"),
+    ('name = "g_shot"\nop = "changed"', "takes an integer symbol"),
+])
+def test_wait_value_refuses_at_plan_time_what_the_tool_would(body, words):
+    refused("mismatch", words, text=_wait_text(body), name="mini", manifest=_typed_manifest())
+
+
+def test_wait_value_needs_a_value_unless_changed():
+    refused("invalid", "needs a value", text=_wait_text('name = "g_score"'), name="mini", manifest=_typed_manifest())
+    assert run_plan(_wait_text('name = "g_score"\nop = "changed"'), "mini", manifest=_typed_manifest())
+
+
+def test_home_back_asks_what_home_asks():
+    got = run_plan(MINI + '[[step]]\ndo = "home_back"\naway_s = 5\n', "mini")
+    step = got.main_steps[-1]
+    assert dict(step.calls[0].args) == {"app": "testapp", "away_s": 5}
+    assert step.guard_question == "n3ds_home_and_back asks you to confirm in the guard window (the home context)"
+
+
+def test_the_ranges_the_step_table_copies_are_the_tools_own():
+    from threeds_mcp.gdb import comeback, waitvalue
+
+    assert steps_module.WAIT_VALUE_POLL_MS == (waitvalue.POLL_MS_MIN, waitvalue.POLL_MS_MAX)
+    assert steps_module.AWAY_S == (comeback.AWAY_MIN_S, comeback.AWAY_MAX_S)
+
+
+# ---------------------------------------------------------------- AT5b.2: hold
+def _hold_text(body: str, ms: int = 2000) -> str:
+    return MINI + f'[[step]]\ndo = "hold"\nsteps = [{{ buttons = ["A"], ms = {ms} }}, {{ touch = [10, 10], ms = 50 }}]\n{body}\n'
+
+
+TWO_READS = 'samples = [{ ms = 500, read = ["g_frame"] }, { ms = 1500, read = ["g_frame"] }]\n'
+
+
+def test_a_hold_plans_and_never_sends_its_check():
+    got = run_plan(_hold_text(TWO_READS + 'check = { symbol = "g_frame", op = "changed" }'), "mini")
+    (call,) = got.main_steps[-1].calls
+    assert call.tool == "n3ds_hold" and "check" not in call.args and len(call.args["samples"]) == 2
+
+
+@pytest.mark.parametrize("body, code, words", [
+    ('check = { symbol = "g_frame", op = "==", value = 1 }', "invalid", "needs g_frame in at least 1"),
+    ('samples = [{ ms = 500, read = ["g_frame"] }]\ncheck = { symbol = "g_frame", op = "same" }', "invalid", "at least 2"),
+    (TWO_READS + 'check = { symbol = "g_frame", op = "==", value = "x" }', "mismatch", "must be a number"),
+    ('samples = [{ ms = 500, read = ["g_nothing"] }]', "mismatch", "not in the manifest"),
+    ('samples = [{ ms = 9000, read = ["g_frame"] }]', "invalid", "ms is a whole number"),
+])
+def test_a_hold_is_refused_at_plan_time(body, code, words):
+    refused(code, words, text=_hold_text(body), name="mini")
+
+
+def test_a_hold_over_the_manifests_max_hold_ms_is_refused_and_zero_means_no_plan_limit():
+    refused("mismatch", "max_hold_ms is 1000", text=_hold_text(""), name="mini", manifest=make_manifest(max_hold_ms=1000))
+    assert run_plan(_hold_text(""), "mini", manifest=make_manifest(max_hold_ms=0))
+
+
+@pytest.mark.parametrize("step, words", [
+    ('steps = [{ buttons = ["HOME"], ms = 100 }]', "HOME"),
+    ('steps = [{ buttons = ["A"], ms = 2001 }]', "from 17 to 2000"),
+    ('steps = [{ buttons = ["A"], ms = 100 }]\ncheck = { symbol = "g_frame", op = "same", value = 1 }', "takes no value"),
+])
+def test_a_bad_hold_step_does_not_parse(step, words):
+    refused("invalid", words, text=MINI + f'[[step]]\ndo = "hold"\n{step}\n', name="mini")

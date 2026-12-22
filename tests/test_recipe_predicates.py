@@ -230,3 +230,43 @@ def test_m15_all_looks_at_every_line_not_the_first_only():
     res = pred.check_log(_num(op=">=", value=29), log)
     assert not res.ok and res.observed == 12
     assert pred.check_log(_num(op=">=", value=12), log).ok
+
+
+# ---- AT5b.2, T16: the check of a hold on its samples at 500 and 1500 ms ----------------------------------------------
+def _rows(first, second, **second_extra):
+    def row(ms, value):
+        return {"ms": ms, "kind": "read", "during": True, "values": {"g_x": {"type": "u32", "value": value}}}
+
+    return [row(500, first), {**row(1500, second), **second_extra}]
+
+
+@pytest.mark.parametrize("first, second, op, value, want", [
+    (5, 9, "changed", None, True), (5, 9, "same", None, False),
+    (5, 5, "changed", None, False), (5, 5, "same", None, True),
+    (5, 9, ">=", 9, True), (9, 5, ">=", 9, False),
+    ("00ff", "00fe", "changed", None, True),
+])
+def test_t16_a_hold_check_on_two_samples(first, second, op, value, want):
+    check = {"symbol": "g_x", "op": op, **({} if value is None else {"value": value})}
+    assert pred.check_samples(check, _rows(first, second)).ok is want
+
+
+@pytest.mark.parametrize("extra", [{"during": False}, {"error": "no answer"}])
+@pytest.mark.parametrize("op", ["changed", "same"])
+def test_t16_a_sample_outside_the_hold_or_failed_does_not_count(extra, op):
+    got = pred.check_samples({"symbol": "g_x", "op": op}, _rows(5, 9, **extra))
+    assert not got.ok and "no sample inside the hold" in got.text
+
+
+def test_a_hold_check_without_samples_is_false():
+    assert not pred.check_samples({"symbol": "g_x", "op": "==", "value": 0}, []).ok
+
+
+# ---- AT5b.3 (ruling m4): a smallest number of lines ------------------------------------------------------------------
+@pytest.mark.parametrize("count, want", [(7, False), (8, True)])
+def test_min_lines_counts_the_lines_left_after_the_skips(count, want):
+    check = {"number": {"after": "fps ", "op": ">=", "value": 29, "skip_first": 2, "skip_last": 2, "min_lines": 4}}
+    got = pred.check_log(check, pred.log_region(b"fps 30\n" * count, "file", None))
+    assert got.ok is want
+    if not want:
+        assert got.text == "3 line(s) left, 4 needed"

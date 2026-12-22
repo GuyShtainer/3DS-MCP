@@ -40,7 +40,7 @@ def test_launch_that_sent_state_is_running(do):
     assert run((do, "REFUSED", False), state="not_running").state == "not_running"
 
 
-@pytest.mark.parametrize("do", sorted(INPUT_STEPS))
+@pytest.mark.parametrize("do", sorted(INPUT_STEPS - {"home_back"}))  # an OK home_back proves the app runs: its own test below
 def test_input_while_not_running_is_unknown(do):
     tr = run((do, "OK", True), state="not_running")
     assert tr.state == "unknown" and tr.launch_or_input
@@ -83,3 +83,16 @@ def test_close_skip_rule():
     assert run(state="running").close_skip_reason() == ""
     assert run(("press", "OK", True)).close_skip_reason() == ""  # unknown with an earlier input
     assert run(("ask_human", "OK", False)).close_skip_reason()  # unknown, nothing sent earlier
+
+
+@pytest.mark.parametrize("cls, sent, state, want", [
+    ("OK", True, "unknown", "running"),
+    ("OK", True, "not_running", "running"),
+    ("FAILED", True, "running", "unknown"),
+    ("UNKNOWN", True, "running", "unknown"),
+    ("REFUSED", False, "running", "running"),
+])
+def test_home_back_is_running_only_when_ok(cls, sent, state, want):
+    tr = run(("home_back", cls, sent), state=state)
+    assert tr.state == want
+    assert tr.launch_or_input is (sent and cls != "UNKNOWN")

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
 from tests.recipe_rf_support import ALL_FLAGS, MINI, SMOKE, TESTAPP_TITLE_ID, flags_of, make_manifest, sdk_validator, shipped_manifest
 from threeds_mcp.config import ConsoleConfig, config_dir, write_console_config
+from threeds_mcp.manifests.schema import SymbolSpec
 from threeds_mcp.recipes.plan import plan, tool_parameters
 from threeds_mcp.recipes.schema import RecipeError, parse_recipe
 from threeds_mcp.recipes.steps import STEP_TYPES
@@ -77,6 +81,9 @@ EXTRA = {
     "swipe": ('do = "swipe"\nx0 = 10\ny0 = 10\nx1 = 50\ny1 = 50\nms = 300', ""),
     "expect_screen": ('do = "expect_screen"\ntemplate = "title_screen"', ""),
     "home": ('do = "home"', ""),
+    "home_back": ('do = "home_back"\naway_s = 5', ""),
+    "hold": ('do = "hold"\nsteps = [{ buttons = ["A"], ms = 500 }]', ""),
+    "wait_value": ('do = "wait_value"\nname = "g_frame"\nvalue = 1', ""),
     "health": ('do = "health"', ""),
     "sleep": ('do = "sleep"\nseconds = 2', ""),
     "list": ('do = "list"\npath = "sdmc:/3ds-mcp/testapp/"', ""),
@@ -125,6 +132,28 @@ def test_n8_reset_and_threedsx_plan_against_the_real_wired_specs_under_the_irrev
     got = run(real, IRREV + '[[step]]\ndo = "threedsx"\nfile = { input = "f" }\n', inputs={"f": "/work/tool.3dsx"})
     call = got.steps[-1].calls[0]
     assert call.tool == "n3ds_3dsx_run" and call.args["route"] == "3dslink" and call.args["local_file"] == "/work/tool.3dsx"
+
+
+# ---------------------------------------------------------------- AT5b: the worked example of FORMAT.md, planned
+FORMAT_MD = Path(__file__).resolve().parents[1] / "threeds_mcp" / "recipes" / "FORMAT.md"
+
+
+def test_the_worked_example_of_format_md_plans_against_the_real_specs(real):
+    """Read from the file, so it cannot go stale: the app `demo` is invented, its title id a listed fake."""
+    text = next(block for block in re.findall(r"```toml\n(.*?)```", FORMAT_MD.read_text(), re.S) if "format = 1" in block)
+    manifest = make_manifest(
+        name="demo", title_id="000400000F3DE7E0", process_name="demoapp", max_hold_ms=9800,
+        logs=("sdmc:/3ds-mcp/demo/speed.txt",),
+        symbols=(SymbolSpec("g_score", 0x121000, 4, "u32"), SymbolSpec("g_build_id", 0x11F1A8, 64, "char[64]")),
+    )  # fmt: skip
+    flags = flags_of(*ALL_FLAGS, "log_read_running", *{f for spec in real.values() for f in spec.required_flags})
+    recipe = parse_recipe("speed", text.encode(), log_read_running=True)
+    got = plan(recipe, manifest, real, shown(real, Group.ALL), sdk_validator(), flags, {}, parameters=tool_parameters)
+    kinds = [p.step.do for p in got.main_steps]
+    assert kinds == ["launch", "screenshot", "build", "hold"] + ["mark", "hold", "expect_log"] * 2
+    holds = [p.step for p in got.main_steps if p.step.do == "hold"]
+    assert [sum(s["ms"] for s in h.params["steps"]) for h in holds] == [5000, 9500, 9500]
+    assert [bool(h.params.get("samples")) for h in holds] == [True, False, False]
 
 
 # ---------------------------------------------------------------- K7-4 A1: the finally cap is 300 s
