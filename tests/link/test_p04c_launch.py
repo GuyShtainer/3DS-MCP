@@ -860,3 +860,123 @@ def test_cref_with_no_manifest_needs_the_typed_sentence_and_sends_nothing_withou
     monkeypatch.setattr(p04c_launch, "_build_set", lambda number: None)
     code, result, asked, sent = run_cref(fake, tmp_path, monkeypatch)  # the scripted answer to a free question is ""
     assert code == 1 and sent == [] and any(p04c_launch.REFUSES_CLOSES in text for text in asked) and "not confirmed" in result["outcome"], result
+
+
+# ---- SITFIX M3: a launch row's UNKNOWN locks like any other, and a row does not start at a latch or a held console ----------------
+def _pending_entries():
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server import latchfiles
+
+    return latchfiles.read_entries(state_dir() / latchfiles.PENDING_LATCH_FILE)
+
+
+class StubLink:
+    """A link whose APP_LAUNCH answers ``settled``; any other call is a test error."""
+
+    def __init__(self, settled):
+        self.settled, self.launches = settled, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def app_launch(self, *a, **k):
+        self.launches += 1
+        return self.settled
+
+
+def _main_with(tmp_path, row, factory, *more):
+    return p04c_launch.main(["--row", row, "--host", "127.0.0.1", "--run-dir", str(tmp_path), *more], deps_for(), factory)
+
+
+def test_an_unknown_launch_writes_one_latch_entry_that_names_the_row_and_says_the_server_is_locked(isolated_env, tmp_path):
+    stub = StubLink(link.Settled(link.ResultKind.UNKNOWN, "launch_unproven", "none"))
+    assert _main_with(tmp_path, "R5", lambda _p: stub, "--ns-flags", "4") == 1
+    entries = _pending_entries()
+    assert entries is not None and len(entries) == 1 and "R5" in entries[0].text and "launch_unproven" in entries[0].text
+    result = json.loads((tmp_path / "p04c_r5.json").read_text())
+    assert "the server is locked" in result["outcome"] and "c in the guard window" in result["outcome"], result
+
+
+def test_an_ok_launch_writes_no_latch(isolated_env, tmp_path, monkeypatch):
+    stub = StubLink(link.Settled(link.ResultKind.OK, "ok", "console_reply", value=types.SimpleNamespace(caught=False, pm_flags=0)))
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: False)
+    _main_with(tmp_path, "R5", lambda _p: stub, "--ns-flags", "4")
+    assert stub.launches == 1 and _pending_entries() is None
+
+
+def test_a_latch_that_cannot_be_written_is_said_in_the_stop_text_never_swallowed(isolated_env, tmp_path, monkeypatch):
+    def broken(*a, **k):
+        raise OSError("disk")
+
+    monkeypatch.setattr("threeds_mcp.server.latchfiles.write_pending", broken)
+    stub = StubLink(link.Settled(link.ResultKind.UNKNOWN, "launch_unproven", "none"))
+    assert _main_with(tmp_path, "R5", lambda _p: stub, "--ns-flags", "4") == 1
+    result = json.loads((tmp_path / "p04c_r5.json").read_text())
+    assert "could NOT be written" in result["outcome"] and "by hand" in result["outcome"], result
+
+
+def test_cref_unknown_writes_the_latch_and_a_policy_refusal_does_not(fake, tmp_path, monkeypatch, isolated_env):
+    code, result, _asked, _sent = run_cref(fake, tmp_path, monkeypatch, settled=link.Settled(link.ResultKind.UNKNOWN, "home_unproven", "console_reply"))
+    entries = _pending_entries()
+    assert code == 1 and entries is not None and len(entries) == 1 and "CREF" in entries[0].text and "home_unproven" in entries[0].text
+    assert "the server is locked" in result["outcome"]
+
+
+def test_cref_policy_with_another_detail_stops_without_a_latch(fake, tmp_path, monkeypatch, isolated_env):
+    code, _result, _asked, _sent = run_cref(fake, tmp_path, monkeypatch, settled=link.Settled(link.ResultKind.FAILED, "policy", "console_reply", detail=0x4401))
+    assert code == 1 and _pending_entries() is None
+
+
+@pytest.mark.parametrize("kind", ["pending", "guard", "unreadable"])
+def test_a_row_does_not_start_at_a_set_latch(isolated_env, tmp_path, capsys, kind):
+    from tests.rosalina.test_consolehold import plant
+    from threeds_mcp.config import state_dir
+
+    path = plant(state_dir(), kind)
+    before = path.read_bytes()
+    made: list[int] = []
+    assert _main_with(tmp_path, "R5", lambda _p: made.append(1) or NoLink(), "--ns-flags", "4") == 1
+    assert made == [] and list(tmp_path.glob("*.json")) == [] and path.read_bytes() == before
+    assert "locked after an unclear answer" in capsys.readouterr().err
+
+
+def test_a_row_does_not_start_while_another_process_holds_the_console(isolated_env, tmp_path, capsys):
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.machinelock import MachineLock
+
+    other = MachineLock(state_dir())
+    assert other.acquire() is None
+    made: list[int] = []
+    try:
+        assert _main_with(tmp_path, "R5", lambda _p: made.append(1) or NoLink(), "--ns-flags", "4") == 1
+        assert made == [] and list(tmp_path.glob("*.json")) == [] and other.held
+        assert "another session holds the console" in capsys.readouterr().err
+    finally:
+        other.release()
+
+
+def test_the_row_never_takes_the_machine_lock_itself(isolated_env, tmp_path, monkeypatch):
+    """Two rows may read a file while their last question is open: the row only looks at the lock."""
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.machinelock import MachineLock
+
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
+
+    def during(_probe):
+        assert MachineLock(state_dir()).acquire() is None   # still free while the row runs
+        return NoLink()
+
+    assert _main_with(tmp_path, "R7", during) == 0
+
+
+def test_dbgfail_still_runs_at_a_set_latch(isolated_env, tmp_path):
+    from tests.rosalina.test_consolehold import plant
+    from threeds_mcp.config import state_dir
+
+    plant(state_dir(), "pending")
+    deps = deps_for(answers={"hex code": "0xD9001234", "debugger failed": "y"})
+    assert p04c_launch.main(["--row", "DBGFAIL", "--host", "127.0.0.1", "--run-dir", str(tmp_path)], deps, lambda _p: pytest.fail("no link")) == 0
+    assert (tmp_path / "p04c_dbgfail.json").exists()
