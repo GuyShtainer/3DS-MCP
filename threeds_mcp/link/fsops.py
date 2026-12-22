@@ -152,8 +152,9 @@ class FsOps:
 
     def list(self, path: str, budget_s: float | None = None, max_entries: int | None = None) -> Settled:
         """``value`` is the list of ``FsEntry`` (every page). ``max_entries`` stops the page reads once that many entries
-        arrived (the last page may carry more); None reads up to ``MAX_LIST_ENTRIES``."""
-        cap = MAX_LIST_ENTRIES if max_entries is None else max(1, min(max_entries, MAX_LIST_ENTRIES))
+        arrived (the last page may carry more); None reads up to ``MAX_LIST_ENTRIES``. A caller may ask for one more than
+        ``MAX_LIST_ENTRIES`` (find does: the extra entry proves the folder goes on)."""
+        cap = MAX_LIST_ENTRIES if max_entries is None else max(1, min(max_entries, MAX_LIST_ENTRIES + 1))
         try:
             frames.encode_path(path)
         except FrameError as exc:
