@@ -226,6 +226,8 @@ class Sim:
 
     def on_stat(self, conn: Conn, f: frames.Frame) -> None:
         self.note(frames.T_FS_STAT)
+        if not self.answer(conn, self.mode("FS_STAT")):  # AU4d: a test may make this frame answer BUSY, or drop
+            return
         path = f.payload[2:2 + struct.unpack_from("<H", f.payload)[0]].decode("ascii")
         if path not in self.files:
             conn.err(frames.ErrorCode.NOT_FOUND)
@@ -234,6 +236,8 @@ class Sim:
 
     def on_read(self, conn: Conn, f: frames.Frame) -> None:
         self.note(frames.T_FS_READ)
+        if not self.answer(conn, self.mode("FS_READ")):  # AU4d: a test may make this frame answer BUSY, or drop
+            return
         path = f.payload[2:2 + struct.unpack_from("<H", f.payload)[0]].decode("ascii")
         data = self.files.get(path)
         if data is None:
@@ -245,6 +249,8 @@ class Sim:
 
     def on_hash(self, conn: Conn, f: frames.Frame) -> None:
         self.note(frames.T_FS_HASH)
+        if not self.answer(conn, self.mode("FS_HASH")):  # AU4d: a test may make this frame answer BUSY, or drop
+            return
         path = f.payload[2:2 + struct.unpack_from("<H", f.payload)[0]].decode("ascii")
         data = self.files.get(path)
         if data is None:
@@ -254,6 +260,8 @@ class Sim:
 
     def on_delete(self, conn: Conn, f: frames.Frame) -> None:
         self.note(frames.T_FS_DELETE)
+        if not self.answer(conn, self.mode("FS_DELETE")):  # AU4d: a test may make this frame answer BUSY, or drop
+            return
         n = struct.unpack_from("<H", f.payload, 16)[0]
         self.files.pop(f.payload[18:18 + n].decode("ascii"), None)
         conn.ok()
