@@ -238,6 +238,7 @@ async def test_the_run_folder_gets_the_map_and_the_table_and_the_reply_is_number
     assert str(tmp_path) not in first.render()
 
 
+@pytest.mark.real_time
 async def test_one_call_at_search_128_ends_within_10_seconds(tmp_path):
     left = texture(12)
     lp, rp = pair(tmp_path, left, paste(left, [(0, 280, 0, 240, 96)]))

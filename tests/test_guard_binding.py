@@ -475,6 +475,7 @@ def test_confirm_from_an_unbound_pid_is_refused_over_the_socket(udp_receiver):
         conn.close()
 
 
+@pytest.mark.real_time
 def test_confirm_timeout_is_no(udp_receiver):
     with LiveGuard(udp_receiver, guard_socket_path()) as live:
         conn = hello(live.server.path)
