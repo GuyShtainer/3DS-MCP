@@ -257,6 +257,11 @@ def series_parts(rm: Path) -> list[tuple[str, bytes]]:
     return parts
 
 
+def allow_part(fl: FrozenList) -> bytes:
+    """The ``allow`` lines as the key sees them (AU3fix m8), sorted: widening the list of names a frozen file may call moves the key."""
+    return "\n".join(sorted(fl.allow)).encode()
+
+
 def pin_part(rm: Path) -> bytes:
     """The pinned lines of pins.env that enter the key."""
     lines: dict[str, str] = {}
@@ -312,6 +317,7 @@ def compute_key(rm: Path, src_root: Path, make_vars: dict[str, str], cc: str, to
         comps[f"patch:{name}"] = data
     comps["pins"] = pin_part(rm)
     comps["cold:frozen"] = "\n".join(cold_frozen(fl, rm)).encode()  # F9: a frozen object put on or off the cold list
+    comps["allow"] = allow_part(fl)  # AU3fix m8: the names a frozen file may call without defining
     comps["waive"] = "\n".join(sorted(f"{rule} {path}" for rule, path in fl.waive)).encode()  # F9: accepted violations
     comps["toolchain"] = toolchain_line.encode()
     forbidden = [str(src_root), str(rm)] + [make_vars["CURDIR"]]
@@ -558,6 +564,32 @@ def check_objects(fl: FrozenList, obj_dir: Path, nm: str, require_all: bool = Fa
     return bad, notes
 
 
+def check_allowed_defs(fl: FrozenList, obj_dir: Path, nm: str, project_stems: set[str]) -> list[str]:
+    """AU3fix m8: a project object outside the frozen list must not define a name an ``allow`` line lets a frozen file call.
+
+    Such an object would stand in for the library function the frozen code trusts. ``project_stems`` are the file stems of
+    the project's own sources (the build folder holds Luma's objects too, which are not ours to judge); a frozen entry's
+    own object is not looked at here. Objects built from LTO bytecode only cannot be read and are skipped.
+    """
+    frozen = {Path(e.path).stem for e in fl.compiled()}
+    bad: list[str] = []
+    for obj in sorted(obj_dir.glob("*.o")):
+        if obj.stem in frozen or obj.stem not in project_stems:
+            continue
+        defined, _, lto = object_symbols(nm, obj)
+        if lto:
+            continue
+        for name in sorted(defined):
+            if any(fnmatch.fnmatchcase(name, pat) for pat in fl.allow):
+                bad.append(f"{obj.name}: a project object outside the frozen list defines {name}, which an allow line trusts")
+    return bad
+
+
+def project_stems(src_root: Path) -> set[str]:
+    """The stems of the project's own C and assembly sources under ``src_root``."""
+    return {p.stem for pat in ("*.c", "*.s", "*.S") for p in src_root.rglob(pat)}
+
+
 def check_all(fl: FrozenList, src_root: Path, rm: Path, flags: Flags | None = None,
               include_dirs: list[Path] | None = None) -> list[str]:
     """Run every rule. Returns the waived violations (as warnings); raises ``FrozenError`` on an unwaived one."""
@@ -619,8 +651,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "objects":
             if args.obj_dir is None:
                 raise FrozenError("objects needs --obj-dir")
-            bad, notes = check_objects(parse_list((args.rm / "frozen.list").read_text()), args.obj_dir, args.nm,
-                                       args.require_all)
+            fl_obj = parse_list((args.rm / "frozen.list").read_text())
+            bad, notes = check_objects(fl_obj, args.obj_dir, args.nm, args.require_all)
+            bad += check_allowed_defs(fl_obj, args.obj_dir, args.nm, project_stems(args.src_root))
             for line in notes:
                 print(f"frozen_key: {line}", file=sys.stderr)
             if bad:

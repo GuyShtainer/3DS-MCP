@@ -34,7 +34,7 @@ extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is o
 #define REBOOT_WAIT_NS 100000000ll
 #define PASS_NS 250000000ll
 #define PAD_KEYS 0xFFFu
-#define WAIT_POLLS_MAX 1200u
+#define WAIT_MS 300000u
 #define DEBUGGER_REFUSE_MS 600000u
 #define OWED_ASKS 10u
 #define OWED_STEP_MS 30000u
@@ -84,8 +84,9 @@ static bool home_up(void)
     return true;
 }
 
-/* The one place a reset is asked for. Every refusal returns without a reset; nothing is renamed, written or deleted here. */
-static void ask(void)
+/* 1 = a restart must not be taken now: the debugger is on (for the first 10 minutes), an app runs, or that is unknown.
+ * Every restart goes through it: the ask below and TrialFs_Reboot (the rollback's own restart, m9). Nothing is changed here. */
+int McpFrozen_ResetBlocked(void)
 {
     static u64 s_dbg_first;
     static int s_dbg_seen;
@@ -100,11 +101,17 @@ static void ask(void)
             s_dbg_first = now;
         }
         if (now - s_dbg_first < (u64)DEBUGGER_REFUSE_MS)
-            return;
+            return 1;
     }
     memset(&info, 0, sizeof info);
-    if (PMDBG_GetCurrentAppInfo(&info, &pid, &flags) != MAKERESULT(RL_TEMPORARY, RS_NOTFOUND, RM_PM, 0x100))
-        return; /* success: an app runs; any other failure: unknown */
+    return PMDBG_GetCurrentAppInfo(&info, &pid, &flags) != MAKERESULT(RL_TEMPORARY, RS_NOTFOUND, RM_PM, 0x100); /* success: an app runs; any other failure: unknown */
+}
+
+/* The one place a timer or page reset is asked for. Every refusal returns without a reset; nothing is renamed, written or deleted here. */
+static void ask(void)
+{
+    if (McpFrozen_ResetBlocked())
+        return;
     (void)APT_HardwareResetAsync();
 }
 
@@ -137,7 +144,8 @@ static void reboot_loop(void)
 /* The wait of the old mcp_work: 0 = up, 1 = time-out, 2 = stopped. With no event the poll is a sleep: waiting on handle 0 would return at once. */
 static int wait_for_system(void)
 {
-    for (u32 i = 0; i < WAIT_POLLS_MAX; i++)
+    u64 end = McpFrozen_NowMs() + (u64)WAIT_MS; /* by the clock: an early wake of the event must not shorten the wait (n1) */
+    while (McpFrozen_NowMs() < end)
     {
         if (stopped())
             return 2;
