@@ -43,6 +43,7 @@ from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, ToolBudget, t
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.fsops import MAX_LIST_ENTRIES, FsOps
+from threeds_mcp.server.linkrun import LOST_CODES
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
 from threeds_mcp.screens.image import ImageError, encode_png
 from threeds_mcp.screens.templates import TemplateError, TemplateStore
@@ -175,17 +176,23 @@ def scrub_path(path: str) -> str:
 
 
 def _find_incomplete(state: dict[str, Any]) -> str:
-    """The ``incomplete: <reason>; `` text a find reply starts with when something was not read, else an empty text."""
+    """The text a find reply starts with: ``incomplete: <reason>; `` when something was not read, then ``<n> folder(s) skipped by
+    the policy; `` when the policy hid some (not a reason: it hides them on purpose). Empty when both are absent."""
     reasons: list[str] = []
     if state["unread"]:
         reasons.append(f"{state['unread']} folder(s) could not be listed (first: {state['error']})")
+    if state["too_deep"]:
+        reasons.append(f"{state['too_deep']} folder(s) below max_depth not listed")
     if state["link_lost"]:
-        reasons.append("the walk's time ran out in a folder's listing" if state["budget_end"] else f"the link dropped ({state['error']})")
+        reasons.append("the walk's time ran out in a folder's listing" if state["budget_end"] else f"the link dropped ({state['link_error']})")
     elif state["budget_end"]:
         reasons.append("the walk's time ran out")
     elif state["truncated"]:
         reasons.append("stopped at max_entries, more entries or folders are left")
-    return f"incomplete: {'; '.join(reasons)}; " if reasons else ""
+    text = f"incomplete: {'; '.join(reasons)}; " if reasons else ""
+    if state["skipped"]:  # the policy hides these on purpose: counted, never named, and not "incomplete"
+        text += f"{state['skipped']} folder(s) skipped by the policy; "
+    return text
 
 
 def shown_entries(policy: Policy, canon: str, entries: Iterable[Any]) -> list[Any]:
@@ -356,7 +363,10 @@ def build_link_file_tools(
         it found. Folders the policy never lists (saves, extdata, system paths) are skipped and counted in `skipped`, never sent.
         A name that is a title id is never matched and never reported (it shows as "[a title id]" in a path), so a pattern cannot
         tell a hidden name from a missing one; in a folder that only the list scope opened, game file names (not .3dsx) are
-        hidden the same way. `seen` counts every entry listed, hidden ones too."""
+        hidden the same way. `seen` counts every entry listed, hidden ones too. A reply is "incomplete: ..." when a folder could not
+        be listed (`unread`), a folder lay below `max_depth` and was not listed (`too_deep`), the budget or `max_entries` ended the
+        walk, or the link dropped (`link_error`). Policy skips are not "incomplete": the text only counts them. Names the console
+        itself cannot return (not printable ASCII, or too long) are missing from every listing, and nothing counts them."""
         if not isinstance(pattern, str) or not 1 <= len(pattern) <= FIND_MAX_PATTERN:
             return refused(Reason.BAD_ARGUMENT, f"pattern is 1 to {FIND_MAX_PATTERN} characters")
         if not 1 <= max_depth <= 12 or not 1 <= max_entries <= MAX_LIST_ENTRIES:
@@ -367,7 +377,7 @@ def build_link_file_tools(
             return render(barred, f"find under {scrub_path(root)}")
         needle = pattern.casefold()
         state: dict[str, Any] = {"matches": [], "seen": 0, "skipped": 0, "truncated": False, "budget_end": False, "error": None,
-                 "unread": 0, "link_lost": False}
+                 "unread": 0, "link_lost": False, "too_deep": 0, "link_error": None}
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             ops = FsOps(lk)
@@ -385,12 +395,12 @@ def build_link_file_tools(
                 got = ops.list(folder, left, max(max_entries - state["seen"], 0) + 1)  # one more than may still be used: that one tells "left out"
                 if got.kind is not link.ResultKind.OK:
                     out_of_time = lk.clock.now() >= end
-                    if got.code == "link_lost":
-                        if folder == target and not out_of_time:
+                    if got.code in LOST_CODES:
+                        if folder == target and not (got.code == "link_lost" and out_of_time):
                             return got  # the link really dropped at the root: FAILED, and only then is the route marked lost
                         state["truncated"] = state["link_lost"] = True
-                        state["budget_end"] = out_of_time
-                        state["error"] = state["error"] or f"{scrub_path(folder)}: {got.code}"
+                        state["budget_end"] = out_of_time and got.code == "link_lost"
+                        state["link_error"] = f"{scrub_path(folder)}: {got.code}"
                         break
                     if folder == target:
                         return got
@@ -410,6 +420,8 @@ def build_link_file_tools(
                         state["matches"].append({"path": scrub_path(child), "size": entry.size, "is_dir": entry.is_dir, "mtime": entry.mtime})
                     if entry.is_dir and depth < max_depth:
                         queue.append((child, depth + 1))
+                    elif entry.is_dir:
+                        state["too_deep"] += 1  # a folder below max_depth: never listed
                 if state["seen"] >= max_entries and queue:
                     state["truncated"] = True  # a folder is still queued; an entry left out was marked above
             return link.Settled(link.ResultKind.OK, "ok", "console_reply")
@@ -418,10 +430,10 @@ def build_link_file_tools(
             shown = scrub_path(root)
             if settled.kind is not link.ResultKind.OK:
                 return render(settled, f"find under {shown}")
-            extra = {"error": state["error"]} if state["error"] else {}
+            extra = {k: state[k] for k in ("error", "link_error") if state[k]}
             return ok(f"{_find_incomplete(state)}{len(state['matches'])} matches in {state['seen']} entries under {shown}",
                       matches=state["matches"], seen=state["seen"], skipped=state["skipped"], unread=state["unread"],
-                      truncated=state["truncated"], budget_end=state["budget_end"], route="link", **extra)
+                      too_deep=state["too_deep"], truncated=state["truncated"], budget_end=state["budget_end"], route="link", **extra)
 
         return await runner.run(session, "n3ds_find", f"find under {scrub_path(root)}", call, decision=decision, render_with=done,
                                 margin_s=FILE_MARGIN_S)

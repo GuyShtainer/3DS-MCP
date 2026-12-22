@@ -94,6 +94,7 @@ CONFIRM_DEFAULT_S = 60.0
 CONFIRM_MAX_S = 120.0
 PROMPT_GRACE_S = 0.3  # keys typed before a confirm was drawn plus this are discarded
 BELL_MIN_GAP_S = 5.0  # the window rings at most this often (HF-GV)
+UNANSWERED_REASONS = ("timeout", "client gone")  # a confirm that ended with no key press
 BELL_REFLEX_S = 1.0  # after a bell, y and Enter in a key prompt are discarded this long (M3: a bell must not train a reflex y)
 COUNTDOWN_STEP_S = 5  # the waiting-confirm row counts down in whole steps of this many seconds
 BELL = "\a"
@@ -238,6 +239,7 @@ class ConfirmRequest:
     reason: str = ""
     drawn_at: float | None = None  # engine clock when the window first showed it
     asked_at: float = 0.0  # engine clock when it was queued (display only: the countdown row)
+    hold_s: float = 0.0  # how long after it is drawn a key may not answer it (R-5: the confirm before it ended unanswered)
 
     @property
     def done(self) -> bool:
@@ -660,10 +662,13 @@ class GuardEngine:
             return
         request.answer, request.reason = answer, reason
         request.event.set()
+        was_asked = bool(self._confirms) and self._confirms[0] is request
         try:
             self._confirms.remove(request)
         except ValueError:
             pass
+        if was_asked and reason in UNANSWERED_REASONS and self._confirms:
+            self._confirms[0].hold_s = BELL_REFLEX_S  # R-5: a key meant for the one that went away must not answer the next
 
     def answer_confirm(self, request: ConfirmRequest, answer: bool, reason: str = "") -> None:
         """Answer ``request`` (a key press, a timeout or a cancel)."""
@@ -1056,7 +1061,8 @@ class KeyHandler:
         if ask is not None and self.fit_check is not None and not self.fit_check():
             ask.drawn_at = None  # the window shrank since the last draw: the question is not wholly on screen
         drawn = None if ask is None else ask.drawn_at
-        if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
+        hold = PROMPT_GRACE_S if not isinstance(ask, ConfirmRequest) else max(PROMPT_GRACE_S, ask.hold_s)
+        if drawn is None or self._clock() < drawn + hold:
             self.discarded += 1  # typed before the question was on screen: never an answer
             if key in ANSWER_KEYS or (self.mode == "choose" and key.isascii() and key.isdigit()):
                 self._say_wait("wait: the question is not on screen yet")
@@ -1238,7 +1244,10 @@ class KeyHandler:
             return
         if key in ("y", "Y"):
             self.engine.answer_confirm(request, True, "key y")
-            self.message = f"confirmed: {request.question}"
+            if request.answer:
+                self.message = f"confirmed: {request.question}"
+            else:  # R-6: it ended (timeout, client gone) inside the fit check, so the y answered nothing
+                self.message = f"{'timed out' if request.reason == 'timeout' else request.reason or 'not answered'}: {request.question}"
 
     def _prompt_key(self, key: str) -> None:
         self.notice = ""  # a new key: the old "wait" text is stale (a dropped key sets it again)

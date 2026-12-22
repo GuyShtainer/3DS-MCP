@@ -226,3 +226,65 @@ def test_the_stop_keys_still_abort_in_choose_mode(key, action):
     assert handler.mode == "choose"
     handler.handle(key)
     assert not handler.prompting and handler.mode == "" and handler.quit is (key == "q")
+
+
+# -- R-5, R-6: a confirm that ended without an answer ----------------------------------------------------------------------
+
+
+def two_confirms():
+    """A bound client, a handler and confirms A and B queued; A is drawn."""
+    rig = Rig()
+    client = rig.engine.register_hello(4711, "srv", "AAAA")
+    rig.engine.bind(client)
+    handler = KeyHandler(rig.engine)
+    first = rig.engine.request_confirm(4711, "A?", "n3ds_put", 60.0)
+    second = rig.engine.request_confirm(4711, "B?", "n3ds_put", 60.0)
+    assert first is not None and second is not None
+    handler.mark_drawn()
+    return rig, handler, first, second
+
+
+def test_r5_after_a_confirm_timed_out_the_next_one_takes_a_key_only_a_second_after_it_is_drawn():
+    rig, handler, first, second = two_confirms()
+    rig.clock.advance(0.35)
+    rig.engine.answer_confirm(first, False, "timeout")
+    handler.mark_drawn()  # B is drawn now
+    rig.clock.advance(PROMPT_GRACE_S + 0.05)
+    handler.handle("y")  # past the usual 300 ms, inside the second
+    assert not second.done and handler.discarded == 1 and handler.active_confirm() is second
+    rig.clock.advance(BELL_REFLEX_S)
+    handler.handle("y")
+    assert second.done and second.answer is True
+
+
+def test_r5_a_client_that_left_holds_the_next_confirm_the_same_way():
+    rig, handler, first, second = two_confirms()
+    rig.engine.answer_confirm(first, False, "client gone")
+    handler.mark_drawn()
+    rig.clock.advance(PROMPT_GRACE_S + 0.05)
+    handler.handle("y")
+    assert not second.done
+
+
+def test_r5_a_confirm_answered_by_a_key_does_not_hold_the_next_one():
+    rig, handler, first, second = two_confirms()
+    rig.clock.advance(PROMPT_GRACE_S + 0.05)
+    handler.handle("n")
+    assert first.done and second.drawn_at is None
+    handler.mark_drawn()
+    rig.clock.advance(PROMPT_GRACE_S + 0.05)
+    handler.handle("y")
+    assert second.done and second.answer is True
+
+
+def test_r6_a_confirm_that_timed_out_inside_the_fit_check_does_not_read_confirmed():
+    rig, handler, first, _second = two_confirms()
+    rig.clock.advance(PROMPT_GRACE_S + 0.05)
+
+    def fit() -> bool:
+        rig.engine.answer_confirm(first, False, "timeout")  # the server thread's timeout lands inside the check
+        return True
+
+    handler.fit_check = fit
+    handler.handle("y")
+    assert first.answer is False and "confirmed" not in handler.message and handler.message.startswith("timed out: A?")

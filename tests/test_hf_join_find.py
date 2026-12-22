@@ -17,9 +17,11 @@ pytestmark = pytest.mark.anyio
 # -- J-2 and J-6: n3ds_find says when it is incomplete ----------------------------------------------------------------------
 
 
-def card_console(make, card, log, *, clock=None, drops=None):
-    """A scripted console whose LIST answers from ``card``; a path in ``drops`` (path -> clock bump) adds the bump, then closes the connection."""
+def card_console(make, card, log, *, clock=None, drops=None, errors=None):
+    """A scripted console whose LIST answers from ``card``; a path in ``drops`` (path -> clock bump) adds the bump, then closes the connection;
+    a path in ``errors`` (path -> error code) answers that error."""
     drops = drops or {}
+    errors = errors or {}
 
     def list_handler(c, f):
         path, _ = frames._decode_path(f.payload, 0)
@@ -28,6 +30,8 @@ def card_console(make, card, log, *, clock=None, drops=None):
             if clock is not None:
                 clock.bump += drops[path]
             raise ConnectionError  # the scripted console closes the socket: FAILED link_lost on the Mac
+        if path in errors:
+            return c.err(errors[path])
         entries = card.get(path)
         if entries is None:
             return c.err(frames.ErrorCode.NOT_FOUND)
@@ -179,3 +183,68 @@ def test_j9_the_not_bound_fix_line_names_the_b_key():
     from threeds_mcp.server.fixlines import FIX_LINES  # noqa: PLC0415
     from threeds_mcp.server.results import Reason  # noqa: PLC0415
     assert "Press b in the guard window" in FIX_LINES[Reason.GUARD_NOT_BOUND][0]
+
+
+# -- R-1 to R-4: the re-check of the fixes ----------------------------------------------------------------------------------
+
+
+async def test_r1_a_folder_below_max_depth_is_counted_and_named_in_the_text(make, isolated_env, tmp_path):
+    card = {"/3ds": [("a", True)], "/3ds/a": [("b", True)], "/3ds/a/b": [("x.3dsx", False)]}
+    t = Tools(card_console(make, card, []), isolated_env, tmp_path, policy=roots())
+    text = await find(t, "x.3dsx", "/3ds", max_depth=2)
+    assert text.startswith("OK: incomplete: 1 folder(s) below max_depth not listed; 0 matches") and data(text)["too_deep"] == 1
+
+
+async def test_r1_a_walk_that_reached_every_folder_has_no_too_deep(make, isolated_env, tmp_path):
+    card = {"/3ds": [("a", True)], "/3ds/a": [("x.3dsx", False)]}
+    got = data(await find(Tools(card_console(make, card, []), isolated_env, tmp_path, policy=roots()), "x.3dsx", "/3ds", max_depth=2))
+    assert got["too_deep"] == 0
+
+
+async def test_r1_a_folder_skipped_by_the_policy_is_counted_without_a_name_and_is_not_incomplete(make, isolated_env, tmp_path):
+    card = {"/3ds": [("app", True)], "/3ds/app": [("saves", True), ("x.3dsx", False)], "/3ds/app/saves": [("s.3dsx", False)]}
+    text = await find(Tools(card_console(make, card, []), isolated_env, tmp_path, policy=roots()), "x.3dsx", "/3ds")
+    assert text.startswith("OK: 1 folder(s) skipped by the policy; 1 matches") and "incomplete" not in text and "saves" not in text
+
+
+async def test_r1_incomplete_comes_before_the_skipped_count(make, isolated_env, tmp_path):
+    card = {"/3ds": [("app", True)], "/3ds/app": [("saves", True), ("b", True)], "/3ds/app/b": [("c", True)]}
+    text = await find(Tools(card_console(make, card, []), isolated_env, tmp_path, policy=roots()), "x", "/3ds", max_depth=3)
+    assert text.startswith("OK: incomplete: 1 folder(s) below max_depth not listed; 1 folder(s) skipped by the policy; ")
+
+
+async def test_r2_a_page_that_ends_exactly_at_20000_still_proves_the_folder_goes_on(make, isolated_env, tmp_path):
+    names = [f"f{i:05}.txt" for i in range(20002)]  # 250 pages of 80: the page boundary falls on 20000
+    t = Tools(paged_console(make, names, [], page=80), isolated_env, tmp_path, policy=roots())
+    text = await find(t, "f20001.txt", "/3ds", max_entries=20000)
+    got = data(text)
+    assert got["truncated"] is True and got["seen"] == 20000 and text.startswith("OK: incomplete: stopped at max_entries")
+
+
+async def test_r2_ls_stops_at_the_list_cap_as_before(make, isolated_env, tmp_path, monkeypatch):
+    monkeypatch.setattr("threeds_mcp.link.fsops.MAX_LIST_ENTRIES", 30)  # the real 20000 would need 250 scripted pages
+    names = [f"f{i:03}.txt" for i in range(50)]
+    t = Tools(paged_console(make, names, [], page=5), isolated_env, tmp_path, policy=roots())
+    assert len(data(await t.text("n3ds_ls", path="/3ds"))["entries"]) == 30
+
+
+async def test_r3_the_drop_names_its_own_folder_and_error_after_an_earlier_unreadable_folder(make, isolated_env, tmp_path):
+    t = Tools(card_console(make, GONE, [], drops={"/3ds/b": 0.0}), isolated_env, tmp_path, policy=roots())
+    text = await find(t, "x.3dsx", "/3ds")
+    got = data(text)
+    assert text.startswith("OK: incomplete: 1 folder(s) could not be listed (first: /3ds/gone: not_found); the link dropped (/3ds/b: link_lost); ")
+    assert got["link_error"] == "/3ds/b: link_lost" and got["error"] == "/3ds/gone: not_found"
+
+
+async def test_r4_an_inert_answer_in_a_subfolder_stops_the_walk(make, isolated_env, tmp_path):
+    card = {"/3ds": [("a", True), ("b", True), ("c", True)], "/3ds/a": [], "/3ds/b": [], "/3ds/c": []}
+    log: list[str] = []
+    t = Tools(card_console(make, card, log, errors={"/3ds/a": frames.ErrorCode.INERT}), isolated_env, tmp_path, policy=roots())
+    text = await find(t, "x", "/3ds")
+    assert log == ["/3ds", "/3ds/a"] and text.startswith("OK: incomplete: the link dropped (/3ds/a: inert); ") and data(text)["unread"] == 0
+
+
+async def test_r4_an_inert_answer_at_the_root_still_comes_back_as_it_did(make, isolated_env, tmp_path):
+    t = Tools(card_console(make, GONE, [], errors={"/3ds": frames.ErrorCode.INERT}), isolated_env, tmp_path, policy=roots())
+    text = await find(t, "x", "/3ds")
+    assert text.startswith(("FAILED", "REFUSED", "UNKNOWN")) and "inert" in text
