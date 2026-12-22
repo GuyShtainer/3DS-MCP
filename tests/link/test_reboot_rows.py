@@ -5,6 +5,7 @@ import struct
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
@@ -36,7 +37,7 @@ def reboot_after_lost_reply():
 
         console = ScriptedConsole(KEY, scenario)
         made.append(console)
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=5.0)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=5.0)
         links.append(lk)
         return lk.reboot()
 

@@ -5,6 +5,7 @@ import io
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.rosalina.remove import run_remove
@@ -19,7 +20,7 @@ def test_err_reply_after_a_send_does_not_say_nothing_was_sent():
         out, err = io.StringIO(), io.StringIO()
         target = link.LinkTarget("127.0.0.1", KEY, console.port)
         code = run_remove(out, err, target=target, assume_yes=True,
-                          link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+                          link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0))
         text = out.getvalue() + err.getvalue()
         assert code == 1 and "nothing was sent" not in text, text
         assert "not_paired" in text and "after the request" in text and "refused" not in text and KEY.hex() not in text
@@ -90,7 +91,7 @@ def remove_with(status_handler, types):
     try:
         out, err = io.StringIO(), io.StringIO()
         code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
-                          link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+                          link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0))
         return code, out.getvalue(), err.getvalue()
     finally:
         console.stop()
@@ -135,7 +136,7 @@ def test_a_status_without_the_trial_state_from_a_console_that_has_the_capability
         try:
             out, err = io.StringIO(), io.StringIO()
             code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
-                              link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+                              link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0))
             assert bool(removed) is sends, (caps, code, err.getvalue())
             if not sends:
                 assert code == 2 and "update state could not be read" in err.getvalue()
@@ -151,7 +152,7 @@ def _remove_scripted():
 def _remove_run(console, **kw):
     out, err = io.StringIO(), io.StringIO()
     code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
-                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0), **kw)
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0), **kw)
     return code, out.getvalue(), err.getvalue()
 
 

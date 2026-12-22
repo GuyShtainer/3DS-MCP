@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.fakes.screens import make_screen_rig
 from tests.link.scripted import status_payload
 from tests.link._shared import KEY as FAKE_KEY
@@ -30,7 +31,7 @@ WORDS = "yes, let it write to the stuff folder"
 
 
 def open_link(fake, scale: float = SCALE) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, fake.port), clock=link.Clock(scale), io_timeout=10.0)
+    return link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, fake.port), clock=WaitClock(scale), io_timeout=10.0)
 
 
 @pytest.fixture
@@ -60,7 +61,7 @@ class Rig:
         target = link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port)
 
         def factory(t):
-            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)
+            lk = link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0)
             self.links.append(lk)
             return lk
 
@@ -253,7 +254,7 @@ def test_cli_list_and_revoke(lk_for, isolated_env):
     f, lk = lk_for()
     assert grant_many(lk, ["/a", "/b"], 30.0)[0].kind is ResultKind.OK
     target = link.LinkTarget("127.0.0.1", FAKE_KEY, f.port)
-    make_link = lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)  # noqa: E731
+    make_link = lambda t: link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0)  # noqa: E731
     log = GrantLog()
     code, text = cli_grants("list", None, target=target, factory=make_link, log=log)
     assert code == 0 and "/a" in text and "/b" in text
@@ -310,7 +311,7 @@ NOT_SEEN, STARTED, DONE_OK, PENDING = (int(frames.OpState.NOT_SEEN), int(frames.
 ])
 def test_a_lost_grant_reply_is_asked_with_op_query_then_settled_by_the_list(make, after, states, kind, code):
     console = make(lost_reply(after, states, hidden_until_done=True))
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         settled = grant_change(lk, add=True, folder="/stuff", budget_s=120.0)
     assert (settled.kind, settled.code) == (kind, code), settled
     assert settled.latches == (kind is ResultKind.UNKNOWN)
@@ -320,7 +321,7 @@ def test_a_started_grant_that_finishes_while_asked_again_is_ok(make):
     """STARTED twice (the worker is on the SD rewrite, the list still shows nothing), then done ok and the list shows the folder."""
     scenario = lost_reply(["/stuff"], (STARTED, STARTED, DONE_OK), hidden_until_done=True)
     console = make(scenario)
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         settled = grant_change(lk, add=True, folder="/stuff", budget_s=60.0)
     assert (settled.kind, settled.code) == (ResultKind.OK, "ok"), settled
     assert len(scenario.asked) >= 3
@@ -328,7 +329,7 @@ def test_a_started_grant_that_finishes_while_asked_again_is_ok(make):
 
 def test_a_started_grant_with_a_short_budget_is_unknown_never_failed(make):
     console = make(lost_reply([], (STARTED,), hidden_until_done=True))
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         settled = grant_change(lk, add=True, folder="/stuff", budget_s=20.0)
     assert settled.kind is ResultKind.UNKNOWN and settled.latches, settled
 
@@ -337,7 +338,7 @@ def test_a_started_grant_after_a_reboot_is_unknown_started_new_boot_never_failed
     """M6 re-check 3 N4: the console reloads grants.txt at boot, so a grant that was STARTED may have landed: UNKNOWN, which latches.
     FAILED `cancelled` here would report no change for a change that may have happened (`new_boot_failed` must stay False)."""
     console = make(lost_reply(["/stuff"], (STARTED,), hidden_until_done=True, boot_later=6))
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         settled = grant_change(lk, add=True, folder="/stuff", budget_s=120.0)
     assert (settled.kind, settled.code) == (ResultKind.UNKNOWN, "started_new_boot") and settled.latches, settled
 
@@ -349,7 +350,7 @@ async def test_an_unknown_grant_latches_through_the_gate(make, isolated_env):
     view = GrantView()
     target = link.LinkTarget("127.0.0.1", KEY, console.port)
     runner = LinkRunner(table, view, link_target=lambda: target,
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0))
     rig = make_screen_rig(isolated_env, extra_specs=build_grant_tools(runner, view, GrantLog()))
     text = await rig.text("n3ds_grant_folder", folders=["/stuff"], user_words=WORDS)
     assert "UNKNOWN link_unsettled" in text and "LATCH SET" in text, text

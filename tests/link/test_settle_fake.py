@@ -9,12 +9,13 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
 from tests.link._shared import KEY
+from tests.link.waitclock import WaitClock, wait_for_reply
 
-FAST = 100  # the console's --fake-clock factor; the Mac's clock runs at the same factor
+FAST = 15  # the console's --fake-clock factor: its 60 s idle limit is then 4 real seconds without CPU for the test (0.6 at 100)
 
 
 def open_link(fake, scale: float = 1.0) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=link.Clock(scale), io_timeout=10.0,
+    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=WaitClock(scale), io_timeout=10.0,
                      neutral_step=lambda: 3)  # M5-1 B1: an input DISARM needs a neutral step (here a no-op)
 
 
@@ -134,7 +135,7 @@ def test_a_reply_lost_after_the_command_is_settled_by_op_query(lk_for):
     client = lk.client()
     op_id = lk.new_op_id()
     client._send(frames.T_ARM, frames.encode_arm(op_id, 1))
-    lk.clock.sleep(0.3)
+    wait_for_reply(client)
     op = link.Op(op_id, "ARM", frames.T_ARM)
     result = lk.settle(op)  # closes the op's own connection first, then asks on a new one
     assert result.kind is ResultKind.OK and result.proof == "op_query:done_ok"
@@ -161,15 +162,15 @@ def test_long_job_with_progress_frames_ends_ok(lk_for):
     t0 = time.monotonic()
     result = lk.selftest(frames.SELFTEST_FAKE_HASH, 300)
     assert result.kind is ResultKind.OK, result
-    assert time.monotonic() - t0 < 30
+    assert time.monotonic() - t0 < 300  # it ends; the clock seconds are the console's own
 
 
 def test_stalled_sd_call_over_120_s_is_closed_and_settled_unknown(lk_for):
-    _, lk = lk_for("--stall-s", "600", "--fake-clock", str(FAST), scale=FAST)
+    _, lk = lk_for("--stall-s", "240", "--fake-clock", str(FAST), scale=FAST)
     t0 = time.monotonic()
-    result = lk.selftest(frames.SELFTEST_FAKE_STALL, 600)
+    result = lk.selftest(frames.SELFTEST_FAKE_STALL, 240)
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "stalled") and result.latches, result
-    assert time.monotonic() - t0 < 60
+    assert time.monotonic() - t0 < 300  # it ends; "stalled" above is the 120 s rule
 
 
 def test_drop_before_any_command_is_failed_nothing_sent(lk_for):

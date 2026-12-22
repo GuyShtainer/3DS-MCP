@@ -9,6 +9,7 @@ import types
 
 import pytest
 
+from tests.link.waitclock import WaitClock, line_now
 from tests.fakes.screens import make_screen_rig
 from tests.link.scripted import Conn, status_payload
 from tests.link.test_routing import CAPS_ALL, KEY, SCALE, Console, anyio_backend, closed_port, det, make  # noqa: F401 - fixtures
@@ -38,10 +39,10 @@ def radio_status(boot=5, job=0, input_arm=0, debugger_arm=0, stream=0, end=0, co
 
 
 class FakeRadio:
-    """What the console does with RADIO_OFF: it answers, closes every connection, stays off the air ``off_real`` real seconds, and
+    """What the console does with RADIO_OFF: it answers, closes every connection, stays off the air ``off_s`` clock seconds, and
     then says how it ended in STATUS bytes 130 to 135 and in OP_QUERY."""
 
-    def __init__(self, *, off_real=0.3, lose=False, end=1, count=8, off_ms=9000, op_state=2, op_code=0, boot=5, boot_after=5, stops=0,
+    def __init__(self, *, off_s=60, lose=False, end=1, count=8, off_ms=9000, op_state=2, op_code=0, boot=5, boot_after=5, stops=0,
                  err=None, never_back=False, pre=None, arm_lost=False, op_unknown_for_others=False) -> None:
         self.__dict__.update(locals())
         self.pre = pre or {}
@@ -54,7 +55,7 @@ class FakeRadio:
     def down(self) -> bool:
         if self.off_at is None:
             return False
-        return self.never_back or time.monotonic() < self.off_at + self.off_real
+        return self.never_back or line_now() < self.off_at + self.off_s
 
     def status(self) -> bytes:
         if self.off_at is None:
@@ -74,7 +75,7 @@ class FakeRadio:
                 c.err(*self.err)
                 return
             self.seen_op = f.payload[:16]
-            self.off_at = time.monotonic()
+            self.off_at = line_now()
             if not self.lose:
                 c.ok(struct.pack("<IB3x", struct.unpack_from("<I", f.payload, 16)[0], self.stops))
             raise ConnectionError  # the console closes every connection
@@ -117,7 +118,7 @@ class RadioRig:
         self.links: list[link.Link] = []
 
         def factory(t):
-            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0, neutral_step=lambda: radio.wire.append("neutral"))
+            lk = link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0, neutral_step=lambda: radio.wire.append("neutral"))
             self.links.append(lk)
             return lk
 
@@ -324,7 +325,7 @@ async def test_an_io_error_means_the_note_was_not_written(rig):
 
 # ---- M9: wait=false -----------------------------------------------------------------------------------------------------------
 async def test_m9_wait_false_is_ok_at_the_reply_and_keeps_the_record(rig):
-    radio = FakeRadio(off_real=5.0)
+    radio = FakeRadio(off_s=1000)
     r = rig(radio)
     text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
     assert text.startswith("OK") and "until about" in text, text
@@ -341,14 +342,14 @@ async def test_m9_wait_false_with_a_lost_reply_gets_one_quick_try_then_unknown(r
 
 
 async def test_m9_wait_false_with_a_lost_reply_and_a_started_op_is_unknown_still_started(rig):
-    r = rig(FakeRadio(lose=True, op_state=1, off_real=0.01))  # S2: "started" with the link up is not an agreement
+    r = rig(FakeRadio(lose=True, op_state=1, off_s=2))  # S2: "started" with the link up is not an agreement
     text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
     assert "UNKNOWN" in text and "still_started" in text and text.startswith("LATCH SET"), text
 
 
 @pytest.mark.parametrize(("kw", "word"), [({}, "OK"), ({"end": 4}, "off_unconfirmed"), ({"count": 7}, "off_unconfirmed")])
 async def test_m9_wait_false_with_a_lost_reply_and_a_done_ok_is_checked_in_full(rig, kw, word):
-    r = rig(FakeRadio(lose=True, op_state=2, off_real=0.01, **kw))  # end 4: "not confirmed"; count 7: the count did not move
+    r = rig(FakeRadio(lose=True, op_state=2, off_s=2, **kw))  # end 4: "not confirmed"; count 7: the count did not move
     text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
     assert text.startswith("OK") if word == "OK" else "UNKNOWN" in text and word in text, text
 
@@ -433,7 +434,7 @@ class Spy:
 
 
 async def test_m23_an_unknown_settle_latches_and_refuses_the_tool_that_triggered_it(rig, monkeypatch):
-    radio = FakeRadio(op_state=5, off_real=0.0)  # the console cannot say what became of the off
+    radio = FakeRadio(op_state=5, off_s=0)  # the console cannot say what became of the off
     r = rig(radio, wall=lambda: time.time() + 30)
     spy = Spy()
     monkeypatch.setattr(r.gate.console.run, "record", spy)
@@ -448,7 +449,7 @@ async def test_m23_an_unknown_settle_latches_and_refuses_the_tool_that_triggered
 
 
 async def test_m23_an_ok_settle_ends_the_record_and_n3ds_status_shows_it_once(rig, monkeypatch):
-    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    r = rig(FakeRadio(off_s=0), wall=lambda: time.time() + 30)
     spy = Spy()
     monkeypatch.setattr(r.gate.console.run, "record", spy)
     assert (await r.text("n3ds_wireless_off", seconds=10, wait=False)).startswith("OK")
@@ -481,7 +482,7 @@ async def test_b1_n3ds_status_sends_no_frame_and_keeps_the_record(rig):
 
 async def test_s1_a_connect_that_passes_within_10_s_of_the_record_is_not_a_return(rig, monkeypatch):
     radio = FakeRadio(never_back=True)
-    radio.off_at = time.monotonic()  # the console drains its sessions: it accepts a connect and then closes it
+    radio.off_at = line_now()  # the console drains its sessions: it accepts a connect and then closes it
     r = rig(radio)
     tries = []
     real = r.gate.radio._connect
@@ -501,8 +502,8 @@ async def test_s1_a_connect_that_passes_within_10_s_of_the_record_is_not_a_retur
 
 # ---- M14, M19, M20, M22 ---------------------------------------------------------------------------------------------------------------
 async def test_m14_the_first_try_is_at_t0_plus_10_never_before(rig):
-    clock = link.Clock(SCALE)
-    radio = FakeRadio(off_real=0.0)
+    clock = WaitClock(SCALE)
+    radio = FakeRadio(off_s=0)
     r = rig(radio)
     stamps = []
     original = link.Link.client
@@ -604,7 +605,7 @@ def test_n2_a_failed_pre_read_does_not_pass_any_count():
 
 
 async def test_n9_wait_false_tells_what_to_arm_again(rig):
-    r = rig(FakeRadio(off_real=5.0, pre={"input_arm": 2, "debugger_arm": 2}))
+    r = rig(FakeRadio(off_s=1000, pre={"input_arm": 2, "debugger_arm": 2}))
     text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
     assert text.startswith("OK") and "arm input and the debugger again with n3ds_arm" in text, text
     assert "the next console tool" in text and "n3ds_status after that" not in text, text
@@ -623,7 +624,7 @@ async def test_b2_a_record_that_cannot_be_saved_does_not_turn_a_sent_off_into_fa
 
 async def test_b2_wait_false_with_no_record_is_unknown_no_record_and_latched(rig, monkeypatch):
     monkeypatch.setattr(radiorecord, "write_record", failing_write)
-    r = rig(FakeRadio(off_real=5.0))
+    r = rig(FakeRadio(off_s=1000))
     text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
     assert "UNKNOWN" in text and "no_record" in text and text.startswith("LATCH SET"), text
 
@@ -707,7 +708,7 @@ async def test_n5_a_clock_that_jumped_back_keeps_the_record_until_its_end(rig):
 
 # ---- WO-3 fix pass 2: the recheck's S-A and S-B ----------------------------------------------------------------------------------------
 async def test_s_a_a_set_latch_refuses_before_the_settle_sends_any_frame(rig):
-    radio = FakeRadio(off_real=0.0)
+    radio = FakeRadio(off_s=0)
     r = rig(radio, wall=lambda: time.time() + 30)
     assert (await r.text("n3ds_wireless_off", seconds=10, wait=False)).startswith("OK")
     assert r.record() is not None
@@ -720,7 +721,7 @@ async def test_s_a_a_set_latch_refuses_before_the_settle_sends_any_frame(rig):
 
 
 async def test_s_b_a_record_with_a_bad_op_id_is_unreadable_and_the_tool_gets_a_result_kind(rig):
-    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    r = rig(FakeRadio(off_s=0), wall=lambda: time.time() + 30)
     write(r, time.time() + 600)
     body = json.loads((r.directory / "radio-off.json").read_text())
     body["op_id"] = "zz"
@@ -731,7 +732,7 @@ async def test_s_b_a_record_with_a_bad_op_id_is_unreadable_and_the_tool_gets_a_r
 
 
 async def test_s_b_an_error_in_the_settle_is_unknown_and_latches(rig, monkeypatch):
-    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    r = rig(FakeRadio(off_s=0), wall=lambda: time.time() + 30)
     write(r, time.time() + 600)
 
     def boom(record, target, budget):
@@ -759,7 +760,7 @@ def _deadline_rig(rig, monkeypatch, *, after):
         return after(got)
 
     monkeypatch.setattr(link.Link, "radio_wait", slow_wait)
-    return rig(FakeRadio(off_real=0.0))
+    return rig(FakeRadio(off_s=0))
 
 
 async def test_deadline_a_late_ok_stands(rig, monkeypatch):
@@ -810,7 +811,7 @@ async def test_n3_the_wait_false_words_say_when_the_next_tool_settles_and_what_c
 
 
 async def test_n4_a_bad_key_at_the_settle_is_unknown_with_its_own_words_and_latches(rig, monkeypatch):
-    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    r = rig(FakeRadio(off_s=0), wall=lambda: time.time() + 30)
     write(r, time.time() + 600)
 
     def refuse(self, role=frames.ROLE_CONTROL):
@@ -855,14 +856,14 @@ async def _r7_no_record(rig, monkeypatch):
 
 
 async def _r7_latch_set(rig, monkeypatch):
-    radio = FakeRadio(op_state=5, off_real=0.0)
+    radio = FakeRadio(op_state=5, off_s=0)
     r = rig(radio, wall=lambda: time.time() + 30)
     await r.text("n3ds_wireless_off", seconds=10, wait=False)
     return radio, await r.text("n3ds_preflight")
 
 
 async def _r7_status_section(rig, monkeypatch):
-    radio = FakeRadio(off_real=0.0)
+    radio = FakeRadio(off_s=0)
     r = rig(radio, wall=lambda: time.time() + 30)
     await r.text("n3ds_wireless_off", seconds=10, wait=False)
     return radio, json.dumps(await r.gate.radio.status_section())  # the radio part of n3ds_status (the rest holds an unrelated digest)
@@ -879,7 +880,7 @@ async def test_r7_no_reply_of_the_tool_carries_raw_bytes_or_the_op_id(rig, monke
 
 
 async def test_n6_the_settle_read_reaches_the_status_observers(rig):
-    r = rig(FakeRadio(off_real=0.0))
+    r = rig(FakeRadio(off_s=0))
     seen = []
     with r.factory(link.LinkTarget("127.0.0.1", KEY, r.console.port)) as lk:
         lk.add_status_observer(seen.append)

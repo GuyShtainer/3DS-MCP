@@ -12,6 +12,7 @@ import pytest
 
 from probe.scripts import _common as c
 from probe.scripts import p04c_launch
+from tests.link.waitclock import WaitClock
 from tests.link._shared import KEY
 from threeds_mcp.link import client as link
 
@@ -52,7 +53,7 @@ def run_row(fake, tmp_path, row: str, *more: str, fake_opts=OPTS, answers=None):
     made: list[link.Link] = []
 
     def factory(_probe):
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, f.port), clock=link.Clock(100.0), io_timeout=10.0, neutral_step=lambda: 3)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, f.port), clock=WaitClock(100.0), io_timeout=10.0, neutral_step=lambda: 3)
         made.append(lk)
         return lk
 
@@ -698,7 +699,7 @@ def run_cref(fake, tmp_path, monkeypatch, *, settled=REFUSAL, no_to=None, opts=C
 
     deps = c.Deps(clock=Clock(), guard=types.SimpleNamespace(), ask=ask, say=lambda text: None)
     code = p04c_launch.main(["--row", "CREF", "--host", "127.0.0.1", "--run-dir", str(tmp_path), "--close-refuse-build", "1", *more], deps,
-                            lambda _probe: link.Link(link.LinkTarget("127.0.0.1", KEY, f.port), clock=link.Clock(100.0), io_timeout=10.0, neutral_step=lambda: 3))
+                            lambda _probe: link.Link(link.LinkTarget("127.0.0.1", KEY, f.port), clock=WaitClock(100.0), io_timeout=10.0, neutral_step=lambda: 3))
     return code, json.loads((tmp_path / "p04c_cref.json").read_text()), asked, sent
 
 

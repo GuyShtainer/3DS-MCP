@@ -273,6 +273,7 @@ def test_a_lost_rnfr_answer_says_nothing_was_sent_to_change():
         assert isinstance(result, Fault) and not result.effect_unknown and "/a" in fake.files
 
 
+@pytest.mark.real_time
 def test_a_silent_answer_waits_three_seconds_for_a_changing_command():
     with ModelFtpd({"/a": b"1"}, late_command=("DELE", 1.0)) as fake:
         started = time.monotonic()

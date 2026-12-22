@@ -26,6 +26,10 @@ from threeds_mcp.link.frames import TrialResult, TrialState
 from threeds_mcp.server import latchfiles
 
 FAKE_KEY_HEX = "1122334455667788" + "0" * 48  # the fake's own frozen key (host Makefile: MCP_FROZEN_KEY_A and _B), then zeros to 64 digits
+# Real time on purpose: the fake is a process of its own whose trial timer runs on real time (times SPEED), so the Mac's clock must run on
+# the same time line. A ``WaitClock`` counts only the client's waits and would drift from it, faster on a quiet Mac and slower on a busy one.
+pytestmark = pytest.mark.real_time
+
 SPEED = 100  # the fake's clock and the Mac's clock run 100 times faster than real time
 OLD_BUILD, NEW_BUILD = 5, 6
 FAKE_OPTIONS = ("--max-conns", "20", "--idle-s", "3", "--titles", "--arm")  # --titles: only with it does the fake show its permissions byte (3); --arm: else ARM is UNSUPPORTED

@@ -95,6 +95,7 @@ def test_h07_timeout_is_seconds_int():
     assert setup.hook_block()["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == 10
 
 
+@pytest.mark.real_time
 def test_h08_hook_lock_has_a_deadline_too():
     with store.locked(state_dir()):
         t0 = time.monotonic()
