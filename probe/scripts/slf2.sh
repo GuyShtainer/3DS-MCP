@@ -10,7 +10,7 @@
 #   the LAUNCH build the console runs now (it changes with every build, so the caller gives it; there is no constant here).
 #   Only the launch build has the launch frames: the release build has no launch and answers UNSUPPORTED, so the row would fail there.
 #   PRE shows the guard bind as information only; the row's own probe still needs `b` + `y` in the guard window.
-# Overrides: PY (python), SLF2_ELF (the test app's ELF), SLF2_RUN (the run folder), THREEDS_MCP_STATE_DIR.
+# Overrides: PY (python), SLF2_ELF (the ELF of the installed test app; needed by R2, R2b, R4, R5, R6, R8, R9, R10, no default), SLF2_RUN (the run folder), THREEDS_MCP_STATE_DIR.
 set -eu
 
 dry=0
@@ -58,7 +58,16 @@ if [ "$row" = "PRE" ]; then
     cd "$ROOT"
     exec "$PY" -m probe.scripts.slf2_pre "$try"
 fi
-ELF=${SLF2_ELF:-"$ROOT/../sit-combo1/.lane-saved/combo1/b0/0MCPTEST.elf"}
+# No default symbol file: a wrong default gives the address of another app, which is worse than none.
+ELF=${SLF2_ELF:-}
+case "$row" in
+    R2|R2b|R4|R5|R6|R8|R9|R10)
+        if [ -z "$ELF" ]; then
+            echo "slf2.sh: $row needs SLF2_ELF=<the ELF of the test app that is installed on the console>" >&2
+            exit 2
+        fi
+        ;;
+esac
 STATE=${THREEDS_MCP_STATE_DIR:-"$HOME/.local/state/3ds-mcp"}
 
 if [ -n "${SLF2_RUN:-}" ]; then

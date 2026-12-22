@@ -20,8 +20,12 @@ from dataclasses import asdict, is_dataclass
 
 from probe import runenv
 from probe.scripts import _common as c
+from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
+from threeds_mcp.server import latchfiles
+from threeds_mcp.server.consolehold import HELD_TEXT, latched_text
+from threeds_mcp.server.machinelock import MachineLock
 
 TEST_APP_TITLE_ID = "000400000F3DE700"   # unique id 0xF3DE7 of docs/phase0/PLAN.md section 3.2
 FAKE_TITLE_ID = "000400000F3DE7E0"      # made up (tools/r14_fake_ids.txt): R6 launches a title that is not installed
@@ -82,6 +86,26 @@ def stop_pid(reply: str) -> int | None:
     return int(found.group(1) or found.group(2), 16)
 
 
+def latch_unknown(row: str, result: link.Settled) -> str:
+    """An UNKNOWN launch or close locks the server like any other (SITFIX M3): write the console's pending latch. Returns the words that end
+    the stop text; a write that fails says so (the lock must then be set by hand), it is never swallowed."""
+    try:
+        latchfiles.write_pending(f"probe {row}: {result.code}", console_state_dir(ONE_CONSOLE_ID), console_id=ONE_CONSOLE_ID)
+    except OSError as exc:
+        return f"the lock could NOT be written ({exc.__class__.__name__}): latch the server by hand, look at the console, then c in the guard window"
+    return "the server is locked: look at the console, then c in the guard window"
+
+
+def start_refusal() -> str | None:
+    """The sentence that stops a row before anything is sent: a latch is set, or another process holds the console. Only reads; the row
+    never takes the machine lock itself (two rows let the server read a file while their last question is open)."""
+    reason = latchfiles.read_latch(console_state_dir(ONE_CONSOLE_ID))
+    if reason is not None:
+        return latched_text(reason)
+    holder = MachineLock(console_state_dir(ONE_CONSOLE_ID)).holder()
+    return HELD_TEXT if holder is not None and not holder.is_self else None
+
+
 class Row:
     """One row's tools: the link, the title, the debugger port and the result."""
 
@@ -96,7 +120,8 @@ class Row:
         result = self.lk.app_launch(self.title if title is None else title, mode=mode, catch=catch, wait_ms=wait_ms, ns_flags=ns_flags)
         self.probe.note(name, settled_dict(result))
         if result.latches:
-            raise c.StopProbe(f"{name}: UNKNOWN {result.code}; the console's state is not proven: stop and read the journal")
+            locked = latch_unknown(self.probe.args.row, result)
+            raise c.StopProbe(f"{name}: UNKNOWN {result.code}; the console's state is not proven: stop and read the journal; {locked}")
         return result
 
     def running(self) -> bool | None:
@@ -412,14 +437,14 @@ def row_r4(r: Row) -> None:
             continue
         if r.running() is not True:
             raise c.StopProbe("a reply that shows a non-app launch stops the sweep: reboot the console")
-        foreground = r.probe.yes(f"NS flags {flags:#x}: is the app in the FOREGROUND (SHOT or by eye)?")
         client = r.caught_session()
         try:
-            client.cont()
-            moves = r.g_frame_moves(client) if foreground else None
+            client.cont()   # M2: the app runs on first; an uncollected catch goes after ~15 s, so a slow answer must not come before this
+            moves = r.g_frame_moves(client)
             r.probe.note("pm_flags_read_back", result.value.pm_flags)
         finally:
             client.close()  # review minor 11: an open BASE+3 client would give the next try BUSY 0x4402
+        foreground = r.probe.yes(f"NS flags {flags:#x}: is the app in the FOREGROUND (SHOT or by eye)?")
         closed = r.close_by_hand("close")   # LF-CLOSE-FIX2 K: asked for only after the debugger client has let go (HOME's Close with a client on the port is a different case)
         if not closed:
             r.probe.note("tries", tries)
@@ -598,7 +623,8 @@ def row_cref(r: Row) -> None:
     r.probe.note("close", settled_dict(result))
     refused = bool(result.kind is link.ResultKind.FAILED and result.code == "policy" and result.detail == frames.APP_REFUSE_HOME)
     if not refused:
-        _cref_stop(r, f"the reply was {result.kind.value} {result.code}, not the refusal; the module may have closed the app")
+        locked = f"; {latch_unknown('CREF', result)}" if result.latches else ""
+        _cref_stop(r, f"the reply was {result.kind.value} {result.code}, not the refusal; the module may have closed the app{locked}")
     if not r.probe.yes("Does the screen look unchanged (HOME still in front, nothing closed)?"):
         _cref_stop(r, "the screen changed")
     if not r.probe.yes("Is the test app's card still there in HOME?"):
@@ -674,6 +700,11 @@ def main(argv: list[str] | None = None, deps: c.Deps | None = None, link_factory
     pre.add_argument("--run-dir")
     pre.add_argument("--try", dest="try_n", type=int)
     known, _rest = pre.parse_known_args(sys.argv[1:] if argv is None else argv)   # review M6: the command line, not an empty list
+    if known.row in ROWS and known.row not in OFFLINE_ROWS:
+        refusal = start_refusal()
+        if refusal is not None:   # before run_probe: its stop rule sends neutral packets, and this says "nothing was sent"
+            print(f"p04c_launch {known.row}: {refusal}", file=sys.stderr)
+            return 1
     name = result_name(known.row, known.try_n, known.run_dir)
 
     def run(probe: c.Probe) -> None:

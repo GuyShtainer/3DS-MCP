@@ -508,9 +508,8 @@ def _doctor(args: argparse.Namespace) -> int:
 
 def _grants(args: argparse.Namespace) -> int:
     """`grants list` and `grants revoke <folder>|--all`: both send to the console over the link (a human step)."""
-    from threeds_mcp.files.grants import GrantLog, cli_grants
+    from threeds_mcp.files.grants import GrantLog
     from threeds_mcp.link.client import default_link_target
-    from threeds_mcp.server import latchfiles
 
     if args.grants_cmd == "revoke" and args.all_folders == (args.folder is not None):
         print("3ds-mcp: give a folder, or --all (not both, not neither)", file=sys.stderr)
@@ -521,6 +520,22 @@ def _grants(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 2
+    if args.grants_cmd != "revoke":
+        return _grants_run(args, scoped, console_id)
+    from threeds_mcp.server.consolehold import console_hold
+
+    with console_hold(console_state_dir(console_id or ONE_CONSOLE_ID)) as refusal:  # M3: nothing is sent at a latch or a held console
+        if refusal is not None:
+            print(f"3ds-mcp: grants revoke: {refusal}", file=sys.stderr)
+            return 2
+        return _grants_run(args, scoped, console_id)
+
+
+def _grants_run(args: argparse.Namespace, scoped: dict, console_id: str | None) -> int:
+    """Call the grants command and write the pending latch for an UNKNOWN revoke (the caller holds the lock for a revoke)."""
+    from threeds_mcp.files.grants import cli_grants
+    from threeds_mcp.server import latchfiles
+
     code, text = cli_grants(args.grants_cmd, getattr(args, "folder", None), all_folders=getattr(args, "all_folders", False),
                             **scoped)
     print(text, file=sys.stderr if code else sys.stdout)

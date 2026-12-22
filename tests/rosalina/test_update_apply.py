@@ -135,3 +135,24 @@ def test_apply_hands_the_configured_consoles_id_to_the_run_so_its_latch_lands_in
     entries = latchfiles.read_entries(config.console_state_dir("n2") / latchfiles.PENDING_LATCH_FILE)
     assert [e.id for e in entries] == ["n2"]  # the entry names the configured console, not the default n1
     assert latchfiles.read_latch(config.console_state_dir("n1")) is None
+
+
+def test_the_joined_run_holds_the_console_lock_and_still_goes_end_to_end_with_the_staging_command_guarded(made, monkeypatch):
+    """SITFIX M3: the plain staging command now takes the console lock itself. The joined run holds that lock and sends its frames through
+    `autoupdate.run_flow`, never through `run_update`: it must not be refused by its own lock, and the lock is free when it ends."""
+    from tests.rosalina.test_consolehold import lock_is_free
+
+    seen_hold: list[bool] = []
+    real_flow = updatecmds.autoupdate.run_flow
+
+    def spy(*a, **k):
+        seen_hold.append(MachineLock(config.console_state_dir(config.ONE_CONSOLE_ID)).acquire() is not None)  # a second taker is refused
+        return real_flow(*a, **k)
+
+    monkeypatch.setattr(updatecmds.autoupdate, "run_flow", spy)
+    monkeypatch.setattr("threeds_mcp.rosalina.update.run_update", lambda *a, **k: pytest.fail("the joined run never calls the plain staging"))
+    w = made()
+    code, out, err, _asked = apply(w)
+    assert code == 0, (out, err)
+    assert seen_hold == [True] and w.sim.count("APPLY") == 1
+    assert lock_is_free(config.console_state_dir(config.ONE_CONSOLE_ID))
