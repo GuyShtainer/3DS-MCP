@@ -112,6 +112,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "u32_le" in text, text
         text = await rig.call("n3ds_peek", app="testapp", names=["g_frame", "g_ms"])  # Phase 3 H2: typed reads by name (review M4)
         assert text.startswith("OK") and "g_frame" in text and "g_ms" in text, text
+        text = await rig.call("n3ds_wait_value", app="testapp", name="g_frame", op="ge", value=0)  # AT3: met at the first read
+        assert text.startswith("OK") and data_of(text)["polls"] == 1, text
         assert (await rig.call("n3ds_clock_refresh")).startswith("OK")
         text = await rig.call("n3ds_exists", path=EDGES)
         assert text.startswith("OK") and "true" in text, text
@@ -178,7 +180,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED path_policy") and "another server session" in text and "ask log" in text, text
         text = await rig.call("n3ds_probe_hush", app="testapp", seconds=1)  # last of the probe tools: it closes the app to us
         assert text.startswith("OK") and data_of(text)["seconds"] == 1, text
-        for tool, args in (("n3ds_probe_status", {"app": "testapp"}), ("n3ds_peek", {"app": "testapp", "names": ["g_frame"]})):
+        for tool, args in (("n3ds_probe_status", {"app": "testapp"}), ("n3ds_peek", {"app": "testapp", "names": ["g_frame"]}),
+                      ("n3ds_wait_value", {"app": "testapp", "name": "g_frame"})):
             text = await rig.call(tool, **args)  # the server's own window refuses, before any packet
             assert text.startswith("REFUSED probe_hushed"), (tool, text)
         text = await rig.call("n3ds_audio_capture", input="room")  # K14: refused before any ffmpeg start (no yes for this run)
