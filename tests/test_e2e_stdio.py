@@ -3,6 +3,7 @@ console (tests/fakes/e2e.py). The screen tools run in tests/test_e2e_screens.py 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -23,8 +24,8 @@ OWN = "sdmc:/3ds-mcp/testapp/e2e.txt"
 # called end to end in tests/test_e2e_screens.py (lane V's menu model); n3ds_camera_frame is not registered (flag off)
 SCREEN_TOOLS = {"n3ds_screenshot", "n3ds_template_save", "n3ds_wait_for", "n3ds_wait_for_change"}
 LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release", "n3ds_wireless_off",
-              "n3ds_screen", "n3ds_stream_start", "n3ds_stream_stop", "n3ds_watch", "n3ds_record", "n3ds_mkdir", "n3ds_rename",
-              "n3ds_hash", "n3ds_crash_list", "n3ds_find", "n3ds_crash_get", "n3ds_errf_check", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
+              "n3ds_screen", "n3ds_stream_start", "n3ds_stream_stop", "n3ds_watch", "n3ds_record",
+              "n3ds_crash_list", "n3ds_find", "n3ds_crash_get", "n3ds_errf_check", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
               "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete",
               "n3ds_3dsx_run", "n3ds_reset_to"}  # n3ds_reset_to is covered with fakes in tests/test_reset_to.py; n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py, n3ds_wireless_off in tests/link/test_wireless_off.py
 # the four recipe tools are called end to end over stdio in tests/test_recipe_tools_stdio.py (they need a recipe file and a manifest)
@@ -130,6 +131,15 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "edges.csv" in text and '"route": "ftp"' in text, text
         text = await rig.call("n3ds_put", local=local, path="sdmc:/3ds-mcp/e2e-ftp.txt", route="ftp")
         assert text.startswith("OK") and '"route": "ftp"' in text and '"replaced": false' in text, text
+        text = await rig.call("n3ds_hash", path="sdmc:/3ds-mcp/e2e-ftp.txt", route="ftp")  # FTP-F4: the put's bytes, hashed from the card over FTP
+        assert text.startswith("OK") and '"route": "ftp"' in text and hashlib.sha256(b"hello from the e2e test\n").hexdigest() in text, text
+        text = await rig.call("n3ds_mkdir", path="sdmc:/3ds-mcp/e2e-dir", route="ftp")
+        assert text.startswith("OK") and '"route": "ftp"' in text and "/3ds-mcp/e2e-dir" in rig.ftpd.dirs, text
+        text = await rig.call("n3ds_rename", source="sdmc:/3ds-mcp/e2e-ftp.txt", target="sdmc:/3ds-mcp/e2e-dir/moved.txt", route="ftp")
+        assert text.startswith("OK") and '"route": "ftp"' in text, text
+        assert rig.ftpd.files["/3ds-mcp/e2e-dir/moved.txt"] == b"hello from the e2e test\n" and "/3ds-mcp/e2e-ftp.txt" not in rig.ftpd.files
+        text = await rig.call("n3ds_rm", path="sdmc:/3ds-mcp/e2e-dir", recursive=True, route="ftp")  # FTP-F4: the put's file and its folder, gone over FTP
+        assert text.startswith("OK") and '"route": "ftp"' in text and "/3ds-mcp/e2e-dir/moved.txt" not in rig.ftpd.files, text
         text = await rig.call("n3ds_rm", path=OWN, route="stock")  # auto takes the open FTP road before stock, like the put above
         assert text.startswith("OK") and OWN not in rig.vfile.files, text
         text = await rig.call("n3ds_kill", target="testapp")  # LF-CLOSE: nothing is sent; the app is still listed

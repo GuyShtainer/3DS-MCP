@@ -57,7 +57,7 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.ftprun import FtpOutcome, FtpRunner, fault_result, with_route
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok, refused
-from threeds_mcp.server.routing import check_requested
+from threeds_mcp.server.routing import RouteDecision, check_requested
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
@@ -378,6 +378,18 @@ async def ftp_change(link_files: LinkFiles, ftp: FtpRunner, session: GateSession
     return outcome
 
 
+CRASH_FTP_HINT = "over FTP, use n3ds_ls and n3ds_get on sdmc:/luma/dumps/arm11"
+FIND_FTP_HINT = "over FTP, n3ds_ls lists one folder at a time"
+
+
+def with_ftp_hint(decision: RouteDecision, hint: str) -> RouteDecision:
+    """``decision`` with ``hint`` added to its refusal (a tool that stays link only says what to do over FTP). Who is refused does not
+    change: a decision without a refusal comes back as it was."""
+    if decision.refusal is None:
+        return decision
+    return dataclasses.replace(decision, refusal=dataclasses.replace(decision.refusal, text=f"{decision.refusal.text}; {hint}"))
+
+
 def build_link_file_tools(
     link_files: LinkFiles, console: Console, *, crash_symbols: Callable[[str], Any] | None = None,
     cache_dir: Callable[[], Path] | None = None, templates_dir: Callable[[], Path] | None = None, ftp: FtpRunner | None = None,
@@ -476,7 +488,8 @@ def build_link_file_tools(
     async def n3ds_hash(session: GateSession, path: str, route: str = "auto") -> ToolResult:
         """SHA-256 and size of an SD file (any readable path). Link route: computed by the console. FTP route (ftpd open on the
         console): the Mac reads the whole file, at most 8 MiB, checks its length against ftpd's size and hashes it; nothing is saved
-        and `verified` says "length". `route`: auto (default: link, then FTP), link or ftp; there is no stock route. The reply names its road."""
+        and `verified` says "length"; a larger file is REFUSED over FTP. `route`: auto (default: link,
+        then FTP), link or ftp; there is no stock route. The reply names its road."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -511,7 +524,7 @@ def build_link_file_tools(
 
     async def n3ds_crash_list(session: GateSession) -> ToolResult:
         """List Luma's crash reports under `/luma/dumps/arm11` and `/luma/dumps/arm9` (link only, read-only), newest first."""
-        decision = await runner.decide("n3ds_crash_list", link_only=True)
+        decision = with_ftp_hint(await runner.decide("n3ds_crash_list", link_only=True), CRASH_FTP_HINT)
         found: list[dict[str, Any]] = []
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
@@ -551,7 +564,7 @@ def build_link_file_tools(
         if not 1 <= max_depth <= 12 or not 1 <= max_entries <= MAX_LIST_ENTRIES:
             return refused(Reason.BAD_ARGUMENT, f"max_depth is 1 to 12 and max_entries is 1 to {MAX_LIST_ENTRIES}")
         target = link_files.path(root)
-        decision = await runner.decide("n3ds_find", link_only=True)
+        decision = with_ftp_hint(await runner.decide("n3ds_find", link_only=True), FIND_FTP_HINT)
         if decision.refusal is None and (barred := link_files.read_refusal("list", target)) is not None:
             return render(barred, f"find under {scrub_path(root)}")
         needle = pattern.casefold()
@@ -625,7 +638,7 @@ def build_link_file_tools(
         target = f"/luma/dumps/{dir}/{name}"
         if is_image_path(f"sdmc:{target}"):  # KP0: the name pattern takes x.nds; an image is never read, whatever its folder
             return refused(Reason.PATH_POLICY, IMAGE_FIX)
-        decision = await runner.decide("n3ds_crash_get", link_only=True)
+        decision = with_ftp_hint(await runner.decide("n3ds_crash_get", link_only=True), CRASH_FTP_HINT)
         got: dict[str, Any] = {}
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
@@ -993,7 +1006,9 @@ def build_file_tools(
     async def n3ds_exists(session: GateSession, path: str, route: str = "auto") -> ToolResult:
         """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows. On the link route the
         scope is the same read list plus `/luma/dumps` (not the console's wider reach). `route`: auto (default: link, then FTP,
-        then stock), link, ftp or stock; a road that is not there is REFUSED and never replaced. The reply names its road."""
+        then stock), link, ftp or stock; a road that is not there is REFUSED and never replaced. FTP route (ftpd open on the console;
+        no debugger needed): the same read list; a folder that only a grant opens is write-only on every road, and a game image name is
+        refused before any road. Stock route: needs the debugger. The reply names its road."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -1030,7 +1045,8 @@ def build_file_tools(
         the SHA-256 of the bytes read. The stock and FTP routes refuse a range.
         `route`: auto (default: link, then FTP when ftpd is open, then stock), link, ftp or stock; a road that is not there is
         REFUSED and never replaced. Over FTP the whole file (at most 4 MiB) is read and its length checked against ftpd's size; the
-        SHA-256 is this Mac's own, `verified` says "length". The reply names its road."""
+        SHA-256 is this Mac's own, `verified` says "length"; the FTP route reads the same scope as the link route (a granted folder is
+        write-only on every road). Stock route: needs the debugger and reads only the files named above. The reply names its road."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -1145,10 +1161,11 @@ def build_file_tools(
         renamed to `<name>.mcp-ftp-old`, the new one renamed into place, checked, and the old copy deleted. OK only when every step
         answered. A cut ends FAILED with the state named, or UNKNOWN (latched) when it cannot be found out. A leftover `.mcp-ftp-old`
         beside a target means an earlier put stopped half way: the next put is REFUSED until you look (it holds the old file; rename it
-        back with `n3ds_rename` or delete it with `n3ds_rm`). Over FTP, a save (a path with a segment `saves` or `extdata`, a name ending `.sav`, `.srm`, `.dsv` or `.sav.<anything>`, or a manifest's
-        save) is refused (use `route="stock"` with the app closed). A cut can leave a temporary copy `<name>.mcp-ftp-<six hex>`: find these with
-        `n3ds_ls` and delete them with `n3ds_rm`, and so is a folder that only a grant opens (a grant can only be checked over
-        the link). With two consoles configured no change goes over FTP. ftpd has no password by default: the first reply says so."""
+        back with `n3ds_rename` or delete it with `n3ds_rm`). Over FTP these are REFUSED: a save (a path with a segment `saves` or
+        `extdata`, a name ending `.sav`, `.srm`, `.dsv` or `.sav.<anything>`, or a manifest's save; use `route="stock"` with the app
+        closed) and a folder that only a grant opens (a grant can only be checked over the link). With two consoles configured no change
+        goes over FTP. A cut can leave a temporary copy `<name>.mcp-ftp-<six hex>`: find these with `n3ds_ls` and delete them with
+        `n3ds_rm`. With ftpd open, auto uses FTP and not the stock road. ftpd has no password by default: the first reply says so."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -1206,7 +1223,8 @@ def build_file_tools(
         or a folder that holds one, found anywhere in a recursive walk), a recursive delete of `/3ds/Checkpoint`, `/3ds/JKSM` or `/3ds/JKSV` themselves, a
         folder that only a grant opens and the protected places are REFUSED; ftpd open widens auto: stock deletes only what this server made, FTP
         anything below /3ds and /3ds-mcp that is not one of these, and with two consoles configured no change goes over FTP. A run that stops half way is
-        FAILED `partial` with the count: call again. The reply names its road."""
+        FAILED `partial` with the count: call again. Over FTP a folder walk reads at most 300 entries. Leftover copies of an interrupted
+        FTP put (`<name>.mcp-ftp-<six hex>` and `<name>.mcp-ftp-old`) are found with `n3ds_ls` and cleared with this tool. The reply names its road."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -1249,7 +1267,7 @@ def build_file_tools(
         Game file names are shown, and with them which games the card holds: the names enter this chat and its log.
         `list_scope = "read"` keeps the listing to the read list. `route`: auto (default: link, then FTP), link or ftp; the stock
         route has no listing and is REFUSED. At most 500 entries are shown, and `truncated` says when more
-        exist. The reply names its road."""
+        exist. The FTP route lists the same scope as the link route; ftpd is the only app it needs. The reply names its road."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
