@@ -378,16 +378,44 @@ def _compare(table: Any, what: str) -> dict[str, Any]:
     return {"op": _op(table), "value": _count(table["value"])}
 
 
+NUMBER_WHICH = ("all", "any", "last")
+SKIP_MAX = 100
+
+
+def _number_check(body: Any) -> dict[str, Any]:
+    """``number``: the figure right after a text in each line of the window; ``skip_first``/``skip_last`` drop edge lines."""
+    table = _only(body, {"after", "op", "value", "which", "skip_first", "skip_last"}, "number")
+    if "after" not in table:
+        raise ParamError("number needs after")
+    if "value" not in table:
+        raise ParamError("number needs a value")
+    value = table["value"]
+    if not _is_number(value):
+        raise ParamError("number's value must be a whole or decimal number")
+    which = table.get("which", "all")
+    if type(which) is not str or which not in NUMBER_WHICH:
+        raise ParamError("which must be one of " + ", ".join(repr(w) for w in NUMBER_WHICH))
+    out: dict[str, Any] = {"after": _literal(table["after"], "after"), "op": _op(table), "value": value, "which": which}
+    for key in ("skip_first", "skip_last"):
+        skip = table.get(key, 0)
+        if not _is_int(skip) or not 0 <= skip <= SKIP_MAX:
+            raise ParamError(f"{key} must be a whole number from 0 to {SKIP_MAX}")
+        out[key] = skip
+    return out
+
+
 def check_log(value: Any) -> dict[str, Any]:
-    """``expect_log``'s ``check``: exactly one of ``contains``, ``absent``, ``lines``, ``csv_count``."""
-    table = _only(value, {"contains", "absent", "lines", "csv_count"}, "check")
+    """``expect_log``'s ``check``: exactly one of ``contains``, ``absent``, ``lines``, ``csv_count``, ``number``."""
+    table = _only(value, {"contains", "absent", "lines", "csv_count", "number"}, "check")
     if len(table) != 1:
-        raise ParamError("a check names exactly one of contains, absent, lines, csv_count")
+        raise ParamError("a check names exactly one of contains, absent, lines, csv_count, number")
     ((key, body),) = table.items()
     if key in ("contains", "absent"):
         return {key: _literal(body, f"{key}")}
     if key == "lines":
         return {key: _compare(body, "lines")}
+    if key == "number":
+        return {key: _number_check(body)}
     csv = _only(body, {"where", "op", "value"}, "csv_count")
     where = csv.get("where")
     if type(where) is not dict or not 1 <= len(where) <= WHERE_MAX:
