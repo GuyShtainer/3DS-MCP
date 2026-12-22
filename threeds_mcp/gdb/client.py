@@ -574,10 +574,11 @@ class GdbClient:
             )
         expected = boot.build_id.encode()
         if not self._in_regions(manifest, address, len(expected) + 1):
-            raise Refused(Reason.BAD_ARGUMENT, f"the build-id address {address:#x} is outside the regions manifest {manifest.name} declares")
+            raise Refused(Reason.BAD_ARGUMENT, f"the address of {manifest.build_id_symbol} in the boot file is outside the regions manifest {manifest.name} declares")
         return address, expected
 
-    def _address(self, manifest: Manifest, boot: BootBlock | None, where: str | int, length: int) -> int:
+    def _address(self, manifest: Manifest, boot: BootBlock | None, where: str | int, length: int, label: str | None = None) -> int:
+        """The address to read. ``label`` names the symbol when ``where`` is a computed int, so a refusal names the symbol, not a value."""
         if not manifest.regions:
             raise Refused(Reason.BAD_ARGUMENT, f"manifest {manifest.name} declares no memory regions: reads are refused")
         if isinstance(where, int):
@@ -588,7 +589,10 @@ class GdbClient:
             if boot is None or where not in boot.addresses:
                 raise Refused(Reason.BAD_ARGUMENT, f"unknown symbol {where!r} (not in the last boot.txt block)")
             address = boot.addresses[where]
+            label = where
         if not self._in_regions(manifest, address, length):
+            if label is not None:
+                raise Refused(Reason.BAD_ARGUMENT, f"the address of {label} in the boot file is outside the regions manifest {manifest.name} declares")
             raise Refused(Reason.BAD_ARGUMENT, f"{address:#x} + {length} is outside the regions manifest {manifest.name} declares")
         return address
 
@@ -646,7 +650,7 @@ class GdbClient:
             chunk = min(length - len(out), MAX_READ_BYTES)
             build = self._build_check(manifest, boot)
             budget = self._halt_budget(chunk, build_read=build is not None)
-            address = self._address(manifest, boot, boot.addresses[symbol] + offset + len(out), chunk)
+            address = self._address(manifest, boot, boot.addresses[symbol] + offset + len(out), chunk, label=symbol)
             out += await self._read_checked(manifest, address, chunk, build, budget)
         return out
 
@@ -805,7 +809,7 @@ class GdbClient:
                 data = await self._mem(conn, address, length, halt, budget)
                 stamps["after"] = self._clock.wall()
             except RspReplyError as exc:
-                problem = GdbError(f"memory read of {proc.name} at {address:#x} failed: {exc}")
+                problem = GdbError(f"memory read of {proc.name} failed: {exc}")
             except BuildMismatch as exc:
                 problem = exc
             if problem is None and leave_running:
@@ -886,10 +890,12 @@ class GdbClient:
         await self._drop()
         sig = stop_signal(reply)
         try:
-            saved = f"saved to {self._save_stop_reply(name, reply)}"
+            path = self._save_stop_reply(name, reply)
+            where = "in the run folder" if self._run.current() is not None else "in the state folder's gdb-stop-replies"
+            saved = f"saved to {path.name} {where}"
         except OSError as exc:
             saved = f"could not be saved ({type(exc).__name__})"
-        return Unknown(Reason.TARGET_CRASHED, f"{name} stopped (signal {sig}) while attached; stop reply {reply.decode(errors='replace')!r} {saved}")
+        return Unknown(Reason.TARGET_CRASHED, f"{name} stopped (signal {sig}) while attached; stop reply {saved}")
 
     def _save_stop_reply(self, name: str, reply: bytes) -> Path:
         info = self._run.current()
