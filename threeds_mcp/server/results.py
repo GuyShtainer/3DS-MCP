@@ -248,6 +248,13 @@ class Reason(str, Enum):
     GUARD_NO_CONSOLE = "guard_no_console"  # REFUSED: the guard does not list this console id; nothing sent
     GUARD_HOST_MISMATCH = "guard_host_mismatch"  # REFUSED: the guard's host digest for this console differs from the server's
     BULK_BUSY = "bulk_busy"  # REFUSED: another bulk job holds bulk.lock
+    # FTP-F2a (FTP-PLAN 4.4): the FTP road of the file tools.
+    FTP_UNREACHABLE = "ftp_unreachable"  # REFUSED: nothing on port 5000 greeted like ftpd; nothing was changed
+    FTP_LOGIN = "ftp_login"  # REFUSED: ftpd did not accept the login (or the login settings are unusable); nothing was changed
+    FTP_LOST = "ftp_lost"  # FAILED: the FTP connection was lost or the time ran out; the effect of a read is none
+    FTP_ERROR = "ftp_error"  # FAILED: ftpd answered with an error (its number is in the data)
+    FTP_UNSETTLED = "ftp_unsettled"  # UNKNOWN (latches): a change over FTP could not be proven either way
+    FTP_NOT_PROVEN = "ftp_not_proven"  # REFUSED: the link or the console set cannot prove FTP is talking to this console; no change sent
 
 
 @dataclass(frozen=True)

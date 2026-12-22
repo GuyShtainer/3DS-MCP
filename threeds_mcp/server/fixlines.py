@@ -247,6 +247,12 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.STREAM_BUSY: ("Both of the Mac's stream slots are in use; stop a stream, then ask again.", R_ONLY),
     Reason.RECIPE_CONSOLE: ("A step names another console than the run's pin; fix the console in the recipe, then start the run again.", R_ONLY),
     Reason.CONSOLE_REQUIRED: ("No recipe run is open; start one with n3ds_recipe_start.", R_ONLY),
+    Reason.FTP_UNREACHABLE: ("Nothing on port 5000 greeted like ftpd; open ftpd on the console, or use another route, then ask again.", R_ONLY),
+    Reason.FTP_LOGIN: ("ftpd did not accept the login; check the FTP login in the settings, or turn the password off in ftpd, then ask again.", R_ONLY),
+    Reason.FTP_LOST: ("The FTP connection dropped or ran out of time; look at the console, then ask again.", F_ONLY),
+    Reason.FTP_ERROR: ("ftpd answered with an error (its number is in the data); change the request or ask again.", F_ONLY),
+    Reason.FTP_UNSETTLED: ("FTP could not prove what happened; look at the console; the human clears the latch.", U_ONLY),
+    Reason.FTP_NOT_PROVEN: ("FTP cannot prove it reached this console; use the link (pair it), or the stock route, or read only.", R_ONLY),
 }
 
 
