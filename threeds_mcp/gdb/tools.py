@@ -91,7 +91,7 @@ class LinkHooks:
     disarm: Callable[[GateSession], Awaitable[str]]
     #: LF-4 (LAUNCH-FIX-PLAN M6). ``launch_app(session, title_id_hex, catch)``: APP_LAUNCH, settled; returns the ``AppStart``
     #: (caught, pid) on OK; raises ``Refused`` / ``Failed`` / ``Unknown`` for the other kinds. ``close_app(session, title_id_hex)``:
-    #: APP_CLOSE, settled; returns when the module proved the app gone; raises as above. None: no such route (a stock console).
+    #: APP_CLOSE, settled; returns when the module proved the app gone; raises as above (LF-CLOSE: the module refuses every close, so no real console route calls it; only a fake hook does). None: no such route (a stock console).
     launch_app: Callable[[GateSession, str, bool], Awaitable[AppStart]] | None = None
     close_app: Callable[[GateSession, str], Awaitable[None]] | None = None
     #: LF-CLOSE (LAUNCH-FIX-PLAN 4.4, 5): the text of the refusal of every close ("" = closes are sent, as a fake hook or a touch route would).
@@ -240,8 +240,8 @@ CATCH_END_WATCH_S = 1.0
 
 def catch_end_budget_s(calibration: Any, link_hooks: Any) -> float:
     """The time a checked catch end needs, worst case. Stock route: ``CATCH_END_EXCHANGES`` RSP timeouts plus the watch margin (the svcBreak step
-    past), never less than the vKill and its process-list proof. Link route: the larger of that and a stopped app's detach, its two APP_CLOSE calls
-    and the HOME press (the ``n3ds_kill`` close route), plus the link's DISARM step. With the defaults: 41 s stock, 102 s on the link."""
+    past), never less than the vKill and its process-list proof. Link route: the larger of that and a stopped app's detach, and the time the old two-call close
+    route took (the budget is kept; since LF-CLOSE no APP_CLOSE or HOME press is sent), plus the link's DISARM step. With the defaults: 41 s stock, 102 s on the link."""
     rsp = calibration.param("rsp_timeout_s")
     step_past = CATCH_END_EXCHANGES * rsp + CATCH_END_WATCH_S
     if link_hooks is None:
@@ -270,8 +270,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
     def kill_budget(_args: Mapping[str, Any]) -> ToolBudget:
         """``n3ds_kill`` (LF-7c1 m5). Stock route: 4 RSP timeouts. Link route, worst case in order: the detach of a stopped catch (D plus
-        clearing a break: 2 RSP timeouts), two APP_CLOSE calls (the first refused with the app in front, the second after the HOME press;
-        each at most ``APP_CLOSE_STEP_S``), one HOME press (``HOME_STEP_S``), the process-list proof (1 RSP timeout), then the DISARM and
+        clearing a break: 2 RSP timeouts), the time of the old two-call close route (``2 * APP_CLOSE_STEP_S`` and one ``HOME_STEP_S``; since LF-CLOSE
+        no APP_CLOSE or HOME press is sent, and the budget is kept as it was), the process-list proof (1 RSP timeout), then the DISARM and
         the title read (``LINK_STEP_S``). With the defaults: 15 + 42 + 5 + 40 = 102 s, so a slow but good close is not cut into UNKNOWN."""
         rsp = calibration.param("rsp_timeout_s")
         if link_hooks is None:
@@ -327,22 +327,22 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         return await _mapped(run(), session, client, TEST_APP_NAME)
 
     async def n3ds_kill(session: GateSession, target: str) -> ToolResult:
-        """Terminate a manifest process that this server attached or launched.
+        """Stock route: terminate a manifest process that this server attached or launched (a console with no link launch route).
 
         Needs BOTH gdb_attach and gdb_kill (kill attaches first, re-checks the pid still has the expected
         name, then sends k). OK only when the process is gone from the process list afterwards. When the link started the
         debugger for that process's launch, the link stops it again (one DISARM, never for a debugger started by hand).
-        An application is never closed from here (LF-CLOSE: a close sent behind HOME's back leaves HOME's card stale): nothing is sent and
+        On the link route an application is never closed from here (LF-CLOSE: a close sent behind HOME's back leaves HOME's card stale): nothing is sent and
         nothing is detached. The call reads the process list once: the app gone (the human closed it from HOME) is OK "not running (closed
         from HOME)"; still listed is REFUSED close_from_home, with the hand steps; a live catch of it must be ended first (n3ds_catch_end).
         The time budget is unchanged (it covers the detach-and-close routes a touch route will use).
         """
         async def run() -> ToolResult:
             manifest = client.resolve_target(target)
-            if arming.link_route(manifest):  # LF-4: an application is closed by APP_CLOSE, never ``k``/``vKill``
+            if arming.link_route(manifest):  # LF-4: an application is never closed from here (LF-CLOSE: the human closes it from HOME), never ``k``/``vKill``
                 gone = await arming.kill(session, manifest)
                 if not gone:
-                    return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list after APP_CLOSE")
+                    return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list: close it from HOME (press HOME, tap Close, confirm)")
                 note = await arming.owe_disarm(session, manifest.name)
                 return ok(f"{target} {'not running (closed from HOME)' if arming.close_refusal else 'closed'}" + ("" if note is None else f"; {note}" if note else "; the debugger the link started is off"))
             gone = await client.kill(target)

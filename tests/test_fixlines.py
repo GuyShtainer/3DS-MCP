@@ -331,3 +331,10 @@ def test_no_public_fix_line_names_guy():
     """K16-FIXC N7: public text says the human at the guard window, not a person's name."""
     lines = [entry[0] for entry in FIX_LINES.values()] + list(UNKNOWN_LINES.values()) + [UNKNOWN_LOOK_LINE]
     assert [line for line in lines if "Guy" in line] == []
+
+
+def test_the_catch_stopped_line_is_true_on_the_link_route_too():
+    """LF-CLOSE-FIX2 I: kill_if_stopped is refused on the link route, so the line must say what to do there (close from HOME, else hold power)."""
+    line = FIX_LINES[Reason.CATCH_STOPPED][0]
+    assert "link route" in line and "HOME" in line and "hold power" in line and "stock route" in line
+    assert len(line) <= MAX_LINE_CHARS

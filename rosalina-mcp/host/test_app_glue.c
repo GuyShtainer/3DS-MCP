@@ -55,6 +55,8 @@ static DbgModel g_dbg[NDBG];
 static unsigned g_lock_viol;  /* an svc*Debug* call made while a GDB context lock was held */
 static unsigned g_dbg_calls;  /* every svc*Debug* / WaitSynchronization call */
 static unsigned g_ns3_calls;
+static int g_pm_term_total;   /* the counters above summed over every world() reset, so the closing check covers every world, not only the last */
+static unsigned g_ns3_total;
 #define H_NS 0x77u
 
 static Handle mkdbg(void)
@@ -250,6 +252,8 @@ static void world(void)
     g_queued = 0;
     g_rq_calls = 0;
     g_nclosed = 0;
+    g_pm_term_total += g_pm_term_calls;
+    g_ns3_total += g_ns3_calls;
     g_pm_term_calls = 0;
     g_next_h = 0;
     g_lock_viol = 0;
@@ -474,7 +478,7 @@ int main(void)
     t_f3();
     t_f4();
     t_f5();
-    expect(g_pm_term_calls == 0 && g_ns3_calls == 0u, "no kill is ever sent: no NS 0x3, no PM TerminateTitle (LF-7a, LF-CLOSE)");
+    expect(g_pm_term_total + g_pm_term_calls == 0 && g_ns3_total + g_ns3_calls == 0u, "no kill is ever sent in any world: no NS 0x3, no PM TerminateTitle (LF-7a, LF-CLOSE)");
     expect(g_lock == 0, "lock balanced at the end");
     printf("test_app_glue: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;

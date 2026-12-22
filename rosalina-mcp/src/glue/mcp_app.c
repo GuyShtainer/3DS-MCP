@@ -8,7 +8,7 @@
 *   modified version, marked as different from the original in the menu title.
 */
 
-/* LF-2 (LAUNCH-FIX-PLAN 4.3, 4.4): the console side of APP_LAUNCH and APP_CLOSE, the plat_app_* calls of plat.h. Only the worker
+/* LF-2 (LAUNCH-FIX-PLAN 4.3, 4.4): the console side of APP_LAUNCH (APP_CLOSE is only refused, in cmd_app.c, since LF-CLOSE: no call here closes an app), the plat_app_* calls of plat.h. Only the worker
  * (mcp_work) calls them, and none of them holds plat_lock: the wait runs for seconds and the NS call is a service round trip
  * (the lock is not recursive, and mcp_net takes it for every frame). The debugger's next-application context is touched only
  * under GDB_LockAllContexts, as the menu does (menus/debugger.c, DebuggerMenu_DebugNextApplicationByForce). */

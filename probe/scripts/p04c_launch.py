@@ -40,7 +40,7 @@ ROWS = ("R0", "R1", "R2", "R2b", "R3a", "R3b", "R3c", "R3route", *(f"R{n}" for n
 GDB_PID_OFFSET = 1
 POLL_STEP_S = 0.25                       # R2: after ``c``, interrupt / read / continue every 250 ms ...
 POLL_MAX_S = 5.0                         # ... for up to 5 s
-CLOSE_POLL_S = 5.0                       # the hand close: STATUS must stop naming the app within this long of the person's Enter
+CLOSE_POLL_S = 6.0                       # the hand close: STATUS must stop naming the app within this long of the person's Enter (its byte can be 5 s old, so 6 s)
 CLOSE_POLL_STEP_S = 0.5
 HOLD_S = 20.0                            # T rows: HOME over the app this long
 BASE_PLUS_3 = 3                          # the debugger's next-application port is the base port plus 3
@@ -375,15 +375,20 @@ def row_r3a(r: Row) -> None:
 
 
 def row_r3b(r: Row) -> None:
-    """Fully attended: close the suspended app with HOME's touch Close."""
-    r.probe.attended("HOME must be in front over the suspended test app. Close the app with HOME's own touch Close and confirm. " + STOP_RULE)
+    """Sitting row C2: HOME's own Close with the debugger on, then the reopen. The close goes through ``close_by_hand`` (STATUS polled for 6 s, the card asked about);
+    then the app is opened again from HOME: it must start fresh and move, and ``boot.txt`` must gain exactly one start block."""
+    r.probe.attended("HOME must be in front over the suspended test app, the debugger on. " + STOP_RULE)
     before = r.running()
     r.probe.note("running_before", before)
-    r.probe.attended("Now do it (touch Close in HOME, confirm); press Enter when HOME is back.")
-    after = r.running()
-    r.probe.note("running_after", after)
+    card_before = r.probe.yes("Is the test app's card there in HOME now?")
+    closed = r.close_by_hand("close")
     intact = r.probe.yes("Is HOME on screen with its theme intact and no error screen?")
-    finish(r.probe, bool(before is True and after is False and intact), "STATUS named the app before and not after; HOME intact")
+    r.probe.attended("Now open the test app again from HOME (its card should be gone, so open it from the menu).")
+    fresh = r.probe.yes("Does the app start fresh (its counter from 0) and move?")
+    one_block = r.probe.yes("Does the test app's boot.txt now hold exactly ONE new start block (read it on the SD card)?")
+    r.probe.note("card_before", card_before)
+    finish(r.probe, bool(before is True and card_before and closed and intact and fresh and one_block),
+           "STATUS named the app before and stopped naming it within 6 s; the card went; HOME intact; the reopen starts fresh and moves; one new boot.txt block")
 
 
 def row_r3c(r: Row) -> None:
@@ -413,9 +418,9 @@ def row_r4(r: Row) -> None:
             client.cont()
             moves = r.g_frame_moves(client) if foreground else None
             r.probe.note("pm_flags_read_back", result.value.pm_flags)
-            closed = r.close_by_hand("close")
         finally:
             client.close()  # review minor 11: an open BASE+3 client would give the next try BUSY 0x4402
+        closed = r.close_by_hand("close")   # LF-CLOSE-FIX2 K: asked for only after the debugger client has let go (HOME's Close with a client on the port is a different case)
         if not closed:
             r.probe.note("tries", tries)
             r.probe.note("app_left_open", "close it from HOME")
@@ -536,10 +541,23 @@ def tone_row(name: str):
     return row
 
 
+CREF_STOP = ("CREF stopped: {why}. Do not reopen anything. Reboot by hand: hold POWER until the console is off, then tell Claude.")
+
+
+def _cref_stop(r: Row, why: str) -> None:
+    """Record why and stop the row: no reopen question may follow, because reopening an app that really closed freezes the console."""
+    r.probe.note("cref_stopped", why)
+    raise c.StopProbe(CREF_STOP.format(why=why) + " (reboot by hand: hold POWER)")
+
+
 def row_cref(r: Row) -> None:
     """Sitting row C1: the module's refusal of APP_CLOSE (PROTOCOL.md v3.9). One raw APP_CLOSE goes out with HOME in front over the suspended test app;
     the console must answer POLICY with detail 0x4504 and change nothing: the screen is unchanged, HOME's card stays, STATUS still names the app, and the
-    app reopens from where it stopped.  Runs only against the build named by --close-refuse-build (an older build would really close the app)."""
+    app reopens from where it stopped with no new start block in the test app's boot.txt.  Runs only against the build named by --close-refuse-build
+    (an older build would really close the app), only with STATUS naming the test app, and only for the test app's own title (``--allow-other-title``
+    does not lift that here).  Any reply but the refusal, a changed screen or a missing card stops the row; no reopen question follows a stop."""
+    if r.title != int(TEST_APP_TITLE_ID, 16):
+        raise c.StopProbe("CREF sends a close only for the test app: --allow-other-title does not lift that here (nothing was sent)")
     wanted = r.probe.args.close_refuse_build
     if wanted is None:
         raise c.StopProbe("CREF needs --close-refuse-build <n> (the build number of the module with the refusal)")
@@ -548,18 +566,30 @@ def row_cref(r: Row) -> None:
     r.probe.note("build_seen", build)
     if build != wanted:
         raise c.StopProbe(f"the console runs build {build}, not {wanted}: nothing was sent (an older build would really close the app)")
+    named_before = r.running()
+    r.probe.note("status_names_app_before", named_before)
+    if named_before is not True:
+        raise c.StopProbe("STATUS does not name the test app: nothing was sent (open the test app, press HOME over it, and run the row again)")
     r.probe.attended("HOME must be in front over the suspended test app. " + STOP_RULE)
     result = r.lk.app_close(r.title)
     r.probe.note("close", settled_dict(result))
     refused = bool(result.kind is link.ResultKind.FAILED and result.code == "policy" and result.detail == frames.APP_REFUSE_HOME)
-    unchanged = r.probe.yes("Does the screen look unchanged (HOME still in front, nothing closed)?")
-    card_there = r.probe.yes("Is the test app's card still there in HOME?")
+    if not refused:
+        _cref_stop(r, f"the reply was {result.kind.value} {result.code}, not the refusal; the module may have closed the app")
+    if not r.probe.yes("Does the screen look unchanged (HOME still in front, nothing closed)?"):
+        _cref_stop(r, "the screen changed")
+    if not r.probe.yes("Is the test app's card still there in HOME?"):
+        _cref_stop(r, "the app's card is gone")
     named = r.running()
     r.probe.note("status_names_app", named)
+    if named is not True:
+        _cref_stop(r, "STATUS no longer names the app")
     r.probe.attended("Now reopen the app from HOME's card.")
     reopened = r.probe.yes("Does the app show and move on from where it stopped?")
-    finish(r.probe, bool(refused and unchanged and card_there and named is True and reopened),
-           "FAILED policy detail 0x4504; screen unchanged, card still there, STATUS names the app, the reopen moves on from where it stopped")
+    no_new_block = r.probe.yes("Is there NO new start block in the test app's boot.txt since before the row (read it on the SD card)?")
+    finish(r.probe, bool(reopened and no_new_block),
+           "FAILED policy detail 0x4504; screen unchanged, card still there, STATUS names the app, the reopen moves on from where it stopped, "
+           "no new start block in the test app's boot.txt")
 
 
 def row_dbgfail(r: Row) -> None:

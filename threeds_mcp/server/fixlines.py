@@ -28,7 +28,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # K1 (catch runs)
     Reason.CATCH_LIVE: ("End the catch with n3ds_catch_end, then ask again.", frozenset({R})),
     Reason.CATCH_STOPPED: (
-        "The caught app is stopped. svcBreak: n3ds_continue or n3ds_catch_end; our breakpoint: n3ds_step_over_break; fault: kill_if_stopped (gdb_kill) or hold power.",
+        "Stopped. svcBreak: n3ds_continue/n3ds_catch_end; our break: n3ds_step_over_break. Fault: stock route kill_if_stopped; link route HOME's Close, else hold power.",
         frozenset({R, F}),
     ),
     Reason.CATCH_LOST_STOPPED: (
