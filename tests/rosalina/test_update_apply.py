@@ -1,0 +1,137 @@
+"""AU4c2: `3ds-mcp rosalina update --apply` (f10): what it refuses before any frame, and one run through it, against the stateful
+scripted console. Every state folder is temporary."""
+
+import io
+
+import pytest
+
+from tests.rosalina.test_update_run import OLD_BUILD, NEW_BUILD, World, short_watch  # noqa: F401 - short_watch is autouse
+from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse
+from threeds_mcp import config
+from threeds_mcp.cli import main
+from threeds_mcp.link import client as link
+from threeds_mcp.rosalina import updatecmds
+from threeds_mcp.server import latchfiles
+from threeds_mcp.server.machinelock import MachineLock
+
+
+@pytest.fixture
+def made(tmp_path):
+    worlds = []
+
+    def build(cid=config.ONE_CONSOLE_ID):
+        w = World(tmp_path / cid, cid)
+        worlds.append(w)
+        return w
+
+    yield build
+    for w in worlds:
+        for lk in w.links:
+            lk.close()
+        w.sim.stop()
+
+
+def apply(w, *, typed=None, tty=True, cid=None, sitting=False, no_commit=False):
+    out, err = io.StringIO(), io.StringIO()
+    asked = []
+
+    def ask(prompt):
+        asked.append(prompt)
+        return w.build.sha256[:8] if typed is None else typed
+
+    code = updatecmds.run_apply(out, err, target=w.sim.target(), set_name="auto-pack", build_dir=w.build_dir, console_id=cid,
+                                sitting=sitting, no_commit=no_commit, ask=ask, is_tty=tty,
+                                link_factory=lambda t: w.link(), now=lambda: 1_700_000_000.0)
+    return code, out.getvalue(), err.getvalue(), asked
+
+
+def nothing_sent(w):
+    return w.sim.seen == [] or all(n in ("STATUS", "PING") for n in w.sim.seen) and w.sim.count("APPLY") == 0
+
+
+# f10
+def test_f10_no_terminal_exits_2_and_sends_nothing(made):
+    w = made()
+    code, _out, err, asked = apply(w, tty=False)
+    assert code == 2 and "needs a person at a Terminal; nothing was sent" in err and asked == [] and w.sim.seen == []
+
+
+def test_f10_wrong_digits_exit_2_and_no_apply(made):
+    w = made()
+    code, out, err, _asked = apply(w, typed="deadbeef")
+    assert code == 2 and "not typed exactly" in err and w.sim.count("APPLY") == 0 and w.sim.count("SELF_UPDATE") == 0
+    assert "lid open, on the charger" in out and "goes back by itself" in out and f"build {NEW_BUILD}" in out
+
+
+def test_f10_a_latch_file_exits_2_and_sends_nothing(made):
+    w = made()
+    latchfiles.write_pending("test", config.console_state_dir(config.ONE_CONSOLE_ID), console_id=config.ONE_CONSOLE_ID)
+    code, _out, err, asked = apply(w)
+    assert code == 2 and "Nothing was sent" in err and asked == [] and w.sim.seen == []
+
+
+def test_f10_a_lock_held_by_another_process_exits_2_and_the_consoles_own_folder_is_the_one_taken(made):
+    w = made("n2")
+    holder = MachineLock(config.console_state_dir("n2"))
+    assert holder.acquire() is None
+    try:
+        code, _out, err, _a = apply(w, cid="n2")
+        assert code == 2 and "another session holds the console" in err and "n3ds_release" in err and w.sim.seen == []
+    finally:
+        holder.release()
+    first = MachineLock(config.console_state_dir("n1"))  # the first console's folder is held: n2 goes on
+    assert first.acquire() is None
+    try:
+        code, out, _err, _a = apply(w, cid="n2")
+        assert code == 0 and "runs and is kept" in out and w.ledger().running.build == NEW_BUILD
+    finally:
+        first.release()
+    probe = MachineLock(config.console_state_dir("n2"))
+    assert probe.acquire() is None  # released when the command ended
+    probe.release()
+
+
+def test_f10_no_commit_is_only_for_a_sitting(made):
+    w = made()
+    code, _out, err, _a = apply(w, no_commit=True)
+    assert code == 2 and "--no-commit" in err and w.sim.seen == []
+
+
+def test_a_failed_run_exits_1_with_its_code(made):
+    w = made()
+    w.sim.modes["REBOOT"] = [("err", 15, 0)]
+    code, _out, err, _a = apply(w)
+    assert code == 1 and "restart_not_taken" in err
+
+
+# the command line
+def test_apply_sitting_and_no_commit_reach_run_apply(monkeypatch):
+    calls = {}
+    monkeypatch.setattr("threeds_mcp.rosalina.updatecmds.run_apply", lambda *a, **k: calls.setdefault("apply", k) and 0)
+    monkeypatch.setattr("threeds_mcp.config.read_rosalina_key", lambda *a: None)
+    assert main(["rosalina", "update", "--apply", "--set", "x", "--sitting", "--no-commit"]) == 0
+    assert calls["apply"]["sitting"] and calls["apply"]["no_commit"] and calls["apply"]["target"] is None and calls["apply"]["set_name"] == "x"
+
+
+def test_apply_cannot_join_the_other_update_commands():
+    with pytest.raises(SystemExit):
+        main(["rosalina", "update", "--apply", "--settle"])
+
+
+def test_apply_hands_the_configured_consoles_id_to_the_run_so_its_latch_lands_in_its_own_folder(made, monkeypatch):
+    from threeds_mcp.rosalina import autoupdate
+
+    w = made("n2")
+    real = autoupdate.FsOps.update_apply
+
+    def broken(self, *a, **k):
+        real(self, *a, **k)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(autoupdate.FsOps, "update_apply", broken)
+    code, _out, err, _a = apply(w, cid="n2")
+    assert code == 1 and "interrupted" in err
+    assert latchfiles.read_latch(config.console_state_dir("n2")) is not None
+    entries = latchfiles.read_entries(config.console_state_dir("n2") / latchfiles.PENDING_LATCH_FILE)
+    assert [e.id for e in entries] == ["n2"]  # the entry names the configured console, not the default n1
+    assert latchfiles.read_latch(config.console_state_dir("n1")) is None
