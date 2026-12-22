@@ -57,7 +57,7 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.ftprun import FtpOutcome, FtpRunner, fault_result, with_route
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok, refused
-from threeds_mcp.server.routing import check_requested
+from threeds_mcp.server.routing import RouteDecision, check_requested
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
@@ -378,6 +378,18 @@ async def ftp_change(link_files: LinkFiles, ftp: FtpRunner, session: GateSession
     return outcome
 
 
+CRASH_FTP_HINT = "over FTP, use n3ds_ls and n3ds_get on sdmc:/luma/dumps/arm11"
+FIND_FTP_HINT = "over FTP, n3ds_ls lists one folder at a time"
+
+
+def with_ftp_hint(decision: RouteDecision, hint: str) -> RouteDecision:
+    """``decision`` with ``hint`` added to its refusal (a tool that stays link only says what to do over FTP). Who is refused does not
+    change: a decision without a refusal comes back as it was."""
+    if decision.refusal is None:
+        return decision
+    return dataclasses.replace(decision, refusal=dataclasses.replace(decision.refusal, text=f"{decision.refusal.text}; {hint}"))
+
+
 def build_link_file_tools(
     link_files: LinkFiles, console: Console, *, crash_symbols: Callable[[str], Any] | None = None,
     cache_dir: Callable[[], Path] | None = None, templates_dir: Callable[[], Path] | None = None, ftp: FtpRunner | None = None,
@@ -511,7 +523,7 @@ def build_link_file_tools(
 
     async def n3ds_crash_list(session: GateSession) -> ToolResult:
         """List Luma's crash reports under `/luma/dumps/arm11` and `/luma/dumps/arm9` (link only, read-only), newest first."""
-        decision = await runner.decide("n3ds_crash_list", link_only=True)
+        decision = with_ftp_hint(await runner.decide("n3ds_crash_list", link_only=True), CRASH_FTP_HINT)
         found: list[dict[str, Any]] = []
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
@@ -551,7 +563,7 @@ def build_link_file_tools(
         if not 1 <= max_depth <= 12 or not 1 <= max_entries <= MAX_LIST_ENTRIES:
             return refused(Reason.BAD_ARGUMENT, f"max_depth is 1 to 12 and max_entries is 1 to {MAX_LIST_ENTRIES}")
         target = link_files.path(root)
-        decision = await runner.decide("n3ds_find", link_only=True)
+        decision = with_ftp_hint(await runner.decide("n3ds_find", link_only=True), FIND_FTP_HINT)
         if decision.refusal is None and (barred := link_files.read_refusal("list", target)) is not None:
             return render(barred, f"find under {scrub_path(root)}")
         needle = pattern.casefold()
@@ -625,7 +637,7 @@ def build_link_file_tools(
         target = f"/luma/dumps/{dir}/{name}"
         if is_image_path(f"sdmc:{target}"):  # KP0: the name pattern takes x.nds; an image is never read, whatever its folder
             return refused(Reason.PATH_POLICY, IMAGE_FIX)
-        decision = await runner.decide("n3ds_crash_get", link_only=True)
+        decision = with_ftp_hint(await runner.decide("n3ds_crash_get", link_only=True), CRASH_FTP_HINT)
         got: dict[str, Any] = {}
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
