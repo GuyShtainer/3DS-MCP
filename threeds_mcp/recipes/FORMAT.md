@@ -106,7 +106,9 @@ its list (`close`, `install`, or `processes` with the app absent), and between t
 in each complete line of the window that holds it (`-12`, `29.8`). `op` is one of the `lines` operators, `value` a whole
 or decimal number, `which` is `all` (default), `any` or `last`; `skip_first` and `skip_last` (0 to 100, default 0) drop
 that many of THOSE lines from each end before reading. No such line, no line left, or a left line with no number there is
-false, never a pass. Example, the speed holds 29 or more:
+false, never a pass. So is a figure with more behind it that would make it another number: a letter, digit, `_` or `-`
+(`0x2`, `1e5`, `29abc`, `5-30`), a `.` or `,` with a digit after it (`1.2.3`, `30,5`), or one over 40 characters; put a space
+before a unit (`3 ms`). Example, the speed holds 29 or more:
 
 ```toml
 check = { number = { after = "fps ", op = ">=", value = 29, skip_first = 1, skip_last = 1 } }
@@ -168,8 +170,12 @@ recipe. `n3ds_sheet` reads the stored runs and says per row `passed`, `failed` o
 sends nothing to the console. The newest run of the row on the sheet's build decides. A row with a `person` is never
 `passed` by the machine: the verdict is `open` until a person judges. A row has exactly one of `recipe` and `blocked`.
 Row keys: `id` (a-z 0-9 -, unique), `title`, `recipe`, `person`, `blocked`, `evidence`. Evidence kinds name what the run
-folder must hold: `log` (transcript.jsonl), `shots` (the run's screenshots), `values` (results.json), `hash`
-(recipe/recipe.sha256); a pass with a kind missing is `open`. At most 40 rows; an unknown key is an error that names it.
+folder must hold: `log` (a file of the app's log saved in the run's `files/`), `shots` (a `shot-*.png` that starts with a
+picture's first bytes), `values` (a step in `recipe/steps.jsonl` that read the app and checked a value), `hash`
+(recipe/recipe.sha256); an empty file never counts, and a pass with a kind missing is `open`. The 24 hours of the default `since` run on the host's clock (the one the run folder names carry), never the console's. A row with
+no run in the window whose newest older run failed or is unknown is `open` and not offered as `next`; its text says to call with an
+earlier `since`. A row whose recipe is missing or does not load is `open` ("recipe missing", "recipe invalid") and never offered. A
+`build` that no run has is refused. At most 40 rows; an unknown key is an error that names it.
 
 ```toml
 schema = 1

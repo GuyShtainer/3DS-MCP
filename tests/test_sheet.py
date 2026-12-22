@@ -3,19 +3,25 @@ report reader reads; no console, no socket."""
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
-import json
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from tests.fakes.clock import FakeClock
 from tests.recipe_rf_support import MINI
 from threeds_mcp.recipes.loader import RecipeLoader
 from threeds_mcp.recipes.sheet import Row, Sheet, SheetError, find_sheet, judge, parse_sheet, read_sheet
-from threeds_mcp.recipes.sheettool import build_sheet_tool
+from threeds_mcp.recipes.evidence import jsonl_line
+from threeds_mcp.recipes.sheettool import build_sheet_tool, collect_evidence
+from threeds_mcp.run import RunStore
+from threeds_mcp.run.evidence import evidence_path, write_evidence
+from threeds_mcp.run.results import ResultsContext, write_results
 from threeds_mcp.runcli.codes import Outcome, Verdict
 
 pytestmark = pytest.mark.anyio
@@ -209,35 +215,55 @@ def test_a_second_call_gives_the_same_answer_and_missing_evidence_stops_a_pass()
 
 
 # ------------------------------------------------------------------------------------------------ the tool
-def _end_line(folder: Path) -> None:
-    clean = {"calls": 2, "unknown": 0, "latch_history": [], "first_latch": None, "in_flight_at_end": 0, "latch_at_end": None}
-    (folder / "transcript.jsonl").write_text(json.dumps({"event": "start"}) + "\n" + json.dumps({"event": "end", "verdict": "PASS", "summary": clean}) + "\n")
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24  # a picture's first bytes, then filler
+CHECKED = {"index": 3, "id": "s3", "do": "var", "final": False, "class": "OK", "reason": None, "text": "", "sent_state": True, "call_ids": [],
+           "data": {"check": {"ok": True, "observed": 7, "expected": "eq 7", "text": "", "notes": []}}}  # fmt: skip
+LOGGED = {**CHECKED, "do": "expect_log", "data": {"check": {"ok": True, "observed": "hello", "expected": "contains", "text": "", "notes": []}}}
 
 
-def _stored_run(root: Path, stamp: str, data: bytes, verdict: str, *, build: str = "0123456789ab", end: bool = True, png: bool = False) -> str:
-    name = f"{stamp}-recipe-testapp-mini"
-    folder = root / name
-    (folder / "recipe").mkdir(parents=True)
-    (folder / "recipe" / "recipe.sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  mini.toml\n")
-    (folder / "results.json").write_text(json.dumps({"schema": 1, "build_id": build, "route": "recipe", "verdict": verdict, "steps": [], "counters": {}}))
+def _epoch(stamp: str) -> float:
+    return dt.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.UTC).timestamp()
+
+
+def _stored_run(root: Path, stamp: str, data: bytes, verdict: str, *, build: str = "0123456789ab", end: bool = True, png: bool = False,
+                log: bytes | None = None, steps: tuple[dict, ...] = (), pictures: Mapping[str, bytes] | None = None, sha: bool = True) -> str:
+    """A run folder made by the real ``RunStore`` and the real evidence writers (``write_evidence``, ``jsonl_line``, ``write_results``)."""
+    store = RunStore(root.parent, FakeClock(base_wall=_epoch(stamp)), inflight=lambda: 0)
+    info = store.start("recipe-testapp-mini", owner="recipe")
+    folder = Path(info.folder)
+    store.record({"tool": "n3ds_peek", "class": "OK"})  # one console call, so a PASS may close
+    if sha:
+        write_evidence(evidence_path(folder, "recipe", "recipe.sha256"), f"{hashlib.sha256(data).hexdigest()}  mini.toml\n".encode())
+    if steps:
+        write_evidence(evidence_path(folder, "recipe", "steps.jsonl"), b"".join(jsonl_line(step) for step in steps))
+    if log is not None:
+        write_evidence(evidence_path(folder, "files", f"{hashlib.sha256(log).hexdigest()[:12]}-app.log"), log)
+    for name, content in ({"shot-top-001_top.png": PNG} if png else {}).items() | (pictures or {}).items():
+        write_evidence(folder / name, content)
+    write_results(folder, ResultsContext(build_id=build, route="recipe"), verdict)
     if end:
-        _end_line(folder)
-    if png:
-        (folder / "shot-1.png").write_bytes(b"png")
-    return name
+        store.end(verdict, owner="recipe")
+    else:
+        store._abandon()  # noqa: SLF001 - what a dead server leaves: no end line
+    return folder.name
 
 
 class Setup:
-    def __init__(self, tmp_path: Path, latch: str | None = None) -> None:
+    def __init__(self, tmp_path: Path, latch: str | None = None, kinds: str = '"values", "shots"', *, zed: bool = True,
+                 console_ahead_s: float | None = None) -> None:  # fmt: skip
         repo, state = _places(tmp_path)
         self.data = _recipe(repo / "testapp" / "recipes")
+        if zed:
+            _recipe(repo / "testapp" / "recipes", "zed")
         (repo / "testapp" / "testapp.sheet.toml").write_text(
-            'schema = 1\napp = "testapp"\n[[row]]\nid = "m"\ntitle = "Mini"\nrecipe = "mini"\nevidence = ["values", "shots"]\n'
+            f'schema = 1\napp = "testapp"\n[[row]]\nid = "m"\ntitle = "Mini"\nrecipe = "mini"\nevidence = [{kinds}]\n'
             '[[row]]\nid = "z"\ntitle = "Z"\nrecipe = "zed"\n', encoding="utf-8")
         self.root = tmp_path / "runs"
         self.root.mkdir()
         loader = RecipeLoader(repo, state, [])
-        clock = SimpleNamespace(console_time=lambda: None, wall=lambda: 1_800_000_000.0)
+        ahead = None if console_ahead_s is None else SimpleNamespace(utc=1_800_000_000.0 + console_ahead_s)
+        self.wall = 1_800_000_000.0
+        clock = SimpleNamespace(console_time=lambda: ahead, wall=lambda: self.wall)
         console = SimpleNamespace(clock=clock, run=SimpleNamespace(runs_root=self.root))
         services = SimpleNamespace(gate=SimpleNamespace(latch_reason=lambda: latch), loader=lambda: loader)
         (self.spec,) = build_sheet_tool(lambda: services, console)  # type: ignore[arg-type]
@@ -246,26 +272,78 @@ class Setup:
         return await self.spec.fn(**kw)
 
 
+FULL = {"log": b"app says hello\n", "steps": (CHECKED,), "png": True}  # every kind present
+ALL_KINDS = '"log", "values", "hash", "shots"'
+
+
 async def test_the_tool_reads_runs_judges_and_lists_the_evidence(tmp_path):
-    s = Setup(tmp_path)
-    name = _stored_run(s.root, "20270115T080000Z", s.data, "PASS", png=True)
+    s = Setup(tmp_path, kinds=ALL_KINDS)
+    name = _stored_run(s.root, "20270115T080000Z", s.data, "PASS", **FULL)
     before = sorted(p.name for p in s.root.rglob("*"))
     res = await s.call(app="testapp", since="20270101T000000Z")
     assert res.data["rows"][0]["verdict"] == "passed" and res.data["next"] == "zed"
     assert res.data["rows"][0]["run"] == name and res.data["build"] == "0123456789ab"
-    kinds = {(e["kind"], e["file"]) for e in res.data["rows"][0]["evidence"]}
-    assert kinds == {("values", "results.json"), ("shots", "shot-1.png")}
+    got = {(e["kind"], re.sub(r"[0-9a-f]{12}-", "H-", e["file"])) for e in res.data["rows"][0]["evidence"]}
+    assert got == {("log", "files/H-app.log"), ("values", "recipe/steps.jsonl"), ("hash", "recipe/recipe.sha256"), ("shots", "shot-top-001_top.png")}
     assert all(len(e["sha256"]) == 64 for e in res.data["rows"][0]["evidence"])
     assert "m  passed" in res.text and "next: zed" in res.text
     assert sorted(p.name for p in s.root.rglob("*")) == before  # writes nothing
 
 
+# M1: one run folder per absent kind, written by the real writers; the row is open and the text names the kind.
+@pytest.mark.parametrize(
+    ("kind", "without"),
+    [("log", {"log": None}), ("values", {"steps": ()}), ("shots", {"png": False})],
+)
+async def test_a_pass_missing_one_kind_of_evidence_is_open_and_names_it(tmp_path, kind, without):
+    s = Setup(tmp_path, kinds=ALL_KINDS)
+    _stored_run(s.root, "20270115T080000Z", s.data, "PASS", **{**FULL, **without})
+    row = (await s.call(app="testapp", since="20270101T000000Z")).data["rows"][0]
+    assert row["verdict"] == "open" and row["why"] == f"evidence missing: {kind}", row
+
+
+async def test_a_run_that_pulled_no_log_and_read_no_value_is_open_for_both(tmp_path):
+    s = Setup(tmp_path, kinds='"log", "values", "hash"')
+    _stored_run(s.root, "20270115T080000Z", s.data, "PASS")  # scenario A of the review
+    row = (await s.call(app="testapp", since="20270101T000000Z")).data["rows"][0]
+    assert row["verdict"] == "open" and row["why"] == "evidence missing: log, values"
+
+
+@pytest.mark.parametrize(
+    ("kind", "kw"),
+    [
+        ("log", {"log": b"", "steps": (CHECKED,), "png": True}),  # an empty app log
+        ("shots", {"log": b"x", "steps": (CHECKED,), "pictures": {"shot-top-001_top.png": b""}}),  # scenario B: a picture of 0 bytes
+        ("shots", {"log": b"x", "steps": (CHECKED,), "pictures": {"shot-top-001_top.png": b"png"}}),  # not a picture's first bytes
+        ("shots", {"log": b"x", "steps": (CHECKED,), "pictures": {"sheet-20270115T080000Z.png": PNG}}),  # a contact sheet is no shot
+        ("values", {"log": b"x", "png": True, "steps": (LOGGED,)}),  # a checked log line is not a read value
+        ("values", {"log": b"x", "png": True, "steps": ({**CHECKED, "class": "FAILED"},)}),  # a failed check read nothing
+    ],
+)
+async def test_an_empty_or_wrong_file_is_no_evidence(tmp_path, kind, kw):
+    s = Setup(tmp_path, kinds=ALL_KINDS)
+    _stored_run(s.root, "20270115T080000Z", s.data, "PASS", **kw)
+    row = (await s.call(app="testapp", since="20270101T000000Z")).data["rows"][0]
+    assert row["verdict"] == "open" and row["why"] == f"evidence missing: {kind}", row
+
+
+def test_the_hash_kind_is_present_absent_and_empty_in_real_folders(tmp_path):
+    root = tmp_path / "runs"
+    row = Row("m", "t", recipe="mini", evidence=("hash",))
+    here = _stored_run(root, "20270115T080000Z", b"d", "PASS")
+    assert collect_evidence(root, row, here)[1] == []
+    gone = _stored_run(root, "20270115T090000Z", b"d", "PASS", sha=False)
+    assert collect_evidence(root, row, gone)[1] == ["hash"]
+    (root / here / "recipe" / "recipe.sha256").write_bytes(b"")
+    assert collect_evidence(root, row, here)[1] == ["hash"]
+
+
 async def test_a_pass_without_its_evidence_is_open_and_a_changed_recipe_starts_from_zero(tmp_path):
     s = Setup(tmp_path)
-    _stored_run(s.root, "20270115T080000Z", s.data, "PASS")
+    _stored_run(s.root, "20270115T080000Z", s.data, "PASS", steps=(CHECKED,))
     res = await s.call(app="testapp", since="20270101T000000Z")
     assert res.data["rows"][0]["verdict"] == "open" and "evidence missing: shots" in res.data["rows"][0]["why"]
-    _stored_run(s.root, "20270116T080000Z", b"an older recipe text", "PASS", png=True)
+    _stored_run(s.root, "20270116T080000Z", b"an older recipe text", "PASS", png=True, steps=(CHECKED,))
     res = await s.call(app="testapp", since="20270101T000000Z")
     assert res.data["rows"][0]["runs"] == 1  # the run of other recipe bytes is not this row's
 
@@ -286,3 +364,105 @@ async def test_a_run_cut_before_its_end_line_is_unknown_and_a_latch_empties_next
     res = await s.call(app="testapp", since="20270101T000000Z")
     assert res.data["rows"][0]["why"].startswith("outcome unknown") and res.data["next"] == ""
     assert "link lost" in res.data["next_why"] and os.listdir(s.root)
+
+
+# ------------------------------------------------------------------------------------------------ M2: the window, the folder, the order
+async def test_the_window_is_the_hosts_24_hours_whatever_the_consoles_clock_says(tmp_path):
+    s = Setup(tmp_path, console_ahead_s=2 * 86400)  # the console is two days ahead
+    _stored_run(s.root, "20270115T070000Z", s.data, "PASS", end=False)  # an hour before "now" (wall 20270115T080000Z), cut: unknown
+    res = await s.call(app="testapp")
+    assert res.data["since"] == "20270114T080000Z"
+    row = res.data["rows"][0]
+    assert row["why"].startswith("outcome unknown") and res.data["next"] == "zed"  # the row is not offered
+
+
+@pytest.mark.parametrize(("end", "verdict", "word"), [(False, "PASS", "unknown"), (True, "FAIL", "failed")])
+async def test_an_older_failed_or_unknown_run_is_named_and_the_row_is_not_offered(tmp_path, end, verdict, word):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270114T070000Z", s.data, verdict, end=end)  # 25 hours old
+    res = await s.call(app="testapp")
+    row = res.data["rows"][0]
+    assert row["verdict"] == "open" and row["runs"] == 0
+    assert f"an older run is {word}" in row["why"] and "since=" in row["why"]
+    assert res.data["next"] == "zed"
+    again = await s.call(app="testapp", since="20270114T000000Z")  # with the earlier since the run counts
+    assert again.data["rows"][0]["runs"] == 1
+
+
+async def test_an_older_run_that_passed_leaves_the_row_offered(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270114T070000Z", s.data, "PASS", **FULL)
+    res = await s.call(app="testapp")
+    assert res.data["rows"][0]["why"].startswith("no run") and res.data["next"] == "mini"
+
+
+async def test_an_unreadable_runs_folder_is_failed_without_a_path_and_a_missing_one_is_no_runs(tmp_path, monkeypatch):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T070000Z", s.data, "FAIL")
+
+    real = os.listdir
+
+    def deny(path="."):
+        if Path(path) == s.root:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr("threeds_mcp.recipes.sheettool.os.listdir", deny)
+    res = await s.call(app="testapp")
+    assert res.cls.name == "FAILED" and str(tmp_path) not in res.text and "runs folder" in res.text
+    monkeypatch.undo()
+    for child in s.root.iterdir():
+        for leaf in sorted(child.rglob("*"), reverse=True):
+            leaf.rmdir() if leaf.is_dir() else leaf.unlink()
+        child.rmdir()
+    s.root.rmdir()
+    gone = await s.call(app="testapp")
+    assert gone.cls.name == "OK" and gone.data["rows"][0]["runs"] == 0
+
+
+async def test_eleven_runs_in_one_second_are_ordered_by_their_number_and_the_newest_decides(tmp_path):
+    s = Setup(tmp_path)
+    for _ in range(10):
+        _stored_run(s.root, "20270115T070000Z", s.data, "PASS", **FULL)
+    last = _stored_run(s.root, "20270115T070000Z", s.data, "FAIL")  # the 11th folder ends in -11, which sorts before -2 as text
+    assert last.endswith("-11")
+    row = (await s.call(app="testapp")).data["rows"][0]
+    assert row["verdict"] == "failed" and row["run"] == last
+
+
+async def test_a_row_whose_recipe_is_missing_is_open_and_never_next(tmp_path):
+    s = Setup(tmp_path, zed=False)
+    res = await s.call(app="testapp")
+    assert res.data["rows"][1]["verdict"] == "open" and res.data["rows"][1]["why"] == "recipe missing"
+    assert res.data["next"] == "mini"
+    (tmp_path / "again").mkdir()
+    done = Setup(tmp_path / "again", zed=False)
+    _stored_run(done.root, "20270115T070000Z", done.data, "PASS", **FULL)
+    assert (await done.call(app="testapp")).data["next"] == ""
+
+
+async def test_a_row_whose_recipe_does_not_load_is_invalid_and_never_next(tmp_path):
+    s = Setup(tmp_path)
+    (tmp_path / "repo" / "testapp" / "recipes" / "zed.toml").write_text("format = 1\nname = 'zed'\n[[bogus", encoding="utf-8")
+    res = await s.call(app="testapp")
+    assert res.data["rows"][1]["why"] == "recipe invalid" and res.data["next"] == "mini"
+
+
+async def test_a_mistyped_build_is_refused_when_runs_of_other_builds_exist(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T070000Z", s.data, "PASS", **FULL)
+    res = await s.call(app="testapp", build="0123456789ac")
+    assert res.cls.name == "REFUSED" and "0123456789ab" in res.text
+    assert (await s.call(app="testapp", build="0123456789ab")).cls.name == "OK"
+    (tmp_path / "e").mkdir()
+    empty = Setup(tmp_path / "e")
+    assert (await empty.call(app="testapp", build="0123456789ac")).cls.name == "OK"  # no run at all: nothing to compare with
+
+
+async def test_the_window_moves_with_the_hosts_clock(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T070000Z", s.data, "FAIL")  # an hour before wall 20270115T080000Z
+    assert (await s.call(app="testapp")).data["rows"][0]["verdict"] == "failed"
+    s.wall += 3 * 86400  # three days later the same run is outside the 24 hours
+    later = await s.call(app="testapp")
+    assert later.data["since"] == "20270117T080000Z" and later.data["rows"][0]["runs"] == 0 and "an older run is failed" in later.data["rows"][0]["why"]

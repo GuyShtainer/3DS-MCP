@@ -212,6 +212,17 @@ def _csv_count(spec: Mapping[str, Any], region: Region, notes: tuple[str, ...]) 
 
 
 NUMBER_RE = re.compile(r"-?[0-9]+(\.[0-9]+)?")
+NUMBER_MAX_CHARS = 40  # a longer figure is not a reading of an app
+_MORE_RE = re.compile(r"[A-Za-z0-9_-]|[.,][0-9]")  # what right behind the figure would make it another number or a word
+
+
+def _plain_number(line: str, start: int) -> re.Match[str] | None:
+    """The figure at ``start`` when it is a plain number: not longer than ``NUMBER_MAX_CHARS`` and not followed by a letter, digit, ``_``,
+    ``-`` (``0x2``, ``1e5``, ``29abc``, ``5-30``) or a ``.`` or ``,`` with a digit behind it (``1.2.3``, ``30,5``). ``None`` otherwise."""
+    match = NUMBER_RE.match(line, start)
+    if match is None or len(match.group()) > NUMBER_MAX_CHARS or _MORE_RE.match(line, match.end()):
+        return None
+    return match
 
 
 def _number(spec: Mapping[str, Any], lines: list[str], notes: tuple[str, ...]) -> CheckResult:
@@ -227,9 +238,11 @@ def _number(spec: Mapping[str, Any], lines: list[str], notes: tuple[str, ...]) -
         return CheckResult(False, None, expected, f"nothing left of {len(held)} line(s) after skipping {first} and {last}", notes)
     numbers: list[float] = []
     for line in kept:
-        match = NUMBER_RE.match(line, line.index(after) + len(after))
+        at = line.index(after) + len(after)
+        match = _plain_number(line, at)
         if match is None:
-            return CheckResult(False, None, expected, f"a line has no number after {after!r}: {line[:80]!r}", notes)
+            what = "is not a plain number" if NUMBER_RE.match(line, at) else "has no number"
+            return CheckResult(False, None, expected, f"a line {what} after {after!r} (a unit needs a space before it): {line[:80]!r}", notes)
         text = match.group()
         numbers.append(float(text) if "." in text else int(text))
     if which == "last":

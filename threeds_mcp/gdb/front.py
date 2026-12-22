@@ -22,7 +22,9 @@ async def boot_and_start(client: GdbClient, app: str) -> tuple[BootBlock, int | 
     """The last boot block of ``app`` and its ``start_ms`` (None when the block has none): one read of the boot file.
 
     ``BootBlock`` of the gdb layer carries no ``start_ms``, so the text is parsed again by the manifests parser; a
-    ``BootError`` there gives None, not an exception.
+    ``BootError`` there gives None, not an exception. Two parsers read one text, so a torn newest block, a doubled key or a line
+    without ``=`` can give a block from one and ``None`` from the other: a caller treats ``None`` as "not proven", never as
+    "unchanged".
     """
     boot, text = await client.read_boot(app)
     try:
@@ -50,7 +52,12 @@ async def read_frame(client: GdbClient, app: str, boot: BootBlock) -> int:
 
 
 async def advancing(client: GdbClient, app: str, boot: BootBlock, gap_s: float = G_FRAME_GAP_S) -> bool:
-    """True when two frame reads ``gap_s`` seconds apart differ."""
+    """True when two frame reads ``gap_s`` seconds apart differ.
+
+    False means only "no new frame within about ``gap_s``": a loading pause gives it too, so one False is not proof that the app is
+    gone. True is also given when the app restarted between the two reads: a caller that needs the same run compares the process id
+    and ``start_ms`` as well.
+    """
     first = await read_frame(client, app, boot)
     await anyio.sleep(gap_s)
     return first != await read_frame(client, app, boot)
