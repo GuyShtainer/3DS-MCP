@@ -45,6 +45,7 @@ void Mcp_StartWork(void);   /* the changing code's start of the link: the last c
 void Mcp_InertNotice(void); /* the title hand-off of the inert path */
 
 u64 McpFrozen_NowMs(void);
+int McpFrozen_ResetBlocked(void); /* mcp_early.c: 1 = no restart now (debugger, an app open, or unknown); TrialFs_Reboot asks it first */
 void McpTrial_LockInit(void);
 #endif /* MCP_AUTO_UPDATE */
 #endif

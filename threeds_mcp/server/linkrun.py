@@ -29,7 +29,8 @@ SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
 FILE_MARGIN_S = 6.0  # the file tools: a connect and one poll; their budgets are the stock ones (10 s and 30 s)
 LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}
 LinkFactory = Callable[[link.LinkTarget], link.Link]
-_REFUSAL_REASONS = {"not_granted": Reason.NOT_GRANTED, "path_policy": Reason.PATH_POLICY, "grant_never": Reason.GRANT_NEVER}
+_REFUSAL_REASONS = {"not_granted": Reason.NOT_GRANTED, "path_policy": Reason.PATH_POLICY, "grant_never": Reason.GRANT_NEVER,
+                    "bad_argument": Reason.BAD_ARGUMENT}
 
 
 def default_link_factory(target: link.LinkTarget) -> link.Link:

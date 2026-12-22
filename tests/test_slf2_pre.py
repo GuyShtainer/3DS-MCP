@@ -97,7 +97,7 @@ def test_8b_fails_at_home():
     ("no capability 15", {"caps": 0}, None, "launch image"),
     ("input armed on start", {"input_arm": 2}, None, "InputRedirection"),
     ("guard down", {}, {"ok": False, "reachable": False}, "guard window"),
-    ("no lease", {}, {"lease_s": 0.0}, "`g`"),
+    ("no lease", {}, {"lease_s": 0.0}, "then Enter"),
     ("latched", {}, {"latched": True, "latch_reason": "x"}, "`c`"),
 ])
 def test_each_failing_line_names_its_fix(what, kwargs, guard, fix_words):
@@ -207,3 +207,16 @@ def test_a_missing_console_toml_is_one_fail_line_not_a_traceback(monkeypatch):
     deps = slf2_pre.Deps(guard_status=lambda: guard_ok(), lock_holder=lambda: None, say=said.append)
     assert slf2_pre.main(["start"], deps) == 1
     assert any(line.startswith("FAIL link: console.toml") for line in said), said
+
+
+def test_no_fix_line_names_a_key_the_guard_does_not_have():
+    """m2: the guard has g, b, c, l, e, n, q; there is no `h`, and `g` ends with Enter (it binds and grants in one step)."""
+    from probe.scripts import slf2_pre
+
+    fixes = {name: value for name, value in vars(slf2_pre).items() if name.startswith("FIX_")}
+    assert fixes and not [name for name, value in fixes.items() if "`h`" in value], fixes
+    assert "then Enter" in fixes["FIX_BOUND"] and "then Enter" in fixes["FIX_LEASE"]
+    for mode in ("start", "8b"):
+        for guard in (None, {"lease_s": 0.0}, {"latched": True, "latch_reason": "x"}):
+            _code, text, _, _ = run(mode, FakeClient(), guard)
+            assert "`h`" not in text, text

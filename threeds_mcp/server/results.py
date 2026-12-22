@@ -249,6 +249,7 @@ class Reason(str, Enum):
     GUARD_HOST_MISMATCH = "guard_host_mismatch"  # REFUSED: the guard's host digest for this console differs from the server's
     BULK_BUSY = "bulk_busy"  # REFUSED: another bulk job holds bulk.lock
     CLOSE_FROM_HOME = "close_from_home"  # REFUSED: a close sent from here leaves HOME's card stale; the human closes the app from HOME (LF-CLOSE)
+    MODULE_UPDATE_OFF = "module_update_off"  # REFUSED: the agent may not start a module update (AU4d)
     # FTP-F2a (FTP-PLAN 4.4): the FTP road of the file tools.
     FTP_UNREACHABLE = "ftp_unreachable"  # REFUSED: nothing on port 5000 greeted like ftpd; nothing was changed
     FTP_LOGIN = "ftp_login"  # REFUSED: ftpd did not accept the login (or the login settings are unusable); nothing was changed

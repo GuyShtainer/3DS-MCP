@@ -64,3 +64,39 @@ async def test_no_frame_symbol_or_no_size_is_refused_naming_the_key(isolated_env
         with pytest.raises(Refused, match=key) as caught:
             await front.read_frame(g.client, "0MCPTEST", boot)
         assert caught.value.reason is Reason.BAD_ARGUMENT
+
+
+async def test_frame_words_that_differ_only_above_the_low_byte_are_advancing(isolated_env):
+    async with gdb_rig(state_dir(), hello_seen=HELLO) as g:
+        seed(g)
+        boot, _ = await front.boot_and_start(g.client, "0MCPTEST")
+        real, lengths = g.client.read_symbol_span, []
+
+        async def read(target, name, offset, length, *, boot=None):  # noqa: ANN001
+            lengths.append(length)
+            word = (0x100 if len(lengths) == 1 else 0x200).to_bytes(4, "little")  # the low byte is 0 both times
+            g.stub.memory[0x100000] = word + g.stub.memory[0x100000][4:]
+            return await real(target, name, offset, length, boot=boot)
+
+        g.client.read_symbol_span = read
+        assert await front.advancing(g.client, "0MCPTEST", boot, gap_s=0.01) is True
+        assert lengths == [front.FRAME_WORD_BYTES] * 2 == [4, 4]
+
+
+async def test_advancing_sleeps_the_given_gap_once_between_its_two_reads(isolated_env, monkeypatch):
+    async with gdb_rig(state_dir(), hello_seen=HELLO) as g:
+        seed(g)
+        g.stub.frame_ticks = True
+        boot, _ = await front.boot_and_start(g.client, "0MCPTEST")
+        sleeps, real_sleep = [], front.anyio.sleep
+
+        async def sleep(seconds):  # noqa: ANN001
+            sleeps.append(seconds)
+            await real_sleep(0)
+
+        monkeypatch.setattr(front.anyio, "sleep", sleep)
+        assert await front.advancing(g.client, "0MCPTEST", boot) is True
+        assert sleeps.count(front.G_FRAME_GAP_S) == 1 and front.G_FRAME_GAP_S == 0.1  # the default gap of the plan
+        sleeps.clear()
+        await front.advancing(g.client, "0MCPTEST", boot, gap_s=0.37)
+        assert sleeps.count(0.37) == 1

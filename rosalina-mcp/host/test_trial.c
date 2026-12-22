@@ -56,6 +56,7 @@ static int g_lock_max;
 static int g_lock_takes;
 static int g_unlocked_fs;   /* card calls made with the trial lock not held */
 static int g_require_lock;
+static int g_refuse_writes; /* the card takes no new file (full): renames and deletes still work */
 
 static void faults_clear(void)
 {
@@ -178,7 +179,7 @@ static int a_write(void *c, const char *path, const uint8_t *data, size_t len)
 {
     PlatFile f;
     (void)c;
-    if (mut_begin() || fault_hit('d', path, NULL)) {
+    if (mut_begin() || fault_hit('d', path, NULL) || g_refuse_writes) {
         return TRIAL_FS_ERR;
     }
     if (plat_fs_open(path, PLAT_O_RDWR | PLAT_O_CREATE, &f) != PLAT_OK) {
@@ -322,6 +323,7 @@ static void world_reset(void)
     g_lock_takes = 0;
     g_unlocked_fs = 0;
     g_require_lock = 1;
+    g_refuse_writes = 0;
 }
 
 static void put(const char *path, const char *content)
@@ -869,8 +871,88 @@ static void test_c12_failures(void)
     card_trial(TRIAL_PENDING, 0, 1);
     fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0);
     (void)boot();
-    expect("C12 failed count write on a rollback boot: no rollback, no reboot", g_t.stuck == TRIAL_STUCK_COUNT_WRITE && g_reboots == 0 && g_mod_renames == 0);
+    /* AU3FIX M1: a refused count write on a rollback boot must still bring the old module back (it needs no new file), uncounted, no reset */
+    expect("C12 failed count write on a rollback boot: the old module is back, no reboot, a restart owed", g_t.state == TRIAL_ROLLED_BACK && g_t.reboot_owed &&
+                                                                                                     g_reboots == 0 && rolled_back_card());
+    (void)boot();
+    expect("C12 and the next boot runs the old module with no record left", g_t.state == TRIAL_NONE && !has(TRIAL_PATH_REC) && content_is(TRIAL_PATH_CXI, k_old));
     (void)r;
+}
+
+/* AU3FIX M1: a card that takes no new file, kept so over four boots in a row */
+static void test_au3fix_m1_refused_writes(void)
+{
+    int i;
+    int ok = 1;
+    TrialRecord r;
+    card_trial(TRIAL_PENDING, 0, 1);
+    g_refuse_writes = 1;
+    (void)boot();
+    expect("M1 writes refused from boot 2: the old module is back in that boot, no reset", g_t.state == TRIAL_ROLLED_BACK && g_t.reboot_owed && g_reboots == 0 &&
+                                                                                           rolled_back_card() && g_t.boots == 1);
+    for (i = 0; i < 3; i++) { /* boots 3, 4, 5: the old module runs and the record goes by a delete */
+        (void)boot();
+        ok = ok && content_is(TRIAL_PATH_CXI, k_old) && g_reboots == 0 && g_t.state == TRIAL_NONE && !has(TRIAL_PATH_REC);
+    }
+    expect("M1 and over the next three boots with writes still refused the old module runs and the record stays gone", ok);
+    /* refused from boot 1: every boot is STUCK 1, the count stays what the card says, and Go back works without a new file */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    g_refuse_writes = 1;
+    ok = 1;
+    for (i = 0; i < 4; i++) {
+        (void)boot();
+        ok = ok && g_t.state == TRIAL_STUCK && g_t.stuck == TRIAL_STUCK_COUNT_WRITE && g_t.boots == 0 && content_is(TRIAL_PATH_CXI, k_new) && g_reboots == 0;
+    }
+    expect("M1 writes refused from boot 1, four boots: STUCK 1 each time, the count read from the card, the new module stays", ok);
+    expect("M1 Go back with writes refused: no action, but the old module is back and a restart is owed",
+           trial_page_go_back(&g_t, T0 + 1000u) == TRIAL_ACT_NONE && g_t.state == TRIAL_ROLLED_BACK && g_t.stuck == TRIAL_STUCK_NONE &&
+               g_t.reboot_owed && rolled_back_card() && g_reboots == 0);
+    (void)boot();
+    expect("M1 and the next boot runs the old module", content_is(TRIAL_PATH_CXI, k_old) && g_t.state == TRIAL_NONE && !has(TRIAL_PATH_REC));
+    (void)r;
+}
+
+/* AU3FIX m6: the STATUS bytes (136 state, 137 result, 138 boots, 139 stuck) tell the truth in the five cases of the review */
+static void test_au3fix_m6_status(void)
+{
+    uint8_t st[TRIAL_STATUS_LEN];
+    uint8_t n4[32];
+    /* row 1: a duplicate was found: no record, STUCK 6 (readers use byte 139 only when 136 is 5): unchanged */
+    card_apply();
+    put(TRIAL_PATH_BAK, k_old);
+    expect("m6 row 1 setup: a duplicate .bak is found", do_apply() == TRIAL_R_DUPLICATE);
+    trial_status_fill(&g_t, T0, 1, 0, 0, st);
+    expect("m6 row 1: STUCK 6, no record on the card", st[0] == TRIAL_STUCK && st[3] == TRIAL_STUCK_DUPLICATE && !has(TRIAL_PATH_REC));
+    /* row 2: a good apply in that same boot is not stuck */
+    (void)plat_fs_delete(TRIAL_PATH_BAK);
+    (void)trial_apply(&g_t, g_sha_new, 11, 10);
+    trial_status_fill(&g_t, T0, 1, 0, 0, st);
+    expect("m6 row 2: a good apply after it: APPLIED, stuck 0", st[0] == TRIAL_APPLIED && st[3] == TRIAL_STUCK_NONE);
+    /* row 3: a count write that failed at the rollback boot shows the count the card holds */
+    card_trial(TRIAL_PENDING, 0, 1);
+    g_refuse_writes = 1;
+    (void)boot();
+    trial_status_fill(&g_t, T0, 1, 0, 0, st);
+    expect("m6 row 3: a refused count write at boot 2 shows the card's count 1, not 3 and not 0", st[2] == 1 && st[0] == TRIAL_ROLLED_BACK);
+    /* row 4: Go back after STUCK is no longer stuck */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    g_refuse_writes = 1;
+    (void)boot();
+    trial_status_fill(&g_t, T0, 1, 0, 0, st);
+    expect("m6 row 4 setup: STUCK 1", st[0] == TRIAL_STUCK && st[3] == TRIAL_STUCK_COUNT_WRITE);
+    g_refuse_writes = 0;
+    (void)trial_page_go_back(&g_t, T0 + 1000u);
+    trial_status_fill(&g_t, T0, 1, 0, 0, st);
+    expect("m6 row 4: Go back after STUCK: no longer stuck", st[3] == TRIAL_STUCK_NONE && st[0] == TRIAL_ROLLBACK_OWED);
+    /* row 5: a second apply in the boot that committed shows nothing of the earlier trial */
+    card_trial(TRIAL_APPLIED, 0, 0);
+    (void)boot();
+    expect("m6 row 5 setup: the trial commits", trial_commit(&g_t, g_sha_new) == TRIAL_R_OK && g_t.result == TRIAL_RES_COMMITTED && g_t.boots == 1);
+    put(TRIAL_PATH_NEW, k_oth);
+    sha_of(k_oth, n4);
+    expect("m6 row 5 setup: the second apply works", trial_apply(&g_t, n4, 12, 11) == TRIAL_R_OK);
+    trial_status_fill(&g_t, T0, 1, 0, 0, st);
+    expect("m6 row 5: APPLIED with no result and no count of the earlier trial", st[0] == TRIAL_APPLIED && st[1] == TRIAL_RES_NONE && st[2] == 0 && st[3] == 0);
 }
 
 static void test_c13_ceiling(void)
@@ -1317,7 +1399,9 @@ static void test_c27_record_kept(void)
                                                                                            !has(TRIAL_PATH_REC) && has(TRIAL_PATH_REC_TMP));
     fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0); /* the temp cannot be moved into place any more */
     g_fault[0].sticky = 1;
-    expect("C27 the next record write fails: no action", trial_page_go_back(&g_t, T0) == TRIAL_ACT_NONE);
+    /* AU3fix M1: the refused write no longer leaves the console on the new build: the renames need no new file */
+    expect("C27 the next record write fails: no reset asked, the old build is put back (M1)",
+           trial_page_go_back(&g_t, T0) == TRIAL_ACT_NONE && g_t.state == TRIAL_ROLLED_BACK && content_is(TRIAL_PATH_CXI, k_old));
     {
         uint8_t b[TRIAL_REC_MAX + 1u];
         size_t n = 0;
@@ -1325,6 +1409,10 @@ static void test_c27_record_kept(void)
                     (plat_mem_get(TRIAL_PATH_REC_TMP, b, sizeof b, &n) && trial_rec_parse(b, n, &r) == 0);
         expect("C27 the only copy of the record is not deleted before the new one is written", whole);
     }
+    faults_clear();
+    card_trial(TRIAL_APPLIED, 0, 0);
+    fault_set(0, 'r', TRIAL_PATH_REC_TMP, TRIAL_PATH_REC, 0);
+    (void)boot();
     faults_clear();
     expect("C27 and the write after that works: go back, verdict page on the card", trial_page_go_back(&g_t, T0) == TRIAL_ACT_REBOOT_ASK && rec_read_back(&r) &&
                                                                                     r.verdict == TRIAL_VERDICT_PAGE && !has(TRIAL_PATH_REC_TMP));
@@ -1572,6 +1660,8 @@ int main(void)
     test_c7_apply_cuts();
     test_c8_marker();
     test_c12_failures();
+    test_au3fix_m1_refused_writes();
+    test_au3fix_m6_status();
     test_c13_ceiling();
     test_c14_readback();
     test_c24_r5();

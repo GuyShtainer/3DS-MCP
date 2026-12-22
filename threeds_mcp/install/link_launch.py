@@ -44,7 +44,7 @@ APP_IO_ORDERED = 0x4503  # APP_CLOSE FAILED io detail: the order was accepted, t
 RM_APPLET = 51  # the 3DS result-code module of the APT service (libctru result.h RM_APPLET)
 CLOSE_STAYED_FRONT_TEXT = "the app stayed in front after HOME; close it from HOME"
 CLOSE_STILL_RUNNING_TEXT = "the app was told to close and is still running: close it from HOME, or hold POWER"
-APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; the sitting's winner is pinned in link/frames.py (M1)
+APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; if a sitting finds another winner, change it here
 
 
 def _gdb_pid(kernel_pid: int) -> int:

@@ -231,6 +231,8 @@ def _walk(op: _Op, root: str) -> list[tuple[str, bool]] | ToolResult:
         listing = op.conn.list(folder)
         if isinstance(listing, Fault):
             return op.no_command(listing, f"nothing was deleted: {folder} could not be listed")
+        if listing.value.unread:  # FTPFIX m4: a line that cannot be read may be a save or a deeper folder; nothing is deleted
+            return op.fail(Reason.FTP_ERROR, f"nothing was deleted: {folder} holds {listing.value.unread} entries that could not be read", code="unread")
         if listing.value.truncated:
             return op.refuse(Reason.BAD_ARGUMENT, f"{root} holds more than {RM_TREE_MAX} entries; remove it in parts", code="too_many")
         for entry in listing.value.entries:
@@ -272,7 +274,7 @@ def ftp_rm_tree(conn: FtpConn, env: PutEnv, root: str) -> ToolResult:
     env.state_sent()
     for count, (victim, is_dir) in enumerate(reversed(walked)):
         if op.left() < CHANGE_MIN_LEFT_S:
-            return op.fail(Reason.FTP_ERROR, f"stopped after {count} of {total} deletes: too little time is left; call again", code="partial", deleted=count)
+            return op.fail(Reason.DEADLINE, f"stopped after {count} of {total} deletes: too little time is left; call again", code="partial", deleted=count)
         env.effect(op.say(f"{victim} may have been deleted over FTP (a recursive delete of {root}: {count} of {total} done)", victim))
         done = conn.rmdir(victim) if is_dir else conn.delete(victim)
         if isinstance(done, Done):

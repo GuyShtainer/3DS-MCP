@@ -19,6 +19,8 @@ from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina import install
 from threeds_mcp.server import latchfiles
+from threeds_mcp.server.consolehold import console_hold
+from threeds_mcp.server.machinelock import MachineLock
 
 TRIAL_TEXT = ("a module update is still being tried on the console; nothing was replaced. Wait for it to end, or open the MCP "
               "page: A keeps this module, X goes back.")
@@ -35,9 +37,12 @@ def run_update(
     link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
     latch_dir: Path | None = None,
     console_id: str | None = None,
+    held_lock: MachineLock | None = None,
 ) -> int:
     """Check the build file on this Mac, send it as SELF_UPDATE and report. ``latch_dir`` and ``console_id`` are the console's own
-    state folder and id (``--console``); None is today's single state folder and ``n1``."""
+    state folder and id (``--console``); None is today's single state folder and ``n1``. The console's machine lock is taken for the
+    whole run and nothing is sent at a set latch or a console held elsewhere (exit 2). A caller that already holds the lock passes it as
+    ``held_lock``: a second lock in the same process would refuse its own caller."""
     if target is None:
         print("3ds-mcp rosalina update: no link key is stored; pair first (`3ds-mcp pair`), or use `rosalina install`.", file=err)
         return 2
@@ -49,6 +54,18 @@ def run_update(
     short = build.sha256[:8]
     number = build.build_number  # from MANIFEST-release.json; the console only shows it (the SHA binds the file)
     label = f"mcp-{number}" if number else "this build"
+    with console_hold(latch_dir or state_dir(), held_lock) as refusal:
+        if refusal is not None:
+            print(f"3ds-mcp rosalina update: {refusal}", file=err)
+            if "locked after" in refusal:
+                print("3ds-mcp rosalina update: `3ds-mcp rosalina update --settle` works while it is locked and tells what the "
+                      "console has.", file=err)
+            return 2
+        return _stage(out, err, target, build, label, short, number, link_factory, latch_dir, console_id)
+
+
+def _stage(out, err, target, build, label, short, number, link_factory, latch_dir, console_id) -> int:
+    """Send the build and report; the caller holds the console's lock."""
     try:
         with link_factory(target) as lk:
             ops = FsOps(lk)

@@ -221,13 +221,17 @@ def sheet_build(sheet: Sheet, runs: Sequence[Outcome]) -> str:
 
 
 def judge(sheet: Sheet, runs: Sequence[Outcome], build: str = "", latched: str | None = None,
-          evidence_missing: Mapping[str, Sequence[str]] | None = None) -> SheetResult:  # fmt: skip
+          evidence_missing: Mapping[str, Sequence[str]] | None = None, hidden: Sequence[Outcome] = (),
+          unusable: Mapping[str, str] | None = None) -> SheetResult:  # fmt: skip
     """The verdict per row from ``runs`` (oldest first); pure. The newest run of a row on this build decides (see ``_row``).
     ``build=""`` takes the newest build any run of the sheet has. ``evidence_missing`` maps a row id to the evidence kinds its
-    deciding run lacks: a pass with one is ``open``. ``next`` is the first waiting row in file order, and empty while ``latched``."""
-    chosen = build or sheet_build(sheet, runs)
+    deciding run lacks: a pass with one is ``open``. ``hidden`` are runs before the window (oldest first): a row with no run in
+    the window whose newest hidden run failed or is unknown is not offered. ``unusable`` maps a row id to why its recipe cannot
+    run ("recipe missing", "recipe invalid"): that row is open and never offered. ``next`` is the first waiting row in file
+    order, and empty while ``latched``."""
+    chosen = build or sheet_build(sheet, [*hidden, *runs])
     missing = evidence_missing or {}
-    results = tuple(_row(sheet, row, runs, chosen, missing.get(row.id, ())) for row in sheet.rows)
+    results = tuple(_row(sheet, row, runs, chosen, missing.get(row.id, ()), hidden, (unusable or {}).get(row.id, "")) for row in sheet.rows)
     nxt, why = "", ""
     if latched is not None:
         why = f"the latch is set ({latched}); nothing is started until a person clears it"
@@ -240,9 +244,12 @@ def judge(sheet: Sheet, runs: Sequence[Outcome], build: str = "", latched: str |
     return SheetResult(results, chosen, nxt, why)
 
 
-def _row(sheet: Sheet, row: Row, runs: Sequence[Outcome], build: str, missing: Sequence[str]) -> RowResult:
+def _row(sheet: Sheet, row: Row, runs: Sequence[Outcome], build: str, missing: Sequence[str], hidden: Sequence[Outcome] = (),
+         unusable: str = "") -> RowResult:  # fmt: skip
     if row.blocked:
         return RowResult(row.id, OPEN, f"blocked: {row.blocked}")
+    if unusable:
+        return RowResult(row.id, OPEN, unusable, recipe=row.recipe)
     key = f"{sheet.app}/{row.recipe}"
     mine = [r for r in runs if r.key == key]
     # A run with no end line has no build id: it counts whatever the build, until a later run of the row has an end line.
@@ -253,6 +260,11 @@ def _row(sheet: Sheet, row: Row, runs: Sequence[Outcome], build: str, missing: S
     base = {"id": row.id, "recipe": row.recipe, "older": older}
     older_note = f" ({older} run(s) of an older build not counted)" if older else ""
     if not counted:
+        before = [r for r in hidden if r.key == key and (_cut(r) or not r.build or r.build == build)]
+        if before and (_cut(before[-1]) or before[-1].verdict in (Verdict.FAIL, Verdict.UNKNOWN)):
+            word = "failed" if before[-1].verdict is Verdict.FAIL else "unknown"
+            why = f"no run in this window; an older run is {word}: call with since= an earlier time to see it{older_note}"
+            return RowResult(verdict=OPEN, why=why, **base)  # type: ignore[arg-type]
         return RowResult(verdict=OPEN, why=f"no run on this build{older_note}", waiting=True, **base)  # type: ignore[arg-type]
     newest = counted[-1]
     shaky = _shaky(counted)

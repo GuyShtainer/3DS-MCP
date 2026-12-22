@@ -11,12 +11,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
+from threeds_mcp.config import state_dir
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.frames import TrialState
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina.update import TRIAL_TEXT
 from threeds_mcp.server import latchfiles
+from threeds_mcp.server.consolehold import console_hold
 
 ASK = "Rename the module on the console to rosalina.cxi.off (stock Rosalina from the next boot)? [y/N] "
 
@@ -55,6 +57,15 @@ def run_remove(
         if ask(ASK).strip().lower() not in ("y", "yes"):
             print("nothing was sent", file=out)
             return 2
+    with console_hold(latch_dir or state_dir()) as refusal:
+        if refusal is not None:
+            print(f"3ds-mcp rosalina remove: {refusal}", file=err)
+            return 2
+        return _remove(out, err, target, link_factory, latch_dir, console_id)
+
+
+def _remove(out: TextIO, err: TextIO, target: link.LinkTarget, link_factory, latch_dir: Path | None, console_id: str | None) -> int:
+    """Ask the console and report; the caller holds the console's lock."""
     try:
         with link_factory(target) as lk:
             read = FsOps(lk).status()  # a trial in progress or an unreadable STATUS: nothing is sent

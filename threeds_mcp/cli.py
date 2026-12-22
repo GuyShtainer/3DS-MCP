@@ -202,6 +202,15 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     ledger_cmd.add_argument("--clear-stop", action="store_true",
                             help="show why updates are stopped and clear the flag after a person at a Terminal types `clear` (reads no "
                                  "console; not a lock either)")
+    ledger_cmd.add_argument("--apply", action="store_true",
+                            help="run the whole module update: stage, apply, restart, check, commit and watch, with the console going back "
+                                 "by itself when the check fails; a person at a Terminal types the new build's first 8 SHA digits. That "
+                                 "check stops accidents, not an agent: the lock is the auto-update switch on the console's MCP page. "
+                                 "Close any app first; lid open, on the charger")
+    update.add_argument("--sitting", action="store_true",
+                        help="with --apply: this is the AU-1 sitting; skips the two counts and marks the ledger rows")
+    update.add_argument("--no-commit", action="store_true",
+                        help="with --apply --sitting: run the health check but send no commit, so the console goes back by itself")
     ledger_cmd.add_argument("--settle", action="store_true",
                             help="after an update was started: read the console's state once, say whether the new module runs and is kept, "
                                  "went back, or is still waiting, and settle this Mac's update record; needs no typing; it never clears "
@@ -499,9 +508,8 @@ def _doctor(args: argparse.Namespace) -> int:
 
 def _grants(args: argparse.Namespace) -> int:
     """`grants list` and `grants revoke <folder>|--all`: both send to the console over the link (a human step)."""
-    from threeds_mcp.files.grants import GrantLog, cli_grants
+    from threeds_mcp.files.grants import GrantLog
     from threeds_mcp.link.client import default_link_target
-    from threeds_mcp.server import latchfiles
 
     if args.grants_cmd == "revoke" and args.all_folders == (args.folder is not None):
         print("3ds-mcp: give a folder, or --all (not both, not neither)", file=sys.stderr)
@@ -512,6 +520,22 @@ def _grants(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 2
+    if args.grants_cmd != "revoke":
+        return _grants_run(args, scoped, console_id)
+    from threeds_mcp.server.consolehold import console_hold
+
+    with console_hold(console_state_dir(console_id or ONE_CONSOLE_ID)) as refusal:  # M3: nothing is sent at a latch or a held console
+        if refusal is not None:
+            print(f"3ds-mcp: grants revoke: {refusal}", file=sys.stderr)
+            return 2
+        return _grants_run(args, scoped, console_id)
+
+
+def _grants_run(args: argparse.Namespace, scoped: dict, console_id: str | None) -> int:
+    """Call the grants command and write the pending latch for an UNKNOWN revoke (the caller holds the lock for a revoke)."""
+    from threeds_mcp.files.grants import cli_grants
+    from threeds_mcp.server import latchfiles
+
     code, text = cli_grants(args.grants_cmd, getattr(args, "folder", None), all_folders=getattr(args, "all_folders", False),
                             **scoped)
     print(text, file=sys.stderr if code else sys.stdout)
@@ -550,7 +574,7 @@ def _rosalina(args: argparse.Namespace) -> int:
             return 2
         return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty(),
                           latch_dir=None if console_id is None else console_state_dir(console_id), console_id=console_id)
-    if args.rosalina_cmd == "update" and (args.record_running or args.clear_stop or args.settle):
+    if args.rosalina_cmd == "update" and (args.record_running or args.clear_stop or args.settle or args.apply):
         try:
             console_id = _scope(args)
         except ConfigError as exc:
@@ -562,7 +586,7 @@ def _rosalina(args: argparse.Namespace) -> int:
             return run_clear_stop(sys.stdout, sys.stderr, console_id=console_id, ask=input, is_tty=sys.stdin.isatty())
         from threeds_mcp.config import read_rosalina_key
         from threeds_mcp.link.client import LinkTarget
-        from threeds_mcp.rosalina.updatecmds import run_record_running, run_settle
+        from threeds_mcp.rosalina.updatecmds import run_apply, run_record_running, run_settle
 
         try:
             key = read_rosalina_key() if console_id is None else read_rosalina_key(console_id)
@@ -570,6 +594,10 @@ def _rosalina(args: argparse.Namespace) -> int:
         except ConfigError as exc:
             print(f"3ds-mcp: {exc}", file=sys.stderr)
             return 2
+        if args.apply:
+            return run_apply(sys.stdout, sys.stderr, target=target, set_name=args.set_name, build_dir=args.build_dir,
+                             console_id=console_id, sitting=args.sitting, no_commit=args.no_commit, ask=input,
+                             is_tty=sys.stdin.isatty())
         if args.settle:
             return run_settle(sys.stdout, sys.stderr, target=target, console_id=console_id)
         return run_record_running(sys.stdout, sys.stderr, target=target, set_name=args.set_name, build_dir=args.build_dir,

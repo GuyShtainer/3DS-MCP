@@ -31,7 +31,11 @@ enum { S_CRASH, S_TIMER, S_COMMIT, S_KEEP, S_BACK, NSTORY };
 #define CLS_LEN 56
 #define KEY_LEN 200
 #define MAXKEYS 20000
-#define MAX_NOBOOT_WRITES_STOPPED 80 /* review table, with F1-F6: a card that stops taking writes at the wrong call */
+/* AU3FIX M1: 94, was 80. With a card that refuses new files from boot 2, the rollback now runs uncounted and "Go back" works
+ * without a new record; the two-fault orders that this opens end with no rosalina.cxi, and Luma's built-in Rosalina starts
+ * (hand repair), where before a bad build started for ever. Measured: pairs 92 (unchanged 78, part 1 88, both parts 92, as the
+ * review's two-fault table) plus 2 single faults = 94; the old limit 80 was 78 pairs + 2 singles. */
+#define MAX_NOBOOT_WRITES_STOPPED 94
 #define MAX_NO_RECORD_TWO_FAULTS 39  /* review table, with F1-F6: a record rename that lies, then a second fault */
 
 static const char *const k_path[NFILE] = {TRIAL_PATH_CXI, TRIAL_PATH_BAK, TRIAL_PATH_NEW, TRIAL_PATH_BAD, TRIAL_PATH_REC, TRIAL_PATH_REC_TMP, TRIAL_PATH_RESULT};
@@ -77,6 +81,9 @@ static const char *g_phase = "?";
 static Trial g_t;
 static int g_kept;
 static int g_applied;
+static int g_refuse_from = -1; /* W8: from this boot index on TrialFs_Write refuses (the card takes no new file); renames and deletes work */
+static int g_refuse_now;
+static int g_n_boots;          /* boots of the new module in this run */
 static char g_single[3][NSTORY][MAXCALL][NKIND][CLS_LEN];
 
 /* ---- the model card ---- */
@@ -196,7 +203,7 @@ int TrialFs_Write(const char *p, const uint8_t *d, size_t n)
         printf("record too long for the model card\n");
         exit(4);
     }
-    if (k == 'F' || g_fs[a].there) {
+    if (k == 'F' || g_fs[a].there || g_refuse_now) {
         return TRIAL_FS_ERR;
     }
     g_fs[a].there = 1;
@@ -353,6 +360,7 @@ static int boot_once(int story, int start, int nboot, char *cls)
     uint8_t s[32];
     TrialAction a;
     g_sticky_w = 0;
+    g_refuse_now = g_refuse_from >= 0 && nboot >= g_refuse_from;
     memset(g_sticky_r, 0, sizeof g_sticky_r);
     if (!g_fs[F_CXI].there) {
         (void)snprintf(cls, CLS_LEN, "NOBOOT%s", good_anywhere() ? "" : "-nogood");
@@ -368,6 +376,7 @@ static int boot_once(int story, int start, int nboot, char *cls)
     }
     trial_init(&g_t);
     sha_of(s, self);
+    g_n_boots += self == MOD_N;
     g_phase = self == MOD_O ? "bootO" : "bootN";
     a = trial_early_check(&g_t, s, 1, 0, 1, 1000u);
     if (g_dead || a == TRIAL_ACT_REBOOTED) {
@@ -436,6 +445,7 @@ static void run(int story, int start, char *cls, int probe)
     g_calls = 0;
     g_kept = 0;
     g_applied = 0;
+    g_n_boots = 0;
     g_dead = 0;
     cls[0] = 0;
     for (i = 0; i < g_nfault; i++) {
@@ -685,6 +695,39 @@ static void walk_pairs(Groups *gs, int stories)
     }
 }
 
+/* W8: the card refuses new files from the second boot of the new module (boot index 2) and keeps refusing. No story, on no
+ * start card, may keep the new module running for more than two boots (a kept module is the person's choice). Returns the
+ * worst count of boots, and in *left the runs that ended with the old build not back in place. */
+static int walk_refused(int *runs, int *left)
+{
+    int start;
+    int story;
+    int worst = 0;
+    char cls[CLS_LEN];
+    g_refuse_from = 2;
+    *runs = 0;
+    *left = 0;
+    for (start = 0; start < NSTART; start++) {
+        for (story = 0; story < NSTORY; story++) {
+            g_nfault = 0;
+            run(story, start, cls, 0);
+            (*runs)++;
+            if (g_kept) {
+                continue;
+            }
+            if (g_n_boots > worst) {
+                worst = g_n_boots;
+            }
+            if (!g_fs[F_CXI].there || g_fs[F_CXI].mod != MOD_O) {
+                (*left)++;
+            }
+        }
+    }
+    g_refuse_from = -1;
+    g_refuse_now = 0;
+    return worst;
+}
+
 static int g_failed;
 
 static void expect(const char *name, int cond)
@@ -702,17 +745,23 @@ int main(int argc, char **argv)
     static Groups none, one, two;
     Counts c1, c2;
     int bad_start = 0;
+    int worst_refused;
+    int refused_runs;
+    int refused_left;
     int i;
     int quick = argc > 1 && strcmp(argv[1], "quick") == 0;
     int stories = quick ? 1 : NSTORY;
     walk_nofault(&none, &bad_start);
     walk_singles(&one, NSTORY);
     walk_pairs(&two, stories);
+    worst_refused = walk_refused(&refused_runs, &refused_left);
     count_groups(&one, &c1);
     count_groups(&two, &c2);
     printf("fault walk (%s)\n", quick ? "quick: all singles, pairs of the crash story" : "full: all singles, all pairs");
     print_counts("single faults", &one, &c1);
     print_counts("pairs of faults", &two, &c2);
+    printf("writes refused from boot 2 on: %d runs, the new module ran at most %d boots, %d runs ended without the old build in place\n",
+           refused_runs, worst_refused, refused_left);
     printf("fault-free runs: %d groups, %d unexpected\n", none.count, bad_start);
     for (i = 0; i < none.count; i++) {
         printf("  %s\n", none.g[i].key);
@@ -724,6 +773,8 @@ int main(int argc, char **argv)
     expect("W5 a card that stops taking writes: no boot file in at most the reviewed number of fault orders",
            c1.noboot_stopped + c2.noboot_stopped <= MAX_NOBOOT_WRITES_STOPPED);
     expect("W6 an N run with no record after two faults: at most the reviewed number of fault orders", c2.norecord <= MAX_NO_RECORD_TWO_FAULTS);
+    expect("W8 writes refused from boot 2 on and kept refused: no order keeps the new module running for more than two boots",
+           worst_refused <= 2 && refused_left == 0);
     expect("W7 the group tables did not overflow", !one.overflow && !two.overflow && !none.overflow);
     if (g_failed != 0) {
         printf("%d FAILED\n", g_failed);

@@ -271,6 +271,37 @@ def test_c2_an_nm_that_fails_stops_the_check(tmp_path):
         fk.check_objects(fl, tmp_path, "false")
 
 
+def test_m8_a_project_object_outside_the_frozen_list_defining_an_allowed_name_fails(tmp_path):
+    rm = make_tree(tmp_path)
+    (rm / "frozen.list").write_text(OBJ_LIST)
+    nm = tmp_path / "nm-stub"
+    nm.write_text(NM)
+    nm.chmod(0o755)
+    objs = tmp_path / "objs"
+    objs.mkdir()
+    (objs / "seal.o").write_text(SEAL_O)  # frozen: defines TrialFs_Open, not looked at
+    (objs / "other.o").write_text("00000000 T LightLock_Lock\n00000004 T fine\n")
+    (objs / "luma.o").write_text("00000000 T LightLock_Init\n")  # not a project source: not judged
+    fl = fk.parse_list((rm / "frozen.list").read_text())
+    bad = fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"})
+    assert bad == ["other.o: a project object outside the frozen list defines LightLock_Lock, which an allow line trusts"]
+    (objs / "other.o").write_text("00000004 T fine\n")
+    assert fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}) == []
+
+
+def test_m8_the_allow_lines_enter_the_key(tmp_path):
+    rm = make_tree(tmp_path)
+    fl = fk.parse_list((rm / "frozen.list").read_text())
+    a = fk.allow_part(fl)
+    fl.allow.append("memmove")
+    assert fk.allow_part(fl) != a
+    fl.allow.reverse()
+    assert fk.allow_part(fl) == fk.allow_part(fl) and b"memmove" in fk.allow_part(fl)
+    first = key(rm)
+    (rm / "frozen.list").write_text((rm / "frozen.list").read_text() + "allow extra_name\n")
+    assert key(rm).components["allow"] != first.components["allow"] and key(rm).key != first.key
+
+
 def test_c2_the_real_list_does_not_allow_the_trial_functions_by_name():
     fl = fk.parse_list((REPO / "rosalina-mcp/frozen.list").read_text())
     assert not any(a.startswith("TrialFs") for a in fl.allow)  # AU3's frozen file defines them

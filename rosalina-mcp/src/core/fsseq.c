@@ -122,6 +122,9 @@ static int args_ok(const Journal *j, const FsSeqOp *op, const char *path)
 
 static int hash_file(const char *path, uint32_t *size, uint8_t sha[32]);
 
+/* m2: the swap asks fsseq_stop_now() (the glue answers from the same word McpMain_SwapBegin reads) directly before its first
+ * rename: Begin ran before the hashes and the journal line, which can take long on a slow card. A plain call, not a pointer:
+ * the stack check refuses indirect calls on the work thread's path. */
 #ifdef MCP_AUTO_UPDATE
 /* AU2a: a module-sized file that is byte for byte the live module (a "twin") must never be swapped in or deleted:
  * the swap would delete .bak (a twin of the module on the card is the only other copy) or move the module onto itself. */
@@ -323,6 +326,12 @@ int fsseq_module_swap(Journal *j, const FsSeqOp *op, const char *cxi)
 #endif
     if (log_step(j, op, JSTEP_SWAP, cxi, 0, NULL, NULL) != JOURNAL_OK) {
         return FSSEQ_E_JOURNAL;
+    }
+    if (fsseq_stop_now() != 0) {
+#ifdef MCP_AUTO_UPDATE
+        g_swap_left = 1; /* the `swap` line stays open for the next start's recovery: no new apply meanwhile */
+#endif
+        return FSSEQ_E_IO; /* no file was touched; the line is open, so the next start recovers it */
     }
     if (swap_steps(cxi, bak, neu) != 0) {
         return after_io(j, op, JSTEP_SWAP, cxi, 0, NULL);
@@ -629,6 +638,9 @@ int fsseq_recover(Journal *j, uint32_t secs, FsSeqReport *rep)
         sc.first_overflow_line = 0;
         int rc = collect(&sc);
         if (rc != FSSEQ_OK) {
+#ifdef MCP_AUTO_UPDATE
+            g_swap_left = 1; /* an unreadable journal is not "no swap open": no apply over it (m7) */
+#endif
             return rc;
         }
         if (sc.bad_lines != 0) {

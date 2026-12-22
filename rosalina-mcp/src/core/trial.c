@@ -534,8 +534,17 @@ static TrialAction count_and_go(Trial *t, const TrialDecision *d, int sys_ok, ui
     r.boots = d->new_boots;
     r.state = d->kind == TRIAL_D_ROLLBACK ? TRIAL_ROLLBACK_OWED : TRIAL_PENDING;
     if (rec_write(t, &r) != 0) {
-        go_stuck(t, TRIAL_STUCK_COUNT_WRITE); /* this boot never reboots */
-        return TRIAL_ACT_NONE;
+        if (d->kind != TRIAL_D_ROLLBACK) {
+            t->boots = t->rec.boots; /* the card's count, not the one asked for */
+            go_stuck(t, TRIAL_STUCK_COUNT_WRITE); /* this boot never reboots */
+            return TRIAL_ACT_NONE;
+        }
+        /* a rollback needs no new file: the renames bring the old build back, uncounted, never asking for a reset */
+        TrialAction a;
+        t->boots = TRIAL_CEILING;
+        a = rollback(t, 0);
+        t->boots = t->rec.boots; /* uncounted: the card still says its own count */
+        return a;
     }
     t->boots = d->new_boots;
     if (d->kind == TRIAL_D_ROLLBACK) {
@@ -742,8 +751,11 @@ static TrialReply apply_locked(Trial *t, const uint8_t upd_sha[32], uint32_t new
         return rep;
     }
     rep = apply_swap(t);
-    if (rep == TRIAL_R_OK) {
+    if (rep == TRIAL_R_OK) { /* a new trial: nothing of an earlier one in this boot (STATUS m6) */
         t->state = TRIAL_APPLIED;
+        t->stuck = TRIAL_STUCK_NONE;
+        t->result = TRIAL_RES_NONE;
+        t->boots = 0;
     }
     return rep;
 }
@@ -882,11 +894,24 @@ TrialAction trial_page_go_back(Trial *t, uint64_t now_ms)
         r = t->rec;
         r.state = TRIAL_ROLLBACK_OWED;
         r.verdict = TRIAL_VERDICT_PAGE;
-        if (fs_hash(TRIAL_PATH_CXI, h) != 1 && rec_write(t, &r) == 0) {
-            t->state = TRIAL_ROLLBACK_OWED;
-            t->armed = 0;
-            t->next_ask_ms = now_ms + TRIAL_REBOOT_RETRY_MS;
-            a = TRIAL_ACT_REBOOT_ASK;
+        if (fs_hash(TRIAL_PATH_CXI, h) != 1) {
+            if (rec_write(t, &r) == 0) {
+                t->state = TRIAL_ROLLBACK_OWED;
+                t->stuck = TRIAL_STUCK_NONE;
+                t->armed = 0;
+                t->next_ask_ms = now_ms + TRIAL_REBOOT_RETRY_MS;
+                a = TRIAL_ACT_REBOOT_ASK;
+            } else {
+                /* the card refuses a new file: the renames need none; put the old build back, uncounted, no reset */
+                uint8_t keep = t->boots;
+                t->rec.verdict = TRIAL_VERDICT_PAGE;
+                t->boots = TRIAL_CEILING;
+                (void)rollback(t, 0);
+                t->boots = keep;
+                if (t->state == TRIAL_ROLLED_BACK) {
+                    t->stuck = TRIAL_STUCK_NONE;
+                }
+            }
         }
     }
     unlock();

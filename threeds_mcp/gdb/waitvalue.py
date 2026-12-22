@@ -104,18 +104,27 @@ def build_wait_value_tool(
         """Wait until a declared integer variable (u8 to u64, i8 to i64) of a manifest app meets a condition, without a crash catch.
         op: eq, ne, ge, le (against `value`) or changed (differs from the first read). timeout_s 1 to 120, poll_ms 400 to 5000. Each
         read halts the app for a moment, so the gap between polls is at least 10 times the longest halt (0.6 s before the first
-        halt is measured, then 0.4 s). Reads only. Met: OK with value, first, polls, waited_ms. Time over: FAILED wait_timeout with
-        last_value. Any other type (char[n], bytes, f32): REFUSED, use n3ds_peek."""
+        halt is measured, then 0.4 s). Reads only. Met: OK with value, first, already (true when it was met at the first read, so it may predate
+        your action), polls, waited_ms. Time over: FAILED wait_timeout with last_value. The app gone, or a quiet window opening, after a
+        read was made: FAILED with last_value and polls, never REFUSED. Any other type (char[n], bytes, f32): REFUSED, use n3ds_peek."""
         manifest, kind, length = plan(app, name, op, value, timeout_s, poll_ms)
 
         async def run() -> ToolResult:
             boot, _text = await client.read_boot(app)
             start = clock()
             deadline = start + timeout_s
-            polls, first, longest = 0, 0, 0.0
+            polls, first, last, longest = 0, 0, 0, 0.0
             while True:
-                quiet(manifest)  # the quiet window may have opened since the last poll
-                raw = await client.read_symbol_span(app, name, 0, length, boot=boot)
+                try:
+                    quiet(manifest)  # the quiet window may have opened since the last poll
+                    raw = await client.read_symbol_span(app, name, 0, length, boot=boot)
+                except Refused as exc:
+                    if polls == 0:
+                        raise  # nothing was sent yet: REFUSED
+                    # M4: a halt was already sent, so this is never REFUSED. A gone app is "gdb_unavailable"; a hush window keeps its reason.
+                    reason = Reason.GDB_UNAVAILABLE if exc.reason is Reason.BAD_ARGUMENT else exc.reason
+                    return failed(reason, f"{exc} (after {polls} poll(s); last read {last})",
+                                  last_value=last, polls=polls, waited_ms=round((clock() - start) * 1000), halt_s=round(longest, 3))  # fmt: skip
                 polls += 1
                 halt = client.last_read.halt_s if client.last_read is not None else 0.0
                 longest = max(longest, halt)
@@ -123,17 +132,22 @@ def build_wait_value_tool(
                 first = last if polls == 1 else first
                 report = {"polls": polls, "waited_ms": round((clock() - start) * 1000), "halt_s": round(longest, 3)}
                 if wait_met(op, last, value, first):
-                    return ok(f"{name} = {last} ({op} {value}) after {polls} poll(s)", value=last, first=first, **report)
+                    early = " (already true at the first read: it may predate the action)" if polls == 1 else ""
+                    return ok(f"{name} = {last} ({op} {value}) after {polls} poll(s){early}", value=last, first=first, already=polls == 1, **report)
                 left = deadline - clock()
                 if left <= 0:
                     return failed(Reason.WAIT_TIMEOUT, f"{name} never reached the value ({op} {value}); last read {last} after {polls} poll(s)",
                                   last_value=last, **report)  # fmt: skip
                 gap = max(poll_ms / 1000.0, HALT_SHARE * longest, HALT_FLOOR_FIRST_S if polls == 1 else HALT_FLOOR_NEXT_S)
-                await sleep(min(gap, left))
+                if gap >= left:  # m1: the whole gap does not fit: sleep the time left and end, no read less than a gap after the last
+                    await sleep(left)
+                    return failed(Reason.WAIT_TIMEOUT, f"{name} never reached the value ({op} {value}); last read {last} after {polls} poll(s)",
+                                  last_value=last, **{**report, "waited_ms": round((clock() - start) * 1000)})  # fmt: skip
+                await sleep(gap)
 
         return await _mapped(run(), session, client, app)
 
     return [
         ToolSpec("n3ds_wait_value", n3ds_wait_value, Kind.CONSOLE, n3ds_wait_value.__doc__ or "", budget, needs_gdb=True,
-                 requires_flag="gdb_attach", precheck=precheck, reasons=CATCH_READ_REASONS | {Reason.WAIT_TIMEOUT}),
+                 requires_flag="gdb_attach", precheck=precheck, reasons=CATCH_READ_REASONS | {Reason.WAIT_TIMEOUT, Reason.GDB_UNAVAILABLE, Reason.PROBE_HUSHED}),
     ]  # fmt: skip

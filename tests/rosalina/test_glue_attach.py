@@ -32,3 +32,20 @@ def test_apply_live_pushes_allow_write_to_the_file_layer():
     body = text[a:text.index("static void req_reset(")]
     assert "cmd_fs_set_allow_write(c, (g_cfg.perm_bits & 1u) != 0u)" in body
     assert body.index("plat_unlock()") < body.index("cmd_fs_set_allow_write(")
+
+
+def test_au3fix_m5_the_stale_new_file_is_deleted_only_when_recovery_was_allowed():
+    """m5: cmd_update_stale() sits inside the McpMain_SwapBegin() block, after the swap guard is released."""
+    body = _start_link_body()
+    a = body.index("if (McpMain_SwapBegin())")
+    inside = body[a:body.index("\n    }\n", a)]  # up to the closing brace of that if
+    assert "cmd_update_stale()" in inside
+    assert inside.index("McpMain_SwapEnd()") < inside.index("cmd_update_stale()")
+    assert body.count("cmd_update_stale()") == 1
+
+
+def test_au3fix_m2_the_glue_answers_the_swaps_stop_question_from_the_same_guard():
+    """m2: fsseq_stop_now (a plain call, never a pointer: the stack check refuses indirect calls) re-asks McpMain_SwapBegin."""
+    text = SRC.read_text()
+    assert "int fsseq_stop_now(void)" in text
+    assert "McpMain_SwapBegin() ? 0 : 1" in text

@@ -155,7 +155,14 @@ int TrialFs_Rename(const char *from, const char *to)
     }
     r = FSUSER_RenameFile(a, apath(from), a, apath(to));
     FSUSER_CloseArchive(a);
-    if (R_FAILED(r)) return TRIAL_FS_ERR; /* a failed rename leaves the flag as it is */
+    if (R_FAILED(r)) {
+        /* a failed rename leaves the flag as it is, unless rosalina.cxi never moved: then the gap is closed again (m4) */
+        if (src_cxi && found == 0 && open_read(from, &h) == TRIAL_FS_OK) {
+            FSFILE_Close(h);
+            __atomic_store_n(&g_mcp_gap, 0, __ATOMIC_SEQ_CST);
+        }
+        return TRIAL_FS_ERR;
+    }
     if (dst_cxi) __atomic_store_n(&g_mcp_gap, 0, __ATOMIC_SEQ_CST);
     return TRIAL_FS_OK;
 }
@@ -176,6 +183,7 @@ int TrialFs_Reboot(void)
 {
     int i;
     if (stopping()) return 1;
+    if (McpFrozen_ResetBlocked()) return 0; /* an app or the debugger is open: not taken, the caller owes the restart (m9) */
     APT_HardwareResetAsync();
     for (i = 0; i < 200; i++) {
         svcSleepThread(100000000LL);

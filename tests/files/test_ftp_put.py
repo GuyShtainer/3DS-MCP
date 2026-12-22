@@ -94,7 +94,8 @@ def test_t12_a_replace_runs_the_steps_in_order_and_leaves_only_the_new_bytes():
         assert result.data["sha256"] == hashlib.sha256(NEW).hexdigest() and result.data["route"] == "ftp"
         assert fake.files == {X: NEW}  # no Temp, no Old
         steps = [verb for verb in events if verb not in ("USER", "FEAT", "TYPE", "OPTS", "PASV", "QUIT")]
-        assert steps == ["MLST", "MLST", "STOR", "SIZE", "RETR", "RNFR", "RNTO", "MLST", "RNFR", "RNTO", "MLST", "DELE"]
+        # FTPFIX m5: a second look at X and at Old right before step 4 (two MLST) and at Old right before step 7 (one MLST)
+        assert steps == ["MLST", "MLST", "STOR", "SIZE", "RETR", "MLST", "MLST", "RNFR", "RNTO", "MLST", "RNFR", "RNTO", "MLST", "MLST", "DELE"]
         targets = [line for line in fake.commands if line.split(" ")[0] in ("STOR", "RNFR", "RNTO", "DELE")]
         assert targets == [f"STOR {TEMP}", f"RNFR {X}", f"RNTO {OLD}", f"RNFR {TEMP}", f"RNTO {X}", f"DELE {OLD}"]
         assert env.marks == ["state_sent", "effect", "effect", "effect"]
