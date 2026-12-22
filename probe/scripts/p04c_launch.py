@@ -536,10 +536,23 @@ def tone_row(name: str):
     return row
 
 
+CREF_STOP = ("CREF stopped: {why}. Do not reopen anything. Reboot by hand: hold POWER until the console is off, then tell Claude.")
+
+
+def _cref_stop(r: Row, why: str) -> None:
+    """Record why and stop the row: no reopen question may follow, because reopening an app that really closed freezes the console."""
+    r.probe.note("cref_stopped", why)
+    raise c.StopProbe(CREF_STOP.format(why=why) + " (reboot by hand: hold POWER)")
+
+
 def row_cref(r: Row) -> None:
     """Sitting row C1: the module's refusal of APP_CLOSE (PROTOCOL.md v3.9). One raw APP_CLOSE goes out with HOME in front over the suspended test app;
     the console must answer POLICY with detail 0x4504 and change nothing: the screen is unchanged, HOME's card stays, STATUS still names the app, and the
-    app reopens from where it stopped.  Runs only against the build named by --close-refuse-build (an older build would really close the app)."""
+    app reopens from where it stopped with no new start block in the test app's boot.txt.  Runs only against the build named by --close-refuse-build
+    (an older build would really close the app), only with STATUS naming the test app, and only for the test app's own title (``--allow-other-title``
+    does not lift that here).  Any reply but the refusal, a changed screen or a missing card stops the row; no reopen question follows a stop."""
+    if r.title != int(TEST_APP_TITLE_ID, 16):
+        raise c.StopProbe("CREF sends a close only for the test app: --allow-other-title does not lift that here (nothing was sent)")
     wanted = r.probe.args.close_refuse_build
     if wanted is None:
         raise c.StopProbe("CREF needs --close-refuse-build <n> (the build number of the module with the refusal)")
@@ -548,18 +561,30 @@ def row_cref(r: Row) -> None:
     r.probe.note("build_seen", build)
     if build != wanted:
         raise c.StopProbe(f"the console runs build {build}, not {wanted}: nothing was sent (an older build would really close the app)")
+    named_before = r.running()
+    r.probe.note("status_names_app_before", named_before)
+    if named_before is not True:
+        raise c.StopProbe("STATUS does not name the test app: nothing was sent (open the test app, press HOME over it, and run the row again)")
     r.probe.attended("HOME must be in front over the suspended test app. " + STOP_RULE)
     result = r.lk.app_close(r.title)
     r.probe.note("close", settled_dict(result))
     refused = bool(result.kind is link.ResultKind.FAILED and result.code == "policy" and result.detail == frames.APP_REFUSE_HOME)
-    unchanged = r.probe.yes("Does the screen look unchanged (HOME still in front, nothing closed)?")
-    card_there = r.probe.yes("Is the test app's card still there in HOME?")
+    if not refused:
+        _cref_stop(r, f"the reply was {result.kind.value} {result.code}, not the refusal; the module may have closed the app")
+    if not r.probe.yes("Does the screen look unchanged (HOME still in front, nothing closed)?"):
+        _cref_stop(r, "the screen changed")
+    if not r.probe.yes("Is the test app's card still there in HOME?"):
+        _cref_stop(r, "the app's card is gone")
     named = r.running()
     r.probe.note("status_names_app", named)
+    if named is not True:
+        _cref_stop(r, "STATUS no longer names the app")
     r.probe.attended("Now reopen the app from HOME's card.")
     reopened = r.probe.yes("Does the app show and move on from where it stopped?")
-    finish(r.probe, bool(refused and unchanged and card_there and named is True and reopened),
-           "FAILED policy detail 0x4504; screen unchanged, card still there, STATUS names the app, the reopen moves on from where it stopped")
+    no_new_block = r.probe.yes("Is there NO new start block in the test app's boot.txt since before the row (read it on the SD card)?")
+    finish(r.probe, bool(reopened and no_new_block),
+           "FAILED policy detail 0x4504; screen unchanged, card still there, STATUS names the app, the reopen moves on from where it stopped, "
+           "no new start block in the test app's boot.txt")
 
 
 def row_dbgfail(r: Row) -> None:

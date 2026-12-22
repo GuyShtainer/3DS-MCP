@@ -576,9 +576,67 @@ def test_cref_passes_on_policy_0x4504_with_the_app_still_named(fake, tmp_path):
     assert TEST_APP not in json.dumps(result)
 
 
-def test_cref_fails_when_the_screen_changed(fake, tmp_path):
-    code, result, _ = run_row(fake, tmp_path, "CREF", "--close-refuse-build", "1", fake_opts=CREF_OPTS, answers={"CREF": "n"})
-    assert code == 0 and result["pass"] is False and result["close"]["code"] == "policy", result
+def test_cref_stops_when_the_screen_changed(fake, tmp_path):
+    code, result, asked = run_row(fake, tmp_path, "CREF", "--close-refuse-build", "1", fake_opts=CREF_OPTS, answers={"CREF": "n"})
+    assert code == 1 and result["close"]["code"] == "policy" and "reboot by hand: hold POWER" in result["outcome"], result
+    assert not any("reopen" in text.lower() for text in asked)
+
+
+REFUSAL = link.Settled(link.ResultKind.FAILED, "policy", "console_reply", detail=0x4504)
+
+
+def run_cref(fake, tmp_path, monkeypatch, *, settled=REFUSAL, no_to=None, opts=CREF_OPTS, more=()):
+    """CREF with APP_CLOSE answered by ``settled``; every yes/no question whose text holds ``no_to`` is answered n. Returns code, result, asked, sent."""
+    sent: list[str] = []
+    monkeypatch.setattr(link.Link, "app_close", lambda self, *a, **k: sent.append("sent") or settled)
+    f = fake(*opts)
+    asked: list[str] = []
+
+    def ask(prompt: str) -> str:
+        asked.append(prompt)
+        return "n" if no_to and no_to in prompt else ("y" if "[y/n]" in prompt else "")
+
+    deps = c.Deps(clock=Clock(), guard=types.SimpleNamespace(), ask=ask, say=lambda text: None)
+    code = p04c_launch.main(["--row", "CREF", "--host", "127.0.0.1", "--run-dir", str(tmp_path), "--close-refuse-build", "1", *more], deps,
+                            lambda _probe: link.Link(link.LinkTarget("127.0.0.1", KEY, f.port), clock=link.Clock(100.0), io_timeout=10.0, neutral_step=lambda: 3))
+    return code, json.loads((tmp_path / "p04c_cref.json").read_text()), asked, sent
+
+
+@pytest.mark.parametrize("settled", [
+    link.Settled(link.ResultKind.UNKNOWN, "home_unproven", "console_reply"),                    # a module that answers UNKNOWN
+    link.Settled(link.ResultKind.OK, "ok", "console_reply"),                                    # a module that did close the app
+    link.Settled(link.ResultKind.FAILED, "policy", "console_reply", detail=0x4401),             # an error that is not the refusal
+])
+def test_cref_stops_on_any_reply_but_the_refusal_and_never_asks_to_reopen(fake, tmp_path, monkeypatch, settled):
+    code, result, asked, sent = run_cref(fake, tmp_path, monkeypatch, settled=settled)
+    assert sent == ["sent"] and code == 1 and "reboot by hand: hold POWER" in result["outcome"], result
+    assert not any("reopen" in text.lower() for text in asked), asked        # the reopen of a closed app is what freezes the console
+
+
+@pytest.mark.parametrize("no_to", ["look unchanged", "card still there"])
+def test_cref_stops_when_the_screen_changed_or_the_card_is_missing_and_never_asks_to_reopen(fake, tmp_path, monkeypatch, no_to):
+    code, result, asked, _ = run_cref(fake, tmp_path, monkeypatch, no_to=no_to)
+    assert code == 1 and "reboot by hand: hold POWER" in result["outcome"], result
+    assert not any("reopen" in text.lower() for text in asked), asked
+
+
+def test_cref_sends_nothing_when_status_does_not_name_the_app(fake, tmp_path, monkeypatch):
+    code, result, asked, sent = run_cref(fake, tmp_path, monkeypatch, opts=HOME_OPTS)   # no running title in STATUS
+    assert code == 1 and sent == [] and "STATUS" in result["outcome"], result
+    assert not any("HOME must be in front" in text for text in asked)
+
+
+def test_cref_never_aims_at_another_title_even_with_the_override(fake, tmp_path, monkeypatch):
+    code, result, _, sent = run_cref(fake, tmp_path, monkeypatch, more=("--title-id", "000400000F3DE7E0", "--allow-other-title"))
+    assert code == 1 and sent == [] and "test app" in result["outcome"], result
+
+
+def test_cref_asks_the_boot_txt_question_and_fails_on_a_new_block(fake, tmp_path, monkeypatch):
+    code, result, asked, _ = run_cref(fake, tmp_path, monkeypatch)
+    assert code == 0 and result["pass"] is True and any("boot.txt" in text for text in asked), asked
+    code, result, _, _ = run_cref(fake, tmp_path, monkeypatch, no_to="boot.txt", more=("--try", "1"))
+    result = json.loads((tmp_path / "p04c_cref_try1.json").read_text())
+    assert code == 0 and result["pass"] is False
 
 
 def test_r4_writes_the_winning_flags_for_slf2(monkeypatch, tmp_path):
