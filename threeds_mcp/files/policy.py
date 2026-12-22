@@ -151,6 +151,26 @@ def wall_allows(op: str, path: str, grants: Sequence[str] = (), path2: str | Non
     raise ValueError(f"unknown op {op!r}")
 
 
+@dataclass(frozen=True)
+class GrantNeed:
+    """A folder whose grant could have let a change through: ``folder`` is what a grant would name; ``top_level`` is true when it
+    is a new top-level folder (``mkdir`` below ``/``) and not the parent of ``path``."""
+
+    folder: str
+    top_level: bool
+
+
+def grant_need(op: str, path: str, grants: Sequence[str] = ()) -> GrantNeed | None:
+    """None, or the folder whose grant would open ``path`` for ``op`` when ``grants`` do not: the one test of "a grant could have
+    opened it", shared by ``LinkFiles.wall`` (which then says to ask the user) and the FTP fence (which cannot read the grants)."""
+    parent_dir = path.rsplit("/", 1)[0] or "/"
+    if op == "mkdir" and parent_dir == "/" and wall_allows("grant", path):
+        return GrantNeed(path, True)
+    if parent_dir != "/" and wall_allows("mkdir", path, [parent_dir]) and not wall_allows("mkdir", path, grants):
+        return GrantNeed(parent_dir, False)
+    return None
+
+
 def in_probe_tree(canon: str) -> bool:
     """True for ``sdmc:/3ds-mcp/probe`` and everything below it (case-insensitive)."""
     return is_under(key(canon), key(PROBE_ROOT))
@@ -249,6 +269,10 @@ class Policy:
             for name in fields:
                 out += self._keys(getattr(manifest, name), f"manifest {manifest.name} {name}")
         return out
+
+    def save_prefixes(self) -> list[str]:
+        """Case-folded keys of every manifest ``saves``, ``optional_saves`` and ``backup`` path (the FTP road never changes them)."""
+        return self._manifest_keys(("saves", "optional_saves", "backup"))
 
     def read_prefixes(self) -> list[str]:
         """Case-folded prefixes ``get`` may read under (own screenshots excluded: they are exact names)."""

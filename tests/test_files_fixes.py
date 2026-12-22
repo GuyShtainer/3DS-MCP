@@ -3,7 +3,6 @@ read, the single put meter, the never-write zones, the transcript reader, listin
 
 from __future__ import annotations
 
-import ftplib
 import os
 import threading
 import time
@@ -14,7 +13,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
+from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from tests.fakes.manifests import FakeManifests
 from tests.server_helpers import CALIBRATED, Harness, console_specs
 from tests.test_files_prereview import ForgedReader, manifest_env
@@ -454,63 +453,6 @@ def test_sanitise_name_strips_escapes_marks_changes_and_is_idempotent():
     assert ftpls.sanitise_name("\x1b\x07") == ftpls.NAME_ALTERED.strip()
 
 
-class _EndlessFTP:
-    """An ftpd that never stops listing."""
-
-    sent = 0
-    delay = 0.0
-
-    def connect(self, *args):
-        pass
-
-    def login(self):
-        pass
-
-    def retrlines(self, cmd, callback):
-        while True:
-            _EndlessFTP.sent += 1
-            time.sleep(_EndlessFTP.delay)
-            callback(f"/d/f{_EndlessFTP.sent}")
-
-    def close(self):
-        pass
-
-
-def test_the_lister_stops_at_the_cap_and_says_it_was_cut(monkeypatch):
-    _EndlessFTP.sent, _EndlessFTP.delay = 0, 0.0
-    monkeypatch.setattr(ftplib, "FTP", _EndlessFTP)
-    listing = ftpls.FtplibLister("127.0.0.1").list_dir("/d")
-    assert len(listing) == ftpls.MAX_ENTRIES and listing.truncated and listing.seen == ftpls.MAX_ENTRIES + 1
-    assert _EndlessFTP.sent == ftpls.MAX_ENTRIES + 1
-
-
-def test_a_dripping_listing_hits_the_total_deadline(monkeypatch):
-    _EndlessFTP.sent, _EndlessFTP.delay = 0, 0.02
-    monkeypatch.setattr(ftplib, "FTP", _EndlessFTP)
-    started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        ftpls.FtplibLister("127.0.0.1", total_s=0.2).list_dir("/d")
-    assert time.monotonic() - started < 2.0
-
-
-async def test_ls_reports_a_cut_listing_with_the_count_seen(tmp_path):
-    from tests.test_files_tools import Setup
-
-    s = Setup()
-    try:
-        s.rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
-        cut = ftpls.Listing([f"f{i}" for i in range(ftpls.MAX_ENTRIES)])
-        cut.truncated, cut.seen = True, ftpls.MAX_ENTRIES + 1
-        s.lister.listing["/3ds-mcp"] = cut
-        text = await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")
-        assert '"truncated": true' in text and f'"seen": {ftpls.MAX_ENTRIES + 1}' in text
-        s.lister.listing["/3ds-mcp"] = [".", "..", "a\x1b[1mb", "ok"]
-        text = await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")
-        assert '"truncated": false' in text and "\\u001b" not in text and "ok" in text
-    finally:
-        s.stub.close()
-
-
 # ---------------------------------------------------------------- calibration bound
 def test_vfile_throughput_has_an_upper_bound(tmp_path):
     assert not loaded(tmp_path / "a", "[params]\nvfile_throughput_bps = 262144\n").inert
@@ -525,7 +467,7 @@ async def test_an_input_call_queued_during_a_long_get_waits_until_the_transfer_e
     stub.delays["pread"] = 0.12
     rig = make_rig(loaded(where, CALIBRATED))
     open_run(rig, where / "runs" / "r1")
-    sd = build_sdfiles(rig, stub, lister=FakeLister())
+    sd = build_sdfiles(rig, stub)
     registry, gate = assemble(rig.console, identity=ServerIdentity(4711, "test", "KQZT"),
                               extra_specs=[*build_file_tools(rig.console, sd), *console_specs()], directory=where)  # fmt: skip
     h = Harness(rig, registry, gate, registry.build_mcp())

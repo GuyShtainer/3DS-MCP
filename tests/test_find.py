@@ -7,26 +7,19 @@ import struct
 
 import pytest
 
-from tests.fakes.calibration import loaded
-from tests.fakes.console import make_rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
 from tests.link.test_m6b_fix import Tools
 from tests.link.test_routing import SCALE, anyio_backend, make  # noqa: F401 - fixtures
-from tests.server_helpers import CALIBRATED, Harness
 from threeds_mcp.config import DEFAULT_LIST_ROOTS, console_toml_path
 from threeds_mcp.files.service import _default_list_settings
-from threeds_mcp.files import build_file_tools
 from threeds_mcp.files.policy import ListSettings, Policy
 from threeds_mcp.files.tools import FIND_BUDGET, TITLE_NAME, scrub_path, scrub_title_names
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.server.app import assemble
-from threeds_mcp.server.gate import ServerIdentity
 from threeds_mcp.server.spec import Kind
 
 pytestmark = pytest.mark.anyio
 TID = "0004000000AABBCC"  # tools/r14_fake_ids.txt
-TID2 = "0004000000AABBCD"
+TID2 = "0004000000112233"
 TID_CIA = "000400000F3DE7E0.cia"
 
 
@@ -193,24 +186,14 @@ def test_the_settings_come_from_the_real_file(isolated_env):  # T13
     assert seen == [False, True]
 
 
-async def test_the_stock_ls_scrubs_title_ids_and_shows_game_names(isolated_env, tmp_path):  # T7 (stock half) and T14 (stock half)
-    where = tmp_path / "state"
-    stub = FakeVFileStub({})
-    rig = make_rig(loaded(where, CALIBRATED))
-    open_run(rig, where / "runs" / "r1")
-    lister = FakeLister({"/cias": [TID, TID_CIA, "game.cia", "tool.3dsx"], "/mf": ["game.cia"]})
-    try:
-        sd = build_sdfiles(rig, stub, lister=lister, read_paths=("sdmc:/mf",), list_settings=lambda: ListSettings("roots", DEFAULT_LIST_ROOTS))
-        specs = build_file_tools(rig.console, sd)
-        registry, gate = assemble(rig.console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=specs, directory=where)
-        h = Harness(rig, registry, gate, registry.build_mcp())
-        from threeds_mcp.server.facade import ProcessInfo  # noqa: PLC0415
-        rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
-        text = await h.text("n3ds_ls", path="sdmc:/cias")
-        assert TID not in text and "000400000F3DE7E0" not in text and data(text)["entries"] == ["[a title id]", "[a title id]", "game.cia", "tool.3dsx"]
-        assert data(await h.text("n3ds_ls", path="sdmc:/mf"))["entries"] == ["game.cia"]
-    finally:
-        stub.close()
+async def test_a_title_id_with_a_put_suffix_or_hidden_character_is_masked_in_find_and_ls(make, isolated_env, tmp_path):  # FTP-F2b step 1
+    names = [(f"{TID}.cia.mcp-ftp-old", False), (f"{TID2}.cia.mcp-ftp-new", True), ("tool.3dsx", False), ("notes.txt.mcp-ftp-old", False)]
+    t = Tools(fake_card(make, {"/cias": names}, []), isolated_env, tmp_path, policy=roots(scope="all"))
+    found = await find(t, "*", "/cias")
+    listed = await t.text("n3ds_ls", path="/cias")
+    for text in (found, listed):
+        assert TID not in text and TID2 not in text and "AABBCC" not in text
+    assert "tool.3dsx" in found and "notes.txt.mcp-ftp-old" in found
 
 
 def test_the_scrub_helpers():

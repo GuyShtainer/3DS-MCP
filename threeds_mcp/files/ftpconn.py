@@ -42,6 +42,7 @@ VERBS = frozenset({
     "RNTO", "QUIT",
 })  # fmt: skip
 CHANGING = frozenset({"MKD", "RMD", "DELE", "RNFR", "RNTO"})
+CHANGES_NAMES = frozenset({"MKD", "RMD", "DELE", "RNTO"})  # a sent one may have been done; RNFR only names the source
 ABSENT_TEXT = "No such file or directory"
 
 # Fault kinds. ``unreachable``: no connection; ``silent``: connected, no banner (FBI's Receive screen); ``not_ftpd``: another
@@ -257,18 +258,24 @@ class FtpConn:
         self._kill()
 
     def _failure(self, verb: str, exc: BaseException, *, sent_change: bool = False) -> Fault:
-        """Map any exception of one command to a fault; the connection is dead afterwards."""
+        """Map any exception of one command to a fault; the connection is dead afterwards.
+
+        ``sent_change``: the command line of a changing verb (``CHANGES_NAMES``) was sent. Then only a clean refusal, an answer that
+        starts with ``4`` or ``5`` and three digits, proves "not done"; every other fault is ``effect_unknown``.
+        """
+        refusal = isinstance(exc, (ftplib.error_perm, ftplib.error_temp)) and _code(exc) is not None
+        unknown = sent_change and not refusal
         if isinstance(exc, (ftplib.error_perm, ftplib.error_temp)):
-            return self._die(Fault("error", f"ftpd answered {_code(exc) or 'an error'} to {verb}", _code(exc)))
+            return self._die(Fault("error", f"ftpd answered {_code(exc) or 'an error'} to {verb}", _code(exc), effect_unknown=unknown))
         if isinstance(exc, UnicodeError):
-            return self._die(Fault("error", "ftpd sent a name that is not valid text"))
+            return self._die(Fault("error", "ftpd sent a name that is not valid text", effect_unknown=unknown))
         if isinstance(exc, ValueError):
             return self._die(Fault("unsafe", "that path cannot be sent over FTP (a line break or a bad character)"))
         if self.remaining() <= 0:
-            return self._die(Fault("deadline", f"the call ran out of time during {verb}", effect_unknown=sent_change))
+            return self._die(Fault("deadline", f"the call ran out of time during {verb}", effect_unknown=unknown))
         if isinstance(exc, ftplib.Error):
-            return self._die(Fault("error", f"ftpd answered {verb} with something not understood"))
-        return self._die(Fault("lost", f"the connection to ftpd ended during {verb}", effect_unknown=sent_change))
+            return self._die(Fault("error", f"ftpd answered {verb} with something not understood", effect_unknown=unknown))
+        return self._die(Fault("lost", f"the connection to ftpd ended during {verb}", effect_unknown=unknown))
 
     # --- one command -------------------------------------------------------------------------------------------------
     def _check(self) -> Fault | None:
@@ -287,7 +294,8 @@ class FtpConn:
         try:
             return Done(self._ftp.sendcmd(f"{verb} {arg}" if arg else verb))
         except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError) as exc:
-            return self._failure(verb, exc, sent_change=verb in CHANGING and (isinstance(exc, UnicodeError) or not isinstance(exc, ValueError)))
+            sent = verb in CHANGES_NAMES and (isinstance(exc, UnicodeDecodeError) or not isinstance(exc, ValueError))
+            return self._failure(verb, exc, sent_change=sent)
 
     # --- looking -----------------------------------------------------------------------------------------------------
     def stat(self, path: str) -> Result[Entry] | Absent:
@@ -346,6 +354,8 @@ class FtpConn:
                     entries.append(entry)
         except (OSError, EOFError, UnicodeError) as exc:
             return self._failure("MLSD", exc)
+        if pending and not truncated:  # the data ended in the middle of a line: a shorter list is not the folder's list
+            return self._die(Fault("short", "ftpd ended the listing in the middle of an entry"))
         if truncated:  # ftpd's 226 would still be coming; close instead of sending anything (fact 7)
             self.hard_close()
             return Done(Listing(tuple(entries), True))
@@ -423,8 +433,8 @@ class FtpConn:
         answer = self._command(verb, arg)
         if isinstance(answer, Fault):
             return answer
-        if not answer.value.startswith(ok):
-            return self._die(Fault("error", f"ftpd answered {verb} with something not understood"))
+        if not answer.value.startswith(ok):  # a reply that is no refusal: the command may have run
+            return self._die(Fault("error", f"ftpd answered {verb} with something not understood", effect_unknown=verb in CHANGES_NAMES))
         return Done(None)
 
     # --- transfers ---------------------------------------------------------------------------------------------------

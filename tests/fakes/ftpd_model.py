@@ -19,12 +19,14 @@ Switches (all keyword arguments):
 ``login=(user, password)`` required; anything else answers ``login_code`` (default 430)
 ``cut_at=(verb, when[, match])`` once: ``when`` is ``"before"`` (control closed, nothing done), ``"after"`` (done, no reply,
                           control closed) or ``"data"`` (a ``STOR``: control closed after ``cut_bytes`` arrived and the file
-                          saved short, the rest held until :meth:`release_tail`; a ``RETR``: half the bytes, then an orderly
+                          saved short, the rest held until :meth:`release_tail`; a ``RETR`` or ``MLSD``: half the bytes, then an orderly
                           close and ``226``). ``match`` is a substring or a predicate of the argument
 ``fail_at=[(verb, code[, match])]`` each answers ``<code> <text>`` once, with no effect
 ``lose_tail``             a ``STOR`` ends with ``226`` but its last 256 KiB (or all of a smaller file) never reaches the file
 ``refuse_reconnect``      the second and every later connection is closed on accept
 ``late_command=(verb, delay_s[, match])`` once: the command is received, answered with nothing, and takes effect ``delay_s`` later
+``on_command(verb, arg)`` called for every command line before its verb runs (and before any switch looks at it), on the server's thread, so a test
+                          can change ``files`` between two steps (a stranger's file appearing); it may be set after construction
 ``v321``                  release 3.2.1: ``MKD`` answers 250, ``SIZE`` has no 504 in text mode
 
 Where the fake had to guess (ftpd's source gives only the number): the text of ``DELE`` on a missing name, the exact ``MLST``
@@ -232,6 +234,8 @@ class _Session:
         verb = verb.upper()
         server.commands.append(line)
         server.verbs.append(verb)
+        if server.on_command is not None:
+            server.on_command(verb, arg)
         if self.xfer is not None:  # fact 7
             if self.xfer.kind == "stor":
                 saved = self.ctl
@@ -357,7 +361,12 @@ class _Session:
         for name in self.server.children(path):
             full = path.rstrip("/") + "/" + name
             lines.append(f"{self.server.facts(full, self.server.kind_of(full) or 'file')} {name}")
-        self.xfer = _Xfer("list", path, payload=("".join(line + "\r\n" for line in lines)).encode("utf-8", "surrogateescape"))
+        payload = ("".join(line + "\r\n" for line in lines)).encode("utf-8", "surrogateescape")
+        cut = self.server.cut_rule
+        if cut is not None and not cut.used and cut.verb == "MLSD" and cut.when == "data" and _matches(cut.match, arg):
+            cut.used = True
+            payload = payload[: len(payload) // 2]  # half the bytes, then an orderly close and 226, as RETR has
+        self.xfer = _Xfer("list", path, payload=payload)
         self.reply("150 Ready")
         if self.data is not None:
             self.start_xfer()
@@ -483,6 +492,7 @@ class ModelFtpd:
         refuse_reconnect: bool = False,
         late_command: tuple | None = None,
         v321: bool = False,
+        on_command: Callable[[str, str], None] | None = None,
     ) -> None:
         self.files: dict[str, bytes] = dict(files or {})
         self.dirs: set[str] = {"/", *(dirs or set())}
@@ -501,6 +511,7 @@ class ModelFtpd:
         self.refuse_reconnect = refuse_reconnect
         self.late_rule = _Rule(*late_command) if late_command else None
         self.v321 = v321
+        self.on_command = on_command
         self.commands: list[str] = []  # every command line, with its argument
         self.verbs: list[str] = []
         self.connections = 0

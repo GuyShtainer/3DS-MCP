@@ -10,7 +10,7 @@ import pytest
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
 from tests.fakes.errflink import Rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles
+from tests.fakes.files import FakeVFileStub, build_sdfiles
 from tests.link.test_routing import anyio_backend  # noqa: F401 - fixture
 from tests.server_helpers import CALIBRATED, Harness
 from threeds_mcp.config import state_dir
@@ -56,7 +56,7 @@ def test_the_dumps_folder_and_the_error_log_stay_readable():
 def stock():
     stub = FakeVFileStub({"sdmc:/luma/mcp/key.bin": b"K" * 32, "sdmc:/luma/mcp/grants.txt": b"/3ds/x\n", DUMP: b"dump"})
     rig = make_rig(loaded(state_dir(), CALIBRATED))
-    sd = build_sdfiles(rig, stub, read_paths=("sdmc:/luma",), lister=FakeLister())
+    sd = build_sdfiles(rig, stub, read_paths=("sdmc:/luma",))
     registry, gate = assemble(rig.console, identity=ServerIdentity(4711, "test", "KQZT"),
                               extra_specs=build_file_tools(rig.console, sd), directory=state_dir())
     yield Harness(rig, registry, gate, registry.build_mcp()), stub

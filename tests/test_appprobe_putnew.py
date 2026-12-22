@@ -9,7 +9,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
+from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from threeds_mcp.files.service import FilesFailed, ProbeNameTaken, SdFiles
 from threeds_mcp.files.vfile import O_CREAT, O_EXCL, O_WRONLY
 from threeds_mcp.server.results import Refused, Unknown
@@ -52,7 +52,7 @@ def env(tmp_path):
     stub = ExclStub({BOOT: b"build_id=X\n\n"})
     rig = make_rig(loaded(tmp_path / "cal", ""))
     open_run(rig, tmp_path / "run")
-    sd = build_sdfiles(rig, stub, lister=FakeLister())
+    sd = build_sdfiles(rig, stub)
     yield sd, stub, rig
     stub.close()
 
@@ -167,8 +167,7 @@ async def test_generic_tools_may_only_stat_under_the_probe_prefix(env):
         with pytest.raises(Refused):
             await sd.read_chunk(path, 0, 4)
     assert stub.opens() == []
-    with pytest.raises(Refused):
-        await sd.ls(FOLDER)
+    assert not sd.policy.can_list(FOLDER)                                        # the listing itself is the FTP client's; its policy stays closed here
 
 
 async def test_get_probe_answer_reads_only_answers_and_the_boot_file(env):

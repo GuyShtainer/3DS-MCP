@@ -399,7 +399,7 @@ def test_sdfiles_builds_its_default_client_from_the_flag(flag):
     from threeds_mcp.files import SdFiles  # noqa: PLC0415
 
     files = SdFiles("127.0.0.1", manifests=None, run=None, gdb=None, calibration=_calibration(flag),  # type: ignore[arg-type]
-                    read_paths=lambda: (), lister=None, record_reader=lambda *a, **k: None)  # type: ignore[arg-type]
+                    read_paths=lambda: (), record_reader=lambda *a, **k: None)  # type: ignore[arg-type]
     assert files._client().nodelay is flag
 
 
@@ -408,6 +408,6 @@ def test_sdfiles_with_a_connector_leaves_the_flag_to_that_connector():
     from threeds_mcp.files import SdFiles  # noqa: PLC0415
 
     files = SdFiles("127.0.0.1", manifests=None, run=None, gdb=None, calibration=_calibration(True),  # type: ignore[arg-type]
-                    connect=tcp_connector(nodelay=True), read_paths=lambda: (), lister=None,  # type: ignore[arg-type]
+                    connect=tcp_connector(nodelay=True), read_paths=lambda: (),  # type: ignore[arg-type]
                     record_reader=lambda *a, **k: None)
     assert files._client().nodelay is False

@@ -194,6 +194,7 @@ class FtpLook:
         self._no_until = 0.0
         self._silent = False
         self._silent_answers: object = None
+        self._found: bool | None = None  # what the last look found: True ftpd, False not, None no look yet
         self.looks = 0  # counted for tests and status: how many looks were allowed
 
     def pushing(self) -> bool:
@@ -214,12 +215,18 @@ class FtpLook:
     def record(self, kind: str) -> None:
         """Remember a look: ``found``, ``unreachable``, ``not_ftpd`` or ``silent`` (the ``Fault`` kinds of the client)."""
         self.looks += 1
+        self._found = kind == "found"
         if kind == "found":
             self._no_until, self._silent = 0.0, False
         elif kind in ("unreachable", "not_ftpd"):
             self._no_until = self._now() + FTP_NO_MEMORY_S
         elif kind == "silent":
             self._silent, self._silent_answers = True, self._answers()
+
+    @property
+    def found(self) -> bool | None:
+        """True when the last look found ftpd, False when it found nothing like it, None before any look."""
+        return self._found
 
     @property
     def silent(self) -> bool:
@@ -248,6 +255,16 @@ class RouteTable:
         self._arm_check_due = True  # the next STATUS is the first since a loss (or since the server started): look for a leftover arm
         self.arm_notice: str | None = None  # M5-1 B: words for the user when a service the link started is still on after a loss
         self._notice_unshown = False  # the notice was made and no tool result has carried it yet (S3)
+        self._ftp: tuple[FtpLook, str] | None = None  # the FTP look and the words ``describe`` shows when it found ftpd
+
+    def attach_ftp(self, look: FtpLook, notice: str) -> None:
+        """Let ``describe`` report what ``look`` last found, with ``notice`` (the FTP runner calls this when it is built)."""
+        self._ftp = (look, notice)
+
+    def _describe_ftp(self, data: dict[str, Any]) -> None:
+        """Add the ``ftp`` entry when the last look found ftpd. Reads the memory of that look only: it never connects."""
+        if self._ftp is not None and self._ftp[0].found:
+            data["ftp"] = {"found": True, "notice": self._ftp[1]}
 
     @property
     def detection(self) -> Detection | None:
@@ -356,6 +373,7 @@ class RouteTable:
                                 "redetect_due": self.redetect_due(), "lost_why": self._lost_why}  # fmt: skip
         if found is None:
             data["note"] = "the link has not been looked for yet" if self._detector else "no console address: stock only"
+            self._describe_ftp(data)
             return data
         code, note = found.code, found.note
         if code == "no_route" and self._lan_host is not None and self._lan_check is not None and self._lan_check(self._lan_host):
@@ -401,6 +419,7 @@ class RouteTable:
                     data["radio_off_count"] = s.radio_count
             else:
                 data["radio"] = "not on this console"
+        self._describe_ftp(data)
         return data
 
 

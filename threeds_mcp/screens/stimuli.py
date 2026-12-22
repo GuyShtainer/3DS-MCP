@@ -351,7 +351,7 @@ _PUT_WORDS = (  # files/local.py words its refusals for n3ds_put; a stimulus is 
     ("put does not read from", "a stimulus does not read from"),
     ("a put refuses a multiply linked file", "a stimulus refuses a multiply linked file"),
     ("the largest put is", "the largest stimulus file is"),
-    (" (a put moves its bytes twice in 30 s); bulk files go over ftpd", ""),
+    (" (a put moves its bytes twice in 30 s)", ""),
     ("-byte put limit", "-byte limit"),
 )
 
