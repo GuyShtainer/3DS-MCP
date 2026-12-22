@@ -1058,7 +1058,7 @@ class KeyHandler:
         drawn = None if ask is None else ask.drawn_at
         if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
             self.discarded += 1  # typed before the question was on screen: never an answer
-            if key in ANSWER_KEYS:
+            if key in ANSWER_KEYS or (self.mode == "choose" and key.isascii() and key.isdigit()):
                 self._say_wait("wait: the question is not on screen yet")
             return False
         return True
@@ -1151,10 +1151,12 @@ class KeyHandler:
             self._open("choose")
             self._candidates = candidates[:MAX_CHOICES]
             self._after_choice = action
+            left_out = len(candidates) - len(self._candidates)
+            older = f" (+{left_out} older not listed)" if left_out else ""  # J-5: never hide that clients were left out
             now = self.engine.now()
             rows = "; ".join(f"{i}) {c.label()}, hello {max(0, int(now - c.hello_at))}s ago"
                              for i, c in enumerate(self._candidates, 1))  # fmt: skip
-            self.message = f"{action} which client? {rows} [{self.engine.hello_count()} hello'd clients connected]. number picks, Esc cancels "
+            self.message = f"{action} which client? {rows} [{self.engine.hello_count()} hello'd clients connected]{older}. number picks, Esc cancels "
             return
         self._enter_prompt(action, candidates[0] if candidates else None)
 
@@ -1179,6 +1181,8 @@ class KeyHandler:
             self.message = "cancelled"
             self._close_prompt()
         elif key.isascii() and key.isdigit() and 0 < int(key) <= len(self._candidates):
+            if not self._may_answer(self._key_ask, key):  # a digit counts only once the chooser was on screen for 300 ms (J-4)
+                return
             target, action = self._candidates[int(key) - 1], self._after_choice
             self._close_prompt()
             self._enter_prompt(action, target)  # a client gone since the list was drawn is caught by the bind/grant itself
@@ -1836,7 +1840,7 @@ def _client_text(engine: GuardEngine) -> str:
     if len(loose) == 1:
         parts.append(f"hello, not bound: {loose[0].label()} (b binds)")
     elif loose:
-        parts.append("hello, not bound: " + ", ".join(f"{i}) {c.label()}" for i, c in enumerate(loose, 1)) + " (b chooses)")
+        parts.append("hello, not bound: " + ", ".join(c.label() for c in loose) + " (b chooses)")  # no numbers: the chooser numbers its own list (J-3)
     if engine.last_refusal:
         parts.append(f"last refusal: {engine.last_refusal} (x{engine.refusals})")
     return "; ".join(parts)

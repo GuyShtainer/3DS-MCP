@@ -7,7 +7,7 @@ import pytest
 from tests.test_guard_display import make_out
 from tests.test_guard_engine import Rig
 from tests.test_mc2_guard import Pair
-from threeds_mcp.guard import BELL_REFLEX_S, KeyHandler, ScreenPainter, _wrap, compose_frame
+from threeds_mcp.guard import BELL_REFLEX_S, PROMPT_GRACE_S, KeyHandler, ScreenPainter, _client_text, _wrap, compose_frame
 
 SIZE = (200, 30)
 
@@ -134,3 +134,95 @@ def test_j1_when_question_and_notice_do_not_fit_the_notice_gives_way_not_the_que
             assert fits and "wait:" not in flat and question.strip() in flat
             return
     pytest.fail("no window size found where the question fits and question plus notice do not")
+
+
+# -- J-3, J-4, J-5: the chooser -----------------------------------------------------------------------------------------------
+
+
+def clients(rig, count):
+    """Say hello as ``count`` clients, 1 s apart; return them oldest first."""
+    made = []
+    for i in range(count):
+        made.append(rig.engine.register_hello(4000 + i, f"client-{i}", f"C{i:03d}"))
+        rig.clock.advance(1.0)
+    return made
+
+
+def test_j4_a_digit_before_the_chooser_was_drawn_picks_nobody_and_says_wait():
+    rig = Rig()
+    clients(rig, 2)
+    handler = KeyHandler(rig.engine)
+    handler.handle("b")
+    handler.handle("1")  # nothing drawn yet
+    assert handler.mode == "choose" and handler.discarded == 1 and "wait: the question is not on screen yet" in handler.prompt_line()
+    assert rig.engine.bound_client() is None
+
+
+def test_j4_g120_typed_at_once_picks_nobody_and_grants_nothing():
+    rig = Rig()
+    clients(rig, 2)
+    handler = KeyHandler(rig.engine)
+    for key in "g120":
+        handler.handle(key)
+    assert handler.mode == "choose" and rig.engine.lease_remaining() is None and rig.engine.bound_client() is None
+
+
+def test_j4_a_digit_after_the_chooser_was_drawn_for_300_ms_picks():
+    rig = Rig()
+    clients(rig, 2)
+    handler = KeyHandler(rig.engine)
+    handler.handle("b")
+    handler.mark_drawn()
+    rig.clock.advance(PROMPT_GRACE_S + 0.1)
+    handler.handle("1")
+    assert handler.mode == "bind" and handler._target.name == "client-1"  # the newest is number 1
+
+
+def test_j4_a_digit_outside_the_list_is_ignored_even_when_drawn():
+    rig = Rig()
+    clients(rig, 2)
+    handler = KeyHandler(rig.engine)
+    handler.handle("b")
+    handler.mark_drawn()
+    rig.clock.advance(1.0)
+    handler.handle("7")
+    assert handler.mode == "choose" and handler.discarded == 0
+
+
+def test_j5_ten_clients_number_the_nine_newest_and_say_one_older_is_not_listed():
+    rig = Rig()
+    clients(rig, 10)
+    handler = KeyHandler(rig.engine)
+    handler.handle("g")
+    line = handler.prompt_line()
+    assert "(+1 older not listed)" in line and "9) client-1" in line and "client-0" not in line and "10)" not in line
+
+
+def test_j5_nine_clients_or_fewer_say_nothing_about_older_ones():
+    rig = Rig()
+    clients(rig, 9)
+    handler = KeyHandler(rig.engine)
+    handler.handle("g")
+    assert "older not listed" not in handler.prompt_line()
+
+
+def test_j3_the_status_row_carries_no_numbers_and_the_chooser_does():
+    rig = Rig()
+    clients(rig, 3)
+    row = _client_text(rig.engine)
+    assert "1)" not in row and "2)" not in row and "client-0" in row and "client-2" in row and "(b chooses)" in row
+    handler = KeyHandler(rig.engine)
+    handler.handle("b")
+    assert "1) client-2" in handler.prompt_line()
+
+
+@pytest.mark.parametrize("key", ["e", "n", "q"])
+@pytest.mark.parametrize("action", ["g", "b"])
+def test_the_stop_keys_still_abort_in_choose_mode(key, action):
+    rig = Rig()
+    clients(rig, 2)
+    handler = KeyHandler(rig.engine)
+    handler.handle(action)
+    assert handler.mode == "choose"
+    handler.handle(key)
+    assert not handler.prompting and handler.mode == "" and handler.quit is (key == "q")
