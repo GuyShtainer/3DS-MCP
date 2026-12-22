@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.scripted import ScriptedConsole, status_payload
 from tests.rosalina.test_cxi import CAP, make_file
 from tests.rosalina.test_install import module, pinned_cap, write_build  # noqa: F401 - pinned_cap is an autouse fixture
@@ -102,7 +103,7 @@ def run(console, build_dir, key=KEY):
     out, err = io.StringIO(), io.StringIO()
     target = link.LinkTarget("127.0.0.1", key, console.port) if key else None
     code = run_update(out, err, target=target, build_dir=build_dir,
-                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0))
     return code, out.getvalue(), err.getvalue()
 
 

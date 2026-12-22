@@ -5,6 +5,7 @@ may ever be counted twice: every test asserts how many times the console receive
 import pytest
 
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
+from tests.link.waitclock import WaitClock
 from threeds_mcp.link import client as link
 from threeds_mcp.link import detect, frames
 from threeds_mcp.link.client import ResultKind
@@ -120,7 +121,7 @@ def make():
     def build(model: Trial, caps: int = CAPS):
         console = ScriptedConsole(KEY, model.scenario, caps=caps)
         made.append(console)
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=5.0, neutral_step=lambda: 3)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=5.0, neutral_step=lambda: 3)
         links.append(lk)
         return console, FsOps(lk)
 

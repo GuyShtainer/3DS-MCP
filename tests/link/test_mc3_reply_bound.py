@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.scripted import Conn, status_payload
 from tests.link.test_budget import SCALE, make  # noqa: F401 - the fixture
 from threeds_mcp.link import client as link
@@ -20,7 +21,7 @@ def test_no_reply_within_b_is_unknown_with_no_reconnect_settle(make):  # noqa: F
             conn.serve({frames.T_OP_QUERY: lambda c, f: c.ok(bytes([6])), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
 
     _, lk = make(scenario)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     start = clock.now()
     result = lk.net_release(5, reply_bound_s=5.0)
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "no_reconnect_in_budget") and result.latches

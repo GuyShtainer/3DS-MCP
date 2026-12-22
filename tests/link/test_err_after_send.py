@@ -6,6 +6,7 @@ import io
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
 from tests.link.test_routing import KEY as ROUTE_KEY
 from tests.link.test_routing import Console, Rig, det
@@ -26,7 +27,7 @@ def self_remove_console(answer):
 
 
 def lk_for(console):
-    return link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(200.0), io_timeout=5.0)
+    return link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(200.0), io_timeout=5.0)
 
 
 @pytest.mark.parametrize("code", [frames.ErrorCode.NOT_PAIRED, frames.ErrorCode.INERT, frames.ErrorCode.BAD_AUTH])
@@ -76,7 +77,7 @@ def anyio_backend():
 def run_cli(console):
     out, err = io.StringIO(), io.StringIO()
     code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
-                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0))
     return code, out.getvalue() + err.getvalue()
 
 

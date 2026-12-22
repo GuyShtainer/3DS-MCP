@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.fakes.screens import make_screen_rig
 from tests.link._shared import KEY
 from tests.link.test_routing import SCALE, anyio_backend  # noqa: F401 - fixture
@@ -29,7 +30,7 @@ class Rig:
 
     def __init__(self, fake, directory, tmp_path):
         self.port = fake.port
-        table = RouteTable(lambda: detect("127.0.0.1", fake.port, KEY, clock=link.Clock(SCALE), io_timeout=10.0), lambda: 0.0)
+        table = RouteTable(lambda: detect("127.0.0.1", fake.port, KEY, clock=WaitClock(SCALE), io_timeout=10.0), lambda: 0.0)
         table.refresh()
         self.view = GrantView()
         target = link.LinkTarget("127.0.0.1", KEY, fake.port)
@@ -42,7 +43,7 @@ class Rig:
         self.rig = make_screen_rig(directory, extra_specs=specs)
 
     def put(self, path: str, data: bytes) -> None:
-        with link.Link(link.LinkTarget("127.0.0.1", KEY, self.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+        with link.Link(link.LinkTarget("127.0.0.1", KEY, self.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
             ops = FsOps(lk)
             assert ops.mkdir("/3ds-mcp").kind in (link.ResultKind.OK, link.ResultKind.FAILED)
             assert ops.mkdir("/3ds-mcp/h2").kind in (link.ResultKind.OK, link.ResultKind.FAILED)
@@ -132,7 +133,7 @@ def _update(fake_port, build_dir):
 
     out, err = io.StringIO(), io.StringIO()
     code = run_update(out, err, target=link.LinkTarget("127.0.0.1", KEY, fake_port), build_dir=build_dir,
-                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0))
     return code, out.getvalue(), err.getvalue()
 
 
