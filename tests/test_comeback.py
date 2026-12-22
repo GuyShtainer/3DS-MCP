@@ -100,6 +100,41 @@ async def test_an_app_not_advancing_is_refused_and_nothing_is_pressed(isolated_e
         assert text.startswith("REFUSED app_not_running") and g.rig.guard.plays == []
 
 
+async def test_a_short_pause_of_the_frame_counter_is_not_proof_that_home_took(isolated_env, monkeypatch):
+    async with gdb_rig(state_dir()) as g:
+        seed(g)
+        g.stub.frame_ticks = True
+        waits: list[float] = []
+
+        async def wait(seconds: float) -> None:  # the app pauses to load, then moves again before a second has passed
+            waits.append(seconds)
+            if len(waits) == 3:  # the settle wait, then two look gaps
+                g.stub.frame_ticks = True
+
+        monkeypatch.setattr(comeback, "_wait", wait)
+
+        async def on_play(guard, number):
+            g.stub.frame_ticks = False  # the pause starts with the press
+
+        g.rig.guard.on_play = on_play
+        text = await harness(g, comeback_tools(g)).text("n3ds_home_and_back", app="testapp")
+        assert text.startswith("FAILED expect_failed") and "HOME did not take" in text, text
+        assert len(g.rig.guard.plays) == 1 and g.rig.guard.latch_calls == []  # no second press on a pause
+
+
+async def test_a_start_ms_that_cannot_be_read_is_not_proof_of_the_same_run(isolated_env):
+    async with gdb_rig(state_dir()) as g:
+        seed(g, "build_id=TESTBUILD1\ng_frame_addr=0x100000\ng_build_id_addr=0x110000\n\n")  # no start_ms line
+        g.stub.frame_ticks = True
+
+        async def on_play(guard, number):
+            g.stub.frame_ticks = number == 2
+
+        g.rig.guard.on_play = on_play
+        text = await harness(g, comeback_tools(g)).text("n3ds_home_and_back", app="testapp")
+        assert text.startswith("FAILED expect_failed") and "not proven to be the same run" in text, text
+
+
 async def test_the_frames_standing_still_at_the_home_menu_are_failed_and_not_settled(isolated_env):
     async with gdb_rig(state_dir()) as g:
         seed(g)
@@ -175,8 +210,8 @@ async def test_the_budget_is_a_function_of_away_s_and_covers_both_presses(isolat
         seed(g)
         spec = next(s for s in comeback_tools(g) if s.name == "n3ds_home_and_back")
         home = play_budget([199, MAX_GAP_MS]).deadline_s
-        reads = 10.0 + 30.0 + 8 * (0.5 + 1.0) + 1.0  # rsp 1.0 s, halt 0.5 s in the rig's calibration
-        fixed = 2 * home + 2 * 1.5 + reads + 2 * 1.0 + 2.0
+        reads = 10.0 + 30.0 + 10 * (0.5 + 1.0) + 1.0  # rsp 1.0 s, halt 0.5 s in the rig's calibration
+        fixed = 2 * home + 2 * 1.5 + reads + 2 * 1.0 + 3 * 0.35 + 2.0
         assert spec.budget_for({"away_s": 60}).deadline_s == pytest.approx(60 + fixed)
         assert spec.budget_for({"away_s": 1}).deadline_s == pytest.approx(1 + fixed)
         assert spec.requires_flag == "gdb_attach"

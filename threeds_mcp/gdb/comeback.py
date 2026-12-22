@@ -33,6 +33,8 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 
 AWAY_MIN_S, AWAY_MAX_S = 1, 60
 HOME_PLAY_BUDGET_S = play_budget([199, MAX_GAP_MS]).deadline_s  # the budget of ``n3ds_home``: one press and its gap
+HOME_LOOK_READS = 4  # frame reads after the first HOME ...
+HOME_LOOK_GAP_S = 0.35  # ... this far apart: the app counts as gone only when the word stood still across 3 gaps (over 1 s)
 RESTART_POLL_S = 1.0
 RESTART_POLL_MAX = 20  # polls of the boot file: at most 20 s
 RESTART_EXTRA_S = 25.0  # on top of ``n3ds_launch``'s own budget
@@ -54,15 +56,27 @@ def _pid_of(found: list[ProcessInfo], process_name: str) -> int | None:
     return matches[0].pid if matches else None
 
 
+async def _stood_still(client: GdbClient, name: str, boot: Any) -> bool:
+    """True when the frame word is the same in ``HOME_LOOK_READS`` reads spread over more than a second. One equal pair (0.1 s) is not
+    proof that HOME took: a loading pause stands still as well, and a wrong "it went" leads to a second HOME press that leaves the app.
+    Any change means the app still runs in front."""
+    first = await front.read_frame(client, name, boot)
+    for _ in range(HOME_LOOK_READS - 1):
+        await _wait(HOME_LOOK_GAP_S)
+        if await front.read_frame(client, name, boot) != first:
+            return False
+    return True
+
+
 def home_and_back_budget_s(rsp_s: float, halt_s: float) -> float:
     """The deadline of ``n3ds_home_and_back`` without its ``away_s`` (a function of the calibration only).
 
     Twice the HOME press and its gap, two settles of ``CLOSE_HOME_SETTLE_S``, the terms of ``n3ds_peek``'s budget for two boot reads and
-    six frame reads (three proofs of two reads), two process lists and two seconds. A deadline after the first HOME would latch with the
+    ten frame reads, two process lists and two seconds. A deadline after the first HOME would latch with the
     app suspended, so the sum is generous."""
     per_read = halt_s + rsp_s
-    reads = 10.0 + 30.0 + (2 + 6) * per_read + rsp_s
-    return 2 * HOME_PLAY_BUDGET_S + 2 * CLOSE_HOME_SETTLE_S + reads + 2 * rsp_s + BUDGET_SLACK_S
+    reads = 10.0 + 30.0 + (2 + 8) * per_read + rsp_s
+    return 2 * HOME_PLAY_BUDGET_S + 2 * CLOSE_HOME_SETTLE_S + reads + 2 * rsp_s + (HOME_LOOK_READS - 1) * HOME_LOOK_GAP_S + BUDGET_SLACK_S
 
 
 def build_comeback_tools(client: GdbClient, calibration: Any, arming: LaunchArming, link_hooks: LinkHooks | None = None) -> list[ToolSpec]:
@@ -114,7 +128,7 @@ def build_comeback_tools(client: GdbClient, calibration: Any, arming: LaunchArmi
             if not outcome.ok:
                 return failed(Reason.PLAY_FAILED, said(f"the HOME press failed: {outcome.error}"))
             await _wait(CLOSE_HOME_SETTLE_S)
-            if await front.advancing(client, name, boot, G_FRAME_GAP_S):
+            if not await _stood_still(client, name, boot):
                 session.settle("the frame counter advances: the app is in front")
                 return failed(Reason.EXPECT_FAILED, said("HOME did not take: the app still runs in front"))
             await _wait(away_s)
@@ -133,6 +147,9 @@ def build_comeback_tools(client: GdbClient, calibration: Any, arming: LaunchArmi
             if not await front.advancing(client, name, boot_after, G_FRAME_GAP_S):
                 return failed(Reason.EXPECT_FAILED, said("still at the HOME menu: the frame counter does not advance"))
             session.settle("the frame counter advances again: the app is in front")
+            if start_ms is None or start_after is None:
+                return failed(Reason.EXPECT_FAILED, said("the app runs again, but its start_ms could not be read, so it is not proven to be the same run"),
+                              pid=after_pid, start_ms=start_after)  # fmt: skip
             if after_pid != before_pid or start_after != start_ms:
                 return failed(Reason.EXPECT_FAILED, said("the app was started anew (another pid or start_ms)"), pid=after_pid, start_ms=start_after)
             return ok(f"{app} went to HOME and came back (same pid, same start_ms, frames advance)", pid=after_pid, start_ms=start_after,
