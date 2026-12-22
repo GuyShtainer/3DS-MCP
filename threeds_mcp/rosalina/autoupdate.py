@@ -524,13 +524,7 @@ class _Run:
         view = self._view(status)
         digit = None if status is None else result_digit_for(self.fs, status, view, open_row)
         if status is not None and view is View.OLD_RUNS and old_runs_cause(status, digit, open_row) == NOT_APPLIED:
-            # one STATUS is not enough: an apply still queued on the console would be called harmless (m1); the run sends a file next
-            status = settle_by_stat(self.lk)
-            if status is None:
-                view, digit = View.UNSETTLED, None
-            else:
-                view = self._view(status)
-                digit = result_digit_for(self.fs, status, view, open_row)
+            status, view, digit = self._after_a_stat()  # the run sends a file next
         end = end_of(view, status, digit, open_row)
         try:
             write_end(self.store, end, open_row, self.now())
@@ -541,6 +535,16 @@ class _Run:
             raise _Stop(self._of_end(end))
         self.say(f"an earlier update was settled first: {end.text}")
         self.open_row = None
+
+    def _after_a_stat(self) -> tuple[Status | None, View, int | None]:
+        """For an end that would read ``not_applied``: one STATUS is not enough, an apply still queued on the console would be called
+        harmless (m1). A ``stat`` the worker answers only after it, then STATUS judged again; ``UNSETTLED`` when none came."""
+        assert self.open_row is not None
+        status = settle_by_stat(self.lk)
+        if status is None:
+            return None, View.UNSETTLED, None
+        view = self._view(status)
+        return status, view, result_digit_for(self.fs, status, view, self.open_row)
 
     # ---- steps 3 to 5 ----
     def _stage(self) -> None:
@@ -809,8 +813,10 @@ class _Run:
             self._check_cap()
             status = self._status()
             view = self._view(status)
+            digit = None if status is None else result_digit_for(self.fs, status, view, self.open_row)
+            if status is not None and view is View.OLD_RUNS and old_runs_cause(status, digit, self.open_row) == NOT_APPLIED:
+                status, view, digit = self._after_a_stat()
             if status is not None and view in (View.OLD_RUNS, View.NEW_RUNS, View.STUCK, View.ESCAPED, View.FOREIGN):
-                digit = result_digit_for(self.fs, status, view, self.open_row)
                 return self._write_end(end_of(view, status, digit, self.open_row, failed_check=self.failed_check), view)
             if view is View.RESTART_OWED and status is not None:
                 self._owed_step(status, owed)

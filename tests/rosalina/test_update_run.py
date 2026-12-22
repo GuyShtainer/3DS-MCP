@@ -712,3 +712,32 @@ def test_m7_settle_reads_a_busy_result_file_again(world):
     out, err = io.StringIO(), io.StringIO()
     updatecmds.run_settle(out, err, target=world.sim.target(), link_factory=lambda _t: world.link(), now=lambda: 1_700_000_000.0)
     assert [r.cause for r in world.ledger().rollbacks] == ["timer"], err.getvalue()
+
+
+# AU4FIX2 step 8 (minor 4): the watch's ``not_applied`` rests on a stat too
+def old_module_no_restart(world):
+    """The restart's fate is unknown and STATUS then reads the old module with the same boot count."""
+    sim = world.sim
+    sim.op_state = frames.OpState.UNKNOWN
+    sim.modes["REBOOT"] = ["drop"]
+    sim.hooks["REBOOT"] = lambda s: (setattr(s, "state", int(S.NONE)), setattr(s, "running", OLD4), setattr(s, "build", OLD_BUILD))
+
+
+def test_m8_a_silent_stat_in_the_watch_is_unknown_and_keeps_the_record(world, monkeypatch):
+    old_module_no_restart(world)
+    monkeypatch.setattr(autoupdate, "settle_by_stat", lambda lk, *a, **k: None)
+    ends_with(world, world.run(), ResultKind.UNKNOWN, "unsettled")
+    assert world.ledger().open is not None and world.latch() is not None
+
+
+def test_m8_the_watch_judges_again_after_the_stat(world, monkeypatch):
+    old_module_no_restart(world)
+    real = autoupdate.settle_by_stat
+
+    def spy(lk, *a, **k):
+        applied(world.sim)  # the apply was still queued when the first STATUS was read
+        return real(lk, *a, **k)
+
+    monkeypatch.setattr(autoupdate, "settle_by_stat", spy)
+    ends_with(world, world.run(), ResultKind.FAILED, "restart_owed_new")
+    assert world.ledger().open is not None and world.sim.count("REBOOT") == 1
