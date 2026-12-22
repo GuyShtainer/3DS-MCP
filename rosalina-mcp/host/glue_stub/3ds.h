@@ -68,4 +68,13 @@ void LightLock_Unlock(LightLock *lock);
 u64 svcGetSystemTick(void);
 #define SYSCLOCK_ARM11 268111856ull
 Result APT_HardwareResetAsync(void);
+/* AU3b: what src/glue/mcp_early.c touches (the self-check, the event, the result of the PM call, the thread attribute) */
+#define CTR_ALIGN(m) __attribute__((aligned(m)))
+#define MAKERESULT(level, summary, module, desc) \
+    ((Result)((((u32)(level) & 0x1Fu) << 27) | (((u32)(summary) & 0x3Fu) << 21) | (((u32)(module) & 0xFFu) << 10) | ((u32)(desc) & 0x3FFu)))
+#define RL_TEMPORARY 26
+#define RM_PM 15
+typedef enum { RESET_ONESHOT = 0, RESET_STICKY = 1, RESET_PULSE = 2 } ResetType;
+Result svcCreateEvent(Handle *event, ResetType reset_type);
+Result svcGetSystemInfo(s64 *out, u32 type, s32 param);
 #endif

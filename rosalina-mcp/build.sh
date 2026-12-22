@@ -239,6 +239,18 @@ compute_frozen_key() {
     echo "frozen key $FROZEN_KEY (missing: $FROZEN_MISSING)"
 }
 
+# AU3b: the early file stands in src/glue but its frozen.list line still says pending (half built: mcp_main.c, mcp_work.c, mcp_plat.c
+# and mcp_mem.c do not use it yet). A pending file that exists is hashed as usual, so the key would look real: stop every set that
+# holds MCP_AUTO_UPDATE until AU3b2 opens it. A set without the switch never reads the file.
+check_early_lock() {
+    case " $MEMBERS " in *" MCP_AUTO_UPDATE "*) ;; *) return 0 ;; esac
+    [ -f "$RM/src/glue/mcp_early.c" ] || return 0
+    if grep -Eq '^early[[:space:]]+glue/mcp_early\.c[[:space:]]+pending' "$RM/frozen.list"; then
+        die "the early file is half built; AU3b2 opens it"
+    fi
+    return 0
+}
+
 # AU1b C4: the frozen key's first 8 bytes as two 32-bit defines for the module (no code reads them yet). Needs FROZEN_KEY and
 # FROZEN_MISSING. A build with a frozen file still missing carries zeros: its key names a half-built set, so it must never match.
 # Both names are stamps (frozen_key.py STAMP_DEFINES): they cannot enter the key they carry.
@@ -308,6 +320,7 @@ do_build() {
     PATH="$RM/tools-win:$PATH"; export PATH
     frozenfields=""
     if [ "$MODE" = patched ]; then
+        check_early_lock
         compute_frozen_key
         export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }$(frozen_key_defines)"
         frozenfields="--field frozen_key=$FROZEN_KEY --json-field frozen_missing=$FROZEN_MISSING"

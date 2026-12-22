@@ -266,7 +266,7 @@ def test_the_real_frozen_list_parses_and_its_existing_files_preprocess_the_same_
     a = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     b = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     assert a.key == b.key
-    assert a.missing == ["glue/mcp_early.c"]  # only the early file is still to come (AU3b)
+    assert a.missing == []  # AU3b wrote the early file; it stays `pending` in frozen.list until AU3b2 (build.sh refuses to build it)
     assert len(a.waived) == 0
 
 
