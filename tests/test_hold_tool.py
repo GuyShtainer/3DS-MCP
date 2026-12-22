@@ -263,24 +263,51 @@ async def test_a_counter_that_never_moves_gets_exactly_one_retry_and_nothing_is_
         assert r.guard.plays == [] and not latched(r)
 
 
+def _expire(rig: Rig, monkeypatch, expiring) -> None:
+    """The proof's reads after the play number 1, 2, ...: those ``expiring(n)`` says hit an expired halt."""
+    real, seen = holds.read_frame, []
+
+    async def read(client, app, boot):
+        if "play" in rig.order:
+            seen.append(1)
+            if expiring(len(seen)):
+                raise holds.HaltExpired(1.0, True)
+        return await real(client, app, boot)
+
+    monkeypatch.setattr(holds, "read_frame", read)
+
+
 @pytest.mark.parametrize("which", [1, 2])
-async def test_a_halt_that_expires_in_the_proof_is_unknown_latched_never_settled(isolated_env, monkeypatch, which):
-    """The proof's read number ``which`` after the play hits an expired halt: no settle, no FAILED, UNKNOWN + latch."""
+async def test_a_halt_that_expires_in_the_proof_with_frames_still_is_unknown_latched(isolated_env, monkeypatch, which):
+    """No frames after the expiry: no settle, no FAILED, UNKNOWN + latch."""
     async with hold_rig() as r:
-        real, seen = holds.read_frame, []
+        _expire(r, monkeypatch, lambda n: n == which)
 
-        async def read(client, app, boot):
-            if "play" in r.order:
-                seen.append(1)
-                if len(seen) == which:
-                    raise holds.HaltExpired(1.0, True)
-            return await real(client, app, boot)
+        async def freeze(_guard, _number) -> None:
+            r.order.append("play")
+            r.g.stub.frame_ticks = False
 
-        monkeypatch.setattr(holds, "read_frame", read)
+        r.guard.on_play = freeze
         text = await r.h.text("n3ds_hold", app="HOLDAPP", steps=[{"buttons": ["A"], "ms": 900}])
         assert "UNKNOWN" in text and "n3ds_neutral" in text and "halt budget" in text, text
         assert latched(r)
         assert "GDB_UNAVAILABLE" not in text.upper() and "EXPECT_FAILED" not in text.upper()
+
+
+@pytest.mark.parametrize("which", [1, 2])
+async def test_a_halt_that_expires_in_the_proof_with_frames_advancing_is_failed_deadline(isolated_env, monkeypatch, which):
+    async with hold_rig() as r:
+        _expire(r, monkeypatch, lambda n: n == which)
+        text = await r.h.text("n3ds_hold", app="HOLDAPP", steps=[{"buttons": ["A"], "ms": 900}])
+        assert text.startswith("FAILED deadline"), text
+        assert not latched(r) and r.after_play()[-3:] == ["read", "abort", "read"]
+
+
+async def test_a_second_expired_halt_is_unknown(isolated_env, monkeypatch):
+    async with hold_rig() as r:
+        _expire(r, monkeypatch, lambda n: True)
+        text = await r.h.text("n3ds_hold", app="HOLDAPP", steps=[{"buttons": ["A"], "ms": 900}])
+        assert "UNKNOWN" in text and "again" in text and "n3ds_neutral" in text and latched(r), text
 
 
 # ---------------------------------------------------------------- T2: the other tools keep their short cap

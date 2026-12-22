@@ -175,8 +175,8 @@ async def _frame_or_none(client: GdbClient, app: str, boot: Any, limit_s: float)
     try:
         with anyio.fail_after(limit_s):
             return await read_frame(client, app, boot)
-    except HaltExpired as exc:  # never settled: a halt that ran out proves nothing about the input
-        raise _unproven(f"the halt budget ran out after the hold: {exc}") from exc
+    except HaltExpired:  # a GdbError, but never "gone or unreadable": the app may stand still (``_released`` judges it)
+        raise
     except (GdbError, Refused, TimeoutError, OSError):
         return None
 
@@ -185,8 +185,8 @@ async def _processes_or_none(client: GdbClient, limit_s: float) -> list[Any] | N
     try:
         with anyio.fail_after(limit_s):
             return await client.processes()
-    except HaltExpired as exc:  # never settled: a halt that ran out proves nothing about the input
-        raise _unproven(f"the halt budget ran out after the hold: {exc}") from exc
+    except HaltExpired:  # a GdbError, but never "gone or unreadable": the app may stand still (``_released`` judges it)
+        raise
     except (GdbError, Refused, TimeoutError, OSError):
         return None
 
@@ -208,7 +208,7 @@ async def prove_released(
       ``GDB_UNAVAILABLE`` (the app is gone or unreadable; the input is released);
     * anything else (no acknowledgement, no second answer, no answer at all): UNKNOWN ``DEADLINE``, which latches.
 
-    ``settle`` is called only where the proof is complete."""
+    ``settle`` is called only where the proof is complete. An expired halt raises ``HaltExpired`` for ``_released``."""
     first = await _frame_or_none(client, app, boot, limit_s)
     if first is not None:
         if not await session.fresh_neutral():
@@ -233,6 +233,28 @@ async def prove_released(
         raise _unproven("the process list did not answer after the fresh neutral")
     session.settle(f"{app}: released: the process list answered around a fresh neutral")
     return failed(Reason.GDB_UNAVAILABLE, f"{app}: the app is gone or unreadable after the hold; the input is released")
+
+
+async def _released(
+    session: GateSession, client: GdbClient, app: str, process: str, boot: Any, outcome: Any, done: ToolResult,
+    *, limit_s: float, expired: HaltExpired | None = None,
+) -> ToolResult:  # fmt: skip
+    """``prove_released``, with the one rule for an expired halt (``expired``: one a sample already hit): UNKNOWN unless
+    frames advance; then the proof once more, FAILED deadline, never OK. A second expiry is UNKNOWN."""
+    if expired is None:
+        try:
+            return await prove_released(session, client, app, boot, outcome, done, limit_s=limit_s)
+        except HaltExpired as exc:
+            expired = exc
+    try:
+        answer = await _after_halt_expiry(session, client, process, expired)
+    except Unknown as exc:
+        raise _unproven(exc.text) from exc
+    try:
+        await prove_released(session, client, app, boot, outcome, done, limit_s=limit_s)
+    except HaltExpired as again:
+        raise _unproven(f"the halt budget ran out again after the hold: {again}") from again
+    return answer
 
 
 def build_hold_tools(client: GdbClient, calibration: CalibrationFacade, combo_source: ComboSource = configured_combo) -> list[ToolSpec]:
@@ -281,7 +303,7 @@ def build_hold_tools(client: GdbClient, calibration: CalibrationFacade, combo_so
         done = ok(f"held {len(script)} steps in {app}", **data)
         if not script_plan.long_hold:
             return done if outcome.ok else failed(Reason.PLAY_FAILED, outcome.error)
-        return await prove_released(session, client, app, boot, outcome, done, limit_s=limit_s)
+        return await _released(session, client, app, manifest.process_name, boot, outcome, done, limit_s=limit_s)
 
     return [
         ToolSpec(
