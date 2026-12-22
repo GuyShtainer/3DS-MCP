@@ -468,7 +468,7 @@ def build_link_file_tools(
         protected places are REFUSED over FTP, and so is a game image renamed to a plain name. A save over FTP is a path with a segment `saves` or `extdata`, a name ending `.sav`, `.srm`, `.dsv` or `.sav.<anything>`, or a
         manifest's save; a save is REFUSED, and so is the rename of `/3ds/Checkpoint`, `/3ds/JKSM` or `/3ds/JKSV` themselves. A folder rename does not
         look inside for other saves. A folder is never moved into itself (REFUSED bad_argument, both roads). With two consoles configured no change goes over FTP. The reply names its road.
-        A save of an app (its manifest's saves, optional_saves and backup, a folder that holds one, a `.sav`) is not changed while that app runs."""
+        A save of an app (every save path in its manifest, kept copies too, a folder that holds one, a `.sav`) is not changed while that app runs."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -1171,7 +1171,7 @@ def build_file_tools(
         files or boot.firm/boot.3dsx); needs the debugger. The host file must be in the current run folder or a directory listed in
         put_sources in console.toml. Backs up an existing file into the run folder, reads back and compares SHA-1, restores on a
         mismatch.
-        A save of an app (its manifest's saves, optional_saves and backup, a folder that holds one, a `.sav`) is not changed while that app runs.
+        A save of an app (every save path in its manifest, kept copies too, a folder that holds one, a `.sav`) is not changed while that app runs.
         Budget: ONE 30 s / byte meter for the whole put (stat, back-up read, write,
         read-back, restore), lease 32 s; bytes are reserved so a restore fits: back-up + 2 x new + 2 x old <= cap (default 240 KB,
         so a new file may be 120 KB). Past 30 s it stops: worst case 31.2 s (1 s close grace + 0.2 s reconnect pause). A restore that
@@ -1247,7 +1247,7 @@ def build_file_tools(
         anything below /3ds and /3ds-mcp that is not one of these, and with two consoles configured no change goes over FTP. A run that stops half way is
         FAILED `partial` with the count: call again. Over FTP a folder walk reads at most 300 entries. Leftover copies of an interrupted
         FTP put (`<name>.mcp-ftp-<six hex>` and `<name>.mcp-ftp-old`) are found with `n3ds_ls` and cleared with this tool. The reply names its road.
-        A save of an app (its manifest's saves, optional_saves and backup, a folder that holds one, a `.sav`) is not changed while that app runs."""
+        A save of an app (every save path in its manifest, kept copies too, a folder that holds one, a `.sav`) is not changed while that app runs."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
