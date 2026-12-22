@@ -262,7 +262,8 @@ class Setup:
         self.root.mkdir()
         loader = RecipeLoader(repo, state, [])
         ahead = None if console_ahead_s is None else SimpleNamespace(utc=1_800_000_000.0 + console_ahead_s)
-        clock = SimpleNamespace(console_time=lambda: ahead, wall=lambda: 1_800_000_000.0)
+        self.wall = 1_800_000_000.0
+        clock = SimpleNamespace(console_time=lambda: ahead, wall=lambda: self.wall)
         console = SimpleNamespace(clock=clock, run=SimpleNamespace(runs_root=self.root))
         services = SimpleNamespace(gate=SimpleNamespace(latch_reason=lambda: latch), loader=lambda: loader)
         (self.spec,) = build_sheet_tool(lambda: services, console)  # type: ignore[arg-type]
@@ -456,3 +457,12 @@ async def test_a_mistyped_build_is_refused_when_runs_of_other_builds_exist(tmp_p
     (tmp_path / "e").mkdir()
     empty = Setup(tmp_path / "e")
     assert (await empty.call(app="testapp", build="0123456789ac")).cls.name == "OK"  # no run at all: nothing to compare with
+
+
+async def test_the_window_moves_with_the_hosts_clock(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T070000Z", s.data, "FAIL")  # an hour before wall 20270115T080000Z
+    assert (await s.call(app="testapp")).data["rows"][0]["verdict"] == "failed"
+    s.wall += 3 * 86400  # three days later the same run is outside the 24 hours
+    later = await s.call(app="testapp")
+    assert later.data["since"] == "20270117T080000Z" and later.data["rows"][0]["runs"] == 0 and "an older run is failed" in later.data["rows"][0]["why"]
