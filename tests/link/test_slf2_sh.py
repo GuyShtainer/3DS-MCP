@@ -36,3 +36,33 @@ def test_cref_without_a_number_or_with_a_bad_one_exits_2(tmp_path):
 def test_the_script_names_only_the_launch_build():
     text = SCRIPT.read_text()
     assert "LAUNCH build" in text and "release build has no launch" in text and "645" not in text
+
+
+import pytest  # noqa: E402
+
+
+def dry_without_elf(tmp_path, row, *more):
+    env = {**os.environ, "THREEDS_MCP_STATE_DIR": str(tmp_path), "SLF2_CLOSE_BUILD": "651"}
+    env.pop("SLF2_ELF", None)
+    return subprocess.run(["sh", str(SCRIPT), "--dry-run", row, *more], env=env, capture_output=True, text=True, check=False)
+
+
+@pytest.mark.parametrize("row", ["R2", "R2b", "R4", "R5", "R6", "R8", "R9", "R10"])
+def test_a_row_that_needs_a_symbol_has_no_default_elf_and_exits_2_naming_the_variable(tmp_path, row):
+    """m3/e: a wrong default gives an address of another app, which is worse than none. A dry run refuses too."""
+    out = dry_without_elf(tmp_path, row)
+    assert out.returncode == 2 and "SLF2_ELF" in out.stderr and row in out.stderr, out
+    assert "--sym" not in out.stdout and "sit-combo" not in out.stderr + out.stdout
+
+
+@pytest.mark.parametrize("row", ["CREF", "R3b", "R7", "DBGFAIL", "T0"])
+def test_a_row_without_a_symbol_never_needs_the_variable(tmp_path, row):
+    assert dry_without_elf(tmp_path, row).returncode == 0
+
+
+def test_a_path_that_does_not_exist_behaves_as_before(tmp_path):
+    out = dry(tmp_path, "R2")  # SLF2_ELF is a path with no file: a dry run prints the placeholder
+    assert out.returncode == 0 and "g_frame=<from" in out.stdout
+    env = {**os.environ, "THREEDS_MCP_STATE_DIR": str(tmp_path), "SLF2_ELF": str(tmp_path / "none.elf")}
+    real = subprocess.run(["sh", str(SCRIPT), "R2"], env=env, capture_output=True, text=True, check=False)
+    assert real.returncode == 1 and "set SLF2_ELF" in real.stderr
