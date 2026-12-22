@@ -480,14 +480,14 @@ static PageAct keyx(const PageKeyIn *base, uint32_t k, unsigned phys, unsigned a
 {
     PageKeyIn in = *base;
     in.phys = (uint8_t)phys;
-    in.input_armed = (uint8_t)armed;
+    in.input_free = (uint8_t)(armed == 0u);
     return page_key(&in, k);
 }
 
 static int needs_press(PageAct a, const PageKeyIn *in)
 {
     return a == PA_UPDATE_USE || a == PA_TRIAL_KEEP || a == PA_TRIAL_BACK || a == PA_NEWCODE || a == PA_ENABLE || a == PA_RESET ||
-           (a == PA_PRESET && in->preset_widens) || (a == PA_AUTO_SET && !in->auto_on);
+           (a == PA_PRESET && !in->preset_no_widen) || (a == PA_AUTO_SET && !in->auto_on);
 }
 
 /* C10: the decision of a real press on one fixed mode for each act that needs one: phys no / yes / unreadable with and without input armed */
@@ -511,9 +511,9 @@ static void real_press_table(void)
     expect(keyx(&b, PAGE_K_X, 0, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_X, 1, 0) == PA_NEWCODE, "C10 a new pairing code needs a press");
     expect(keyx(&b, PAGE_K_Y, 0, 0) == PA_FORGET, "C10 forget is narrowing: no press needed");
     expect(keyx(&b, PAGE_K_B, 0, 0) == PA_BACK && keyx(&b, PAGE_K_R, 0, 0) == PA_FOLDERS, "C10 back and the folder list need none");
-    b.preset_widens = 1;
+    b.preset_no_widen = 0;
     expect(keyx(&b, PAGE_K_SELECT, 0, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_SELECT, 1, 0) == PA_PRESET, "C10 a widening preset needs a press");
-    b.preset_widens = 0;
+    b.preset_no_widen = 1;
     expect(keyx(&b, PAGE_K_SELECT, 0, 0) == PA_PRESET, "C10 a preset that does not widen needs none");
     memset(&b, 0, sizeof b);
     b.link = PG_INI_DAMAGED;
@@ -599,7 +599,7 @@ static void page_a_physical_exhaustive(void)
             in.trial_back_ok = (uint8_t)((bits >> 5) & 1u);
             in.auto_view = (uint8_t)((bits >> 6) & 1u);
             in.auto_on = (uint8_t)((bits >> 7) & 1u);
-            in.preset_widens = (uint8_t)((bits >> 8) & 1u);
+            in.preset_no_widen = (uint8_t)((bits >> 8) & 1u);
             for (ki = 0; ki < 7u; ki++) {
                 PageAct no = keyx(&in, keys[ki], 0, 0);
                 PageAct yes = keyx(&in, keys[ki], 1, 0);
@@ -619,6 +619,55 @@ static void page_a_physical_exhaustive(void)
     }
     expect(seen_np > 1000u, "C17 the sweep reached PA_NOT_PHYSICAL in many modes");
     expect(1, "C17 every key in every mode: not a real press gives PA_NOT_PHYSICAL or the same act as a real one, never a third");
+}
+
+/* C32 (AU1c F7): an input nobody set asks for a real press. All the new inputs left at 0 (phys 0, or phys 2 with input_free unset): no act that
+ * widens or approves comes out, in any link state, with any of the older inputs, for any key. */
+static void unset_inputs_refuse(void)
+{
+    static const uint32_t keys[7] = {PAGE_K_A, PAGE_K_X, PAGE_K_Y, PAGE_K_SELECT, PAGE_K_R, PAGE_K_L, PAGE_K_B};
+    unsigned l, bits, ki, ph;
+    int ok = 1;
+    int saw_preset = 0;
+    for (l = 0; l < (unsigned)PG_LINK_KINDS && ok; l++) {
+        for (bits = 0; bits < 64u && ok; bits++) {
+            for (ph = 0; ph < 3u && ok; ph += 2u) { /* phys 0, and phys 2 with input_free left at 0 */
+                PageKeyIn in;
+                memset(&in, 0, sizeof in);
+                in.link = (PageLink)l;
+                in.enabled = (int)(bits & 1u);
+                in.link_running = (int)((bits >> 1) & 1u);
+                in.update_ready = (int)((bits >> 2) & 1u);
+                in.folder_view = (int)((bits >> 3) & 1u);
+                in.trial = (uint8_t)((bits >> 4) & 1u);
+                in.trial_back_ok = (uint8_t)((bits >> 5) & 1u);
+                in.phys = (uint8_t)ph;
+                for (ki = 0; ki < 7u; ki++) {
+                    PageAct a = page_key(&in, keys[ki]);
+                    saw_preset |= (a == PA_NOT_PHYSICAL && keys[ki] == PAGE_K_SELECT);
+                    if (a == PA_UPDATE_USE || a == PA_TRIAL_KEEP || a == PA_TRIAL_BACK || a == PA_NEWCODE || a == PA_ENABLE || a == PA_RESET || a == PA_PRESET) {
+                        printf("  C32 link %u bits %u phys %u key %u gave act %d\n", l, bits, ph, ki, (int)a);
+                        ok = 0;
+                    }
+                }
+            }
+        }
+    }
+    expect(ok, "C32 inputs left at 0 never give an act that widens or approves, with phys 0 or phys 2 and no input_free");
+    expect(saw_preset, "C32 SELECT with preset_no_widen unset is refused as not physical (the preset widens until the glue says it does not)");
+    {
+        PageKeyIn in;
+        memset(&in, 0, sizeof in);
+        in.link = PG_OFF;
+        in.phys = 2;
+        expect(page_key(&in, PAGE_K_A) == PA_NOT_PHYSICAL, "C32 phys 2 with input_free unset: enable refused");
+        in.input_free = 1;
+        expect(page_key(&in, PAGE_K_A) == PA_ENABLE, "C32 phys 2 with input_free 1: enable accepted");
+        in.phys = 0;
+        in.link = PG_READY;
+        in.auto_view = 1;
+        expect(page_key(&in, PAGE_K_A) == PA_NOT_PHYSICAL, "C32 auto_on unset in the auto view: turning it on is refused");
+    }
 }
 
 static void page_preset_widening(void)
@@ -713,6 +762,7 @@ int main(void)
     real_press_table();
     trial_and_auto_keys();
     page_a_physical_exhaustive();
+    unset_inputs_refuse();
     page_preset_widening();
     trial_and_auto_lines();
 #endif

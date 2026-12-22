@@ -163,12 +163,12 @@ typedef struct {
     uint8_t radio_settle; /* PG_RADIO_OFF in ASSOC or SETTLE: A does nothing */
 #ifdef MCP_AUTO_UPDATE
     uint8_t phys;          /* the key was pressed on the console itself: 0 no (the default, so a caller that forgets it is refused), 1 yes, 2 the register cannot be read */
-    uint8_t input_armed;   /* the link has input armed: with phys 2 the press is refused */
+    uint8_t input_free;    /* 1 = the link has no input armed (so with phys 2 a real hand is the only source left); 0 = armed, or not set: with phys 2 the press is refused */
     uint8_t trial;         /* a trial record exists: trial mode */
     uint8_t trial_back_ok; /* .bak holds the record's old build: X may go back */
     uint8_t auto_view;     /* the auto-update view is open */
     uint8_t auto_on;       /* McpIni.auto_update now */
-    uint8_t preset_widens; /* page_preset_widens(ini) now */
+    uint8_t preset_no_widen; /* 1 = !page_preset_widens(ini) now (this preset only narrows); 0 = it widens, or not set: it needs a real press */
 #endif
 } PageKeyIn;
 
@@ -177,8 +177,8 @@ typedef struct {
  * else but B acts (a preset on a damaged file would widen it). */
 PageAct page_key(const PageKeyIn *in, uint32_t pressed);
 /* With MCP_AUTO_UPDATE: page_key first finds the act, then, for an act that needs a real press (PA_UPDATE_USE, PA_TRIAL_KEEP,
- * PA_TRIAL_BACK, PA_NEWCODE, PA_ENABLE, PA_RESET, PA_PRESET when preset_widens, PA_AUTO_SET when it turns auto on), returns PA_NOT_PHYSICAL
- * unless phys is 1 (or 2 with input_armed 0). It looks only at the final act, so nothing falls through to another one. In trial mode
+ * PA_TRIAL_BACK, PA_NEWCODE, PA_ENABLE, PA_RESET, PA_PRESET unless preset_no_widen, PA_AUTO_SET when it turns auto on), returns PA_NOT_PHYSICAL
+ * unless phys is 1 (or 2 with input_free 1). It looks only at the final act, so nothing falls through to another one. In trial mode
  * (in->trial, after the radio states): A keep, X go back (trial_back_ok), B back, nothing else. L opens the auto view where SELECT
  * works (not inert, in the folder list, damaged, update or trial mode); in it A = PA_AUTO_SET, B or L = PA_AUTO, nothing else. */
 /* The one rule for A and its legend (B1): RESET on a damaged file, else OFF while the link runs (checked before enabled, so A never

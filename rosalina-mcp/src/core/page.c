@@ -774,7 +774,7 @@ static int act_needs_press(PageAct a, const PageKeyIn *in)
     case PA_RESET:
         return 1;
     case PA_PRESET:
-        return in->preset_widens != 0u;
+        return in->preset_no_widen == 0u; /* unset asks for a press */
     case PA_AUTO_SET:
         return in->auto_on == 0u; /* turning it on */
     default:
@@ -791,7 +791,7 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
     if (in->phys == 1u) {
         return a;
     }
-    if (in->phys == 2u && in->input_armed == 0u) {
+    if (in->phys == 2u && in->input_free == 1u) {
         return a; /* the register cannot be read and no input is armed: a real hand is the only source left */
     }
     return PA_NOT_PHYSICAL; /* no, unreadable with input armed, or a value nobody defined */
