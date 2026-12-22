@@ -38,6 +38,9 @@
 #include "proto.h"
 #include "session.h"
 #include "sha256.h"
+#ifdef MCP_AUTO_UPDATE
+#include "trial.h"
+#endif
 
 struct CmdCtx;
 struct CmdPend;
@@ -56,6 +59,10 @@ struct CmdPend;
 #define CMD_T_FS_HASH 0x38u
 #define CMD_T_FS_FREE 0x39u
 #define CMD_T_ABORT 0x72u /* PT_ABORT */
+#ifdef MCP_AUTO_UPDATE
+#define CMD_T_UPDATE_APPLY 0x52u  /* AU2a: u32 sha4, 8 key bytes: puts the staged module in place as a trial (no reboot; the Mac sends REBOOT) */
+#define CMD_T_UPDATE_COMMIT 0x53u /* AU2a: u32 sha4: keeps the module on trial */
+#endif
 #define CMD_T_SELF_UPDATE 0x50u /* M6d: stages the new module (PLAN 6.4); queued as an FS_WRITE_BEGIN of UPD_NEW with FsReq.selfup set */
 
 /* M6d (PLAN 6.4, PROTOCOL 0x50): the staged update. UPD_CXI is the module, UPD_NEW the staged file beside it. MCP_SIZE_CAP is
@@ -212,6 +219,9 @@ typedef struct CmdFs {
     uint32_t upd_build;   /* the build number the begin frame declared (S3), 0 = none */
     uint64_t upd_size;
     uint8_t upd_sha[32];
+#ifdef MCP_AUTO_UPDATE
+    int upd_applying;     /* AU2a: UPDATE_APPLY is inside trial_apply (set and cleared under plat_lock; trial_apply itself runs without it) */
+#endif
     int upd_swap_open;    /* RAM only: a swap ended in E_IO and its `swap` line is still open; a new SELF_UPDATE is BUSY until the next link start (re-init) */
 } CmdFs;
 
@@ -289,6 +299,19 @@ int cmd_update_info(const struct CmdCtx *c, uint32_t *build, uint8_t sha4[4]);
 void cmd_update_use(struct CmdCtx *c, const uint8_t sha4[4]);
 void cmd_update_discard(struct CmdCtx *c, const uint8_t sha4[4]);
 void cmd_update_stale(void);
+#ifdef MCP_AUTO_UPDATE
+/* AU2a: the glue gives the command layer the one static Trial (trial.h) after the CmdCtx is zeroed and the file layer attached. It keeps the pointer and the ini's
+ * auto bit and sets capability bit 16 (CMD_CAP_TRIAL). Never called, or t NULL: the bit is clear and 0x52 and 0x53 answer UNSUPPORTED. cmd_fs_set_trial_auto changes only the
+ * auto bit (the page saves it). cmd_fs_set_trial_flags fills the two cached readings STATUS sends: the boot marker is there, rosalina.cxi.bad is there. All take plat_lock. */
+void cmd_fs_set_trial(struct CmdCtx *c, Trial *t, int auto_on);
+void cmd_fs_set_trial_auto(struct CmdCtx *c, int auto_on);
+void cmd_fs_set_trial_flags(struct CmdCtx *c, int marker_present, int bad_present);
+/* 1 while UPDATE_APPLY runs trial_apply (it holds the trial lock over whole-file hashes: nothing on the network thread may call a Trial function then). */
+int cmd_fs_update_applying(const struct CmdCtx *c);
+/* The glue sets the same flag around trial_page_keep and trial_page_go_back (they hold the trial lock over file work too); the network thread then answers BUSY
+ * and STATUS sends state 7 instead of calling a Trial function that would wait. */
+void cmd_fs_set_trial_busy(struct CmdCtx *c, int on);
+#endif
 void cmd_fs_abandon(struct CmdCtx *c); /* M2-2 S1: close every handle of the file layer (a stop with a job running) */
 
 #endif

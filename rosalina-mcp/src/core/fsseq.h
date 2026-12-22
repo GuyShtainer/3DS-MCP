@@ -46,6 +46,7 @@
 #define FSSEQ_E_JOURNAL (-2) /* a journal line before a state change failed: nothing was changed by this call */
 #define FSSEQ_E_IO (-3)      /* a file call failed; recovery already ran in the call (see above): write no closing line */
 #define FSSEQ_E_NOENT (-4)   /* swap: the staged .new file is missing; nothing was changed */
+#define FSSEQ_E_TWIN (-5)    /* swap: .bak or .new is a copy of the live module (or unreadable): nothing was changed */
 #define FSSEQ_SELF_REMOVE_CXI "/luma/sysmodules/rosalina.cxi" /* = SELF_REMOVE_CXI of cmd.h (host test checks); the recovery of SELF_REMOVE reads it */
 #define FSSEQ_ERR_IO 15u     /* PROTOCOL 5 `IO`: the result code on a `done` line when the old file is lost */
 
@@ -88,5 +89,16 @@ typedef struct {
  * or undoes it and writes the closing line. Run after journal_load, before the port opens. Returns 0 or a negative
  * FSSEQ_E_*; *rep is always filled. */
 int fsseq_recover(Journal *j, uint32_t secs, FsSeqReport *rep);
+
+#ifdef MCP_AUTO_UPDATE
+#include "trial.h"
+/* AU2a: the trial record the recovery respects. While a record exists, recover_swap changes no file and writes no
+ * line (the line stays open and fsseq_swap_left_open() answers 1). A twin of the module (.bak or .new equal to the
+ * live module) closes the line with `cancel`, changes no file and clears it. FSSEQ_E_TWIN: nothing was changed. */
+void fsseq_set_trial(Trial *t);
+int fsseq_swap_left_open(void);
+int fsseq_trial_record(void);                            /* 1 while the trial record exists */
+int fsseq_is_twin(const char *live, const char *other); /* 1 = a copy of live, or unreadable; 0 = absent or different */
+#endif
 
 #endif

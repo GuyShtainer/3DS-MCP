@@ -385,6 +385,125 @@ static void swap_misc(void)
            content_is(CXI, "OLDMODULE", 9) && !plat_mem_exists(CXI ".bak") && state_of(5) == JOP_CANCELLED);
 }
 
+
+/* ---- AU2a: a trial record leaves the module files alone (C22) and a twin of the module is never swapped (C16) ---- */
+
+static Trial g_trial;
+
+static void twin_world(const char *live, const char *bak, const char *neu, int swap_line, uint8_t seed)
+{
+    FsSeqOp op;
+    JournalLine l;
+    op_of(&op, seed);
+    op.command = "SELF_UPDATE";
+    plat_mem_reset();
+    plat_mem_mkdirs(JOURNAL_DIR);
+    if (live != NULL) {
+        plat_mem_put(CXI, live, strlen(live));
+    }
+    if (bak != NULL) {
+        plat_mem_put(CXI ".bak", bak, strlen(bak));
+    }
+    if (neu != NULL) {
+        plat_mem_put(CXI ".new", neu, strlen(neu));
+    }
+    (void)journal_load(&g_j, 1);
+    write_begin(&op, 0);
+    if (swap_line) {
+        memset(&l, 0, sizeof l);
+        memcpy(l.op_id, op.op_id, 16);
+        strcpy(l.command, op.command);
+        strcpy(l.target, CXI);
+        l.step = JSTEP_SWAP;
+        (void)journal_write(&g_j, &l);
+    }
+    boot_again(2);
+}
+
+static void au2a_trial_recovery(void)
+{
+    FsSeqReport rep;
+    size_t nodes;
+    trial_init(&g_trial);
+    fsseq_set_trial(&g_trial);
+    /* C22 a: a record exists: the open swap line stays open, no file moves, no line is written, the flag is set */
+    g_trial.trial_open = 1;
+    twin_world("OLDMODULE", NULL, "NEWMODULE", 1, 21);
+    nodes = plat_mem_node_count();
+    expect("C22: with a record the recovery fails and leaves the line open",
+           fsseq_recover(&g_j, 20, &rep) == FSSEQ_E_IO && state_of(21) != JOP_DONE_OK && state_of(21) != JOP_CANCELLED);
+    expect("C22: with a record no file changed and no line was written",
+           plat_mem_node_count() == nodes && content_is(CXI, "OLDMODULE", 9) && content_is(CXI ".new", "NEWMODULE", 9) &&
+           !plat_mem_exists(CXI ".bak") && !journal_has(" cancel ") && !journal_has(" done "));
+    expect("C22: the open line is reported to the command layer", fsseq_swap_left_open() == 1 && fsseq_trial_record() == 1);
+    /* C22 b: the record is gone: the next start finishes the swap and the flag clears */
+    g_trial.trial_open = 0;
+    boot_again(3);
+    expect("C22: without a record the next start finishes the swap",
+           fsseq_recover(&g_j, 30, &rep) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9) && content_is(CXI ".bak", "OLDMODULE", 9) &&
+           state_of(21) == JOP_DONE_OK && fsseq_swap_left_open() == 0);
+    /* C22 c: a twin as .new: the line is closed with cancel, nothing moves, the flag is clear */
+    twin_world("SAMEMODULE", "OLDMODULE", "SAMEMODULE", 1, 22);
+    expect("C22: a .new equal to the module closes the open line with cancel and moves nothing",
+           fsseq_recover(&g_j, 20, &rep) == FSSEQ_OK && state_of(22) == JOP_CANCELLED && content_is(CXI, "SAMEMODULE", 10) &&
+           content_is(CXI ".bak", "OLDMODULE", 9) && content_is(CXI ".new", "SAMEMODULE", 10) && fsseq_swap_left_open() == 0);
+    /* C22 d: a twin as .bak (the swap would delete the only other copy) */
+    twin_world("SAMEMODULE", "SAMEMODULE", "OTHERMODULE", 1, 23);
+    expect("C22: a .bak equal to the module closes the open line with cancel and deletes nothing",
+           fsseq_recover(&g_j, 20, &rep) == FSSEQ_OK && state_of(23) == JOP_CANCELLED && content_is(CXI, "SAMEMODULE", 10) &&
+           content_is(CXI ".bak", "SAMEMODULE", 10) && content_is(CXI ".new", "OTHERMODULE", 11));
+    /* C22 e: a card error while the twin check reads keeps the line open (never a swap, never a close) */
+    twin_world("SAMEMODULE", NULL, "OTHERMODULE", 1, 24);
+    plat_mem_fail_after(0);
+    (void)fsseq_recover(&g_j, 20, &rep);
+    plat_mem_power_back();
+    expect("C22: a card error keeps the line open and changes nothing",
+           state_of(24) != JOP_DONE_OK && state_of(24) != JOP_CANCELLED && content_is(CXI, "SAMEMODULE", 10) &&
+           content_is(CXI ".new", "OTHERMODULE", 11));
+    /* the no-module window (cut between the two renames) still completes: a twin check needs the live module */
+    twin_world(NULL, "OLDMODULE", "NEWMODULE", 1, 25);
+    expect("C22: no module, .bak and .new: the swap still finishes",
+           fsseq_recover(&g_j, 20, &rep) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9) && state_of(25) == JOP_DONE_OK);
+    fsseq_set_trial(NULL);
+}
+
+static void au2a_twin_guard(void)
+{
+    FsSeqOp op;
+    unsigned n;
+    int never_swapped = 1;
+    int refused = 1;
+    op_of(&op, 31);
+    op.command = "SELF_UPDATE";
+    /* C16: the swap refuses when .new is the module, or when .bak is, and nothing changes */
+    twin_world("SAMEMODULE", "OLDMODULE", "SAMEMODULE", 0, 31);
+    expect("C16: .new equal to the module: the swap refuses with TWIN and changes nothing",
+           fsseq_module_swap(&g_j, &op, CXI) == FSSEQ_E_TWIN && content_is(CXI, "SAMEMODULE", 10) &&
+           content_is(CXI ".bak", "OLDMODULE", 9) && content_is(CXI ".new", "SAMEMODULE", 10) && !journal_has(" swap "));
+    twin_world("SAMEMODULE", "SAMEMODULE", "OTHERMODULE", 0, 31);
+    expect("C16: .bak equal to the module: the swap refuses with TWIN and changes nothing",
+           fsseq_module_swap(&g_j, &op, CXI) == FSSEQ_E_TWIN && content_is(CXI ".bak", "SAMEMODULE", 10) &&
+           content_is(CXI ".new", "OTHERMODULE", 11) && !journal_has(" swap "));
+    /* control: a stage that differs swaps */
+    twin_world("SAMEMODULE", "OLDMODULE", "OTHERMODULE", 0, 31);
+    expect("C16: control: a different .new and .bak swap as before",
+           fsseq_module_swap(&g_j, &op, CXI) == FSSEQ_OK && content_is(CXI, "OTHERMODULE", 11) && content_is(CXI ".bak", "SAMEMODULE", 10));
+    /* a card error at any single call of the check: the swap never runs and the module is never replaced */
+    for (n = 0; n < 24u; n++) {
+        twin_world("SAMEMODULE", "SAMEMODULE", "SAMEMODULE", 0, 32);
+        plat_mem_fail_after((long)n);
+        int rc = fsseq_module_swap(&g_j, &op, CXI);
+        plat_mem_power_back();
+        if (rc == FSSEQ_OK) {
+            never_swapped = 0;
+        }
+        if (!content_is(CXI, "SAMEMODULE", 10) || !content_is(CXI ".bak", "SAMEMODULE", 10)) {
+            refused = 0;
+        }
+    }
+    expect("C16: with a card error at any call the twin is never swapped in", never_swapped && refused);
+}
+
 /* ---- list rewrite ---- */
 
 static const char k_ini_old[] = "mode = 1\nend = 1\n";
@@ -800,6 +919,8 @@ int main(void)
     swap_loop(0);
     swap_loop(1);
     swap_misc();
+    au2a_trial_recovery();
+    au2a_twin_guard();
     list_loop();
     list_misc();
     s8_io_error_end_states();

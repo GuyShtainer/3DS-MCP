@@ -5,6 +5,9 @@
 #include <string.h>
 
 #include "sha256.h"
+#ifdef MCP_AUTO_UPDATE
+#include "trial.h"
+#endif
 
 #define MAX_PENDING 4u
 #define HASH_CHUNK 1024u
@@ -116,6 +119,63 @@ static int args_ok(const Journal *j, const FsSeqOp *op, const char *path)
 }
 
 /* ---- file write ---- */
+
+static int hash_file(const char *path, uint32_t *size, uint8_t sha[32]);
+
+#ifdef MCP_AUTO_UPDATE
+/* AU2a: a module-sized file that is byte for byte the live module (a "twin") must never be swapped in or deleted:
+ * the swap would delete .bak (a twin of the module on the card is the only other copy) or move the module onto itself. */
+static Trial *g_trial;
+static int g_swap_left;
+
+void fsseq_set_trial(Trial *t)
+{
+    g_trial = t;
+}
+
+int fsseq_swap_left_open(void)
+{
+    return g_swap_left;
+}
+
+/* 1 = same size and hash, 0 = differ or `other` is not there, -1 = a card error on either file */
+static int twin_of(const char *live, const char *other)
+{
+    uint32_t sa = 0;
+    uint32_t sb = 0;
+    uint8_t ha[32];
+    uint8_t hb[32];
+    if (!exists(other)) {
+        return 0;
+    }
+    if (hash_file(live, &sa, ha) != 0 || hash_file(other, &sb, hb) != 0) {
+        return -1;
+    }
+    return (sa == sb && memcmp(ha, hb, 32) == 0) ? 1 : 0;
+}
+
+int fsseq_trial_record(void)
+{
+    return g_trial != NULL && trial_is_open(g_trial);
+}
+
+/* 1 when `other` is a twin of `live` or a card error hid the answer (keep it, refuse); 0 when it is not there or differs */
+int fsseq_is_twin(const char *live, const char *other)
+{
+    return (live != NULL && other != NULL && twin_of(live, other) != 0) ? 1 : 0;
+}
+
+/* 0 = no twin among .bak and .new; 1 = a twin; -1 = unreadable (refuse the same way) */
+static int twin_any(const char *live, const char *bak, const char *neu)
+{
+    int a = twin_of(live, bak);
+    int b = twin_of(live, neu);
+    if (a == 1 || b == 1) {
+        return 1;
+    }
+    return (a < 0 || b < 0) ? -1 : 0;
+}
+#endif
 
 static int recover_file(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c);
 static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c);
@@ -256,6 +316,11 @@ int fsseq_module_swap(Journal *j, const FsSeqOp *op, const char *cxi)
     if (!exists(neu)) {
         return FSSEQ_E_NOENT;
     }
+#ifdef MCP_AUTO_UPDATE
+    if (exists(cxi) && twin_any(cxi, bak, neu) != 0) {
+        return FSSEQ_E_TWIN; /* nothing changed */
+    }
+#endif
     if (log_step(j, op, JSTEP_SWAP, cxi, 0, NULL, NULL) != JOURNAL_OK) {
         return FSSEQ_E_JOURNAL;
     }
@@ -265,13 +330,27 @@ int fsseq_module_swap(Journal *j, const FsSeqOp *op, const char *cxi)
     return finish_done(j, op, cxi);
 }
 
-static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c)
+static int recover_swap_in(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c)
 {
     char bak[PLAT_PATH_MAX + 1u];
     char neu[PLAT_PATH_MAX + 1u];
     if (swap_paths(bak, neu, p->target) != 0) {
         return FSSEQ_E_INVAL;
     }
+#ifdef MCP_AUTO_UPDATE
+    if (g_trial != NULL && trial_is_open(g_trial)) {
+        return FSSEQ_E_IO; /* a record exists: no file changes and no line is written; the line stays open */
+    }
+    if (exists(p->target) && exists(neu)) {
+        int tw = twin_any(p->target, bak, neu);
+        if (tw < 0) {
+            return FSSEQ_E_IO;
+        }
+        if (tw == 1) {
+            return close_line(j, op, JSTEP_CANCEL, p->target, 0, c); /* the swap would delete the only other copy */
+        }
+    }
+#endif
     if (exists(neu)) {
         if (swap_steps(p->target, bak, neu) != 0) {
             return FSSEQ_E_IO;
@@ -288,6 +367,15 @@ static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op, Closed 
         return close_line(j, op, JSTEP_CANCEL, p->target, 0, c);
     }
     return close_line(j, op, JSTEP_DONE, p->target, (uint8_t)FSSEQ_ERR_IO, c);
+}
+
+static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c)
+{
+    int rc = recover_swap_in(j, p, op, c);
+#ifdef MCP_AUTO_UPDATE
+    g_swap_left = (rc < 0 && rc != FSSEQ_E_INVAL) ? 1 : 0;
+#endif
+    return rc;
 }
 
 /* ---- list rewrite ---- */
@@ -530,6 +618,9 @@ int fsseq_recover(Journal *j, uint32_t secs, FsSeqReport *rep)
         return FSSEQ_E_INVAL;
     }
     memset(rep, 0, sizeof *rep);
+#ifdef MCP_AUTO_UPDATE
+    g_swap_left = 0;
+#endif
     Scan sc;
     sc.from_line = 0;
     sc.bad_lines = 0;

@@ -15,6 +15,9 @@
 #include "radio.h"
 #include "session.h"
 #include "sha256.h"
+#ifdef MCP_AUTO_UPDATE
+#include "trial.h"
+#endif
 
 /* Frame type of SHOT (proto.h has no name for it yet). */
 #define CMD_T_SHOT 0x20u
@@ -231,6 +234,14 @@ typedef struct CmdCtx {
 #ifdef MCP_LAUNCH
     CmdApp app;
 #endif
+#ifdef MCP_AUTO_UPDATE
+    /* AU2a: the update trial (cmd_fs_set_trial). NULL = no handle: 0x52 and 0x53 answer UNSUPPORTED and STATUS 136..153 are 0xFF. The flags are the glue's
+     * cached readings (boot marker present, .bad present), filled after the early check and after an apply, a commit, a keep and a go-back. */
+    Trial *trial;
+    uint8_t trial_auto;      /* the ini's auto-update bit */
+    uint8_t trial_marker;
+    uint8_t trial_bad;
+#endif
     BulkSend bsend;
     ShotJpeg sjpeg;          /* M8b-2: the JPEG SHOT pending on mcp_enc (cmd_shot.h) */
     uint8_t low_memory;      /* 1 after a burst or a send stopped on the floor; the glue shows "low memory (an applet may be open)" */
@@ -300,11 +311,14 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * 119 u8  encoder core, 3 or 1             nr 0xFF (thread not running)   M8b-2 fix (CmdCtx.enc_core, the glue's McpStream_Core)
  * Service and card readings (72..81, 94..103) are mcp_work's last ones (link start, every 5 s with no job, SD free also
  * after each command that changed the card); STATUS answers from memory and never waits. A failed read is nr, never an
- * older value. The Mac reads len >= 72, a field only when the payload holds all of it, and ignores bytes past 119.
+ * older value. The Mac reads len >= 72, a field only when the payload holds all of it, and ignores the bytes of a version it does not know. 120..135 are the radio's block (below); 136..153 are the update trial's, only in a
+ * build with MCP_AUTO_UPDATE (cmd_sys.c status_tail; trial.h trial_status_fill: state, result, boots, stuck, seconds left, the old module, this module, flags, 0xFF).
  * From byte 72 on, an out-of-range value is read as nr plus an anomaly, never a violation (PROTOCOL.md 8.1, v3.3
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
-#ifdef MCP_RADIO
+#ifdef MCP_AUTO_UPDATE
+#define CMD_STATUS_LEN 154u /* AU2a: the trial's 18 bytes at 136; a build with no radio sends 120..135 as 0xFF filler */
+#elif defined(MCP_RADIO)
 #define CMD_STATUS_LEN 136u /* WO-1: 120..129 filler 0xFF (the sensors plan's), 130 end reason, 131 count, 132 off_ms */
 #else
 #define CMD_STATUS_LEN 120u
@@ -316,6 +330,9 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */
 #define CMD_CAP_REBOOT (1u << 11)  /* capability bit 11: REBOOT and SELF_REMOVE; cmd_init sets it */
 #define CMD_CAP_GRANTS (1u << 12)  /* capability bit 12: GRANT_ADD, GRANT_REVOKE, GRANT_LIST; cmd_fs_init sets it */
+#ifdef MCP_AUTO_UPDATE
+#define CMD_CAP_TRIAL (1u << 16) /* capability bit 16: UPDATE_APPLY and UPDATE_COMMIT exist and the trial bytes are real; cmd_fs_set_trial sets it (AU2a) */
+#endif
 #define CMD_CAP_ARM (1u << 3) /* capability bit 3: ARM and DISARM exist (M5-1); the glue and the fake set it in CmdCtx.caps_extra */
 /* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status sends 0 for a time left above them (a stale deadline), never the ceiling. */
 #define CMD_STATUS_QUIET_MAX_MS 3600000u
