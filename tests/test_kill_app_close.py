@@ -28,6 +28,7 @@ async def test_uncaught_close_is_app_close_then_a_list_proof(isolated_env, tmp_p
         assert "0mcptest" not in rig.client._owned
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_app_close_ok_but_still_listed_is_false(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         c = counts()
@@ -44,6 +45,7 @@ async def test_app_close_ok_but_still_listed_is_false(isolated_env, tmp_path, mo
         assert await arming.kill(None, Man()) is False  # type: ignore[arg-type]  # a stale process the module cannot reach stays listed
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_close_error_propagates_and_keeps_ownership(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         c = counts()
@@ -84,6 +86,7 @@ async def test_kill_of_a_caught_app_goes_through_its_session(isolated_env, tmp_p
         assert c["close"] == [TITLE] and session.ended is not None and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_without_the_flag_the_client_refuses_app_close(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch, flag=False) as rig:
         with pytest.raises(Refused) as caught:
@@ -91,6 +94,7 @@ async def test_without_the_flag_the_client_refuses_app_close(isolated_env, tmp_p
         assert caught.value.reason is Reason.FLAG_OFF
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_stopped_next_app_catch_is_detached_before_any_close_and_never_killed(isolated_env, tmp_path, monkeypatch) -> None:
     """LF-7 ruling Q2 (review M2): ``D;pid`` goes out before the APP_CLOSE frame, and no ``vKill``/``k`` is sent anywhere."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
@@ -131,6 +135,7 @@ async def test_kill_of_a_fault_stopped_app_is_refused_with_no_detach_and_no_clos
         assert c["close"] == [] and rig.next.sent("D") == [] and session.ended is None and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_catch_end_close_runs_on_the_calling_tools_session_not_the_launch_one(isolated_env, tmp_path, monkeypatch) -> None:
     """LF-7c1 B2: the close of ``n3ds_catch_end(kill_if_stopped)`` gets the END call's GateSession (its effect mark, HOME press and deadline), never the finished launch one."""
     from threeds_mcp.gdb.tools import end_catch_checked  # noqa: PLC0415
