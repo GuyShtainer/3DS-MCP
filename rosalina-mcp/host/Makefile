@@ -24,7 +24,7 @@ BUILD := build$(if $(filter 1,$(SAN)),-san,)
 TESTS += test_policy test_journal test_fsseq
 
 # AU1a: the update trial pair (record, boot decision, apply with undo, rollback, timer) over the in-memory card
-TESTS += test_trial
+TESTS += test_trial test_trial_walk
 
 # M1s-1: shot core and fake console (host/plat_posix.c is the host side of plat.h's screens, time, random, sockets)
 TESTS += test_pixfmt test_session test_shot test_fakeconsole
@@ -122,6 +122,9 @@ $(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src
 
 $(BUILD)/test_trial: test_trial.c ../src/core/trial.c ../src/core/trial.h ../src/core/sha256.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_trial.c ../src/core/trial.c ../src/core/sha256.c plat_mem.c
+
+$(BUILD)/test_trial_walk: test_trial_walk.c ../src/core/trial.c ../src/core/trial.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_trial_walk.c ../src/core/trial.c
 
 # M1s-1
 M1S1_CORE := ../src/core/numtext.c ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
