@@ -69,6 +69,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "crash_list", "crash_get", "tree_put", "job_status", "job_cancel", "title_list", "title_install", "title_delete",
              "3dsx_run", "run_diff",
              "find",  # HF-L2
+             "home_and_back", "restart",  # AT4
              "catch_log", "catch_end",  # K1
              "hang_check"),  # K3
     everything=("camera_frame", "peek", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",

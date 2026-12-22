@@ -67,6 +67,7 @@ from threeds_mcp.gdb.tools import catch_end_budget_s, end_catch_forced
 from threeds_mcp.gdb.breaks import WatchBook, build_break_tools
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.gdb.debugview import DebugSource
+from threeds_mcp.gdb.comeback import build_comeback_tools
 from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
@@ -418,6 +419,7 @@ def build_wiring(
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
                         radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens, lambda: _shot_noise(console))),
+        *build_comeback_tools(client, console.calibration, arming, link_hooks),
         *build_inspect_tools(client, debug, console.calibration),
         *build_break_tools(client, debug, console.calibration, WatchBook(), effects),  # N8: one book per wiring (one client, so one per console)
         *probe_specs,
