@@ -347,10 +347,13 @@ async def ftp_change(link_files: LinkFiles, ftp: FtpRunner, session: GateSession
     from threeds_mcp.files.ftpput import PutEnv  # noqa: PLC0415
 
     op = {"mkdir": "mkdir", "rename": "rename", "rm": "delete", "rm -r": "delete"}[what]
-    if (refusal := change_fence(link_files, op, path, path2)) is not None:
+    forced = requested == "ftp"
+    if forced and (refusal := change_fence(link_files, op, path, path2)) is not None:  # auto looks for ftpd first (FTPFIX M1)
         return FtpOutcome(with_route(refusal))
 
     def work(conn: Any, marks: Any) -> ToolResult:
+        if not forced and (refusal := change_fence(link_files, op, path, path2)) is not None:  # first step: no command named a path yet
+            return with_route(refusal)
         env = PutEnv(
             reopen=ftp.reopen, fence=lambda o, one, other: change_fence(link_files, o, one, other),
             state_sent=marks.state_sent, effect=marks.effect, show=lambda text, *paths: shown_text(link_files, text, *paths),
@@ -1065,13 +1068,20 @@ def build_file_tools(
         from threeds_mcp.files.ftpput import FTP_PUT_CAP_BYTES, PutEnv, ftp_put  # noqa: PLC0415 - ftpput stays out of the module's import cycle
 
         target = link_files.path(path)  # type: ignore[union-attr]
-        if (refusal := change_fence(link_files, "write", target)) is not None:  # type: ignore[arg-type]
-            return FtpOutcome(with_route(refusal))
-        data = await anyio.to_thread.run_sync(
-            partial(_check_local, local, 2 * FTP_PUT_CAP_BYTES, run_folder=run_folder(), sources=put_sources(), one_pass=False, hint="")
-        )
+        forced = requested == "ftp"
+        read_host = partial(_check_local, local, 2 * FTP_PUT_CAP_BYTES, run_folder=run_folder(), sources=put_sources(), one_pass=False, hint="")
+        sent: list[bytes] = [b""]
+        if forced:  # a forced road keeps the fence and the host file's 4 MiB limit in front; auto looks for ftpd first (FTPFIX M1)
+            if (refusal := change_fence(link_files, "write", target)) is not None:  # type: ignore[arg-type]
+                return FtpOutcome(with_route(refusal))
+            sent[0] = await anyio.to_thread.run_sync(read_host)
 
         def work(conn: Any, marks: Any) -> ToolResult:
+            if not forced:
+                if (refusal := change_fence(link_files, "write", target)) is not None:  # type: ignore[arg-type]
+                    return with_route(refusal)
+                sent[0] = read_host()
+            data = sent[0]
             env = PutEnv(
                 reopen=ftp.reopen,  # type: ignore[union-attr]
                 fence=lambda op, one, other: change_fence(link_files, op, one, other),  # type: ignore[arg-type]
@@ -1082,6 +1092,7 @@ def build_file_tools(
 
         outcome = await ftp.run(session, "put", work, forced=requested == "ftp", change=True)  # type: ignore[union-attr]
         done = outcome.result
+        data = sent[0]
         if done is not None and done.cls is not ResultClass.REFUSED:  # something was sent: one `put` line, whatever the outcome
             console.run.record({"event": "put", "path": shown_path(link_files, target), "outcome": done.cls.value, "size": len(data),  # type: ignore[arg-type]
                                 "sha256": hashlib.sha256(data).hexdigest(), "route": "ftp"})

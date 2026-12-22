@@ -184,7 +184,7 @@ async def test_t18_a_save_is_refused_with_no_path_command(rigs, path):
         r = rigs(card.port)
         text = await r.put(path=path)
         assert text.startswith("REFUSED path_policy") and SAVE_FIX in text, text
-        assert card.path_commands() == [] and card.connections == 0
+        assert card.path_commands() == []  # auto looks for ftpd first: a connection is made, no command names a path
         assert (await r.put(path="/3ds/ok.3dsx")).startswith("OK")  # a refusal latches nothing
 
 
@@ -200,32 +200,32 @@ async def test_t18_with_two_consoles_a_put_is_not_proven_and_a_read_is_ok_with_t
 
 # ---- T11: one wiring row per fence -----------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("path,word", [("/luma/mcp/x.bin", "folder"), ("/3ds-mcp/kit/req-1.txt", "kit"), ("/roms/game.3dsx", GRANT_FIX)])
-async def test_t11_each_fence_is_wired_before_any_connection(rigs, path, word):
+async def test_t11_each_fence_is_wired_before_any_command(rigs, path, word):
     with ModelFtpd({}, {"/3ds"}) as card:
         r = rigs(card.port)
         text = await r.put(path=path)
         assert text.startswith("REFUSED path_policy") and word in text, text
         assert "n3ds_grant_folder" not in text
-        assert card.path_commands() == [] and card.connections == 0
+        assert card.path_commands() == []  # auto looks for ftpd first: a connection is made, no command names a path
 
 
 # ---- size and the local file ----------------------------------------------------------------------------------------------------------
-async def test_four_mib_plus_one_byte_is_refused_with_size_and_limit_and_no_connection(rigs):
+async def test_four_mib_plus_one_byte_is_refused_with_size_and_limit_and_no_path_command(rigs):
     with ModelFtpd({}, {"/3ds"}) as card:
         r = rigs(card.port)
         text = await r.put(data=b"x" * (ftpput.FTP_PUT_CAP_BYTES + 1))
         assert text.startswith("REFUSED") and str(ftpput.FTP_PUT_CAP_BYTES + 1) in text and str(ftpput.FTP_PUT_CAP_BYTES) in text, text
         assert "ftpd" not in text.replace("over FTP", "")  # an FTP put points nowhere else for bulk files
-        assert card.connections == 0
+        assert card.path_commands() == []
         assert (await r.put(data=b"x" * ftpput.FTP_PUT_CAP_BYTES)).startswith("OK")  # exactly 4 MiB goes through
 
 
-async def test_a_missing_local_file_is_refused_before_any_connection_is_made(rigs, tmp_path):
+async def test_a_missing_local_file_is_refused_before_any_path_command(rigs, tmp_path):
     with ModelFtpd({X: OLDB}) as card:
         r = rigs(card.port)
         text = await r.h.text("n3ds_put", local=str(tmp_path / "nope.bin"), path=X)
         assert text.startswith("REFUSED"), text
-        assert card.connections == 0 and card.files == {X: OLDB}
+        assert card.path_commands() == [] and card.files == {X: OLDB}
 
 
 async def test_route_ftp_with_nothing_on_the_port_is_refused_and_never_falls_back_to_stock(rigs):

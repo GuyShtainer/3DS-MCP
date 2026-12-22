@@ -67,7 +67,7 @@ async def test_t19_a_cut_rnto_with_no_reconnect_is_unknown_and_latched_for_every
             assert "REFUSED latch_set" in await r.h.text(tool, **args), tool
 
 
-async def test_t11_every_fence_is_wired_before_any_connection(rigs):
+async def test_t11_every_fence_is_wired_before_any_command(rigs):
     with ModelFtpd({"/3ds/plain": b"p"}, {"/3ds"}) as card:
         r = rigs(card.port)
         for tool, args in (("n3ds_mkdir", {"path": "/luma/mcp/x"}), ("n3ds_rename", {"source": "/3ds/plain", "target": "/3ds-mcp/kit/x"}),
@@ -75,7 +75,7 @@ async def test_t11_every_fence_is_wired_before_any_connection(rigs):
                            ("n3ds_mkdir", {"path": "/roms/new"}), ("n3ds_rename", {"source": "/3ds/plain", "target": "/boot.3dsx"})):
             text = await r.h.text(tool, **args)
             assert text.startswith("REFUSED path_policy"), (tool, args, text)
-        assert card.path_commands() == [] and card.connections == 0
+        assert card.path_commands() == []  # auto looks for ftpd first: a connection is made, no command names a path
 
 
 async def test_with_two_consoles_no_change_goes_over_ftp(rigs):
