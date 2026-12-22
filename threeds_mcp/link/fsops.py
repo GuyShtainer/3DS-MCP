@@ -124,8 +124,9 @@ class FileSource:
 class FsOps:
     """The file commands over one ``Link``."""
 
-    def __init__(self, link: Link) -> None:
+    def __init__(self, link: Link, *, upload_end_margin_s: float = UPLOAD_END_MARGIN_S) -> None:
         self.link = link
+        self.upload_end_margin_s = upload_end_margin_s  # a short-budget caller (the probe put, 5 s) passes a smaller one
 
     # ---- read-only ----------------------------------------------------------------------------------------------
     def _call(self, role: int, frame_type: int, payload: bytes, silence_s: float = LOST_S) -> bytes:
@@ -366,7 +367,7 @@ class FsOps:
                     settled = self.link.settle(op, since=lost_at)
                 except Exception as exc:  # noqa: BLE001 - the frame went out: never FAILED
                     return _unknown("internal_after_send", f"FS_WRITE may have run; unexpected {type(exc).__name__} while settling")
-                out_of_time = budget_end is not None and clock.now() + 5.0 > budget_end
+                out_of_time = budget_end is not None and clock.now() + self.upload_end_margin_s > budget_end
                 stopped = stop is not None and stop()
                 if (settled.kind is ResultKind.FAILED and settled.code in RESUMABLE and resumes < max_resumes and not out_of_time
                         and not stopped):
@@ -404,7 +405,7 @@ class FsOps:
         if progress is not None:
             progress(pos)
         while pos < size:
-            if budget_end is not None and clock.now() + UPLOAD_END_MARGIN_S > budget_end:
+            if budget_end is not None and clock.now() + self.upload_end_margin_s > budget_end:
                 client.close()  # the rest cannot be sent in time: the console writes `cancel` for a drop before WRITE_END
                 raise LinkLost("the tool's time ends before the upload can finish")
             if stop is not None and stop():
@@ -416,7 +417,7 @@ class FsOps:
             pos += len(piece)
             if progress is not None:
                 progress(pos)
-        if budget_end is not None and clock.now() + UPLOAD_END_MARGIN_S > budget_end:
+        if budget_end is not None and clock.now() + self.upload_end_margin_s > budget_end:
             client.close()
             raise LinkLost("the tool's time ends before FS_WRITE_END can be answered")
         client.poll_console_error()

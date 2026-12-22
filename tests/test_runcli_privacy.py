@@ -86,3 +86,14 @@ def test_a_known_string_from_the_list_becomes_local() -> None:
 def test_the_folder_name_never_stands_in_for_the_public_name(tmp_path: Path) -> None:
     text = _outputs(tmp_path, [_local()])
     assert f"{SLUG}-2026-run" not in text and "local-run-1" in text
+
+
+def test_every_hardware_not_run_cause_survives_the_scrub() -> None:
+    """CL2 finding 1: the causes the hardware path emits (hardware.py literals and every hwstart refusal cause) are not blanked."""
+    from threeds_mcp.runcli.hwstart import CAUSES as START_CAUSES
+
+    emitted = set(START_CAUSES) | {"guard", "latch", "lease", "unknown", "start", "end", "stopped", "interrupted"}
+    scrub = _scrub()
+    for cause in sorted(emitted):
+        out = scrub.outcome(Outcome("app/x", "x", "repo", Verdict.NOT_RUN, cause=cause))
+        assert out.cause == cause, cause

@@ -327,12 +327,16 @@ async def test_k4l_an_unwritable_ledger_never_blocks_the_send_and_says_so(tmp_pa
 
 class FakeRoutes:
     def __init__(self):
-        self.refreshes, self.hooks = 0, []
+        self.refreshes, self.hooks, self.due = 0, [], False
 
     def add_lost_hook(self, hook):
         self.hooks.append(hook)
 
+    def redetect_due(self):
+        return self.due
+
     def mark_lost(self):
+        self.due = True
         for hook in self.hooks:
             hook()
 

@@ -129,6 +129,7 @@ class EmuBinding:
         self._runs_root, self._environ, self._noise, self._workdir = runs_root, environ, noise, workdir
         self._services: Callable[[], RecipeServices] | None = None
         self._pinned: EmuBuild | None = None
+        self.outer_calls = 0  # >0 while the console half writes its end line: the tool's own counted call (``Wiring.in_flight`` subtracts it)
 
     def bind(self, services: Callable[[], RecipeServices]) -> None:
         self._services = services
@@ -195,7 +196,11 @@ class EmuBinding:
                 stopped, ring_note = await self._capture_ring(svc, session, runner, plan)
         finally:
             with anyio.CancelScope(shield=True):
-                end = await end_recipe(svc, runner, in_flight=lambda: 0)
+                self.outer_calls += 1  # the store's end line reads Wiring.in_flight: this outer CONSOLE call is not "another call in flight"
+                try:
+                    end = await end_recipe(svc, runner, in_flight=lambda: 0)
+                finally:
+                    self.outer_calls -= 1
         if stopped is not None:
             return stopped
         folder = Path(runner.folder)

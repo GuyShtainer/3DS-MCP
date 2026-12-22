@@ -84,7 +84,7 @@ ALL_ADDS = {"n3ds_camera_frame", "n3ds_peek", "n3ds_probe_status", "n3ds_probe_c
             "n3ds_wait_for_global", "n3ds_reset_to",
             "n3ds_kit_status", "n3ds_kit_save", "n3ds_kit_locale", "n3ds_plugin_run", "n3ds_mod_run",
             "n3ds_stereo_depth", "n3ds_probe_ring",
-            "n3ds_record_video", "n3ds_emu_vs_hw", "n3ds_soak_summary", "n3ds_group", "n3ds_explore", "n3ds_explore_emu"}  # fmt: skip
+            "n3ds_record_video", "n3ds_emu_vs_hw", "n3ds_soak_summary", "n3ds_explore", "n3ds_explore_emu", "n3ds_group"}  # fmt: skip
 PHASE_2_NOT_BUILT = {"n3ds_install_cia", "n3ds_close", "n3ds_return_to", "n3ds_nsa_cleanup"}
 IDENT = ServerIdentity(4711, "test", "KQZT")
 

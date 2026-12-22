@@ -176,19 +176,14 @@ def repo_of_app(console: Console, app: str, base: Path) -> Path | None:
 
 
 class _RouteWatch:
-    """True from a ``mark_lost`` of the route table until its next detection: ``decide`` would then run a detection, which the
-    tidy never starts (SDL-A4 A4-1, the same rule as ``LinkProbeFiles._route_is_stale``)."""
+    """True while the route table's next routed call would run a detection (after a ``mark_lost``, or an old cached no): the
+    tidy never starts one, so it asks ``redetect_due``, the same rule as ``LinkProbeFiles._route_is_stale`` (HF-R1b)."""
 
     def __init__(self, runner: Any) -> None:
         self._routes = runner.routes
-        self._lost_at: int | None = None
-        self._routes.add_lost_hook(self._note)
-
-    def _note(self) -> None:
-        self._lost_at = self._routes.refreshes
 
     def stale(self) -> bool:
-        return self._lost_at is not None and self._lost_at == self._routes.refreshes
+        return self._routes.redetect_due()
 
 
 class _Tidy:
