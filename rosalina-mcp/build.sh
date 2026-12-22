@@ -19,6 +19,8 @@
 #               like --measure-launch it deletes an existing out/rosalina.cxi and MANIFEST.json and makes no new install pair)
 #        --measure-nocheats (size only: release + MCP_NO_CHEATS, named release-nocheats, never the install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
+#        --link-tests (Mac only, in the PC step: run tests/link before the PC is asked; a failure stops the build. The flag is not passed to
+#               the PC. The manifest gets link_tests=ran, or skipped without the flag, plus source_commit and tree_clean: see provenance.py)
 # Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode (a debug
 # set is named debug-<set>):
 #   rosalina-<name>.cxi   MANIFEST-<name>.json   stack-<name>.txt   nm-<name>.txt (release and debug only for the last two)
@@ -95,7 +97,7 @@ check_release_members() {
     case " $SET_release " in *" MCP_NO_CHEATS "*) case " $SET_release " in *" MCP_AUTO_UPDATE "*) ;; *) die "SET_release holds MCP_NO_CHEATS but not MCP_AUTO_UPDATE" ;; esac ;; esac
 }
 
-STEP=all; STOCK=0; DEBUG=0; MEASURE=0; PACK=0; DRILL=0; SETNAME=""; HOST_TESTS=1
+STEP=all; STOCK=0; DEBUG=0; MEASURE=0; PACK=0; DRILL=0; SETNAME=""; HOST_TESTS=1; LINK_TESTS=0
 case "${1:-}" in fetch|build|number|lib|sets) STEP=$1; shift ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -106,6 +108,7 @@ while [ $# -gt 0 ]; do
         --measure-nocheats) [ "$MEASURE" = 0 ] || die "two --measure flags"; MEASURE=nocheats ;;
         --pack) PACK=1 ;;
         --no-host-tests) HOST_TESTS=0 ;;
+        --link-tests) LINK_TESTS=1 ;;
         --drill) [ $# -ge 2 ] || die "--drill needs a size"; DRILL=$2; STOCK=1; shift ;;
         *) die "unknown flag $1" ;;
     esac
@@ -165,7 +168,7 @@ for path in sys.argv[1:]:
         continue
     if isinstance(n, int) and not isinstance(n, bool) and 2 <= n <= 65535 and (best == "" or n > best):
         best = n
-print(best)' "$OUT/MANIFEST.json" "$OUT/MANIFEST-release.json" "$OUT/MANIFEST-debug.json" "$OUT"/MANIFEST-debug-*.json) || seen=""
+print(best)' "$OUT/MANIFEST.json" "$OUT/MANIFEST-release.json" "$OUT/MANIFEST-debug.json" "$OUT/MANIFEST-release-pack.json" "$OUT"/MANIFEST-debug-*.json) || seen=""
         [ -z "$seen" ] || last=$seen
     fi
     [ "$last" -lt 65535 ] || die "build number counter is at 65535 (a u16); it never wraps: see PLAN 3.5"
@@ -180,6 +183,8 @@ do_fetch() {
     git -C "$UP" reset -q --hard
     git -C "$UP" clean -qfdx
     git -C "$UP" checkout -q --detach "$LUMA_COMMIT"
+    # AU4d: what the Mac's checkout was before the copy (the PC has no .git); STAMP_TREE is taken after the copy, below
+    stamp_head=$(PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance fetch-head --repo "$ROOT") || die "provenance fetch-head failed"
     [ "$(git -C "$UP" rev-parse HEAD)" = "$LUMA_COMMIT" ] || die "HEAD is not $LUMA_COMMIT"
     [ "$(git -C "$UP" rev-parse "$LUMA_TAG^{commit}")" = "$LUMA_COMMIT" ] || die "tag $LUMA_TAG is not $LUMA_COMMIT"
     if [ "$STOCK" = 0 ]; then
@@ -203,7 +208,9 @@ do_fetch() {
         number=$(do_number) || exit 1
         build_line="STAMP_BUILD=$number"
     fi
+    stamp_tree=$(PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance fingerprint "$UP") || die "provenance fingerprint failed"
     printf 'STAMP_COMMIT=%s\nSTAMP_MODE=%s\nSTAMP_DEBUG=%s\nSTAMP_SET=%s\n' "$LUMA_COMMIT" "$MODE" "$DEBUG" "$SET" > "$OUT/fetch-stamp.env"
+    printf '%s\nSTAMP_TREE=%s\n' "$stamp_head" "$stamp_tree" >> "$OUT/fetch-stamp.env"
     [ -z "$build_line" ] || echo "$build_line" >> "$OUT/fetch-stamp.env"
     echo "fetch ok: $LUMA_TAG $LUMA_COMMIT ($MODE)"
 }
@@ -422,6 +429,14 @@ do_pc() {
     clear_outputs
     [ "$DRILL" != 0 ] || rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json"
     rm -rf "$OUT/pc"
+    # AU4d: the proof fields. Snapshot first; with --link-tests the Mac's link tests run before the PC is asked
+    PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance before "$OUT/provenance-before.json" --repo "$ROOT" --upstream "$UP" ||
+        die "provenance before failed"
+    link=skipped
+    if [ "$LINK_TESTS" = 1 ]; then
+        (cd "$ROOT" && "${LINK_TESTS_PYTHON:-python3}" -m pytest -q tests/link) || die "tests/link failed: the PC was not asked"
+        link=ran
+    fi
     # shellcheck disable=SC2086 # $flags is a flag list on purpose
     python3 "$PCB" --owner rosalina-mcp --tree "$ROOT" --list "$LIST" --id "rosalina-$(date +%s)" --deadline 3600 --jobs 2 \
         --into "$OUT/pc" --devkitpro "${DEVKITPRO_PC_OVERRIDE:-$DEVKITPRO_PC}" --env "SIZE_CAP_OVERRIDE=$SIZE_CAP" \
@@ -433,6 +448,9 @@ do_pc() {
     # SZ-3: the objects too (clear_outputs above removed the old copy; out/pc is wiped on the next run)
     [ ! -d "$OUT/pc/rosalina-mcp/out/obj-$NAME" ] || cp -R "$OUT/pc/rosalina-mcp/out/obj-$NAME" "$OUT/obj-$NAME"
     [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
+    # before the copy to MANIFEST.json (a packed build makes no such copy: its own MANIFEST-$NAME.json is the one stamped)
+    PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance stamp "$OUT/MANIFEST-$NAME.json" "$OUT/provenance-before.json" --link-tests "$link" \
+        --repo "$ROOT" --upstream "$UP" --fetch-stamp "$OUT/fetch-stamp.env" || die "provenance stamp failed"
     if [ "$DRILL" = 0 ]; then
         PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina-$NAME.cxi" --cap "$SIZE_CAP"
         if [ "$MEASURE" = 0 ] && [ "$PACK" = 0 ]; then
