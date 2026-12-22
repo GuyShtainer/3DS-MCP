@@ -40,7 +40,7 @@ ROWS = ("R0", "R1", "R2", "R2b", "R3a", "R3b", "R3c", "R3route", *(f"R{n}" for n
 GDB_PID_OFFSET = 1
 POLL_STEP_S = 0.25                       # R2: after ``c``, interrupt / read / continue every 250 ms ...
 POLL_MAX_S = 5.0                         # ... for up to 5 s
-CLOSE_POLL_S = 5.0                       # the hand close: STATUS must stop naming the app within this long of the person's Enter
+CLOSE_POLL_S = 6.0                       # the hand close: STATUS must stop naming the app within this long of the person's Enter (its byte can be 5 s old, so 6 s)
 CLOSE_POLL_STEP_S = 0.5
 HOLD_S = 20.0                            # T rows: HOME over the app this long
 BASE_PLUS_3 = 3                          # the debugger's next-application port is the base port plus 3
@@ -375,15 +375,20 @@ def row_r3a(r: Row) -> None:
 
 
 def row_r3b(r: Row) -> None:
-    """Fully attended: close the suspended app with HOME's touch Close."""
-    r.probe.attended("HOME must be in front over the suspended test app. Close the app with HOME's own touch Close and confirm. " + STOP_RULE)
+    """Sitting row C2: HOME's own Close with the debugger on, then the reopen. The close goes through ``close_by_hand`` (STATUS polled for 6 s, the card asked about);
+    then the app is opened again from HOME: it must start fresh and move, and ``boot.txt`` must gain exactly one start block."""
+    r.probe.attended("HOME must be in front over the suspended test app, the debugger on. " + STOP_RULE)
     before = r.running()
     r.probe.note("running_before", before)
-    r.probe.attended("Now do it (touch Close in HOME, confirm); press Enter when HOME is back.")
-    after = r.running()
-    r.probe.note("running_after", after)
+    card_before = r.probe.yes("Is the test app's card there in HOME now?")
+    closed = r.close_by_hand("close")
     intact = r.probe.yes("Is HOME on screen with its theme intact and no error screen?")
-    finish(r.probe, bool(before is True and after is False and intact), "STATUS named the app before and not after; HOME intact")
+    r.probe.attended("Now open the test app again from HOME (its card should be gone, so open it from the menu).")
+    fresh = r.probe.yes("Does the app start fresh (its counter from 0) and move?")
+    one_block = r.probe.yes("Does the test app's boot.txt now hold exactly ONE new start block (read it on the SD card)?")
+    r.probe.note("card_before", card_before)
+    finish(r.probe, bool(before is True and card_before and closed and intact and fresh and one_block),
+           "STATUS named the app before and stopped naming it within 6 s; the card went; HOME intact; the reopen starts fresh and moves; one new boot.txt block")
 
 
 def row_r3c(r: Row) -> None:
@@ -413,9 +418,9 @@ def row_r4(r: Row) -> None:
             client.cont()
             moves = r.g_frame_moves(client) if foreground else None
             r.probe.note("pm_flags_read_back", result.value.pm_flags)
-            closed = r.close_by_hand("close")
         finally:
             client.close()  # review minor 11: an open BASE+3 client would give the next try BUSY 0x4402
+        closed = r.close_by_hand("close")   # LF-CLOSE-FIX2 K: asked for only after the debugger client has let go (HOME's Close with a client on the port is a different case)
         if not closed:
             r.probe.note("tries", tries)
             r.probe.note("app_left_open", "close it from HOME")

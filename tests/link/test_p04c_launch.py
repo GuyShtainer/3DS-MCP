@@ -491,12 +491,60 @@ def test_hand_close_polls_status_and_asks_about_the_card(monkeypatch):
     assert row.close_by_hand("close") is False and sum(sleeps) >= p04c_launch.CLOSE_POLL_S and noted["close"]["status_gone"] is False
 
 
-def test_r3b_compares_status_before_and_after(monkeypatch, tmp_path):
-    seen = iter([True, False])
-    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: next(seen))
-    run_main(tmp_path, "R3b")
-    result = json.loads((tmp_path / "p04c_r3b.json").read_text())
-    assert result["pass"] is True and result["running_before"] is True and result["running_after"] is False
+def run_r3b(monkeypatch, tmp_path, running, no_to=None):
+    """R3b with STATUS answering from ``running`` (one answer per read) and the clock counting its sleeps; returns the result and the seconds slept."""
+    seen = iter(running)
+    slept: list[float] = []
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: next(seen, False))
+    asked: list[str] = []
+
+    def ask(prompt: str) -> str:
+        asked.append(prompt)
+        return "n" if no_to and no_to in prompt else ("y" if "[y/n]" in prompt else "")
+
+    deps = c.Deps(clock=types.SimpleNamespace(sleep=slept.append, mono=lambda: 0.0), guard=types.SimpleNamespace(), ask=ask, say=asked.append)
+    run_main(tmp_path, "R3b", deps=deps)
+    return json.loads((tmp_path / "p04c_r3b.json").read_text()), sum(slept), asked
+
+
+def test_r3b_closes_by_hand_reopens_and_asks_for_the_boot_txt_block(monkeypatch, tmp_path, close_spy):
+    result, _, asked = run_r3b(monkeypatch, tmp_path, [True, False])
+    assert result["pass"] is True and result["running_before"] is True and result["close"] == {"status_gone": True, "card_gone": True}, result
+    assert any("press HOME, tap Close, confirm" in text for text in asked) and any("start fresh" in text for text in asked)
+    assert any("boot.txt" in text and "ONE new start block" in text for text in asked) and close_spy == []
+
+
+@pytest.mark.parametrize("no_to", ["start fresh", "ONE new start block", "card there in HOME now"])
+def test_r3b_fails_when_the_reopen_or_the_boot_txt_or_the_card_answer_is_no(monkeypatch, tmp_path, no_to):
+    result, _, _ = run_r3b(monkeypatch, tmp_path, [True, False], no_to=no_to)
+    assert result["pass"] is False, result
+
+
+def test_a_status_five_seconds_old_does_not_turn_a_good_close_into_a_fail(monkeypatch, tmp_path):
+    # before + 11 reads at 0.5 s steps still name the app (5.5 s after the Enter), then STATUS lets go: the old 5.0 s window recorded a fail here
+    result, slept, _ = run_r3b(monkeypatch, tmp_path, [True] * 12 + [False])
+    assert p04c_launch.CLOSE_POLL_S == 6.0 and slept >= 5.5, slept
+    assert result["close"]["status_gone"] is True and result["pass"] is True, result
+
+
+def test_r4_closes_the_debugger_client_before_the_hand_close_is_asked_for(monkeypatch, tmp_path):
+    order: list[str] = []
+
+    class Rsp:
+        def cont(self):
+            order.append("cont")
+
+        def close(self):
+            order.append("client closed")
+
+    monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: Rsp())
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
+    monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: True)
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: order.append("hand close") or True)
+    monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
+        kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pm_flags=0)))
+    run_main(tmp_path, "R4")
+    assert order == ["cont", "client closed", "hand close"], order
 
 
 def test_r8_leaves_the_app_stopped_then_detach_then_the_hand_close(monkeypatch, tmp_path, close_spy):
