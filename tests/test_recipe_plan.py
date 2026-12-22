@@ -105,7 +105,7 @@ def test_smoke_plans_against_the_make_manifest():
     result = run_plan(widening_digest="ab" * 32, digest="cd" * 32)
     assert result.manifest_name == "testapp" and result.widening_digest == "ab" * 32 and result.digest == "cd" * 32
     assert len(result.main_steps) == 14 and len(result.final_steps) == 2
-    assert result.groups_needed == "all"
+    assert result.groups_needed == "default"
     assert result.segments == 14  # one step per call (v5 cut (a))
     assert result.inputs_checked and result.held_rule == "enforced"
     names = [c.tool for p in result.main_steps for c in p.calls]
@@ -389,7 +389,7 @@ def test_hidden_by_the_tool_group_names_the_group():
     specs = make_specs()
     only = {n for n in specs if n != "n3ds_peek"}
     error = refused("hidden", "is not registered", text=MINI + '[[step]]\ndo = "build"\n', name="mini", registered=only)
-    assert "in the all group" in error.text
+    assert "in the default group" in error.text
 
 
 def test_core_group_hides_a_default_and_an_all_tool():
