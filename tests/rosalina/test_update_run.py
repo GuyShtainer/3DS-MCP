@@ -221,13 +221,13 @@ def test_f5_a_break_after_the_apply_is_unknown_latches_keeps_open_and_a_second_r
         real(self, *a, **k)
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(autoupdate.FsOps, "update_apply", broken)
-    out = world.run()
+    with monkeypatch.context() as m:
+        m.setattr(autoupdate.FsOps, "update_apply", broken)
+        out = world.run()
     ends_with(world, out, ResultKind.UNKNOWN, "interrupted")
     sim = world.sim
     assert world.latch() is not None and world.ledger().open is not None
     assert sim.count("APPLY") == 1 and sim.count("REBOOT") == 0
-    monkeypatch.undo()
     again = world.run()  # the console reads APPLIED: the update record is open, nothing new is sent
     ends_with(world, again, ResultKind.FAILED, "restart_owed_new")
     assert sim.count("SELF_UPDATE") == 1 and sim.count("APPLY") == 1 and sim.count("REBOOT") == 0 and world.asked == [(OLD_BUILD, NEW_BUILD)]
@@ -781,3 +781,125 @@ def test_m9_a_failed_disarm_is_sent_once_more_and_the_check_still_fails(world, h
     world.run()
     assert health_says == ["the input disarm"]
     assert world.sim.count("DISARM") == 2 and world.sim.count("COMMIT") == 0
+
+
+# AU4FIX2 step 11 (minor 15 and the breaks that stayed green)
+def status_lost_after_the_stage(sim, times):
+    """STATUS gets no answer ``times`` times once the module is staged."""
+    left = [times]
+
+    def status(s):
+        if s.staged is not None and s.state == int(S.NONE) and left[0]:
+            left[0] -= 1
+            return None
+        return s.payload()
+
+    sim.status_fn = status
+
+
+def test_m15_a_status_lost_after_the_stage_is_asked_again(world):
+    status_lost_after_the_stage(world.sim, 2)
+    ends_with(world, world.run(), ResultKind.OK, "updated")
+
+
+def test_m15_a_console_silent_after_the_stage_is_unreadable_and_not_not_staged(world):
+    status_lost_after_the_stage(world.sim, 10**6)
+    ends_with(world, world.run(), ResultKind.FAILED, "status_unreadable")
+    assert world.sim.count("APPLY") == 0
+
+
+def test_k3_a_break_at_the_stage_frame_is_unknown_and_latches(world, monkeypatch):
+    def cut(*_a, **_k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(autoupdate.FsOps, "self_update", cut)
+    ends_with(world, world.run(), ResultKind.UNKNOWN, "interrupted")
+    assert world.latch() is not None
+
+
+def test_k5_another_staged_file_than_the_one_sent_is_not_applied(world):
+    def other(s):
+        if s.staged is not None:
+            s.new_sha4 = bytes.fromhex("deadbeef")
+
+    world.sim.hooks["STATUS"] = other
+    ends_with(world, world.run(), ResultKind.FAILED, "not_staged")
+    assert world.sim.count("APPLY") == 0
+
+
+def test_k6_an_unknown_restart_is_never_followed_by_another(world):
+    sim = world.sim
+    sim.op_state = frames.OpState.UNKNOWN
+    sim.modes["REBOOT"] = ["drop"]
+    sim.hooks["REBOOT"] = lambda s: setattr(s, "state", int(S.ROLLED_BACK))
+    ends_with(world, world.run(), ResultKind.FAILED, "restart_owed")
+    assert sim.count("REBOOT") == 1
+
+
+def test_k13_no_commit_sends_no_commit_even_in_a_sitting(world):
+    disarmed = []
+
+    def back_later(s):  # the timer runs out well after a commit would have gone
+        if "DISARM" in s.seen and s.state == int(S.PENDING):
+            disarmed.append(line_now())
+            if line_now() - disarmed[0] >= 30:
+                went_back(s)
+
+    world.sim.hooks["STATUS"] = back_later
+    ends_with(world, world.run(sitting=True, no_commit=True), ResultKind.FAILED, "rolled_back")
+    assert world.sim.count("COMMIT") == 0
+
+
+def test_k14_the_read_after_the_commit_is_on_a_new_session(world):
+    at_commit = []
+    roles = world.sim.console.roles
+    world.sim.hooks["COMMIT"] = lambda _s: at_commit.append(roles.count(frames.ROLE_CONTROL))
+    ends_with(world, world.run(), ResultKind.OK, "updated")
+    assert roles.count(frames.ROLE_CONTROL) > at_commit[0]
+
+
+@pytest.mark.parametrize("frame", ["SELF_UPDATE", "KEEP_AWAKE"])
+def test_k15_a_lost_and_unsettled_reply_before_the_apply_is_unknown_and_latches(world, frame):
+    sim = world.sim
+    sim.op_state = frames.OpState.UNKNOWN
+    sim.modes[frame] = ["drop"]
+    out = world.run()
+    assert out.kind is ResultKind.UNKNOWN and world.latch() is not None and sim.count("APPLY") == 0, out
+
+
+def test_k16_a_restart_owed_again_after_a_restart_is_asked_for_again(world):
+    def owed_twice(s):
+        if s.count("REBOOT") < 3:
+            s.state = int(S.ROLLED_BACK)
+        else:
+            went_back(s)
+
+    world.sim.after_reboot = owed_twice
+    ends_with(world, world.run(), ResultKind.FAILED, "rolled_back")
+    assert world.sim.count("REBOOT") == 3  # the run's own, then one for each start that still owed it
+
+
+def test_k17_an_apply_that_says_stuck_with_a_silent_console_is_unknown(world):
+    world.sim.modes["APPLY"] = [("err", frames.ErrorCode.IO, 0x100)]
+    world.sim.hooks["APPLY"] = lose_status
+    ends_with(world, world.run(), ResultKind.UNKNOWN, "trial_stuck")
+    assert world.latch() is not None and world.ledger().open is not None
+
+
+def test_l5_the_state_after_the_stat_is_judged_again_in_an_earlier_open_update(world, monkeypatch):
+    open_not_applied(world)
+    real = autoupdate.settle_by_stat
+
+    def spy(lk, *a, **k):
+        applied(world.sim)
+        return real(lk, *a, **k)
+
+    monkeypatch.setattr(autoupdate, "settle_by_stat", spy)
+    ends_with(world, world.run(), ResultKind.FAILED, "restart_owed_new")
+    assert world.ledger().open is not None and world.sim.count("SELF_UPDATE") == 0
+
+
+def test_l9_a_refused_restart_with_a_new_boot_count_is_watched(world):
+    world.sim.modes["REBOOT"] = [("err", frames.ErrorCode.POLICY, 0)]
+    world.sim.hooks["REBOOT"] = lambda s: setattr(s, "boot", s.boot + 1)
+    ends_with(world, world.run(), ResultKind.FAILED, "restart_owed_new")

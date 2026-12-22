@@ -584,8 +584,11 @@ class _Run:
                 raise _Stop(Outcome(ResultKind.FAILED, "low_memory", "the console has no room to stage it: shut the Rosalina menu and "
                                                                        "run again. Nothing was replaced."))
             raise _Stop(self._of_settled(staged, f"the console did not stage the module ({staged.code}); nothing was replaced"))
-        status = self._status()
-        if status is None or not status.staged_update or status.staged_sha4 != self.sha4:
+        status = self._status_retried()
+        if status is None:
+            raise _Stop(Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read after the module was "
+                                                                         "sent; nothing was replaced."))
+        if not status.staged_update or status.staged_sha4 != self.sha4:
             raise _Stop(Outcome(ResultKind.FAILED, "not_staged", "the console does not offer the module just sent (STATUS says nothing "
                                                                   "is staged, or another file); nothing was replaced."))
 
