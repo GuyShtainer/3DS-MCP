@@ -157,6 +157,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         for tool in ("n3ds_catch_log", "n3ds_catch_end"):  # K1: no catch lives (the launch above is not caught), so each says so
             text = await rig.call(tool)
             assert text.startswith("REFUSED not_caught"), (tool, text)
+        text = await rig.call("n3ds_restart", app="testapp")  # AT4: the app was just launched and is listed, so a restart never closes it
+        assert text.startswith("REFUSED close_from_home"), text
         text = await rig.call("n3ds_hang_check", seconds=2)  # K3: no catch lives either
         assert text.startswith("REFUSED hang_not_caught"), text
         for tool, args in (("n3ds_regs", {}), ("n3ds_threads", {}), ("n3ds_backtrace", {}), ("n3ds_memmap", {}), ("n3ds_var", {"name": "g_frame"}),
@@ -167,6 +169,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_home")
         assert text.startswith("OK"), text
+        text = await rig.call("n3ds_home_and_back", app="testapp", away_s=1)  # AT4: the e2e app's frame counter stands still, so nothing is pressed
+        assert text.startswith("REFUSED app_not_running") or text.startswith("OK") or text.startswith("FAILED"), text
         script = Path(folder) / "e2e.scr"  # K9b: the e2e app reports ABI 1.0, so each of the five is REFUSED probe_abi with no request byte
         script.write_bytes(encode_script([(0, 0, 0, 0, 0)] * 3))
         for tool, args in (("n3ds_probe_override", {"app": "testapp", "values": {"volume": 9}}),

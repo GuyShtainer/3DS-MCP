@@ -254,6 +254,21 @@ def catch_end_budget_s(calibration: Any, link_hooks: Any) -> float:
     return max(step_past, close_route) + LINK_STEP_S
 
 
+async def check_launchable(client: GdbClient, arming: LaunchArming, link_hooks: LinkHooks | None, session: GateSession, app: str) -> Manifest:
+    """The checks before a launch of ``app`` (``n3ds_launch`` and ``n3ds_restart``): the manifest, and for an app but the test app the
+    link route or the installed-by-the-link rule. Raises ``Refused``; sends nothing."""
+    manifest = client.resolve_target(app)
+    if manifest.process_name != TEST_APP_NAME:
+        if link_hooks is None:
+            raise Refused(Reason.BAD_ARGUMENT, f"{app}: only the test app can be launched without the link")
+        # LF-5: on the link route the module's allow_launch (off / own / any, default any) decides, so a title the link did not
+        # install is launched when the console allows it (the module answers PERM_OFF or NOT_OWNED otherwise); the old
+        # installed-by-the-link proof stays for the retired route only
+        if not arming.link_route(manifest) and not await link_hooks.owned(session, manifest.title_id.upper()):
+            raise Refused(Reason.BAD_ARGUMENT, f"{app}: the console does not list {manifest.title_id.upper()} as installed by the link")
+    return manifest
+
+
 def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None,
                     link_hooks: LinkHooks | None = None, arming: LaunchArming | None = None,
                     play: Callable[[GateSession, list[dict[str, Any]]], Awaitable[ToolResult]] | None = None,
@@ -391,15 +406,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         async def run() -> ToolResult:
             if catch and radio_off is not None and radio_off():  # R1.8: wireless off cannot be caught
                 raise Refused(Reason.CATCH_WIRELESS_OFF, "crash catch off: wireless off; launch without catch, or wait for the radio")
-            manifest = client.resolve_target(app)
-            if manifest.process_name != TEST_APP_NAME:
-                if link_hooks is None:
-                    raise Refused(Reason.BAD_ARGUMENT, f"{app}: only the test app can be launched without the link")
-                # LF-5: on the link route the module's allow_launch (off / own / any, default any) decides, so a title the link did not
-                # install is launched when the console allows it (the module answers PERM_OFF or NOT_OWNED otherwise); the old
-                # installed-by-the-link proof stays for the retired route only
-                if not arming.link_route(manifest) and not await link_hooks.owned(session, manifest.title_id.upper()):
-                    raise Refused(Reason.BAD_ARGUMENT, f"{app}: the console does not list {manifest.title_id.upper()} as installed by the link")
+            manifest = await check_launchable(client, arming, link_hooks, session, app)
             proc = await arming.launch(session, manifest, catch=catch)
             note = client.catch_note
             where = " (caught)" if catch and not note and client.catch_session is not None else ""

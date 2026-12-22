@@ -70,6 +70,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "3dsx_run", "run_diff",
              "sheet",  # AT6
              "find",  # HF-L2
+             "home_and_back", "restart",  # AT4
              "catch_log", "catch_end",  # K1
              "hang_check",  # K3
              "peek", "wait_value"),  # AT3: peek moved up from all
