@@ -128,20 +128,19 @@ async def test_j6_the_cap_reached_with_a_folder_still_queued_is_truncated(make, 
 
 
 def test_j8_a_masked_row_carries_no_size_and_no_mtime():
-    from threeds_mcp.files.tools import hide_game_files, scrub_title_names  # noqa: PLC0415
+    from threeds_mcp.files.tools import scrub_title_names  # noqa: PLC0415
     row = {"name": "TID", "size": 123, "is_dir": False, "mtime": 99}
     title = scrub_title_names([{**row, "name": "0004000000AABBCC"}])[0]
-    game = hide_game_files([{**row, "name": "game.cia"}])[0]
-    assert title == {"name": "[a title id]", "is_dir": False} and game == {"name": "[a game file]", "is_dir": False}
+    assert title == {"name": "[a title id]", "is_dir": False}
     plain = scrub_title_names([{**row, "name": "n.txt"}])[0]
     assert plain == {**row, "name": "n.txt"}  # an ordinary row keeps both
 
 
-async def test_j8_the_link_listing_masks_title_ids_and_game_files_without_size_or_mtime(make, isolated_env, tmp_path):
+async def test_j8_the_link_listing_masks_title_ids_without_size_or_mtime_and_shows_game_files(make, isolated_env, tmp_path):
     card = {"/cias": [("0004000000AABBCC", True), ("game.cia", False), ("tool.3dsx", False)]}
     t = Tools(card_console(make, card, []), isolated_env, tmp_path, policy=roots())
     rows = data(await t.text("n3ds_ls", path="/cias"))["entries"]
-    assert rows[0] == {"name": "[a title id]", "is_dir": True} and rows[1] == {"name": "[a game file]", "is_dir": False}
+    assert rows[0] == {"name": "[a title id]", "is_dir": True} and rows[1] == {"name": "game.cia", "size": 7, "is_dir": False, "mtime": 5}
     assert rows[2]["size"] == 7 and rows[2]["mtime"] == 5
 
 

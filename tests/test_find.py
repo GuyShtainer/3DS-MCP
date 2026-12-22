@@ -1,4 +1,4 @@
-"""HF-L2: ``n3ds_find`` over the link, the scrub of title-id names and the hiding of game file names (the C1-HF-L2 brief)."""
+"""HF-L2: ``n3ds_find`` over the link, the scrub of title-id names; game file names are shown (Guy, 2026-12-22)."""
 
 from __future__ import annotations
 
@@ -163,16 +163,15 @@ async def test_kind_and_fence(make, isolated_env, tmp_path):  # T9
     assert "n3ds_find" not in hook.SUB_AGENT_OK
 
 
-async def test_game_file_names_are_hidden_only_where_the_scope_opened_the_folder(make, isolated_env, tmp_path):  # T14
+async def test_game_file_names_are_shown_in_every_folder_that_may_be_listed(make, isolated_env, tmp_path):  # T14
     names = [("game.cia", False), ("tool.3dsx", False), ("note.txt", False), ("dir.cia", True)]
     card = {"/cias": names, "/mf": names}
     t = Tools(fake_card(make, card, []), isolated_env, tmp_path, policy=roots("sdmc:/mf"))
     opened = data(await t.text("n3ds_ls", path="/cias"))
-    assert [e["name"] for e in opened["entries"]] == ["[a game file]", "tool.3dsx", "note.txt", "dir.cia"] and opened["seen"] == 4
+    assert [e["name"] for e in opened["entries"]] == ["game.cia", "tool.3dsx", "note.txt", "dir.cia"] and opened["seen"] == 4
     own = data(await t.text("n3ds_ls", path="/mf"))
     assert [e["name"] for e in own["entries"]] == ["game.cia", "tool.3dsx", "note.txt", "dir.cia"]
-    assert data(await find(t, "*.cia", "/cias"))["matches"][0]["path"] == "/cias/dir.cia"  # the folder; the file is dropped
-    assert data(await find(t, "game.cia", "/cias")) == data(await find(t, "nothere.cia", "/cias"))
+    assert [m["path"] for m in data(await find(t, "*.cia", "/cias"))["matches"]] == ["/cias/game.cia", "/cias/dir.cia"]
     assert data(await find(t, "game.cia", "/mf"))["matches"]
 
 
@@ -194,7 +193,7 @@ def test_the_settings_come_from_the_real_file(isolated_env):  # T13
     assert seen == [False, True]
 
 
-async def test_the_stock_ls_scrubs_and_hides_too(isolated_env, tmp_path):  # T7 (stock half) and T14 (stock half)
+async def test_the_stock_ls_scrubs_title_ids_and_shows_game_names(isolated_env, tmp_path):  # T7 (stock half) and T14 (stock half)
     where = tmp_path / "state"
     stub = FakeVFileStub({})
     rig = make_rig(loaded(where, CALIBRATED))
@@ -208,7 +207,7 @@ async def test_the_stock_ls_scrubs_and_hides_too(isolated_env, tmp_path):  # T7 
         from threeds_mcp.server.facade import ProcessInfo  # noqa: PLC0415
         rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
         text = await h.text("n3ds_ls", path="sdmc:/cias")
-        assert TID not in text and "000400000F3DE7E0" not in text and data(text)["entries"] == ["[a title id]", "[a title id]", "[a game file]", "tool.3dsx"]
+        assert TID not in text and "000400000F3DE7E0" not in text and data(text)["entries"] == ["[a title id]", "[a title id]", "game.cia", "tool.3dsx"]
         assert data(await h.text("n3ds_ls", path="sdmc:/mf"))["entries"] == ["game.cia"]
     finally:
         stub.close()

@@ -355,13 +355,6 @@ class Policy:
         own = is_under(path_key, key("sdmc:/3ds")) or is_under(path_key, key(OWN_DIR))
         return any(is_under(path_key, p) for p in self.read_prefixes()) and not list_never(path_key, segments=not own)
 
-    def hides_images(self, canon: str) -> bool:
-        """True when ``canon`` may be listed only because the list scope opened it: the names of game files in it are then
-        hidden (``.3dsx`` stays visible). A folder the user's own list opens keeps its names."""
-        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
-            return False
-        return not self._can_list_own(canon) and self.can_list_roots(canon)
-
     def can_list_roots(self, canon: str) -> bool:
         """True when the list scope (``roots`` or ``all``) lets ``ls`` list ``canon``; the never-list set and game images
         always win. A root that is the card root or a never-list path is ignored with a note (only ``all`` lists the root)."""

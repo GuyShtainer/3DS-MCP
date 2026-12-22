@@ -31,7 +31,7 @@ from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
-from threeds_mcp.files.paths import IMAGE_EXTENSIONS, PathError, basename, canonical, is_image_path, is_under, key
+from threeds_mcp.files.paths import basename, is_image_path, is_under, key
 from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
@@ -66,8 +66,6 @@ IMAGE_FIX = "a game image or package never leaves the console"
 _CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
 TITLE_NAME = re.compile(r"[0-9A-Fa-f]{16}(\.[^/]*)?")  # a title id as a folder or file name, with or without an extension
 TITLE_MASK = "[a title id]"
-GAME_MASK = "[a game file]"
-HIDDEN_EXTENSIONS = tuple(ext for ext in IMAGE_EXTENSIONS if ext != ".3dsx")  # homebrew stays visible: finding it is what find is for
 FIND_BUDGET = ToolBudget.of(60.0)
 FIND_WALK_S = FIND_BUDGET.deadline_s - FILE_MARGIN_S  # 54 s of walking
 FIND_MIN_LEFT_S = 1.0  # no LIST is sent with less than this left
@@ -151,7 +149,7 @@ def _name_of(entry: Any) -> str:
 
 
 def _renamed(entry: Any, name: str) -> Any:
-    """``entry`` under a mask name. A masked row carries no size and no mtime: they could identify a known game file (J-8)."""
+    """``entry`` under a mask name. A masked row carries no size and no mtime: they could identify a known title (J-8)."""
     if isinstance(entry, dict):
         return {"name": name, **{k: v for k, v in entry.items() if k not in ("name", "size", "mtime")}}
     return name
@@ -161,13 +159,6 @@ def scrub_title_names(entries: Iterable[Any]) -> list[Any]:
     """A new list in which every name that is exactly a title id (16 hex digits, with or without an extension) reads
     ``[a title id]``. ``entries`` are names (str) or entry dicts (the ``name`` key)."""
     return [_renamed(e, TITLE_MASK) if TITLE_NAME.fullmatch(_name_of(e)) else e for e in entries]
-
-
-def hide_game_files(entries: Iterable[Any]) -> list[Any]:
-    """A new list in which every file whose name ends in a game or package extension (not ``.3dsx``) reads ``[a game file]``.
-    A dict entry that is a folder is kept; a bare name (the stock listing has no type) is judged by the name alone."""
-    return [_renamed(e, GAME_MASK) if not (isinstance(e, dict) and e["is_dir"]) and _name_of(e).casefold().endswith(HIDDEN_EXTENSIONS) else e
-            for e in entries]
 
 
 def scrub_path(path: str) -> str:
@@ -195,11 +186,10 @@ def _find_incomplete(state: dict[str, Any]) -> str:
     return text
 
 
-def shown_entries(policy: Policy, canon: str, entries: Iterable[Any]) -> list[Any]:
-    """The entries of a listing of ``canon`` as the user may see them: title ids scrubbed; game file names hidden in a folder
-    that only the list scope opened."""
-    shown = scrub_title_names(entries)
-    return hide_game_files(shown) if policy.hides_images(canon) else shown
+def shown_entries(entries: Iterable[Any]) -> list[Any]:
+    """The entries of a listing as the user may see them: title ids scrubbed. Game file names are shown (Guy, 2026-12-22); the
+    privacy cost is in the tool texts of ``n3ds_ls`` and ``n3ds_find``."""
+    return scrub_title_names(entries)
 
 
 class LinkFiles:
@@ -362,8 +352,8 @@ def build_link_file_tools(
         at `max_entries` (1-20000) entries seen (truncated) or when the 54 s walk budget runs out (budget_end), and returns what
         it found. Folders the policy never lists (saves, extdata, system paths) are skipped and counted in `skipped`, never sent.
         A name that is a title id is never matched and never reported (it shows as "[a title id]" in a path), so a pattern cannot
-        tell a hidden name from a missing one; in a folder that only the list scope opened, game file names (not .3dsx) are
-        hidden the same way. `seen` counts every entry listed, hidden ones too. A reply is "incomplete: ..." when a folder could not
+        tell a hidden name from a missing one. Game file names are shown, and with them which games the card holds: the names
+        enter this chat and its log. `seen` counts every entry listed, hidden ones too. A reply is "incomplete: ..." when a folder could not
         be listed (`unread`), a folder lay below `max_depth` and was not listed (`too_deep`), the budget or `max_entries` ended the
         walk, or the link dropped (`link_error`). Policy skips are not "incomplete": the text only counts them. Names the console
         itself cannot return (not printable ASCII, or too long) are missing from every listing, and nothing counts them."""
@@ -407,15 +397,13 @@ def build_link_file_tools(
                     state["unread"] += 1  # one folder the console could not list (gone mid walk, ...): the walk goes on
                     state["error"] = state["error"] or f"{scrub_path(folder)}: {got.code}"
                     continue
-                hide = link_files.policy.hides_images(f"sdmc:{folder}")
                 for entry in got.value:  # type: ignore[union-attr]
                     if state["seen"] >= max_entries:
                         state["truncated"] = True
                         break
                     state["seen"] += 1
                     child = f"{folder.rstrip('/')}/{entry.name}"
-                    hidden = TITLE_NAME.fullmatch(entry.name) is not None or (
-                        hide and not entry.is_dir and entry.name.casefold().endswith(HIDDEN_EXTENSIONS))
+                    hidden = TITLE_NAME.fullmatch(entry.name) is not None
                     if not hidden and fnmatch.fnmatchcase(entry.name.casefold(), needle):
                         state["matches"].append({"path": scrub_path(child), "size": entry.size, "is_dir": entry.is_dir, "mtime": entry.mtime})
                     if entry.is_dir and depth < max_depth:
@@ -748,7 +736,7 @@ def build_file_tools(
         def done(settled: link.Settled) -> ToolResult:
             if settled.kind is not link.ResultKind.OK:
                 return render(settled, f"ls {path}")
-            rows = shown_entries(link_files.policy, f"sdmc:{target}", [_entry_dict(e) for e in settled.value])  # type: ignore[union-attr]
+            rows = shown_entries([_entry_dict(e) for e in settled.value])  # type: ignore[union-attr]
             return ok(f"{len(rows)} entries in {path}", entries=rows, truncated=False, seen=len(rows), route="link")
 
         return await _link_run(session, "n3ds_ls", f"ls {path}", _read_call(lambda o, t, b: o.list(t, b), target, "list"), decision, done)
@@ -864,7 +852,8 @@ def build_file_tools(
     async def n3ds_ls(session: GateSession, path: str) -> ToolResult:
         """List an SD directory: over ftpd on the stock route (works only while ftpd is the running app), or through the link
         (the read list, the folders `list_scope` in console.toml opens, and `/luma/dumps`). Names that are title ids show as
-        "[a title id]"; in a folder that only `list_scope` opened, game file names show as "[a game file]" (`.3dsx` stays)."""
+        "[a title id]". Game file names are shown, and with them which games the card holds: the names enter this chat and its
+        log. `list_scope = "read"` keeps the listing to the read list."""
         if (barred := image_refusal(path)) is not None:
             return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_ls")).route == "link" and road.refusal is None:
@@ -877,16 +866,7 @@ def build_file_tools(
         truncated = bool(getattr(names, "truncated", False))
         seen = int(getattr(names, "seen", len(names)))
         note = f" (truncated: at least {seen} entries exist, showing {len(names)})" if truncated else ""
-        shown = list(names)
-        policy = getattr(files, "policy", None)
-        if policy is not None:
-            try:
-                shown = shown_entries(policy, canonical(path, allow_trailing_slash=True), shown)
-            except PathError:
-                shown = scrub_title_names(shown)
-        else:
-            shown = scrub_title_names(shown)
-        return ok(f"{len(names)} entries in {path}{note}", entries=shown, truncated=truncated, seen=seen)
+        return ok(f"{len(names)} entries in {path}{note}", entries=shown_entries(names), truncated=truncated, seen=seen)
 
     return [
         ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET),
