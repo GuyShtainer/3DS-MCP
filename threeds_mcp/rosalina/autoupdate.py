@@ -400,7 +400,12 @@ class _Run:
                                                    f"open; {_LATER}."))
 
     def _view(self, status: Status | None) -> View:
-        return View.SILENT if status is None else classify(status, self.open_row)
+        if status is None:
+            return View.SILENT
+        view = classify(status, self.open_row)
+        if view is View.UNREADABLE and status.trial_state == TrialState.APPLYING:
+            return View.APPLYING  # the module answers an apply in progress with state 7 and four zero bytes for its sha
+        return view
 
     def _write_end(self, end: End, view: View) -> Outcome:
         assert self.open_row is not None
