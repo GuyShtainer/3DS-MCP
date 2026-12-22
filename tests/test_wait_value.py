@@ -243,3 +243,21 @@ async def test_an_expired_halt_during_a_poll_is_unknown_when_the_counter_is_not_
         g.client.read_symbol_span = read
         text = await wait_harness(g, Time()).text("n3ds_wait_value", app="0MCPTEST", name="g_frame", op="eq", value=99, timeout_s=60)
         assert text.startswith("LATCH SET") and "UNKNOWN deadline" in text, text  # the gate latched: an expired halt is never an exception
+
+
+async def test_an_expired_halt_during_a_poll_is_failed_when_the_counter_is_proven_moving(isolated_env):
+    async with gdb_rig(state_dir(), hello_seen=HELLO) as g:
+        await setup(g)
+        g.stub.frame_ticks = True  # the resume proof sees the frame counter move
+        real, calls = g.client.read_symbol_span, {"n": 0}
+
+        async def read(target, name, offset, length, *, boot=None):  # noqa: ANN001
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise HaltExpired(1.0, True)
+            return await real(target, name, offset, length, boot=boot)
+
+        g.client.read_symbol_span = read
+        text = await wait_harness(g, Time()).text("n3ds_wait_value", app="0MCPTEST", name="g_ms", op="eq", value=99, timeout_s=60)
+        assert text.startswith("FAILED deadline") and '"resumed": "g_frame"' in text, text
+        assert g.rig.guard.latch_calls == []
