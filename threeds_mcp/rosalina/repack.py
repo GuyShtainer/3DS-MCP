@@ -290,7 +290,7 @@ def repack_bytes(data: bytes, cap: int | None = None) -> tuple[bytes, Result]:
     after = check_result(module, out, max(limit, len(out)))
     if blz.unpack_in_place(after.code) != raw or blz.unpack_reference(after.code) != raw:
         raise RepackError("the code read back from the rebuilt file is not the original")
-    names = ("in-place (Luma3DS port)", "reference (makerom order)")
+    names = ("in-place-luma3ds-port", "reference-makerom-order")  # no spaces: build.sh passes the JSON as one word
     info = dict(
         in_size=len(data), code_in=len(module.code), raw_size=len(raw), raw_sha256=hashlib.sha256(raw).hexdigest(), unpackers=names
     )

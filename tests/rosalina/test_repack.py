@@ -282,3 +282,10 @@ def test_a_packer_whose_stream_does_not_unpack_to_the_original_is_never_written(
 
     monkeypatch.setattr(repack.blz, "pack", wrong)
     refused(tmp_path, make_module())
+
+
+def test_the_json_report_has_no_spaces_once_written_compact_because_build_sh_passes_it_as_one_word(tmp_path):
+    report = tmp_path / "r.json"
+    run(tmp_path, make_module(), "--json", str(report))
+    compact = json.dumps(json.loads(report.read_text()), sort_keys=True, separators=(",", ":"))
+    assert " " not in compact
