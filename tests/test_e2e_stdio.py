@@ -114,6 +114,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "g_frame" in text and "g_ms" in text, text
         text = await rig.call("n3ds_wait_value", app="testapp", name="g_frame", op="ge", value=0)  # AT3: met at the first read
         assert text.startswith("OK") and data_of(text)["polls"] == 1, text
+        text = await rig.call("n3ds_hold", app="testapp", steps=[{"buttons": ["A"], "ms": 1000}])  # AT1b: the test app's manifest allows holds; the proof and its failure paths are in tests/test_hold_tool.py
+        assert text.startswith("OK") and "proven" in text, text
         assert (await rig.call("n3ds_clock_refresh")).startswith("OK")
         text = await rig.call("n3ds_exists", path=EDGES)
         assert text.startswith("OK") and "true" in text, text
