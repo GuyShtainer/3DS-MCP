@@ -475,7 +475,7 @@ class _Run:
         self.level = 2
         self._apply(before)
         if not self._restart():
-            return self._watch(self.clock.now(), first=None)
+            return self._watch(self.clock.now())
         return self._after_restart()
 
     def _read_ledger(self) -> Ledger:

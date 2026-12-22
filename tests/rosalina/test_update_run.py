@@ -443,3 +443,30 @@ def test_a_lost_connection_in_a_health_file_call_is_not_asked_again(world, healt
     world.run()
     assert health_says == ["the test file hash"]
     assert world.sim.count("COMMIT") == 0 and world.sim.count("FS_HASH") <= 2, world.sim.count("FS_HASH")
+
+
+# AU4FIX2: the second review's majors
+def went_back(s):
+    """The console went back to the old module by itself: the timer ran out and it restarted."""
+    s.state, s.running, s.build, s.result, s.boots = int(S.NONE), OLD4, OLD_BUILD, 2, 0
+    s.boot += 2
+
+
+def test_m1_a_restart_whose_fate_is_unknown_is_watched_to_its_end(world):
+    sim = world.sim
+    sim.op_state = frames.OpState.UNKNOWN
+    sim.modes["REBOOT"] = ["drop"]
+    sim.hooks["REBOOT"] = went_back
+    out = world.run()
+    ends_with(world, out, ResultKind.FAILED, "rolled_back")
+    assert sim.count("REBOOT") == 1 and world.ledger().open is None and world.latch() is None
+    assert [r.cause for r in world.ledger().rollbacks] == ["timer"]
+
+
+def test_m1_a_refused_restart_and_then_silence_is_watched_and_ends_silent(world):
+    sim = world.sim
+    sim.modes["REBOOT"] = [("err", int(frames.ErrorCode.IO), 0)]
+    sim.hooks["REBOOT"] = lambda s: setattr(s, "status_fn", lambda _s: None)
+    out = world.run()
+    ends_with(world, out, ResultKind.UNKNOWN, "silent")
+    assert world.latch() is not None and world.ledger().open is not None and sim.count("REBOOT") == 1
