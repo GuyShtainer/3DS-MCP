@@ -275,7 +275,7 @@ static int jis(const char *cmd, const int *want, int nw, unsigned want_last, con
 
 typedef struct {
     uint32_t jline;
-    unsigned arm, launch, wait, rel, dis, close;
+    unsigned arm, launch, wait, rel, dis;
 } Snap;
 
 static Snap snap(void)
@@ -287,7 +287,6 @@ static Snap snap(void)
     s.wait = px.app.wait_calls;
     s.rel = px.app.release_calls;
     s.dis = px.app.disarm_calls;
-    s.close = px.app.close_calls;
     return s;
 }
 
@@ -298,7 +297,7 @@ static void untouched(const Snap *a, const char *what)
     char m[160];
     snprintf(m, sizeof m, "%s: journal and launcher untouched", what);
     expect(a->jline == b.jline && a->arm == b.arm && a->launch == b.launch && a->wait == b.wait && a->rel == b.rel &&
-               a->dis == b.dis && a->close == b.close,
+               a->dis == b.dis,
            m);
 }
 
@@ -312,8 +311,6 @@ static void ok15(unsigned caught, uint32_t pid, uint32_t pmf, uint32_t ns, unsig
 static const int S_OK_CATCH[] = {JSTEP_BEGIN, JSTEP_ARM, JSTEP_LAUNCH, JSTEP_DONE};
 static const int S_OK_PLAIN[] = {JSTEP_BEGIN, JSTEP_LAUNCH, JSTEP_DONE};
 static const int S_OK_WAIT[] = {JSTEP_BEGIN, JSTEP_ARM, JSTEP_DONE};
-static const int S_CLOSE[] = {JSTEP_BEGIN, JSTEP_TERMINATE, JSTEP_DONE};
-
 /* A failure after `begin`: the error, the closing line with the code, OP_QUERY state 3 with the code. */
 static void failed(int n, unsigned code, uint32_t detail, const int *steps, int ns, const char *cmd, const char *what)
 {
@@ -349,7 +346,7 @@ static void t_caps(void)
     mkid(g_op);
     expect(rc_of(go(BLK, CMD_T_APP_LAUNCH, g_pl, mk_launch(g_pl, g_op, &l))) == MCP_E_UNSUPPORTED, "bulk role: APP_LAUNCH UNSUPPORTED");
     expect(rc_of(go(BLK, CMD_T_APP_CLOSE, g_pl, mk_close(g_pl, g_op, NOW_TID))) == MCP_E_UNSUPPORTED, "bulk role: APP_CLOSE UNSUPPORTED");
-    expect(px.app.wait_calls == 0u && px.app.close_calls == 0u, "bulk role: the launcher is untouched");
+    expect(px.app.wait_calls == 0u, "bulk role: the launcher is untouched");
 }
 
 static void t_frames(void)
@@ -649,52 +646,37 @@ static void t_fail_paths(void)
     expect(px.app.disarm_calls == 0u && px.app.launch_calls == 0u, "arm error: no disarm, no launch");
 }
 
+/* LF-CLOSE: APP_CLOSE is always refused (POLICY 0x4504, before `begin`): the app runs on, nothing is written, the launcher is not
+ * touched, a caught context is left to its deadline. The refusals of PROTOCOL 4.2 still come first (t_policy). */
 static void t_close(void)
 {
     unsigned code = 0;
+    Snap a;
     L l = dl(NOW_TID, 1u);
-    static const int B_T_D[] = {JSTEP_BEGIN, JSTEP_TERMINATE, JSTEP_DONE};
     world(2u);
     px.running_title = NOW_TID;
-    px.app.close_ns_err = 0;
-    expect(rc_of(close_app(NOW_TID)) == MCP_E_NS && px.running_title == NOW_TID, "app in front (no HOME): the APT order is refused, the app runs on");
+    a = snap();
+    expect(rc_of(close_app(NOW_TID)) == MCP_E_POLICY && det_of() == APP_REFUSE_HOME, "close of the running application: POLICY 0x4504");
+    expect(APP_REFUSE_HOME == 0x4504u && px.running_title == NOW_TID, "the app still runs");
+    untouched(&a, "refused close");
+    expect(query(g_op, &code) == JOP_NOT_SEEN, "OP_QUERY: the refused close was never seen (no journal line)");
+    /* the same refusal with the port full, or the title not running: the earlier refusals keep their codes */
     world(2u);
     px.running_title = NOW_TID;
-    px.app.home_route = 1;
-    expect(rc_of(close_app(NOW_TID)) == 0u, "close of the running application");
-    expect(g_f[0].h.len == APP_CLOSE_REPLY && rd_u32(g_f[0].p) == 0u && rd_u32(g_f[0].p + 4) == 0u && rd_u16(g_f[0].p + 8) == 120u,
-           "the reply: NS 0, PM 0, gone after 120 ms");
-    (void)jis("APP_CLOSE", S_CLOSE, 3, 0u, "journal: begin, terminate, done 0");
-    expect(px.app.close_calls == 1u && px.running_title == 0u, "closed, nothing runs now");
-    expect(query(g_op, &code) == JOP_DONE_OK, "OP_QUERY: done ok");
-    /* APT refused the order */
-    world(2u);
-    px.running_title = NOW_TID;
-    px.app.home_route = 1;
-    px.app.close_ns_err = (int32_t)0xC8A0CFF0;
-    failed(close_app(NOW_TID), MCP_E_NS, 0xC8A0CFF0u, B_T_D, 3, "APP_CLOSE", "APT refused the order: NS with its code");
-    expect(px.running_title == NOW_TID, "APT refused: the app still runs (no kill)");
-    /* stuck */
-    world(2u);
-    px.running_title = NOW_TID;
-    px.app.home_route = 1;
-    px.app.close_stuck = 1;
-    failed(close_app(NOW_TID), MCP_E_IO, APP_IO_ORDERED, B_T_D, 3, "APP_CLOSE", "ordered, not gone in time");
-    /* port full */
-    world(2u);
-    px.running_title = NOW_TID;
-    px.app.home_route = 1;
     px.app.ns_busy = 1;
-    failed(close_app(NOW_TID), MCP_E_BUSY, APP_BUSY_PORT, B_T_D, 3, "APP_CLOSE", "ns:s port full");
-    /* a launch with catch, then a close: the deadline is over */
+    expect(rc_of(close_app(NOW_TID)) == MCP_E_POLICY && det_of() == APP_REFUSE_HOME, "port full: still POLICY 0x4504, no platform call");
+    world(2u);
+    expect(rc_of(close_app(NOW_TID)) == MCP_E_NOT_FOUND && det_of() == APP_NOT_FOUND, "not running: NOT_FOUND still comes first");
+    /* a launch with catch, then a close: refused, the context stays and the deadline still releases it */
     world(2u);
     expect(rc_of(launch(&l)) == 0u && g_c.app.caught_live == 1u, "launch with catch");
-    px.app.home_route = 1;
-    expect(rc_of(close_app(NOW_TID)) == 0u, "close after the launch");
-    expect(g_c.app.caught_live == 0u && px.app.caught == 0, "the close ends the deadline and the context");
-    px.now_ms += 60000u;
+    a = snap();
+    expect(rc_of(close_app(NOW_TID)) == MCP_E_POLICY && det_of() == APP_REFUSE_HOME, "close after the launch: refused");
+    untouched(&a, "refused close of a caught launch");
+    expect(g_c.app.caught_live == 1u && px.app.caught != 0, "the caught context is untouched");
+    px.now_ms += 15000u;
     (void)cmd_worker_step(&g_c);
-    expect(px.app.release_calls == 0u, "no release after a close");
+    expect(px.app.release_calls == 1u && g_c.app.caught_live == 0u, "the deadline still releases it");
 }
 
 static void t_deadline(void)
@@ -795,15 +777,14 @@ static void t_status_title(void)
     px.running_title_fail = 1;
     expect(cmd_title_poll(&g_c, 1) == 1 && status_title(&v) == 0 && v == ALL, "a failed read stores all ones, never a guess");
     px.running_title_fail = 0;
-    /* APP_LAUNCH and APP_CLOSE read it again at their end: a settle never reads an old value */
+    /* APP_LAUNCH reads it again at its end: a settle never reads an old value */
     world(2u);
     (void)cmd_title_poll(&g_c, 1);
     expect(status_title(&v) == 0 && v == 0u, "before the launch: 0");
     expect(rc_of(launch(&l)) == 0u, "launch ok");
     expect(status_title(&v) == 0 && v == TID(5), "right after APP_LAUNCH: STATUS names it, no 5 s wait");
-    px.app.home_route = 1;
-    expect(rc_of(close_app(TID(5))) == 0u, "close ok");
-    expect(status_title(&v) == 0 && v == 0u, "right after APP_CLOSE: 0");
+    expect(rc_of(close_app(TID(5))) == MCP_E_POLICY, "close refused");
+    expect(status_title(&v) == 0 && v == TID(5), "after a refused APP_CLOSE: STATUS still names the app");
 }
 
 int main(void)

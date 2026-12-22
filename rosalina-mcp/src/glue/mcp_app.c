@@ -27,7 +27,6 @@
 #define APP_PORT (GDB_PORT_BASE + 3)
 #define NS_PORT_FULL 0xD0401834u /* srv: the service's port has no free session (src/core/sense_probe.h) */
 #define WAIT_STEP_NS 10000000ll  /* 10 ms */
-#define CLOSE_POLL_MS 5000u
 #define DISARM_WAIT_NS 2000000000ll /* plan section 12: 2 s, then BUSY */
 
 extern GDBServer gdbServer;               /* menus/debugger.c */
@@ -344,69 +343,6 @@ int plat_app_taken(void)
     if (taken)
         g_live = false; /* a client owns it now: a later disarm must not touch it */
     return taken;
-}
-
-/* LF-7a (plan 1.4, review M1/M2): APT OrderToCloseApplication, the order HOME gives (no kill: Guy's ruling Q2). APT:S, else APT:A,
- * header 0x00210000 (Azahar apt_s.cpp: command 0x0021, no parameter; its reply is the result word). No APT lock is taken, as
- * APT_HardwareResetAsync does (mcp_plat.c). Without HOME in front the order is refused and nothing is touched. */
-static Result apt_order_close(void)
-{
-    Handle h = 0;
-    Result r = srvGetServiceHandle(&h, "APT:S");
-    if (R_FAILED(r))
-        r = srvGetServiceHandle(&h, "APT:A");
-    if (R_SUCCEEDED(r))
-    {
-        u32 *cb = getThreadCommandBuffer();
-        cb[0] = IPC_MakeHeader(0x21, 0, 0); /* APT OrderToCloseApplication 0x00210000 */
-        r = svcSendSyncRequest(h);
-        if (R_SUCCEEDED(r))
-            r = (Result)cb[1];
-        svcCloseHandle(h);
-    }
-    return r;
-}
-
-int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
-{
-    Handle h = 0;
-    Result r;
-    uint32_t t0;
-    *ns = 0;
-    *pm = 0;
-    *gone_ms = 0;
-    /* LF-2B F2: a caught context no client took is released first, so the app runs on and ends normally and BASE+3 is free for
-     * the next catch (it stayed BUSY 0x4402 until the link dropped). A context still armed (not yet fetched) is left to disarm. */
-    GDB_LockAllContexts(&gdbServer);
-    if (g_live && g_ctx != NULL && nextApplicationGdbCtx != g_ctx)
-    {
-        GDBContext *f = find_port();
-        if (f != NULL && f == g_ctx)
-            h = take_caught(f); /* not when a client is on it: take_caught checks USED */
-        g_live = false;
-    }
-    GDB_UnlockAllContexts(&gdbServer);
-    release_debug(h);
-    r = apt_order_close();
-    *ns = (int32_t)r;
-    if (R_FAILED(r))
-        return ns_rc(r, ns);
-    t0 = plat_now_ms();
-    for (;;)
-    {
-        uint64_t run = 0;
-        uint32_t el = (uint32_t)(plat_now_ms() - t0);
-        if (plat_running_title(&run) == PLAT_OK && run != tid)
-        {
-            *gone_ms = (uint16_t)el;
-            return PLAT_OK;
-        }
-        if (el >= CLOSE_POLL_MS)
-            break;
-        svcSleepThread(50000000ll);
-    }
-    *gone_ms = (uint16_t)CLOSE_POLL_MS;
-    return PLAT_E_IO;
 }
 
 #endif /* MCP_LAUNCH */

@@ -68,14 +68,11 @@
  *                            TITLE_DELETE are served over the fake AM (plat_am.c, in memory). The boot clean-up (cmd_title_boot) runs at
  *                            every start and after REBOOT. allow_install is on, the delete setting is "off" until --delete-setting
  * Launcher (LF-1; a build with MCP_LAUNCH; PROTOCOL 4, LAUNCH-FIX-PLAN 4; all off by default):
- *     --app                  cmd_app_init: HELLO_R sets capability bit 15; APP_LAUNCH and APP_CLOSE are served over the fake launcher
+ *     --app                  cmd_app_init: HELLO_R sets capability bit 15; APP_LAUNCH is served over the fake launcher; APP_CLOSE is always refused (POLICY 0x4504, LF-CLOSE)
  *     --launch-setting <0|1|2>  the ini's allow_launch: 0 off, 1 own, 2 any (the default is 0 here, as --delete-setting)
  *     --app-ns-err <hex>     the NS launch call fails with this result code (ERR NS, detail = the code)
  *     --app-no-launch        no launch is ever seen: the wait times out (ERR NO_CATCH, detail 1)
  *     --app-other-title <hex>  another title launches instead of the asked-for one (caught: released uncaught, NO_CATCH 3)
- *     --app-home-route       a HOME press is played before every APP_CLOSE (HOME in front): the APT order is accepted. Without it the app is
- *                            in front and APP_CLOSE is refused (ERR NS, detail 0xC8A0CFF0, an APT-module result; nothing is touched)
- *     --app-close-stuck      APP_CLOSE: the title is not gone at the end of the poll (ERR IO 0x4503)
  *     --app-no-debugger      the debugger is off (a catch is refused, NO_CATCH 4)
  *     --delete-setting <0|1|2>  the ini's delete setting: 0 never (also refuses a replace), 1 own, 2 any (STATUS byte 109)
  *     --no-install           allow_install off (STATUS byte 108 bit 1): the install and delete commands answer ERR PERM_OFF
@@ -187,7 +184,7 @@ typedef struct {
     /* LF-1: the launcher (a build with MCP_LAUNCH) */
     int app;
     int launch_setting;
-    int app_no_debugger, app_no_launch, app_close_stuck, app_home_route;
+    int app_no_debugger, app_no_launch;
     long long app_ns_err;
     uint64_t app_other_title;
     unsigned n_seed;
@@ -477,10 +474,6 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->app_no_debugger = 1;
         } else if (strcmp(a, "--app-no-launch") == 0) {
             o->app_no_launch = 1;
-        } else if (strcmp(a, "--app-home-route") == 0) {
-            o->app_home_route = 1;
-        } else if (strcmp(a, "--app-close-stuck") == 0) {
-            o->app_close_stuck = 1;
         } else if (strcmp(a, "--app-ns-err") == 0 && v != NULL) {
             o->app_ns_err = (long long)strtoull(v, NULL, 16);
             i++;
@@ -671,8 +664,6 @@ static void apply_opts(const Opts *o)
 #ifdef MCP_LAUNCH
     px.app.dbg_off = o->app_no_debugger;
     px.app.no_launch = o->app_no_launch;
-    px.app.close_stuck = o->app_close_stuck;
-    px.app.home_route = o->app_home_route;
     px.app.ns_err = (int32_t)o->app_ns_err;
     px.app.other_title = o->app_other_title;
 #endif
@@ -1154,7 +1145,7 @@ int main(int argc, char **argv)
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
                         "       [--arm] [--radio] [--arm-state N] [--arm-hand BITS] [--arm-byte-input V] [--arm-byte-debugger V] [--status-len N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
                         "       [--drop-after-frame N] [--drop-update-end|--drop-update-end-gone] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
-                        "       [--titles] [--delete-setting N] [--app] [--launch-setting N] [--app-ns-err HEX] [--app-no-launch] [--app-other-title HEX] [--app-home-route] [--app-close-stuck] [--app-no-debugger] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
+                        "       [--titles] [--delete-setting N] [--app] [--launch-setting N] [--app-ns-err HEX] [--app-no-launch] [--app-other-title HEX] [--app-no-debugger] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
                         "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n");
         return 2;
     }
