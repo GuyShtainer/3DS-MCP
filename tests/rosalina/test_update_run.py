@@ -470,3 +470,91 @@ def test_m1_a_refused_restart_and_then_silence_is_watched_and_ends_silent(world)
     out = world.run()
     ends_with(world, out, ResultKind.UNKNOWN, "silent")
     assert world.latch() is not None and world.ledger().open is not None and sim.count("REBOOT") == 1
+
+
+IO_ERR = ("err", frames.ErrorCode.IO, 5)  # an apply error that does not say whether the apply ran
+
+
+def test_m2_an_apply_that_never_left_the_mac_sends_no_restart_and_records_no_rollback(world, monkeypatch):
+    sim = world.sim
+    real = autoupdate.FsOps.update_apply
+
+    def no_bulk(self, *a, **k):
+        with monkeypatch.context() as m:
+            m.setattr(self, "_bulk_client", lambda _end: None)
+            got = real(self, *a, **k)
+        lost = {"n": 0}
+
+        def lose_one(s):
+            lost["n"] += 1
+            return None if lost["n"] == 1 else s.payload()
+
+        sim.status_fn = lose_one
+        return got
+
+    monkeypatch.setattr(autoupdate.FsOps, "update_apply", no_bulk)
+    out = world.run()
+    ends_with(world, out, ResultKind.FAILED, "link_lost")
+    assert "was not sent; nothing was replaced" in out.text
+    assert sim.count("APPLY") == 0 and sim.count("REBOOT") == 0
+    assert world.ledger().open is None and world.ledger().rollbacks == () and world.latch() is None
+
+
+def on_apply_error(world, hook):
+    world.sim.modes["APPLY"] = [IO_ERR]
+    world.sim.hooks["APPLY"] = hook
+
+
+def lose_status(s):
+    s.status_fn = lambda _s: None
+
+
+@pytest.mark.parametrize("seen", ["applying", "silent", "other_boot"])
+def test_m2_an_apply_error_that_status_cannot_settle_is_unknown_and_sends_no_restart(world, seen):
+    hook = {"applying": lambda s: setattr(s, "status_fn", applying_zeros), "silent": lose_status,
+            "other_boot": lambda s: setattr(s, "boot", s.boot + 1)}[seen]
+    on_apply_error(world, hook)
+    out = world.run()
+    ends_with(world, out, ResultKind.UNKNOWN, "apply_unsettled")
+    assert world.sim.count("REBOOT") == 0 and world.ledger().open is not None and world.latch() is not None
+
+
+def test_m2_an_apply_error_with_the_console_stuck_ends_stuck_and_sends_no_restart(world):
+    on_apply_error(world, lambda s: (setattr(s, "state", int(S.STUCK)), setattr(s, "stuck", 2)))
+    out = world.run()
+    ends_with(world, out, ResultKind.FAILED, "trial_stuck")
+    assert world.sim.count("REBOOT") == 0 and world.ledger().stop is not None
+
+
+def applied(s):
+    s.state, s.old_sha4 = int(S.APPLIED), s.running
+
+
+def test_m2_an_apply_error_with_the_apply_in_place_goes_on_to_one_restart(world):
+    on_apply_error(world, applied)
+    out = world.run()
+    ends_with(world, out, ResultKind.OK, "updated")
+    assert world.sim.count("REBOOT") == 1 and world.sim.count("APPLY") == 1
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_m2_an_apply_error_with_an_untouched_console_is_judged_after_a_stat(world, monkeypatch, queued):
+    real = autoupdate.settle_by_stat
+    calls = []
+
+    def spy(lk, *a, **k):
+        calls.append(world.sim.count("APPLY"))
+        if queued:
+            applied(world.sim)  # the apply was still in the worker's queue when the first STATUS was read
+        return real(lk, *a, **k)
+
+    monkeypatch.setattr(autoupdate, "settle_by_stat", spy)
+    on_apply_error(world, None)
+    out = world.run()
+    assert calls == [1]
+    if queued:
+        ends_with(world, out, ResultKind.OK, "updated")
+        assert world.sim.count("REBOOT") == 1
+    else:
+        ends_with(world, out, ResultKind.FAILED, "not_applied")
+        assert world.sim.count("REBOOT") == 0 and world.ledger().open is None and world.latch() is None

@@ -559,8 +559,8 @@ class _Run:
             raise _Stop(self._unknown(got.code, "UPDATE_APPLY went out and what became of it is not known; no restart was sent. "
                                                 f"The update record is kept open; {_LATER}."))
         nothing = "nothing was replaced; the old module runs."
-        if got.kind is ResultKind.REFUSED:
-            raise _Stop(self._clear_open(f"{nothing} ({got.message})", got.code, ResultKind.REFUSED))
+        if got.proof == "nothing_sent":  # the frame never left the Mac: that is proof, no restart and no rollback row
+            raise _Stop(self._clear_open(f"UPDATE_APPLY was not sent; {nothing}", got.code))
         if got.code == "trial_stuck":
             status = self._status()
             view = self._view(status)
@@ -575,11 +575,35 @@ class _Run:
         if got.code == "trial" and got.detail == TRIAL_DUPLICATE:
             raise _Stop(self._clear_open(f"{nothing} The console now shows the update as STUCK until it restarts: restart the console "
                                          "before the next try.", got.code))
-        status = self._status()  # any other FAILED code: read what the console shows
-        if status is not None and status.trial_state == TrialState.NONE and status.running_sha4 == bytes.fromhex(self.open_row.old_sha4) \
-                and status.boot_count == self.open_row.boot_count:
-            raise _Stop(self._clear_open(f"{nothing} ({got.code})", "not_applied"))
-        # any other FAILED code and a console that does not show the apply untouched: it may have happened, so go on to the restart
+        self._judge_apply(got.code, nothing)
+
+    def _judge_apply(self, code: str, nothing: str) -> None:
+        """UPDATE_APPLY answered a code that does not say whether it ran, so STATUS decides. Returns only when the console shows
+        the apply in place (go on to the restart); every other view ends the run, and none of those ends sends a restart."""
+        assert self.open_row is not None
+        status = self._status_retried()
+        view = self._view(status)
+        if view is View.OLD_RUNS and status is not None and status.boot_count == self.open_row.boot_count:
+            status = settle_by_stat(self.lk)  # an apply still queued on the console would be called harmless (m1)
+            view = self._view(status)
+            if view is View.OLD_RUNS and status is not None and status.boot_count == self.open_row.boot_count:
+                raise _Stop(self._clear_open(f"{nothing} ({code})", "not_applied"))
+        if view is View.NOT_RESTARTED:
+            return
+        if view is View.STUCK and status is not None:
+            raise _Stop(self._write_end(end_of(view, status, None, self.open_row), view))
+        raise _Stop(self._unknown("apply_unsettled", f"UPDATE_APPLY answered an error ({code}) and the console does not show what "
+                                                     f"became of it; no restart was sent. The update record is kept open; {_LATER}."))
+
+    def _status_retried(self) -> Status | None:
+        """STATUS, asked up to three times, ``POLL_S`` apart; None when none came."""
+        for attempt in range(3):
+            if attempt:
+                self.clock.sleep(POLL_S)
+            status = self._status()
+            if status is not None:
+                return status
+        return None
 
     # ---- step 6: the restart ----
     def _restart(self) -> bool:
