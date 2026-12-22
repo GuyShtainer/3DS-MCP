@@ -202,6 +202,10 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     ledger_cmd.add_argument("--clear-stop", action="store_true",
                             help="show why updates are stopped and clear the flag after a person at a Terminal types `clear` (reads no "
                                  "console; not a lock either)")
+    ledger_cmd.add_argument("--settle", action="store_true",
+                            help="after an update was started: read the console's state once, say whether the new module runs and is kept, "
+                                 "went back, or is still waiting, and settle this Mac's update record; needs no typing and never clears "
+                                 "an UNKNOWN latch")
     check = rsub.add_parser("check", help="go or no-go for the pinned Luma3DS (console on, debugger on); with a card, "
                                           "also the three-name report")
     check.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -546,7 +550,7 @@ def _rosalina(args: argparse.Namespace) -> int:
             return 2
         return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty(),
                           latch_dir=None if console_id is None else console_state_dir(console_id), console_id=console_id)
-    if args.rosalina_cmd == "update" and (args.record_running or args.clear_stop):
+    if args.rosalina_cmd == "update" and (args.record_running or args.clear_stop or args.settle):
         try:
             console_id = _scope(args)
         except ConfigError as exc:
@@ -558,7 +562,7 @@ def _rosalina(args: argparse.Namespace) -> int:
             return run_clear_stop(sys.stdout, sys.stderr, console_id=console_id, ask=input, is_tty=sys.stdin.isatty())
         from threeds_mcp.config import read_rosalina_key
         from threeds_mcp.link.client import LinkTarget
-        from threeds_mcp.rosalina.updatecmds import run_record_running
+        from threeds_mcp.rosalina.updatecmds import run_record_running, run_settle
 
         try:
             key = read_rosalina_key() if console_id is None else read_rosalina_key(console_id)
@@ -566,6 +570,8 @@ def _rosalina(args: argparse.Namespace) -> int:
         except ConfigError as exc:
             print(f"3ds-mcp: {exc}", file=sys.stderr)
             return 2
+        if args.settle:
+            return run_settle(sys.stdout, sys.stderr, target=target, console_id=console_id)
         return run_record_running(sys.stdout, sys.stderr, target=target, set_name=args.set_name, build_dir=args.build_dir,
                                   console_id=console_id, ask=input, is_tty=sys.stdin.isatty())
     if args.rosalina_cmd == "update":

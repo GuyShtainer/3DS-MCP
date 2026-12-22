@@ -1,4 +1,4 @@
-"""``3ds-mcp rosalina update --record-running`` and ``--clear-stop`` (AUTO-UPDATE-PLAN 6.3 "Ledger and state", AU4b).
+"""``3ds-mcp rosalina update --record-running``, ``--clear-stop`` (AUTO-UPDATE-PLAN 6.3 "Ledger and state", AU4b) and ``--settle`` (AU4c).
 
 Both change the update ledger (``ledger.py``) and neither sends anything that changes a console: ``--record-running`` makes one STATUS
 read, ``--clear-stop`` reads no console. Both want a person at a Terminal who types the build's first 8 SHA digits (or ``clear``);
@@ -6,7 +6,11 @@ there is no ``--yes`` and no environment switch. What that check is worth: it st
 (a pseudo-terminal satisfies it, and the ledger is a plain file of the same user). It is not a lock. The real lock is the auto-update
 switch on the console, off by default and turned on only by a real press on its MCP page.
 
-Both take the machine lock of the console's own state folder. Exit codes: 0 done, 2 refused or not a Terminal or the lock is held
+``--settle`` (AU4c, plan 8.2) needs no typing: it sends STATUS and at most one file read, says where the open update ended and settles
+the ledger (``autoupdate.end_of`` holds the words). It works while the UNKNOWN latch is set and never clears it.
+
+All three take the machine lock of the console's own state folder. Exit codes: 0 done (``--settle``: the new module runs, or nothing is open), 1 the console could not be read (``--settle``: any other
+end), 2 refused or not a Terminal or the lock is held
 (nothing was changed), 1 the console could not be read.
 """
 
@@ -20,11 +24,11 @@ from typing import TextIO
 from threeds_mcp import config
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
-from threeds_mcp.link.frames import TrialState
+from threeds_mcp.link.frames import Status, TrialState
 from threeds_mcp.link.fsops import FsOps
-from threeds_mcp.rosalina import install
+from threeds_mcp.rosalina import autoupdate, install
 from threeds_mcp.rosalina.guards import frozen_key_ok
-from threeds_mcp.rosalina.ledger import BuildRow, LedgerError, LedgerStore
+from threeds_mcp.rosalina.ledger import BuildRow, Ledger, LedgerError, LedgerStore, OpenRow
 from threeds_mcp.server.machinelock import MachineLock
 
 NO_TERMINAL = "needs a person at a Terminal; nothing was changed."
@@ -160,3 +164,86 @@ def run_clear_stop(
         return 0
     finally:
         lock.release()
+
+
+def _write_end(store: LedgerStore, end: autoupdate.End, open_row: OpenRow, now: float) -> None:
+    """Put the ledger change an end asks for on disk (``LedgerError`` or ``OSError`` when it cannot be)."""
+    step = end.ledger
+    if step.action == autoupdate.SUCCESS:
+        store.record_success(open_row.new, now)
+    elif step.action == autoupdate.CLEAR_OPEN:
+        store.clear_open()
+    elif step.action == autoupdate.ROLLBACK:
+        store.record_rollback(step.cause or "unknown", now, open_row.sitting)
+    elif step.action == autoupdate.STUCK_STOP:
+        store.record_stuck(step.reason or "the console could not finish an update", now)
+
+
+def _no_open_text(status: Status | None, ledger: Ledger) -> str:
+    if status is None or status.trial_state is None:
+        text = "no update is open on this Mac; the console's update state could not be read."
+    else:
+        text = f"no update is open on this Mac. The console runs build {status.build}; its update state is {TrialState(status.trial_state).name}."
+    if ledger.stop is not None:
+        text += f" Updates are stopped: {ledger.stop.reason}. `--clear-stop` lets them run again."
+    return text
+
+
+def run_settle(
+    out: TextIO,
+    err: TextIO,
+    *,
+    target: link.LinkTarget | None,
+    console_id: str | None = None,
+    link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
+    now: Callable[[], float] = time.time,
+) -> int:
+    """Read the console's STATUS (and, when the cause needs it, the update-result file), say where the open update ended and settle the
+    ledger. Exit 0 when the new module runs and is kept, or when no update is open; 1 for every other end and when STATUS cannot be read;
+    2 when nothing was read or changed (no link key, lock held, damaged ledger). A pending trial is not settled: it has no outcome yet."""
+    name = "3ds-mcp rosalina update --settle"
+    cid = console_id or config.ONE_CONSOLE_ID
+    if target is None:
+        print(f"{name}: no link key is stored; pair first (`3ds-mcp pair`). Nothing was changed.", file=err)
+        return 2
+    lock, held = _locked(cid)
+    if lock is None:
+        print(f"{name}: {held}", file=err)
+        return 2
+    try:
+        return _settle(out, err, name, target, cid, link_factory, now)
+    finally:
+        lock.release()
+
+
+def _settle(out, err, name, target, cid, link_factory, now) -> int:
+    store = LedgerStore(config.console_state_dir(cid))
+    try:
+        ledger = store.read()
+    except LedgerError as exc:
+        print(f"{name}: {exc}. Nothing was changed.", file=err)
+        return 2
+    open_row = ledger.open
+    file_digit = None
+    with link_factory(target) as lk:
+        fs = FsOps(lk)
+        read = fs.status()
+        status = read.value if read.kind is ResultKind.OK else None
+        if status is not None and open_row is not None and autoupdate.classify(status, open_row) is autoupdate.View.OLD_RUNS \
+                and autoupdate.needs_result_file(status, open_row):
+            got = fs.get(autoupdate.RESULT_FILE, autoupdate.RESULT_FILE_CAP)
+            if got.kind is ResultKind.OK and isinstance(got.value, bytes):  # a failed read is "no digit", never UNKNOWN
+                file_digit = autoupdate.parse_result_file(got.value)
+    if open_row is None:
+        print(_no_open_text(status, ledger), file=out)
+        return 0 if status is not None else 1
+    view = autoupdate.View.SILENT if status is None else autoupdate.classify(status, open_row)
+    end = autoupdate.end_of(view, status, file_digit, open_row)
+    print(f"{end.kind.value} {end.code}: {end.text}", file=out if end.kind is ResultKind.OK else err)
+    try:
+        _write_end(store, end, open_row, now())
+    except (LedgerError, OSError) as exc:
+        print(f"{name}: what the console did is said above, but the record on this Mac could not be written "
+              f"({exc.__class__.__name__}); run --settle again.", file=err)
+        return 1
+    return 0 if end.kind is ResultKind.OK else 1
