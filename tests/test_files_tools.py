@@ -8,7 +8,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
+from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from tests.server_helpers import CALIBRATED, Harness
 from threeds_mcp.config import state_dir
 from threeds_mcp.files import build_file_tools
@@ -28,8 +28,7 @@ class Setup:
         self.stub = FakeVFileStub({LOG: b"build-id: X\n"})
         self.rig = make_rig(loaded(where, CALIBRATED))
         self.folder = open_run(self.rig, where / "runs" / "r1")
-        self.lister = FakeLister({"/3ds-mcp": ["testapp"]})
-        self.sd = build_sdfiles(self.rig, self.stub, lister=self.lister)
+        self.sd = build_sdfiles(self.rig, self.stub)
         self.specs = build_file_tools(self.rig.console, self.sd)
         registry, gate = assemble(self.rig.console, identity=ServerIdentity(4711, "test", "KQZT"),
                                   extra_specs=self.specs, directory=where)  # fmt: skip

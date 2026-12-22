@@ -628,8 +628,7 @@ async def test_w3_a_game_image_under_a_backup_directory_is_never_read_stat_or_li
             await e.sd.exists(path)
         with pytest.raises(Refused):
             await e.sd.file_size(path)
-    with pytest.raises(Refused):
-        await e.sd.ls("sdmc:/3ds/other/x.nds/")
+    assert not e.sd.policy.can_list("sdmc:/3ds/other/x.nds/")
     assert e.stub.opens() == [] or all("game" not in str(o) for o in e.stub.opens())
 
 

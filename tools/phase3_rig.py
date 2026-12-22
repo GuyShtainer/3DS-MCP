@@ -40,6 +40,8 @@ from threeds_mcp.appprobe.service import (
 )
 from threeds_mcp.appprobe.transport_files import Answer, Effect, FilesTransport, ProbeFailed, Timing
 from threeds_mcp.calibration import load_calibration
+from threeds_mcp.config import ENV_FTP_PORT, ONE_CONSOLE_ID, loopback_port, resolve_host
+from threeds_mcp.files.ftpconn import FTPD_PORT, Fault, FtpConn
 from threeds_mcp.files.paths import SHOT_DIR
 from threeds_mcp.files.service import FilesFailed
 from threeds_mcp.manifests.boot import process_key
@@ -315,6 +317,28 @@ class ServiceRig:
 SHOT_SUFFIX = {0: "_top.bmp", 1: "_bot.bmp"}
 
 
+def ftp_shot_names(files: Any, host: str) -> Callable[[], list[str]]:
+    """The real listing of the screenshot folder: the policy first, then one ``FtpConn`` to ``host`` (closed at the end) and an
+    ``MLSD``. This rig keeps its own error type: any refusal or ``Fault`` is a ``RigError`` that names ftpd. It goes through
+    neither the gate nor the runner."""
+
+    def list_names() -> list[str]:
+        if not files.policy.can_list(SHOT_DIR):
+            raise RigError("the screenshot folder may not be listed by the file policy")
+        opened = FtpConn.open(host, loopback_port(ENV_FTP_PORT, host, FTPD_PORT))
+        if isinstance(opened, Fault):
+            raise RigError(f"the screenshot folder cannot be listed: ftpd is not open or did not answer ({opened.text}); vFile has no listing, so ftpd must be the running app")
+        try:
+            listed = opened.value.list("/" + SHOT_DIR[len("sdmc:/"):])
+        finally:
+            opened.value.close()
+        if isinstance(listed, Fault):
+            raise RigError(f"the screenshot folder listing failed over ftpd: {listed.text}")
+        return [entry.name for entry in listed.value.entries if not entry.is_dir]
+
+    return list_names
+
+
 class RealConsolePort:
     """``ConsolePort`` over the server's own files service (review B1).  Every call is one of the service's public, fenced
     operations; none sends input.
@@ -325,14 +349,17 @@ class RealConsolePort:
     * ``put``: Phase 1's fenced ``put`` (rule 7: stat, back-up, write, read-back), used for ``arm.txt`` only; the pending-effect
       mark is set before its first packet and cleared once the outcome is known (an ``Unknown`` leaves it set);
     * ``shot_names`` / ``read_shot``: the Rosalina screenshot folder.  There is no listing over vFile, so the names come from
-      ftpd (``SdFiles.ls``), which must be the running app; without it ``shot_names`` is a ``RigError`` that says so.  A shot
+      a small callable given to the constructor (the real one is ``ftp_shot_names``: one ``FtpConn`` to the console's host, an
+      ``MLSD`` of the folder, closed again); ftpd must be open, and without it ``shot_names`` is a ``RigError`` that says so.  A shot
       Guy took by hand is registered as this run's own (``note_own_shot``) before its bytes are read, because the generic read
       policy opens only own shots in that folder;
     * ``open_error_count``: ``SdFiles.open_error_count`` (the vFile client's per-process count of server-side open failures);
     * ``has_flag``: the loaded calibration."""
 
-    def __init__(self, files: Any, calibration: Any, runner: Callable[[Awaitable[Any]], Any]) -> None:
+    def __init__(self, files: Any, calibration: Any, runner: Callable[[Awaitable[Any]], Any],
+                 shot_names_from: Callable[[], list[str]]) -> None:
         self.files, self.calibration, self._runner = files, calibration, runner
+        self._shot_names_from = shot_names_from
 
     def _read(self, what: str, coro: Awaitable[T]) -> T:
         """A fenced READ: nothing was written whatever happens, so every service failure is a ``RigError``."""
@@ -371,13 +398,7 @@ class RealConsolePort:
 
     def shot_names(self, screen: int) -> list[str]:
         suffix = SHOT_SUFFIX[screen]
-        try:
-            names = self._runner(self.files.ls(SHOT_DIR))
-        except Refused as exc:
-            raise RigError(f"the screenshot folder cannot be listed ({exc.text}); vFile has no listing, so ftpd must be the running app") from exc
-        except FilesFailed as exc:
-            raise RigError(f"the screenshot folder listing failed: {exc.text}") from exc
-        return sorted(str(n) for n in names if str(n).endswith(suffix))
+        return sorted(name for name in self._shot_names_from() if name.endswith(suffix))
 
     def read_shot(self, name: str) -> Image:
         suffix = next((s for s in SHOT_SUFFIX.values() if name.endswith(s)), None)
@@ -508,7 +529,7 @@ def real_rig_factory(args: argparse.Namespace, directory: Path) -> ServiceRig:
         ))  # fmt: skip
         if wiring.service is None or wiring.files is None or wiring.client is None:
             raise RigError("no console is configured (no console.toml): run `python -m threeds_mcp setup --host <console ip>`")
-        port = RealConsolePort(wiring.files, calibration, loop.run)
+        port = RealConsolePort(wiring.files, calibration, loop.run, ftp_shot_names(wiring.files, resolve_host(None, ONE_CONSOLE_ID)))
         return ServiceRig(wiring.service, args.app, port, memory=wiring.memory, client=wiring.client, runner=loop.run,
                           run_proxy=forwarder, closers=(wiring.files.close, loop.close))
     except BaseException:
@@ -516,4 +537,4 @@ def real_rig_factory(args: argparse.Namespace, directory: Path) -> ServiceRig:
         raise
 
 
-__all__ = ["ConsolePort", "NoInput", "RealConsolePort", "RecordingTransport", "RunForwarder", "ServiceRig", "outcome_of_exception", "real_rig_factory"]
+__all__ = ["ConsolePort", "NoInput", "RealConsolePort", "RecordingTransport", "RunForwarder", "ServiceRig", "ftp_shot_names", "outcome_of_exception", "real_rig_factory"]

@@ -122,8 +122,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
             handle.write(b"hello from the e2e test\n")
         text = await rig.call("n3ds_put", local=local, path=OWN)
         assert text.startswith("OK") and rig.vfile.files[OWN] == b"hello from the e2e test\n", text
-        text = await rig.call("n3ds_ls", path="sdmc:/3ds-mcp/testapp/")
-        assert text.startswith("OK") and "edges.csv" in text, text
+        text = await rig.call("n3ds_ls", path="sdmc:/3ds-mcp/testapp/", route="ftp")  # the link is up here, so name the road: the wired FTP one
+        assert text.startswith("OK") and "edges.csv" in text and '"route": "ftp"' in text, text
         text = await rig.call("n3ds_rm", path=OWN)
         assert text.startswith("OK") and OWN not in rig.vfile.files, text
         text = await rig.call("n3ds_kill", target="testapp")

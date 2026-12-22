@@ -33,7 +33,6 @@ import anyio.to_thread
 
 from threeds_mcp.config import ConfigError, read_console_config
 from threeds_mcp.files.asklog import AskEntry
-from threeds_mcp.files.ftpls import FTP_ERRORS, FTPD_PROCESS, FtpLister, FtplibLister, Listing, clean_names
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
 from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, ListSettings, Policy, in_probe_tree, shot_paths, valid_stem
@@ -228,13 +227,11 @@ class SdFiles:
         connect: Callable[[str, int, float], socket.socket] | None = None,
         read_paths: Callable[[], Sequence[str]] = _default_read_paths,
         list_settings: Callable[[], ListSettings] = _default_list_settings,
-        lister: FtpLister | None = None,
         mono: Callable[[], float] = time.monotonic,
         pause_s: float = RECONNECT_PAUSE_S,
     ) -> None:
         self._host, self._run, self._gdb, self._cal = host, run, gdb, calibration
         self._connect, self._mono, self._pause_s = connect, mono, pause_s
-        self._lister = lister or FtplibLister(host)
         self.records = OwnRecords(run, record_reader)
         self.policy = Policy(
             lambda: self._manifests(manifests), read_paths, self.records.stems, lambda canon: self.records.spelling(canon) is not None,
@@ -1043,22 +1040,3 @@ class SdFiles:
     def _delete_shot_sync(self, paths: list[str]) -> None:
         for canon in paths:
             self._unlink_sync(canon)
-
-    # ---- ls ----------------------------------------------------------------------------------
-    async def ls(self, path: str) -> Listing:
-        """List a directory over ftpd; refused unless ftpd is the running app.
-
-        Names are cleaned; ``.truncated`` and ``.seen`` on the result say whether the entry cap cut the listing.
-        """
-        canon = self._canon(path, directory=True)
-        if not self.policy.can_list(canon):
-            raise self._deny(canon, "ls")
-        running = {name.casefold() for name in await self._running_names("ls")}
-        if FTPD_PROCESS not in running:
-            raise Refused(Reason.BAD_ARGUMENT, "ls needs ftpd to be the running app (vFile has no listing); start ftpd")
-        remote = "/" + canon[len("sdmc:/"):]
-        try:
-            raw = await anyio.to_thread.run_sync(self._lister.list_dir, remote)
-        except (OSError, *FTP_ERRORS) as exc:
-            raise FilesFailed(f"ftpd listing failed: {type(exc).__name__}: {exc}") from exc
-        return clean_names(raw, truncated=getattr(raw, "truncated", False), seen=getattr(raw, "seen", None))

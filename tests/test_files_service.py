@@ -12,7 +12,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import SHOT_DIR, FakeLister, FakeVFileStub, build_sdfiles, open_run
+from tests.fakes.files import SHOT_DIR, FakeVFileStub, build_sdfiles, open_run
 from threeds_mcp.config import ConsoleConfig, read_console_config, write_console_config
 from threeds_mcp.files.records import TRANSCRIPT
 from threeds_mcp.server.facade import Manifest, ProcessInfo
@@ -31,8 +31,7 @@ class Env:
         self.stub = FakeVFileStub({LOG: b"build-id: X\n", **(files or {})})
         self.rig = make_rig(loaded(tmp_path / "cal", calibration))
         self.folder = open_run(self.rig, tmp_path / "run")
-        self.lister = FakeLister()
-        self.sd = build_sdfiles(self.rig, self.stub, lister=self.lister)
+        self.sd = build_sdfiles(self.rig, self.stub)
 
     def close(self) -> None:
         self.stub.close()
@@ -445,25 +444,12 @@ async def test_delete_own_shot_rejects_stems_that_are_not_stems(env, stem):
         env.sd.note_own_shot(stem)
 
 
-# ---------------------------------------------------------------- ls
-async def test_ls_works_only_while_ftpd_runs(env):
-    env.lister.listing["/3ds-mcp/testapp"] = ["boot.txt", "edges.csv"]
-    with pytest.raises(Refused, match="ftpd"):
-        await env.sd.ls("sdmc:/3ds-mcp/testapp")
-    env.rig.gdb.process_list = [ProcessInfo(9, "ftpd"), ProcessInfo(11, "menu")]
-    assert await env.sd.ls("sdmc:/3ds-mcp/testapp/") == ["boot.txt", "edges.csv"]
-    assert env.lister.asked == ["/3ds-mcp/testapp"]
-    assert env.stub.log == []  # ls never touches vFile
-
-
-async def test_ls_is_bound_by_the_read_policy(env):
-    env.rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
-    with pytest.raises(Refused):
-        await env.sd.ls("sdmc:/luma")
-    with pytest.raises(Refused):
-        await env.sd.ls("sdmc:/")
-    assert env.lister.asked == []
-    await env.sd.ls(SHOT_DIR)
+# ---------------------------------------------------------------- the list policy (the listing itself is the FTP client's)
+async def test_the_list_policy_is_bound_by_the_read_policy(env):
+    assert not env.sd.policy.can_list("sdmc:/luma")
+    assert not env.sd.policy.can_list("sdmc:/")
+    assert env.sd.policy.can_list(SHOT_DIR)
+    assert env.sd.policy.can_list("sdmc:/3ds-mcp/testapp")
 
 
 # ---------------------------------------------------------------- bug line

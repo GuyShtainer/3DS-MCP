@@ -55,7 +55,7 @@ from threeds_mcp.link import lannet
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
-from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
+from threeds_mcp.files.ftpls import FTPD_PORT
 from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
@@ -362,7 +362,7 @@ def build_wiring(
     wiring.arm_link = ArmLink(runner)
     files = SdFiles(
         host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
-        connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
+        connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")),
         record_reader=run_record_reader(run),
     )  # fmt: skip
     link_files = LinkFiles(runner, files.policy)  # the Mac's first wall and read list; grants widen the link wall only

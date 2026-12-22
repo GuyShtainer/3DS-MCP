@@ -11,7 +11,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
+from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from tests.fakes.guard import FakeGuard
 from tests.fakes.manifests import FakeManifests
 from threeds_mcp.manifests import ManifestError, ManifestRegistry, parse_manifest, to_facade
@@ -217,7 +217,7 @@ async def test_af_14_the_stock_route_refuses_a_put_below_the_folder(tmp_path: Pa
         rig = make_rig(loaded(tmp_path / "cal", ""))
         rig.manifests = FakeManifests(Manifest(**to_facade(model)))
         open_run(rig, tmp_path / "run")
-        sd = build_sdfiles(rig, stub, lister=FakeLister())
+        sd = build_sdfiles(rig, stub)
         with pytest.raises(Refused) as caught:
             await sd.put(target, b"data")
         assert caught.value.reason == Reason.PATH_POLICY and stub.log == []

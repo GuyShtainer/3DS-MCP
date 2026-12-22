@@ -5,7 +5,6 @@ Every test here is EXPECTED TO FAIL against lane F at 9bf1f42; it passes once th
 
 from __future__ import annotations
 
-import ftplib
 import os
 import time
 from pathlib import Path
@@ -17,7 +16,6 @@ from tests.fakes.manifests import FakeManifests
 from tests.test_files_service import OWN, Env
 from tests.test_files_tools import Setup
 from threeds_mcp.config import config_dir
-from threeds_mcp.files import ftpls
 from threeds_mcp.files.records import TRANSCRIPT, read_transcript
 from threeds_mcp.files.tools import _check_local
 from threeds_mcp.files.vfile import VFileClient
@@ -249,50 +247,3 @@ async def test_F12_get_over_the_cap_is_refused_while_reading(env):
         await env.sd.get(OWN)
     reads = [line for line in env.stub.log if line.startswith("vFile:pread")]
     assert reads and len(reads) < 600  # judged while reading (Luma's stat has no size): it stops just past the cap
-
-
-# ---------------------------------------------------------------- ls
-class _FakeFTP:
-    names: list[str] = []
-
-    def __init__(self) -> None:
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def connect(self, *args):
-        pass
-
-    def login(self):
-        pass
-
-    def retrlines(self, cmd, callback):
-        """F15 changed the lister to stream NLST through retrlines (a total deadline and an entry cap)."""
-        for name in self.names:
-            callback(name)
-
-    def close(self):
-        pass
-
-
-def test_F14_ftp_listing_names_are_sanitised(monkeypatch):
-    """Entries come off the card unchecked: '.'/'..', control characters (escape sequences) and over-long names
-    reach the model as is."""
-    _FakeFTP.names = ["/3ds-mcp/.", "/3ds-mcp/..", "/3ds-mcp/a\x1b[31mred", "/3ds-mcp/x/..", "/3ds-mcp/ok.txt", "/3ds-mcp/" + "n" * 4000]
-    monkeypatch.setattr(ftplib, "FTP", _FakeFTP)
-    names = ftpls.FtplibLister("127.0.0.1").list_dir("/3ds-mcp")
-    assert "." not in names and ".." not in names
-    assert all(name.isprintable() and len(name) <= 255 for name in names)
-
-
-async def test_F16_ls_turns_a_dead_process_list_into_a_refusal_not_a_raw_error(env):
-    async def broken():
-        raise OSError("gdb down")
-
-    env.rig.gdb.processes = broken
-    with pytest.raises(Refused):
-        await env.sd.ls("sdmc:/3ds-mcp")

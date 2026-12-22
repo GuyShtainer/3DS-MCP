@@ -12,7 +12,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
+from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from tests.fakes.ftpd_model import ModelFtpd
 from tests.link.scripted import status_payload
 from tests.link.test_routing import KEY, SCALE, anyio_backend, det, make  # noqa: F401 - fixtures
@@ -55,7 +55,7 @@ class Rig:
         self.stub = FakeVFileStub({LOG: b"build-id: X\n"})
         self.rig = make_rig(loaded(where, CALIBRATED))
         self.folder = open_run(self.rig, where / "runs" / "r1")
-        sd = build_sdfiles(self.rig, self.stub, lister=FakeLister({"/3ds-mcp": ["testapp"]}))
+        sd = build_sdfiles(self.rig, self.stub)
         self.table = RouteTable(lambda: detection or stock_det(), lambda: 0.0)
         target = link.LinkTarget("127.0.0.1", KEY, console.port) if console is not None else None
         self.runner = LinkRunner(self.table, GrantView(), link_target=lambda: target,
