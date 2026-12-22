@@ -301,6 +301,8 @@ RESTART_RETRY_S = 120.0  # how long a restart that the console refuses is asked 
 RESTART_ASK_EVERY_S = 10.0
 TRIAL_BOOT_WAIT_S = 30.0  # a fresh PENDING that still shows 0 boots: the count is read again for this long
 HEALTH_S = 120.0
+BUSY_WAIT_S = 20.0  # a health file call the console answered BUSY (nothing done) is asked again for this long
+BUSY_POLL_S = 1.0
 WATCH_S = 660.0  # 300 s trial + 2 restarts of 120 s + 120 s
 WATCH_MORE_S = 300.0  # when nothing answered at WATCH_S
 POLL_S = 5.0
@@ -668,10 +670,10 @@ class _Run:
             ("keep-awake after the restart", lambda: self.lk.keep_awake(30).kind is ResultKind.OK),
             ("the screenshot", self._shot_ok),
             ("the test file write", lambda: self.fs.write(HEALTH_FILE, HEALTH_BYTE).kind is ResultKind.OK),
-            ("the test file read", lambda: self.fs.get(HEALTH_FILE, 16).value == HEALTH_BYTE),
-            ("the test file hash", self._hash_ok),
-            ("the test file delete", lambda: self.fs.delete(HEALTH_FILE).kind is ResultKind.OK),
-            ("the test file gone", lambda: self.fs.stat(HEALTH_FILE).code == "not_found"),
+            ("the test file read", lambda: self._again_if_busy(lambda: self.fs.get(HEALTH_FILE, 16), end).value == HEALTH_BYTE),
+            ("the test file hash", lambda: self._hash_ok(end)),
+            ("the test file delete", lambda: self._again_if_busy(lambda: self.fs.delete(HEALTH_FILE), end).kind is ResultKind.OK),
+            ("the test file gone", lambda: self._again_if_busy(lambda: self.fs.stat(HEALTH_FILE), end).code == "not_found"),
             ("the input arm", lambda: self.lk.arm(1).kind is ResultKind.OK),
             ("the input disarm", lambda: self.lk.arm(1, disarm=True).kind is ResultKind.OK),
             ("the ping", self._ping_ok),
@@ -693,8 +695,20 @@ class _Run:
         pixels = got.value.pixels  # type: ignore[attr-defined]
         return all(name in pixels and (pixels[name].width, pixels[name].height) in sizes for name, sizes in SCREEN_SIZES.items())
 
-    def _hash_ok(self) -> bool:
-        got = self.fs.hash(HEALTH_FILE)
+    def _again_if_busy(self, call: Callable[[], Settled], end: float) -> Settled:
+        """``call()``; while the console ANSWERED BUSY (an ERR reply: it did nothing, e.g. a read still closing; cmd_fs.c ``claim_req`` and
+        ``transfer_busy`` refuse before any work) ask again on the run's clock, for ``BUSY_WAIT_S`` or until ``end``. A timeout, a lost
+        connection or any other answer is returned at once. Only for the health file calls; never for 0x50, 0x52, 0x53 or a restart."""
+        limit = min(self.clock.now() + BUSY_WAIT_S, end)
+        while True:
+            got = call()
+            busy = got.kind is ResultKind.FAILED and got.code == "busy" and got.proof == "console_reply"
+            if not busy or self.clock.now() + BUSY_POLL_S > limit:
+                return got
+            self.clock.sleep(BUSY_POLL_S)
+
+    def _hash_ok(self, end: float) -> bool:
+        got = self._again_if_busy(lambda: self.fs.hash(HEALTH_FILE), end)
         return got.kind is ResultKind.OK and got.value == (hashlib.sha256(HEALTH_BYTE).hexdigest(), len(HEALTH_BYTE))
 
     def _ping_ok(self) -> bool:

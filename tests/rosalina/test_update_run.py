@@ -401,3 +401,45 @@ def test_a_ledger_write_that_fails_after_the_new_module_runs_is_settled_by_readi
     again = world.run()
     assert (sim.count("SELF_UPDATE"), sim.count("APPLY")) == sent[:2], again  # settled by reading, never applied a second time
     assert world.ledger().open is None
+
+
+# AU4d: the module answers BUSY (nothing done) to a file command sent right after another transfer; the health check asks again
+BUSY = ("err", frames.ErrorCode.BUSY, 0)
+
+
+@pytest.mark.parametrize("frame", ["FS_STAT", "FS_READ", "FS_HASH", "FS_DELETE"])
+def test_a_health_file_call_that_gets_busy_twice_is_asked_again_and_the_run_goes_on(world, frame):
+    world.sim.modes[frame] = [BUSY, BUSY, "ok"]
+    out = world.run()
+    ends_with(world, out, ResultKind.OK, "updated")
+    assert world.sim.count("COMMIT") == 1
+
+
+@pytest.fixture
+def health_says(monkeypatch):
+    """What each health check of the run returned (None = all passed)."""
+    said: list[str | None] = []
+    real = autoupdate._Run._health
+
+    def spy(self, began):
+        said.append(real(self, began))
+        return said[-1]
+
+    monkeypatch.setattr(autoupdate._Run, "_health", spy)
+    return said
+
+
+def test_a_health_file_call_that_stays_busy_fails_after_the_limit_with_its_name_and_no_commit(world, health_says):
+    world.sim.modes["FS_HASH"] = [BUSY]
+    world.run()
+    assert health_says == ["the test file hash"]
+    assert world.sim.count("COMMIT") == 0
+    asked = world.sim.count("FS_HASH")
+    assert 2 <= asked <= int(autoupdate.BUSY_WAIT_S / autoupdate.BUSY_POLL_S) + 2, asked  # asked again, but only for the limit
+
+
+def test_a_lost_connection_in_a_health_file_call_is_not_asked_again(world, health_says):
+    world.sim.modes["FS_HASH"] = ["drop"]
+    world.run()
+    assert health_says == ["the test file hash"]
+    assert world.sim.count("COMMIT") == 0 and world.sim.count("FS_HASH") <= 2, world.sim.count("FS_HASH")
