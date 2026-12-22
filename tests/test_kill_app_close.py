@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import anyio
 import pytest
 
@@ -9,6 +11,8 @@ from tests.fakes.gdb import StubProcess
 from tests.next_app_support import TITLE, next_app_rig
 from tests.test_launch_link import Man, counts, hooks
 from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.tools import end_catch_checked
+from threeds_mcp.install.link_launch import CLOSE_FROM_HOME_TEXT
 from threeds_mcp.server.results import Failed, Reason, Refused
 
 pytestmark = pytest.mark.anyio
@@ -24,6 +28,7 @@ async def test_uncaught_close_is_app_close_then_a_list_proof(isolated_env, tmp_p
         assert "0mcptest" not in rig.client._owned
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_app_close_ok_but_still_listed_is_false(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         c = counts()
@@ -40,6 +45,7 @@ async def test_app_close_ok_but_still_listed_is_false(isolated_env, tmp_path, mo
         assert await arming.kill(None, Man()) is False  # type: ignore[arg-type]  # a stale process the module cannot reach stays listed
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_close_error_propagates_and_keeps_ownership(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         c = counts()
@@ -80,6 +86,7 @@ async def test_kill_of_a_caught_app_goes_through_its_session(isolated_env, tmp_p
         assert c["close"] == [TITLE] and session.ended is not None and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_without_the_flag_the_client_refuses_app_close(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch, flag=False) as rig:
         with pytest.raises(Refused) as caught:
@@ -87,6 +94,7 @@ async def test_without_the_flag_the_client_refuses_app_close(isolated_env, tmp_p
         assert caught.value.reason is Reason.FLAG_OFF
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_stopped_next_app_catch_is_detached_before_any_close_and_never_killed(isolated_env, tmp_path, monkeypatch) -> None:
     """LF-7 ruling Q2 (review M2): ``D;pid`` goes out before the APP_CLOSE frame, and no ``vKill``/``k`` is sent anywhere."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
@@ -127,6 +135,7 @@ async def test_kill_of_a_fault_stopped_app_is_refused_with_no_detach_and_no_clos
         assert c["close"] == [] and rig.next.sent("D") == [] and session.ended is None and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_catch_end_close_runs_on_the_calling_tools_session_not_the_launch_one(isolated_env, tmp_path, monkeypatch) -> None:
     """LF-7c1 B2: the close of ``n3ds_catch_end(kill_if_stopped)`` gets the END call's GateSession (its effect mark, HOME press and deadline), never the finished launch one."""
     from threeds_mcp.gdb.tools import end_catch_checked  # noqa: PLC0415
@@ -157,17 +166,16 @@ async def test_n3ds_kill_budget_covers_two_closes_and_the_home_press(isolated_en
     from tests.catch_support import catch_client  # noqa: PLC0415
     from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
     from threeds_mcp.gdb import tools as gdb_tools  # noqa: PLC0415
-    from threeds_mcp.install import link_launch  # noqa: PLC0415
     from threeds_mcp.link import client as link_client  # noqa: PLC0415
     from threeds_mcp.server.linkrun import FILE_MARGIN_S  # noqa: PLC0415
 
     assert gdb_tools.APP_CLOSE_STEP_S >= link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S  # the copied numbers keep up with their sources
-    assert gdb_tools.HOME_STEP_S >= link_launch.CLOSE_HOME_SETTLE_S + 3.0
+    assert gdb_tools.HOME_STEP_S >= 1.5 + 3.0  # the formula keeps its HOME term (the touch route needs it)
     async with catch_client(tmp_path) as rig:
         console, rsp = rig.g.rig.console, rig.g.rig.console.calibration.param("rsp_timeout_s")
         linked = {s.name: s for s in build_gdb_tools(console, rig.g.client, link_hooks=gdb_tools.LinkHooks(None, None, None))}  # type: ignore[arg-type]
         stock = {s.name: s for s in build_gdb_tools(console, rig.g.client)}
-        need = 3 * rsp + 2 * (link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S) + link_launch.CLOSE_HOME_SETTLE_S + 3.0 + gdb_tools.LINK_STEP_S
+        need = 3 * rsp + 2 * (link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S) + gdb_tools.HOME_STEP_S + gdb_tools.LINK_STEP_S
         assert linked["n3ds_kill"].budget({}).deadline_s >= need
         assert stock["n3ds_kill"].budget({}).deadline_s == 4 * rsp
 
@@ -207,3 +215,224 @@ async def test_a_deadline_inside_the_catch_end_close_is_unknown_and_latched_neve
         assert c["close"] == [TITLE]
         assert text.startswith("LATCH SET") and "UNKNOWN" in text and "FAILED deadline" not in text, text
         assert gate.rig.guard.latch_reason, "the latch was not written"
+
+
+# ---- LF-CLOSE: the hooks carry a close refusal; n3ds_kill sends nothing and reads the process list ------------------------------
+def refusing(rig, c, **kw):
+    """The rig's hooks with the real refusal text set (the field the real ``build_link_hooks`` fills)."""
+    return dataclasses.replace(hooks(rig, c, **kw), close_refusal=CLOSE_FROM_HOME_TEXT)
+
+
+async def wait_stopped(session) -> None:
+    with anyio.fail_after(5):
+        while session.state != "stopped":
+            await anyio.sleep(0.02)
+
+
+async def test_kill_with_a_close_refusal_and_the_app_listed_is_refused_and_sends_nothing(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c, caught=False))
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        with pytest.raises(Refused) as caught:
+            await arming.kill(None, Man())  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and "HOME" in str(caught.value)
+        assert c["close"] == [] and rig.closed == 0 and rig.g.stub.sent("D") == [] and rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("k") == []
+        assert "0mcptest" in rig.client._owned and any(p.name == "0MCPTEST" for p in rig.g.stub.processes)
+
+
+async def test_kill_with_a_close_refusal_and_the_title_not_listed_is_ended(isolated_env, tmp_path, monkeypatch) -> None:
+    """The kit undo's "not listed => ended" path on the real arming and client: the human closed it from HOME, nothing is sent."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c, caught=False))
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        rig.g.stub.processes[:] = [p for p in rig.g.stub.processes if p.name != "0MCPTEST"]  # the hand close
+        assert await arming.kill(None, Man()) is True  # type: ignore[arg-type]
+        assert "0mcptest" not in rig.client._owned and c["close"] == [] and rig.closed == 0 and rig.g.stub.sent("D") == []
+
+
+async def test_kill_with_a_close_refusal_and_a_live_catch_of_it_is_refused_and_keeps_the_catch(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        session = rig.client.catch_session
+        with pytest.raises(Refused) as caught:
+            await arming.kill(None, Man())  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and "n3ds_catch_end" in str(caught.value)
+        assert session.ended is None and rig.client.catch_session is session and rig.next.sent("D") == [] and c["close"] == []
+
+
+async def test_catch_end_kill_if_stopped_on_a_breakpoint_with_a_close_refusal_refuses_before_the_detach(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_break(0x100010, pid=77)
+        session = rig.client.catch_session
+        await wait_stopped(session)
+        with pytest.raises(Refused) as caught:
+            await end_catch_checked(rig.client, arming, object(), kill_if_stopped=True)  # type: ignore[arg-type]
+        text = str(caught.value)
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and "n3ds_continue" in text and "n3ds_step_over_break" in text
+        assert rig.next.sent("D") == [] and session.state == "stopped" and session.ended is None
+        assert c["disarm"] == 0 and c["close"] == []  # no DISARM, no close
+
+
+async def test_catch_end_kill_if_stopped_on_a_fault_is_still_catch_stopped(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_fault(pid=77)
+        session = rig.client.catch_session
+        await wait_stopped(session)
+        with pytest.raises(Refused) as caught:
+            await end_catch_checked(rig.client, arming, object(), kill_if_stopped=True)  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.CATCH_STOPPED  # the new guard did not fire
+        assert rig.next.sent("D") == [] and session.ended is None and c["close"] == []
+
+
+async def test_catch_end_of_a_running_next_app_with_a_close_refusal_still_detaches(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, refusing(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        result = await end_catch_checked(rig.client, arming, object(), kill_if_stopped=True)  # type: ignore[arg-type]
+        assert not result.is_error and result.text.startswith("catch ended")
+        assert rig.next.sent("D") != [] and c["close"] == [] and rig.closed == 0
+
+
+# ---- CLOSE-SWITCH part B: the effect mark around the hand close -------------------------------------------------------------
+class MarkSession:
+    """Stands in for the gate session: records the effect mark that ``close_by_hand`` sets and clears."""
+
+    def __init__(self) -> None:
+        self.effect_pending: str | None = None
+        self.marks: list[tuple[str, object]] = []
+
+    def mark_effect_pending(self, text: str, reason=None) -> None:
+        self.effect_pending = text
+        self.marks.append((text, reason))
+
+    def clear_effect_pending(self) -> None:
+        self.effect_pending = None
+
+
+async def _hand_arming(rig, hand_close):
+    arming = LaunchArming(rig.client, dataclasses.replace(refusing(rig, counts(), caught=False), hand_close=hand_close))
+    await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+    return arming
+
+
+async def test_close_by_hand_marks_after_the_order_and_clears_only_when_the_fresh_list_was_read(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = MarkSession()
+        seen: list[str | None] = []
+        leave = rig.close_app()
+
+        async def hand_close(s, title):
+            seen.append(s.effect_pending)  # nothing is marked before the order is accepted
+            await leave()
+
+        arming = await _hand_arming(rig, hand_close)
+        assert await arming.close_by_hand(session, Man()) == "closed"  # type: ignore[arg-type]
+        assert seen == [None] and len(session.marks) == 1 and session.effect_pending is None
+
+
+async def test_close_by_hand_with_the_app_still_listed_answers_listed_and_clears_the_mark(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = MarkSession()
+
+        async def hand_close(s, title):
+            return None  # the order was accepted, the app stays
+
+        arming = await _hand_arming(rig, hand_close)
+        assert await arming.close_by_hand(session, Man()) == "listed"  # type: ignore[arg-type]
+        assert len(session.marks) == 1 and session.effect_pending is None
+
+
+async def test_close_by_hand_with_an_unreadable_second_list_is_unknown_and_the_mark_stays(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.gdb.client import GdbError  # noqa: PLC0415
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = MarkSession()
+
+        async def hand_close(s, title):
+            async def unreadable():
+                raise GdbError("the list cannot be read")
+
+            rig.client._list = unreadable  # type: ignore[method-assign]
+
+        arming = await _hand_arming(rig, hand_close)
+        with pytest.raises(Unknown):
+            await arming.close_by_hand(session, Man())  # type: ignore[arg-type]
+        assert session.effect_pending is not None
+
+
+async def test_a_deadline_between_the_close_order_and_the_fresh_list_is_unknown_and_latched_never_failed(isolated_env, tmp_path, monkeypatch) -> None:
+    from tests.server_helpers import build  # noqa: PLC0415
+    from threeds_mcp.server.deadlines import ToolBudget  # noqa: PLC0415
+    from threeds_mcp.server.spec import Kind, ToolSpec  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+
+        async def hand_close(s, title):
+            async def hangs():
+                await anyio.sleep_forever()
+
+            rig.client._list = hangs  # type: ignore[method-assign]  # the order was accepted, then the list never comes
+
+        arming = await _hand_arming(rig, hand_close)
+
+        async def n3ds_t_hand(session):
+            return await arming.close_by_hand(session, Man())  # type: ignore[arg-type]
+
+        gate = build(specs=[ToolSpec("n3ds_t_hand", n3ds_t_hand, Kind.CONSOLE, "", ToolBudget(0.3, 1.0))])
+        text = await gate.text("n3ds_t_hand")
+        assert text.startswith("LATCH SET") and "UNKNOWN" in text and "FAILED deadline" not in text, text
+        assert gate.rig.guard.latch_reason, "the latch was not written"
+
+
+# ---- CLOSE-SWITCH part B: only the client's own n3ds_kill call may send the close --------------------------------------------
+class CallSession(MarkSession):
+    """A gate session reduced to what ``n3ds_kill`` reads: its spec name and the call's ``by_client`` marker."""
+
+    def __init__(self, name: str, by_client: bool) -> None:
+        super().__init__()
+        from types import SimpleNamespace  # noqa: PLC0415
+
+        self.spec, self.call = SimpleNamespace(name=name), SimpleNamespace(by_client=by_client)
+
+
+async def _kill_as(rig, session) -> tuple[object, list[str]]:
+    from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
+
+    sent: list[str] = []
+    leave = rig.close_app()
+
+    async def hand_close(s, title):
+        sent.append(title)
+        await leave()
+
+    arming = await _hand_arming(rig, hand_close)
+    specs = {s.name: s for s in build_gdb_tools(rig.g.rig.console, rig.client, link_hooks=arming._hooks, arming=arming)}
+    return await specs["n3ds_kill"].fn(session, target="testapp"), sent
+
+
+async def test_n3ds_kill_sends_the_close_only_for_the_clients_own_call(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.server.results import CLOSED_CARD_TEXT  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        result, sent = await _kill_as(rig, CallSession("n3ds_kill", True))
+        assert not result.is_error and CLOSED_CARD_TEXT in result.text and sent == [TITLE]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(("name", "by_client"), [("n3ds_kill", False), ("n3ds_t_borrow", True)])
+async def test_n3ds_kill_refuses_a_call_that_is_not_the_clients_own_and_sends_nothing(isolated_env, tmp_path, monkeypatch, name, by_client) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        with pytest.raises(Refused) as caught:
+            await _kill_as(rig, CallSession(name, by_client))
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and rig.closed == 0

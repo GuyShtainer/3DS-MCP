@@ -167,6 +167,9 @@ class ConsoleBackend:
     """Plays inputs on the console under the explore call's gate session (``parent``). Implements ``model.Backend``."""
 
     name = "console"
+    # A person closes the app from HOME, never we (the link route answers n3ds_kill with REFUSED close_from_home while the app is listed), so
+    # every shrink test, verdict replay and paced replay, each of which needs a cold start, is skipped as "not confirmed" (n3ds_explore_emu).
+    cold_start_by_hand = True
 
     def __init__(
         self,
@@ -467,7 +470,9 @@ class ConsoleBackend:
         return RunLog(log, tuple(run.findings), run.end or "done", run.detail, len(run.sent), run.shots, run.hang_checks, run.outcome)
 
     async def reset(self) -> None:
-        """Bring the app to a cold start under a catch: ``n3ds_kill`` then ``n3ds_launch catch=true``, both soft.
+        """Bring the app to a cold start under a catch: ``n3ds_kill`` then ``n3ds_launch catch=true``, both soft. Only a launch route whose
+        close works gets past the kill: ``n3ds_kill`` reads the process list and is REFUSED ``close_from_home`` while the app is listed, so
+        on the link route this ends ``close_failed`` unless a person closed the app from HOME first (the explorer's shrink does not call it).
 
         A stopped fault is never reset (``ConsoleStop("stuck_stop")``). A close that leaves the app listed is ``close_failed``; a
         launch that fails is ``launch_failed``. An UNKNOWN child raises ``ConsoleLatched``."""

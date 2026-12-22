@@ -29,7 +29,7 @@ import anyio
 from threeds_mcp.recipes import evidence, predicates
 from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.recipes import schema as _schema
-from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
+from threeds_mcp.recipes.plan import CATCH_END_TOOL, QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.soak import soak_pass_entry
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
@@ -43,11 +43,13 @@ from threeds_mcp.server.deadlines import (
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_TRY_EVERY_S,
     DROPS_LINK_WAIT_S,
+    ASK_HUMAN_REPLY_MARGIN_S,
+    CLOSE_ASK_TIMEOUT_S,
     RECIPE_BOUNDARY_MARGIN_S,
     RECIPE_RUN_MAX_S,
 )
 from threeds_mcp.server.gate import GateSession, StepOutcome, StepTag, step_sent_state
-from threeds_mcp.server.results import Reason, ResultClass
+from threeds_mcp.server.results import APP_MAY_STILL_RUN_TEXT, CLOSE_FROM_HOME_TEXT, Reason, ResultClass, refused
 from threeds_mcp.server.spec import Kind
 
 Executor = Callable[[GateSession, PlannedCall, StepTag], Awaitable[StepOutcome]]
@@ -194,6 +196,8 @@ def gate_executor(gate: Any, specs: Mapping[str, Any]) -> Executor:
     """The real executor: ``Gate.run_step`` for the planned call's tool."""
 
     async def run(parent: GateSession, call: PlannedCall, tag: StepTag) -> StepOutcome:
+        if call.tool not in specs:  # LF-CLOSE FIX1: a leg the runner adds at run time (continue, step over) may be hidden by the group
+            return StepOutcome(refused(Reason.RECIPE_HIDDEN, f"{call.tool} is not registered on this server"), "", False, False)
         return await gate.run_step(parent, specs[call.tool], call.args, tag=tag)
 
     return run
@@ -211,6 +215,10 @@ _CRASH_ROW = re.compile(r"^(\d+) stop: (?:fault|svcbreak|other):")
 _STOP_ROW = re.compile(r"^(\d+) stop:")
 
 # PLAN 5.7 v6 try table: a try that ends this way means "not back yet, try again".
+_STOP_KIND = re.compile(r"^\d+ stop: (\w+):", re.MULTILINE)  # a stop row of n3ds_catch_log's body: the kind after "stop: "
+_LET_RUN = {"svcbreak": "n3ds_continue", "interrupt": "n3ds_continue", "breakpoint": "n3ds_step_over_break"}  # the kinds that can run on (DETACHABLE_STOPS)
+_FAULT_TEXT = ("the caught app is stopped on a fault and cannot be continued: hold the power button to restart the console "
+               "(n3ds_reboot is refused while the catch lives)")
 _TRY_AGAIN = frozenset({(ResultClass.REFUSED, Reason.LINK_UNREACHABLE), (ResultClass.REFUSED, Reason.NO_GO), (ResultClass.FAILED, Reason.LINK_LOST)})
 
 
@@ -339,6 +347,7 @@ class Runner:
         self.unproven: list[str] = []  # why the run cannot PASS although no stop rule fired (a finally step skipped or failed)
         self.soft_failed: list[str] = []  # rule 3: observations that failed with on_fail = "continue"
         self.latched: str | None = None
+        self._close_asked = False  # LF-CLOSE FIX1: the person is asked to close the app from HOME at most once per run
         self._touch_catch = touch_catch  # K23 (rev2 B1): the run's own live catch is touched at the end of each repeat pass
         self._repeat_t0: float | None = None  # monotonic start of pass 0; pass k's mark is this + k * every_s
         self._pass_log: list[dict[str, Any]] = []  # one entry per pass that ran (written to recipe/soak-passes.jsonl)
@@ -624,6 +633,13 @@ class Runner:
             return await self._ask_human(parent, item)
         if step.do == "crash_check" and calls is None:
             return await self._crash_check(parent, item)
+        if step.do == "close":
+            return await self._close(parent, item, calls)
+        return await self._run_calls(parent, item, calls)
+
+    async def _run_calls(self, parent: GateSession, item: PlannedStep, calls: tuple[PlannedCall, ...] | None) -> StepRecord:
+        """The generic body of ``_execute``: every planned call once, the first that is not OK ends the step."""
+        step = item.step
         todo = item.calls if calls is None else calls
         if step.do == "soak_summary" and self.folder is not None:  # K23: the tool reads this run's own folder
             todo = tuple(dataclasses.replace(c, args={**c.args, "run": self.folder.name}) for c in todo)
@@ -998,6 +1014,100 @@ class Runner:
             return self._ask_record(item, ResultClass.FAILED, Reason.HUMAN_NO, f"no answer of yes: {why}", sent=True, ids=tup)
         return self._ask_record(item, ResultClass.REFUSED, Reason.HUMAN_NO, f"no answer of yes: {why}", ids=tup)  # D7
 
+    # ---- close: the person closes the app from HOME (LF-CLOSE FIX1 A and C) -------------------------------------------------------
+    async def _close(self, parent: GateSession, item: PlannedStep, calls: tuple[PlannedCall, ...] | None) -> StepRecord:
+        """``close`` asks ``n3ds_kill``, which since LF-CLOSE only reads the process list. Refused ``close_from_home`` with a catch live:
+        end the catch first (a stopped one is let run on first), then ask again. Refused with no catch: ask the person once, then once more."""
+        first = await self._run_calls(parent, item, calls)
+        if first.cls is not ResultClass.REFUSED or first.reason is not Reason.CLOSE_FROM_HOME:
+            return first
+        state = await self._catch_state()
+        if state != "none":
+            ended = await self._release_catch(parent, item, state)
+            if ended is not None:  # the catch could not be ended: say so, the app may still run
+                return ended
+            again = await self._run_calls(parent, item, calls)
+            if again.cls is not ResultClass.REFUSED or again.reason is not Reason.CLOSE_FROM_HOME:
+                return dataclasses.replace(again, sent_state=True)
+            first = dataclasses.replace(again, sent_state=True)
+        return await self._close_by_hand(parent, item, first, calls)
+
+    async def _close_by_hand(self, parent: GateSession, item: PlannedStep, first: StepRecord, calls: tuple[PlannedCall, ...] | None) -> StepRecord:
+        """Ask once per run (guard confirm, the shared sentence), then run the close once more. Yes and gone is OK; anything else keeps the
+        refusal (UNPROVEN) and names the hand steps. In the finally the question is asked only when it fits the time left."""
+        def unproven(why: str) -> StepRecord:
+            return dataclasses.replace(first, text=f"{first.text}; {why}: {APP_MAY_STILL_RUN_TEXT}")
+
+        if self._close_asked:
+            return unproven("the person was already asked once in this run")
+        call_s = sum(c.budget_s for c in item.calls)
+        timeout = CLOSE_ASK_TIMEOUT_S
+        reserve = 0.0 if item.step.final else self.plan.finally_budget_s
+        if parent.time_left_s() < call_s + timeout + ASK_HUMAN_REPLY_MARGIN_S + reserve:
+            return unproven("there is no time left to ask")
+        self._close_asked = True
+        self.tags.add(Tag.HUMAN_STEP)
+        try:
+            yes, why = await self._ask(f"[{self.console_id}] {CLOSE_FROM_HOME_TEXT}. Answer yes when the app is closed.", timeout)
+        except Exception as exc:  # noqa: BLE001 - the guard failing is "unreachable", which is a no
+            yes, why = False, f"the guard did not answer ({type(exc).__name__})"
+        parent.absorb_class(ResultClass.OK if yes else ResultClass.REFUSED, Reason.HUMAN_NO, acts=False)
+        if not yes:
+            return unproven(f"no yes from the person ({why})")
+        second = await self._run_calls(parent, item, calls)
+        if second.cls is ResultClass.REFUSED and second.reason is Reason.CLOSE_FROM_HOME:
+            return dataclasses.replace(second, text=f"{second.text}; still listed after the yes: {APP_MAY_STILL_RUN_TEXT}")
+        return second
+
+    async def _release_catch(self, parent: GateSession, item: PlannedStep, state: str) -> StepRecord | None:
+        """End the run's catch with a plain ``catch_end`` (no kill). A stopped catch is let run on first: ``n3ds_continue`` (svcBreak,
+        interrupt) or ``n3ds_step_over_break`` (our own breakpoint); a fault stop is not continued. ``None`` when the catch is ended, else the
+        record that says why not (the app may still run, with what the person can do)."""
+        step = item.step
+        budget = max(c.budget_s for c in item.calls)
+        number = len(item.calls)
+        ids: list[str] = []
+        sent = False
+
+        def stuck(cls: ResultClass, reason: Reason | None, text: str) -> StepRecord:
+            return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids))
+
+        async def leg(tool: str, args: dict[str, Any]) -> tuple[ResultClass, Reason | None, str]:
+            nonlocal number
+            cls, reason, text, _data, cid = await self._child(parent, item, number, PlannedCall(tool, args, budget))
+            number += 1
+            ids.append(cid)
+            return cls, reason, text
+
+        if state == "stopped":
+            cls, reason, text = await leg("n3ds_catch_log", {"kind": "stops", "tail": 5})
+            if cls is not ResultClass.OK:
+                return stuck(cls, reason, f"{text}; {APP_MAY_STILL_RUN_TEXT}")
+            kinds = _STOP_KIND.findall(text)
+            tool = _LET_RUN.get(kinds[-1]) if kinds else None
+            if tool is None:
+                return stuck(ResultClass.REFUSED, Reason.CLOSE_FROM_HOME, f"{_FAULT_TEXT}; {APP_MAY_STILL_RUN_TEXT}")
+            cls, reason, text = await leg(tool, {})
+            if cls is not ResultClass.OK:
+                return stuck(cls, reason, f"the stopped app could not be let run ({text}); {APP_MAY_STILL_RUN_TEXT}")
+            sent = True
+        cls, reason, text = await leg(CATCH_END_TOOL, {"kill_if_stopped": False})
+        if cls is not ResultClass.OK:
+            return stuck(cls, reason, f"{text}; {APP_MAY_STILL_RUN_TEXT}")
+        self._catch_sent = False
+        self._crash_since = 0
+        return None
+
+    async def _release_stopped_finally(self, parent: GateSession, item: PlannedStep) -> StepRecord:
+        """The stopped order's ``catch_end`` with ``kill_if_stopped`` was refused ``close_from_home``: let the app run on and end the catch
+        plainly instead; the finally's ``close`` then asks the person. OK with the catch ended, or the record that says why not."""
+        why = await self._release_catch(parent, item, "stopped")
+        if why is not None:
+            return why
+        self.tracker.after("catch_end", "OK", False)
+        step = item.step
+        return StepRecord(step.index, step.id, step.do, True, ResultClass.OK, None, "the stopped app was let run on and the catch ended; the app may still run", True)
+
     def _after_main(self, item: PlannedStep, record: StepRecord) -> None:
         """PLAN 5.7 rules 1 to 4 for a main step."""
         step = item.step
@@ -1053,8 +1163,9 @@ class Runner:
                 why = f"manifest changed: {gone}"
             if why == _HALTED_OVERRIDE:
                 self.unproven.append("override not cleared")
-            if not why and parent.time_left_s() < item.budget_s:  # PLAN 5.4: before each finally step, its own budget must fit
-                why = f"no time: {parent.time_left_s():.0f} s left, the step needs {item.budget_s:.0f} s"
+            need = sum(c.budget_s for c in item.calls) if step.do == "close" else item.budget_s  # a close's question is asked only if it fits (FIX1 A)
+            if not why and parent.time_left_s() < need:  # PLAN 5.4: before each finally step, its own budget must fit
+                why = f"no time: {parent.time_left_s():.0f} s left, the step needs {need:.0f} s"
             if why:
                 self._record(new, StepRecord(step.index, step.id, step.do, True, ResultClass.OK, skipped=why))
                 if why.startswith(("no time", "an earlier")):
@@ -1064,6 +1175,10 @@ class Runner:
             if step.do == "catch_end" and stopped:  # S1: the finally passes kill_if_stopped only on CATCH_STOPPED (run-time)
                 calls = tuple(dataclasses.replace(c, args={**c.args, "kill_if_stopped": True}) for c in calls)
             record = await self._execute(parent, item, calls=calls)
+            if step.do == "catch_end" and stopped and record.cls is ResultClass.REFUSED and record.reason is Reason.CLOSE_FROM_HOME:
+                record = await self._release_stopped_finally(parent, item)  # LF-CLOSE FIX1 C: let it run on, end the catch, then the close asks
+                if record.cls is ResultClass.OK:
+                    stopped, state = False, "none"
             self._record(new, record)
             if step.do == "catch_end" and stopped:
                 kill = record.cls

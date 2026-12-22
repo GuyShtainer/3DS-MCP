@@ -189,8 +189,9 @@ class Dispatcher:
         return Plan(refusal=refused(Reason.CONSOLE_REQUIRED, f"{', '.join(owners)} each hold {what}: name one with console="))
 
     # ---- the call -----------------------------------------------------------------------
-    async def call(self, spec: ToolSpec, kwargs: Mapping[str, Any], console: str | None, tool_use_id: str | None) -> ToolResult:
-        """One tool call: fence once (SAFETY and CONSOLE only), pick the slot(s), run."""
+    async def call(self, spec: ToolSpec, kwargs: Mapping[str, Any], console: str | None, tool_use_id: str | None, *, by_client: bool = False) -> ToolResult:
+        """One tool call: fence once (SAFETY and CONSOLE only), pick the slot(s), run. ``by_client`` is True only for a call the client made
+        itself (the MCP tool function in ``registry.py``); it reaches a single-slot tool body on the fence token and nowhere else."""
         token: FenceToken | None = None
         if spec.kind is not Kind.LOCAL:
             checked = await self.primary.gate.fence_check(spec, tool_use_id)
@@ -223,6 +224,8 @@ class Dispatcher:
             return await self._fan(spec, kwargs, tool_use_id, token, plan)
         if plan.disabled and not plan.ids:
             return await self._fan(spec, kwargs, tool_use_id, token, plan)
+        if token is not None:
+            token.by_client = by_client
         return await self._run_on(self.slots[plan.ids[0]], spec, kwargs, tool_use_id, token)
 
     async def _group(self, spec: ToolSpec, kwargs: Mapping[str, Any], tool_use_id: str | None, token: FenceToken | None) -> ToolResult:

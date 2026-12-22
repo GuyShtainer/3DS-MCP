@@ -42,7 +42,7 @@ typedef void (*PxCopyHook)(unsigned long copy_index); /* called after each plat_
 
 #ifdef MCP_LAUNCH
 /* LF-1: the fake application launcher (plat.h plat_app_*). The defaults after px_fake_reset: ns:s usable, the debugger on, a launch
- * works and the application appears and attaches, a close works. The knobs set what goes wrong; the counters let a test prove that a
+ * works and the application appears and attaches (without MCP_APP_CLOSE a close is refused by the core, never reaching the platform; with it, plat_app_close is served). The knobs set what goes wrong; the counters let a test prove that a
  * failure path disarmed. No real waiting: with px.manual_time the wait moves the fake clock by what it would have waited. */
 typedef struct {
     int unavailable;       /* plat_app_available = 0 (ns:s cannot be opened at link start) */
@@ -54,9 +54,10 @@ typedef struct {
     int disarm_timeout;    /* LF-6b: plat_app_disarm answers PLAT_E_BUSY and leaves the arm */
     int uncaught;          /* the title runs but never attaches to the context (catch: PLAT_APP_UNCAUGHT) */
     uint64_t other_title;  /* another title launches instead of the asked-for one (and attaches, when armed) */
+    /* The three knobs and the counter of plat_app_close (MCP_APP_CLOSE; present in every host build so the struct is one size) */
     int close_stuck;       /* plat_app_close: the title is not gone at the end of the poll (PLAT_E_IO) */
     int32_t close_ns_err;  /* plat_app_close: the APT close order was refused with this (no kill) */
-    int home_route;        /* LF-7c1 B6: 1 = a HOME press was played, HOME is in front: the APT order is accepted. 0 (default) = the app is in front: the order is refused NS 0xC8A0CFF0 */
+    int home_route;        /* 1 = a HOME press was played, HOME is in front: the APT order is accepted. 0 (default) = the app is in front: the order is refused NS 0xC8A0CFF0 */
     int taken;             /* a client took the caught context (plat_app_taken) */
     uint32_t pid;          /* the process id the launch gets (default 0x42 when 0) */
     int armed;             /* state: a context is armed, not yet attached */

@@ -1141,6 +1141,7 @@ int plat_app_taken(void)
     return px.app.taken ? 1 : 0;
 }
 
+#ifdef MCP_APP_CLOSE
 int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
 {
     plat_mem_nolock("plat_app_close");
@@ -1176,6 +1177,7 @@ int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
     }
     return PLAT_OK;
 }
+#endif /* MCP_APP_CLOSE */
 #endif
 
 int plat_stop_link(void)

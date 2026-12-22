@@ -977,6 +977,10 @@ def _unknown(code: str, message: str) -> Settled:
     return Settled(ResultKind.UNKNOWN, code, "none", message)
 
 
+#: LF-CLOSE (LAUNCH-FIX-PLAN 7): no APP_CLOSE answer is ever OK; the process ending does not update HOME's record.
+HOME_UNPROVEN_TEXT = "APP_CLOSE was answered OK: the process ended; HOME's state is unproven: look at HOME and close the card from HOME"
+
+
 def settle_console_error(exc: ConsoleError) -> Settled:
     """Class of an ERR the console sent as the reply to a command (PLAN 9.3 rows 2 and 5): the reply itself proves what
     state the console is in, so FAILED with the console's code. A code this build does not know is UNKNOWN."""
@@ -1809,9 +1813,11 @@ class Link:
         return self.run(op, op_id + body_tail)
 
     def app_close(self, title_id: int, budget_s: float | None = None) -> Settled:
-        """APP_CLOSE of the running title. OK carries a ``frames.AppCloseReply`` in ``value``. A lost reply: done ok is OK only
-        when STATUS no longer names the title as running (still running: FAILED ``still_running``); started is asked again for 15 s
-        then UNKNOWN; started and a newer boot count is OK, the console restarted (``code`` ``ok``, ``proof`` ``boot_count:newer``)."""
+        """APP_CLOSE of the running title (the probe's; the host's tools never send it, LF-CLOSE). It is never OK: the process ending
+        proves nothing about HOME's card (R3C-DIAGNOSIS), so an OK from a build that still closes is UNKNOWN ``home_unproven`` with the
+        decoded ``frames.AppCloseReply`` kept in ``value``. A lost reply: done ok with STATUS no longer naming the title is the same
+        UNKNOWN (still running: FAILED ``still_running``); started is asked again for 15 s then UNKNOWN; started and a newer boot count
+        with STATUS not naming the title is UNKNOWN ``home_unproven`` too (a newer boot count is also a link restart)."""
         try:
             body_tail = frames.encode_app_close(bytes(frames.OP_ID_LEN), title_id)[frames.OP_ID_LEN :]
         except FrameError as exc:
@@ -1826,13 +1832,13 @@ class Link:
                 reply = frames.decode_app_close_reply(ok.reply)
             except FrameError as exc:
                 return _unknown("bad_reply", f"APP_CLOSE was answered OK; the reply could not be read: {exc}")
-            return Settled(ResultKind.OK, "ok", "console_reply", "APP_CLOSE done", ok.reply, value=reply)
+            return Settled(ResultKind.UNKNOWN, "home_unproven", "console_reply", HOME_UNPROVEN_TEXT, ok.reply, value=reply)
 
         def on_done_ok(status: frames.Status) -> Settled:
             if status.running_title is None:
                 return _unknown("running_title_unreadable", "APP_CLOSE finished on the console and STATUS does not say which title runs")
             if status.running_title != title_id:
-                return Settled(ResultKind.OK, "ok", "op_query:done_ok+status", "APP_CLOSE finished and STATUS no longer names the title")
+                return _unknown("home_unproven", HOME_UNPROVEN_TEXT)
             return _failed("still_running", "op_query:done_ok+status", "APP_CLOSE finished on the console but STATUS still names the title as running")
 
         def on_new_boot(status: frames.Status) -> Settled:
@@ -1841,7 +1847,7 @@ class Link:
                 return _unknown("running_title_unreadable", "APP_CLOSE started, the link restarted since, and STATUS does not say which title runs")
             if status.running_title == title_id:
                 return _unknown("started_new_boot", "APP_CLOSE started, the link restarted since and STATUS still names the title as running")
-            return Settled(ResultKind.OK, "ok", "boot_count:newer+status", "APP_CLOSE started, the link restarted since and STATUS no longer names the title as running")
+            return _unknown("home_unproven", HOME_UNPROVEN_TEXT)
 
         op = Op(op_id, "APP_CLOSE", frames.T_APP_CLOSE, verify=verify, on_done_ok=on_done_ok, ask_again=True,
                 ask_again_s=APP_CLOSE_ASK_S, budget_end=budget_end,

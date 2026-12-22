@@ -86,6 +86,8 @@ MAX_ACTIONS_CAP = 20000
 CONSOLE_CAPS = {"max_replays": 120, "shrink_s": 1800}
 EMU_CAPS = {"max_replays": 400, "shrink_s": 3600}
 TARGET_KINDS = ("fault", "panic", "hang", "user_break", "exit")
+COLD_START_BY_HAND = ("a console run cannot restart the app by itself (only a person closes it, from HOME), so its shrink and replays are "
+                      "skipped as not confirmed; the run, its finding and its log are kept; shrink the same seed with n3ds_explore_emu")
 CONSOLE_SHRINKABLE = ("panic", "hang", "user_break", "exit")  # a fault stays stopped on the console (B1): the emulator shrinks it
 WATCH_S = {"hang": 15.0, "other": 5.0}
 EMU_WATCH_S = 2.0
@@ -447,6 +449,10 @@ async def _shrink_finding(
     cut = cut_at(log, found.at_ms)
     start = dataclasses.replace(log, sent=cut, events=())
     watch = WATCH_S["hang" if found.kind == "hang" else "other"] if console else EMU_WATCH_S
+    if console and getattr(backend, "cold_start_by_hand", False):  # every test below starts with a cold start, which needs a hand
+        skipped = {"from": len(cut), "to": len(cut), "replays": 0, "wall_s": 0.0, "stopped_by": "cold_start_by_hand",
+                   "paced": "not_run (cold start by hand)", "detail": COLD_START_BY_HAND}  # fmt: skip
+        return start, skipped, NOT_CONFIRMED
     if console and found.kind not in CONSOLE_SHRINKABLE:
         row: dict[str, Any] = {"from": len(cut), "to": len(cut), "replays": 0, "wall_s": 0.0, "stopped_by": "fault_on_console"}
         paced = await _paced(backend, start, found, watch, _soft_left_s(plan, clock)) if hasattr(backend, "paced_replay") else "not_run"
@@ -595,6 +601,10 @@ def _verdict_result(run: RunLog, rows: list[dict[str, Any]], data: dict[str, Any
         return failed(Reason.APP_NOT_RUNNING, f"{text}: the launch failed ({run.detail[:120]})", **data)
     if run.stopped_by == INPUT_FAILED:
         return failed(Reason.PLAY_FAILED, f"{text}: an input failed ({run.detail[:120]})", **data)
+    if any(r.get("shrink", {}).get("stopped_by") == "cold_start_by_hand" for r in rows):
+        text += "; " + COLD_START_BY_HAND
+        if any(r.get("kind") == "fault" for r in rows):
+            text += "; a fault stays stopped on the console: " + STOPPED_EXITS
     if any(r.get("shrink", {}).get("stopped_by") == "fault_on_console" for r in rows):
         text += "; a fault stays stopped on the console: " + STOPPED_EXITS
     return ok(text, **data)
@@ -613,6 +623,8 @@ def build_explore_tools(services: Callable[[], ExploreServices]) -> list[ToolSpe
     ) -> ToolResult:  # fmt: skip
         """Press random buttons, touch a grid and play chords on a test app under a catch; find a fault, panic or hang, shrink the input
         log to the smallest one that fails the same way, and save it as a recipe. Sends only inputs, shots and hang checks, never HOME.
+        Each shrink test, verdict replay and paced replay needs a cold start, and only a person closes the app (from HOME), so on the
+        console the run goes on and keeps its finding and log but its shrink is skipped as "not confirmed": shrink with `n3ds_explore_emu`.
         An app with a save is backed up first. Refused when the app is already running or the HOME-menu template is missing."""
         svc = services()
         args = {"app": app, "seconds": seconds, "seed": seed, "weights": weights, "chords": chords, "ban": ban, "touch_grid": touch_grid,

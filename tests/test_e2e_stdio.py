@@ -126,10 +126,13 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "edges.csv" in text, text
         text = await rig.call("n3ds_rm", path=OWN)
         assert text.startswith("OK") and OWN not in rig.vfile.files, text
+        text = await rig.call("n3ds_kill", target="testapp")  # LF-CLOSE: nothing is sent; the app is still listed
+        assert text.startswith("REFUSED") and "close it from HOME" in text, text
+        assert rig.link is not None and frames.T_APP_CLOSE not in rig.link.frames_seen, "a close frame was sent"
+        assert rig.link.close_refusals == 0 and not rig.link.home_front
+        rig.stub.processes[:] = [p for p in rig.stub.processes if p.name != "0MCPTEST"]  # stands in for the hand close (the line the fake's close handler runs)
         text = await rig.call("n3ds_kill", target="testapp")
-        assert text.startswith("OK"), text
-        assert rig.link is not None and frames.T_APP_CLOSE in rig.link.frames_seen, "the kill did not go through APP_CLOSE"
-        assert rig.link.close_refusals == 1 and rig.link.home_front, "LF-7c1 B6: the first close was refused (app in front), a HOME press followed, the second was accepted"
+        assert text.startswith("OK") and "not running" in text, text
         text = await rig.call("n3ds_save_copy", app="testapp")  # the app is gone after the kill (the test app has no saves)
         assert text.startswith("OK") and "0 of 0" in text, text
         text = await rig.call("n3ds_save_copy", app="saveapp")  # a real save through the wired tool, facade and gate
@@ -429,3 +432,25 @@ async def test_cia_inspect_over_stdio_on_a_synthetic_cia(isolated_env):
         # a local tool sends nothing to the console: no input packet, no latch
         assert not rig.ir.snapshot()
         assert '"set": false' in await rig.call("n3ds_status")
+
+
+async def test_the_close_switch_on_makes_the_direct_kill_close_the_app_over_stdio(isolated_env):
+    """CLOSE-SWITCH part B end to end: ``app_close = true`` in console.toml, the module with its switch on (the fake): the client's own
+    ``n3ds_kill`` presses HOME, closes, and proves the app gone from a fresh process list; the HOME-card fault is named in the reply."""
+    from threeds_mcp.config import console_toml_path  # noqa: PLC0415
+    from threeds_mcp.server.results import CLOSED_CARD_TEXT  # noqa: PLC0415
+
+    write_state(calibration=calibration_toml())
+    with console_toml_path().open("a", encoding="utf-8") as handle:
+        handle.write("\napp_close = true\n")
+    async with e2e_server(launch_link=True) as rig:
+        await accept_testapp(rig)
+        rig.stub.processes[:] = [p for p in rig.stub.processes if p.name != "0MCPTEST"]  # not running yet: the launch below starts it
+        text = await rig.call("n3ds_launch")
+        assert text.startswith("OK"), text
+        assert (await rig.call("n3ds_context", name="test_app")).startswith("OK")  # answers the guard question: a HOME press is allowed
+        text = await rig.call("n3ds_kill", target="testapp")
+        assert text.startswith("OK") and CLOSED_CARD_TEXT in text, text
+        assert rig.link is not None and rig.link.frames_seen.count(frames.T_APP_CLOSE) == 2, rig.link.frames_seen
+        assert rig.link.close_refusals == 1 and rig.link.home_front
+        assert not any(p.name == "0MCPTEST" for p in rig.stub.processes)

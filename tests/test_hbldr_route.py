@@ -185,7 +185,7 @@ async def test_a_caught_kill_of_any_other_application_is_refused_as_before():
         session = SimpleNamespace(mode="vrun", state="running")
         with pytest.raises(Refused) as caught:
             await g.client._kill_caught(session, other)  # noqa: SLF001
-        assert caught.value.reason is Reason.FLAG_OFF and "APP_CLOSE" in str(caught.value)
+        assert caught.value.reason is Reason.FLAG_OFF and "closes are refused" in str(caught.value) and "close it from HOME" in str(caught.value)
         fence.release("hbhost")  # the host, with no run owning it, is refused the same way
         with pytest.raises(Refused) as unowned:
             await g.client._kill_caught(session, HOST)  # noqa: SLF001

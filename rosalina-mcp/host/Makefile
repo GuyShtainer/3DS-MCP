@@ -67,12 +67,15 @@ TESTS += test_arm test_arm_off
 
 # LF-1: launching and closing an SD application (the fake launcher is in plat_posix.c) and the build without MCP_LAUNCH
 TESTS += test_app test_app_off test_app_glue
+# MCP_APP_CLOSE (a debug build only, never a release): the same two test files with the switch on, so the core is tested both ways;
+# the fake console is built with it too (a compile check of its --app-home-route and --app-close-stuck)
+TESTS += test_app_close test_app_glue_close
 
 # UPD-SWAP: the module file swap guard (src/glue/mcp_swap.h)
 TESTS += test_swap
 
 .PHONY: test clean tsan bench
-test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
+test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole $(BUILD)/fakeconsole_close
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || { echo "FAIL $$t: exit $$?"; exit 1; }; done
 	@echo "host tests green"
 
@@ -212,6 +215,15 @@ $(BUILD)/test_app_off: test_app_off.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app_off.c $(M1S1_CORE_NOAPP) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_app: test_app.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_app_close: CFLAGS += -DMCP_APP_CLOSE
+$(BUILD)/test_app_close: test_app.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_app.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_app_glue_close: CFLAGS += -DMCP_APP_CLOSE
+$(BUILD)/test_app_glue_close: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
+$(BUILD)/fakeconsole_close: CFLAGS += -DMCP_APP_CLOSE -DMCP_JPEG_FORCE32
+$(BUILD)/fakeconsole_close: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # LF-2B: the console glue mcp_app.c compiled on the host against a model of the debugger contexts and PM (glue_stub/)
 $(BUILD)/test_app_glue: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c

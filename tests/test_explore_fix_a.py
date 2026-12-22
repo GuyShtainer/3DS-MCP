@@ -142,7 +142,7 @@ def test_m4_launch_and_backup_time_count_in_the_total() -> None:
 
 # ------------------------------------------------------------------------------------------------------------------------ M5
 async def test_m5_a_replay_that_leaves_the_app_stops_the_shrink(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", tuple(Sent(Action("press", {"buttons": ["A"], "hold_ms": 100}, 200), 500 + 2000 * i, "OK") for i in range(6)), ())
 
@@ -158,7 +158,7 @@ async def test_m5_a_replay_that_leaves_the_app_stops_the_shrink(isolated_env: An
 
 async def test_b1_a_replay_shorter_than_shot_every_s_still_looks_for_home(isolated_env: Any, tmp_path: Path) -> None:
     """B2 fix C B1: the app is at HOME from the first press and the replay ends long before the first due shot (50 s)."""
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", tuple(Sent(Action("press", {"buttons": ["A"], "hold_ms": 100}, 200), 500 + 300 * i, "OK") for i in range(2)), ())
 
@@ -306,7 +306,7 @@ def test_m1_a_symbol_less_hang_is_named_by_its_pcs() -> None:
 
 
 async def test_m1_a_hang_with_no_name_is_not_a_finding(isolated_env: Any, tmp_path: Path) -> None:
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     chord = Action("chord", {"buttons": ["ZL", "ZR", "B"], "hold_ms": 100}, 400)  # the chord that hangs the fake app
     log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (Sent(chord, 500, "OK"),), ())

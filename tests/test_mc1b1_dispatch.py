@@ -259,3 +259,13 @@ def test_the_console_context_is_scoped():
     with using_console("n2"):
         assert current_console_id() == "n2"
     assert current_console_id() == "n1"
+
+
+# ------------------------------------------------------------------------------------------------ CLOSE-SWITCH part B: the by_client marker
+async def test_the_marker_is_true_only_for_the_direct_call_and_false_for_every_other_caller():
+    """``Dispatcher.call(by_client=True)`` (the MCP tool function) marks its one token; a runner's plain ``call`` leaves it False."""
+    d = dispatcher(("n1",))
+    await d.call(spec_of("n3ds_kill"), {}, None, "u1", by_client=True)
+    await d.call(spec_of("n3ds_kill"), {}, None, "u2")
+    marks = [token.by_client for _, token, _ in d.slots["n1"].registry.calls]
+    assert marks == [True, False]

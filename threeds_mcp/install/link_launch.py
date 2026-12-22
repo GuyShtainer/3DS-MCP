@@ -8,8 +8,9 @@
 - ``disarm``: DISARM the debugger. A lost-reply settle reads STATUS byte 111 instead (2 = by the link): ``_started_by_link``
   knows both forms.
 
-LF-4 adds two more, ``launch_app`` and ``close_app`` (LAUNCH-FIX-PLAN M6): APP_LAUNCH and APP_CLOSE through ``Link.app_launch`` and
-``Link.app_close`` (LF-3). Their Settled results map to the four kinds: OK returns, REFUSED raises ``Refused``, FAILED raises ``Failed``,
+LF-4 adds two more, ``launch_app`` and ``close_app`` (LAUNCH-FIX-PLAN M6): ``launch_app`` is APP_LAUNCH through ``Link.app_launch`` (LF-3);
+``close_app`` sends nothing since LF-CLOSE (4.4): it raises REFUSED ``close_from_home``. ``hand_close`` (CLOSE-SWITCH part B) is the one close that is sent: built only
+when ``app_close = true`` in console.toml, and called only by an ``n3ds_kill`` the client made itself (``arming.close_by_hand``). The Settled results of a launch map to the four kinds: OK returns, REFUSED raises ``Refused``, FAILED raises ``Failed``,
 UNKNOWN raises ``Unknown`` (latches). The orchestration (the BASE+3 connect, the settle by OP_QUERY) is not here: the Link settles its own
 frames, and ``gdb/arming.py`` connects only after an OK with ``caught`` = 1.
 
@@ -25,18 +26,20 @@ from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.input.tools import home_script
 from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
 from threeds_mcp.link.armstate import started_by_link as _started_by_link
 from threeds_mcp.link.armstate import with_low_memory
 from threeds_mcp.link.detect import CAP_APP_LAUNCH, CAP_ARM, CAP_TITLE_LIST
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
-from threeds_mcp.server.results import Failed, Reason, Refused, Unknown, ok
+from threeds_mcp.server.results import CLOSE_FROM_HOME_TEXT, MODULE_CLOSE_OFF_TEXT, Failed, Reason, Refused, Unknown, ok
 
 DEBUGGER_BIT = 2
 APP_WAIT_MS = 15000  # the frame's wait (1000..30000): the host deadline is this plus 10 s (plan 4.3)
 APP_MODE_NS = 0  # route A: NS LaunchApplication
 GDB_PID_OFFSET = 1  # Luma's GDB pid is the kernel pid + 1 on a multiprocess session (sysmodules/rosalina/include/gdb/thread.h:12-20); the host always sends qSupported:multiprocess+
-CLOSE_HOME_SETTLE_S = 1.5  # after the HOME press, before the second APP_CLOSE: the app is sent to the background
+# LF-CLOSE: the one text of every refusal of a close is ``CLOSE_FROM_HOME_TEXT`` (server/results.py).
+CLOSE_HOME_SETTLE_S = 1.5  # hand_close: after the HOME press, before the second APP_CLOSE: the app is sent to the background
 APP_IO_ORDERED = 0x4503  # APP_CLOSE FAILED io detail: the order was accepted, the title was not gone in 5 s (PROTOCOL.md, LF-7a)
 RM_APPLET = 51  # the 3DS result-code module of the APT service (libctru result.h RM_APPLET)
 CLOSE_STAYED_FRONT_TEXT = "the app stayed in front after HOME; close it from HOME"
@@ -52,7 +55,8 @@ def _gdb_pid(kernel_pid: int) -> int:
 _KEPT_REFUSALS = {"perm_off": Reason.FLAG_OFF, "not_owned": Reason.NOT_OWNED}  # the console refused before it changed anything
 
 
-def build_link_hooks(runner: LinkRunner) -> LinkHooks:
+def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHooks:
+    """The hooks of the link route. ``app_close`` (``app_close = true`` in console.toml, read once by the wiring) adds ``hand_close``; off, the field is None."""
     async def one(session: GateSession, tool: str, bit: int, call, effect: str | None) -> link.Settled | None:  # noqa: ANN001
         """One link call, or None when the link route is not there for it (a stock console, no capability)."""
         decision = await runner.decide(tool, bit=bit, link_only=True)
@@ -127,13 +131,21 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
             return AppStart(caught=True, pid=0)  # the caller matches the BASE+3 stop pid against osdata, else UNKNOWN
         return AppStart(caught=bool(getattr(value, "caught", False)), pid=_gdb_pid(int(getattr(value, "pid", 0))))
 
+    async def close_app(session: GateSession, title_id_hex: str) -> None:
+        """LF-CLOSE: no close is sent behind HOME's back, no HOME is pressed; the human closes the app from HOME."""
+        raise Refused(Reason.CLOSE_FROM_HOME, CLOSE_FROM_HOME_TEXT)
+
     def is_ns_refusal(got: link.Settled | None) -> bool:
         """APP_CLOSE FAILED ``NS`` whose detail is an APT result (failure bit set, module RM_APPLET): the module's APT order was refused
         because the app is in front (LF-7a; LF-7c1 B5). Any other NS failure (a service that would not open, a bad handle) is not this
-        refusal: no HOME press, it is reported as it is. The exact APT code is recorded by sitting row R3a; the module pin is enough until then."""
+        refusal: no HOME press, it is reported as it is."""
         if got is None or got.kind is not link.ResultKind.FAILED or got.code != "ns":
             return False
         return bool(got.detail & 0x80000000) and ((got.detail >> 10) & 0xFF) == RM_APPLET
+
+    def is_module_close_off(got: link.Settled | None) -> bool:
+        """APP_CLOSE FAILED ``policy`` 0x4504: the module answered every close with its refusal, so it was built without the close switch."""
+        return got is not None and got.kind is link.ResultKind.FAILED and got.code == "policy" and got.detail == frames.APP_REFUSE_HOME
 
     def check_still_running(got: link.Settled | None) -> None:
         """FAILED ``io`` 0x4503: the order was accepted and the app did not go within 5 s (LF-7a); the host cannot kill it."""
@@ -143,11 +155,15 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
     async def close_once(session: GateSession, title: int) -> link.Settled | None:
         return await one(session, "n3ds_kill", CAP_APP_LAUNCH, lambda lk, b: lk.app_close(title, budget_s=b), "close the application")
 
-    async def close_app(session: GateSession, title_id_hex: str) -> None:
-        """APP_CLOSE; if the module's order is refused (the app is in front), one HOME press and one more APP_CLOSE (ruling Q3). Nothing
-        is OK unless the module said OK; no kill, no second HOME."""
+    async def hand_close(session: GateSession, title_id_hex: str) -> None:
+        """CLOSE-SWITCH part B: APP_CLOSE; if the module's order is refused (the app is in front), one HOME press and one more APP_CLOSE
+        (at most one HOME and two close frames). Returns when the order was accepted: the module's answer is UNKNOWN ``home_unproven``
+        (the process ending proves nothing about HOME's card), and the caller proves "gone" with a fresh process list. Every other
+        UNKNOWN is raised as ``Unknown``; a module without the switch (POLICY 0x4504) is REFUSED with no HOME press and no second frame."""
         title = int(title_id_hex, 16)
         got = await close_once(session, title)
+        if is_module_close_off(got):
+            raise Refused(Reason.CLOSE_FROM_HOME, MODULE_CLOSE_OFF_TEXT)
         if is_ns_refusal(got):
             outcome = await session.play(home_script(session))
             if not outcome.ok:
@@ -157,9 +173,12 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
             if is_ns_refusal(got):
                 raise Failed(Reason.LINK_ERROR, f"APP_CLOSE: {CLOSE_STAYED_FRONT_TEXT}")
         check_still_running(got)
+        if got is not None and got.kind is link.ResultKind.UNKNOWN and got.code == "home_unproven":
+            return
         raise_for(got, "APP_CLOSE")
 
-    return LinkHooks(owned=owned, arm=arm, disarm=disarm, launch_app=launch_app, close_app=close_app)
+    return LinkHooks(owned=owned, arm=arm, disarm=disarm, launch_app=launch_app, close_app=close_app, close_refusal=CLOSE_FROM_HOME_TEXT,
+                     hand_close=hand_close if app_close else None)
 
 
 __all__ = ["build_link_hooks"]

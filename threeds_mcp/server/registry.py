@@ -200,7 +200,7 @@ class Registry:
             if dispatcher is not None:
                 console = (kwargs.get("console") if native_console else kwargs.pop("console", None)) if takes_console else None
                 use_id = tool_use_id_of(kwargs.pop("mcp_ctx", None)) if gated else None
-                return to_call_tool_result(await dispatcher.call(spec, kwargs, console, use_id))
+                return to_call_tool_result(await dispatcher.call(spec, kwargs, console, use_id, by_client=True))  # the only caller that says True
             if not gated:
                 return to_call_tool_result(await spec.fn(**kwargs))
             tool_use_id = tool_use_id_of(kwargs.pop("mcp_ctx", None))
