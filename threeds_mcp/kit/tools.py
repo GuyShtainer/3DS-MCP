@@ -135,10 +135,18 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
             try:
                 ended = await d.kill(session, manifest)
             except Refused as exc:
-                if exc.reason is not Reason.CLOSE_FROM_HOME:  # LF-CLOSE: the title is still listed and closes are refused: it is not ended
+                if exc.reason is Reason.CLOSE_FROM_HOME:  # LF-CLOSE: the title is still listed and closes are refused: it is not ended
+                    ended = False
+                elif exc.reason is Reason.BAD_ARGUMENT:
+                    # LF-CLOSE-FIX1 H: a title this run launched leaves the client's owned set only when a fresh process list showed it
+                    # gone (the person closed it from HOME and ``n3ds_kill`` saw that), so the client says "not launched by this server":
+                    # that is ended. A list that cannot be read is another reason and still raises.
+                    ended = True
+                else:
                     raise
-                ended = False
-            if not ended:
+            if ended:
+                launched.pop(title, None)  # ended once: a second undo (the first one's later kit step failed) does not look for it again
+            else:
                 stuck.append(manifest.name)
         return stuck
 

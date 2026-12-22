@@ -461,3 +461,74 @@ async def test_a_title_list_failure_or_an_absent_title_counts_as_not_owned(tmp_p
     with pytest.raises(Refused) as caught:
         await run(r, {"code.ips": local["ips"]}, app="own-app")
     assert caught.value.reason is Reason.KIT_REFUSED and r.rig.app.mod_writes == [] and r.guard.asked == []
+
+
+# ---- LF-CLOSE-FIX1 H: the kit undo with the real arming and the real ``confirm_closed`` -------------------------------------------
+async def _real_kill_rig(r, rig, monkeypatch_calls):
+    """Wire ``deps.kill`` to the real ``LaunchArming.kill`` (closes refused) over the next-app rig's client; the title is launched there."""
+    from tests.test_kill_app_close import refusing  # noqa: PLC0415
+    from tests.test_launch_link import Man, counts  # noqa: PLC0415
+    from threeds_mcp.gdb.arming import LaunchArming  # noqa: PLC0415
+
+    arming = LaunchArming(rig.client, refusing(rig, counts(), caught=False))
+    await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+
+    async def kill(session, manifest):
+        monkeypatch_calls.append(manifest.name)
+        return await arming.kill(None, Man())  # type: ignore[arg-type]
+
+    r.deps.kill = kill
+    return arming, Man
+
+
+async def test_undo_all_after_a_hand_close_and_n3ds_kill_works_with_the_real_confirm_closed(isolated_env, tmp_path, monkeypatch, local):
+    from tests.next_app_support import next_app_rig  # noqa: PLC0415
+
+    r = make(tmp_path)
+    await run(r, {"a.bin": local["rom"]})
+    calls: list[str] = []
+    async with next_app_rig(tmp_path / "gdb", monkeypatch) as rig:
+        arming, Man = await _real_kill_rig(r, rig, calls)
+        rig.g.stub.processes[:] = [p for p in rig.g.stub.processes if p.name != "0MCPTEST"]  # the person closed it from HOME
+        assert await arming.kill(None, Man()) is True  # n3ds_kill saw it gone: the client forgot the title
+        result = await r.tools["n3ds_kit_status"](SESSION, undo_all=True)
+        assert result.cls is ResultClass.OK and "stuck" not in result.data and "not undone" not in result.text
+        assert r.rig.app.card.get(f"/luma/titles/{LISTED}/romfs/a.bin") is None and r.ledger.live_effects("n1", LISTED) == []
+
+
+async def test_an_undo_all_whose_later_kit_step_failed_works_the_second_time(isolated_env, tmp_path, monkeypatch, local):
+    from tests.next_app_support import next_app_rig  # noqa: PLC0415
+
+    r = make(tmp_path)
+    await run(r, {"a.bin": local["rom"]})
+    calls: list[str] = []
+    async with next_app_rig(tmp_path / "gdb", monkeypatch) as rig:
+        _, _ = await _real_kill_rig(r, rig, calls)
+        rig.g.stub.processes[:] = [p for p in rig.g.stub.processes if p.name != "0MCPTEST"]
+        real_status = r.client.status
+        failures = [True]
+
+        async def status(session, undo_all=False):
+            if failures:
+                failures.clear()
+                raise OSError("the kit step failed")
+            return await real_status(session, undo_all=undo_all)
+
+        r.client.status = status  # type: ignore[method-assign]
+        with pytest.raises(OSError):
+            await r.tools["n3ds_kit_status"](SESSION, undo_all=True)
+        second = await r.tools["n3ds_kit_status"](SESSION, undo_all=True)
+        assert second.cls is ResultClass.OK and "not undone" not in second.text
+        assert calls == ["listed-app"]  # the ended title was dropped: the second undo did not look for it again
+
+
+async def test_an_undo_all_with_an_unreadable_process_list_still_raises(tmp_path, local):
+    r = make(tmp_path)
+    await run(r, {"a.bin": local["rom"]})
+
+    async def kill(session, manifest):
+        raise Refused(Reason.GDB_UNAVAILABLE, "the process list cannot be read")
+
+    r.deps.kill = kill
+    with pytest.raises(Refused):
+        await r.tools["n3ds_kit_status"](SESSION, undo_all=True)
