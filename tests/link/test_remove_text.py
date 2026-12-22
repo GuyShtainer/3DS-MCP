@@ -152,7 +152,7 @@ def _remove_scripted():
 def _remove_run(console, **kw):
     out, err = io.StringIO(), io.StringIO()
     code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), assume_yes=True,
-                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0), **kw)
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0), **kw)
     return code, out.getvalue(), err.getvalue()
 
 

@@ -7,16 +7,16 @@ from __future__ import annotations
 
 import hashlib
 import struct
-import time
 from collections.abc import Callable
 
+from tests.link import waitclock
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
 from threeds_mcp.link import frames
 from threeds_mcp.link.frames import TrialState as S
 
 KEY = bytes(range(70, 102))
 CAPS = 3 | 1 << 16
-SCALE = 40.0  # a connect window of 30 s is 0.75 s real: 200 failed STATUS reads under a Mac load of 50+
+SCALE = 40.0  # the client's WaitClock factor: a counted wait of 30 clock s for a silent console takes 0.75 s real
 NAMES = {frames.T_STATUS: "STATUS", frames.T_KEEP_AWAKE: "KEEP_AWAKE", frames.T_SELF_UPDATE: "SELF_UPDATE",
          frames.T_UPDATE_APPLY: "APPLY", frames.T_UPDATE_COMMIT: "COMMIT", frames.T_REBOOT: "REBOOT", frames.T_OP_QUERY: "OP_QUERY",
          frames.T_SHOT: "SHOT", frames.T_ARM: "ARM", frames.T_DISARM: "DISARM", frames.T_FS_STAT: "FS_STAT", frames.T_FS_READ: "FS_READ",
@@ -63,7 +63,7 @@ class Sim:
     def note(self, frame_type: int) -> str:
         name = NAMES.get(frame_type, hex(frame_type))
         self.seen.append(name)
-        self.times.setdefault(name, []).append(time.monotonic() * SCALE)
+        self.times.setdefault(name, []).append(waitclock.line_now())
         hook = self.hooks.get(name)
         if hook is not None:
             hook(self)

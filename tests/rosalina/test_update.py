@@ -387,7 +387,7 @@ def test_a_lock_the_caller_holds_is_passed_in_and_the_staging_goes_through(tmp_p
     assert mine.acquire() is None
     out, err = io.StringIO(), io.StringIO()
     code = run_update(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), build_dir=write_build(tmp_path / "b", staged_build()),
-                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0), held_lock=mine)
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0), held_lock=mine)
     assert code == 0, err.getvalue()
     assert mine.held and model.staged is not None  # still the caller's
     mine.release()

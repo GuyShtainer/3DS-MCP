@@ -236,9 +236,11 @@ def test_a_client_that_only_looks_at_the_clock_for_ever_fails(monkeypatch):
 
 
 def test_no_link_test_runs_on_a_fast_real_clock():
-    """``link.Clock(200)`` turns 50 ms without CPU into 10 clock s. Real time (no scale, or 1) is fine. The one exception checks the arithmetic
-    of ``Clock.real`` itself (test_m6b_fix, the blocked send)."""
+    """``link.Clock(200)`` turns 50 ms without CPU into 10 clock s. Real time (no scale, or 1) is fine. The exceptions: test_m6b_fix's blocked
+    send checks the arithmetic of ``Clock.real`` itself; test_au_flow (all ``real_time``) shares its time line with a fake console that is a
+    process of its own, on real time."""
     root = Path(__file__).resolve().parents[1]
     fast = [f"{path.name}: {found}" for path in sorted(root.rglob("*.py")) if path.name not in {"test_waitclock.py", "waitclock.py"}
             for found in re.findall(r"\bClock\((?!\)|1(?:\.0)?\))[^)]*\)", path.read_text(encoding="utf-8"))]
-    assert fast == ["test_m6b_fix.py: Clock(SCALE)"], "use tests.link.waitclock.WaitClock"
+    assert fast == ["test_au_flow.py: Clock(float(speed)", "test_au_flow.py: Clock(float(SPEED)", "test_m6b_fix.py: Clock(SCALE)"], \
+        "use tests.link.waitclock.WaitClock"
