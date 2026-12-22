@@ -646,6 +646,10 @@ size_t plat_mem_node_count(void)
     return c;
 }
 
+static int g_stop_word; /* m2: the host's "console going off" word, answered to fsseq_stop_now */
+void plat_mem_set_stop(int on) { g_stop_word = on; }
+int fsseq_stop_now(void) { return g_stop_word; }
+
 void plat_mem_fail_after(long n) { g_fail_after = n; }
 void plat_mem_fail_once(long n) { g_fail_once = n; }
 void plat_mem_tear_next_write(long k) { g_tear = k; }

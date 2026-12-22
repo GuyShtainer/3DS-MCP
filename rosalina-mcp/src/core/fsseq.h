@@ -90,6 +90,11 @@ typedef struct {
  * FSSEQ_E_*; *rep is always filled. */
 int fsseq_recover(Journal *j, uint32_t secs, FsSeqReport *rep);
 
+/* m2: provided by the glue (mcp_work.c) and, on the host, by plat_mem.c: nonzero = the console is going off. fsseq_module_swap asks
+ * it directly before its first rename and, when it says stop, returns FSSEQ_E_IO with the `swap` line open and no file touched
+ * (the next start recovers). */
+int fsseq_stop_now(void);
+
 #ifdef MCP_AUTO_UPDATE
 #include "trial.h"
 /* AU2a: the trial record the recovery respects. While a record exists, recover_swap changes no file and writes no

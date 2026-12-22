@@ -467,6 +467,46 @@ static void au2a_trial_recovery(void)
     fsseq_set_trial(NULL);
 }
 
+/* AU3fix m2 and m7 */
+static void au3fix_stop_and_unreadable(void)
+{
+    FsSeqOp op;
+    FsSeqReport rep;
+    trial_init(&g_trial);
+    fsseq_set_trial(&g_trial);
+    op_of(&op, 41);
+    op.command = "SELF_UPDATE";
+    /* m2: the stop word is set after Begin: no file moves, the swap line stays open, the next start finishes it */
+    twin_world("OLDMODULE", NULL, "NEWMODULE", 0, 41);
+    plat_mem_set_stop(1);
+    expect("m2: stop set before the first rename: the swap returns IO and moves nothing",
+           fsseq_module_swap(&g_j, &op, CXI) == FSSEQ_E_IO && content_is(CXI, "OLDMODULE", 9) &&
+           content_is(CXI ".new", "NEWMODULE", 9) && !plat_mem_exists(CXI ".bak") && journal_has(" swap ") &&
+           !journal_has(" done ") && !journal_has(" cancel "));
+    expect("m2: the open line is reported to the command layer", fsseq_swap_left_open() == 1);
+    plat_mem_set_stop(0);
+    boot_again(3);
+    expect("m2: the next start finishes the swap",
+           fsseq_recover(&g_j, 30, &rep) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9) && content_is(CXI ".bak", "OLDMODULE", 9) &&
+           fsseq_swap_left_open() == 0);
+    twin_world("OLDMODULE", NULL, "NEWMODULE", 0, 42);
+    op_of(&op, 42);
+    op.command = "SELF_UPDATE";
+    expect("m2: control: stop word clear, the swap goes through",
+           fsseq_module_swap(&g_j, &op, CXI) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9));
+    /* m7: a journal that cannot be read counts as a swap line left open */
+    twin_world("OLDMODULE", NULL, "NEWMODULE", 1, 43);
+    expect("m7: before: the flag is clear", fsseq_recover(&g_j, 20, &rep) != FSSEQ_E_INVAL);
+    twin_world("OLDMODULE", NULL, "NEWMODULE", 1, 44);
+    plat_mem_fail_after(0);
+    {
+        int rc = fsseq_recover(&g_j, 20, &rep);
+        plat_mem_power_back();
+        expect("m7: a journal read error fails the recovery and reports a swap left open", rc != FSSEQ_OK && fsseq_swap_left_open() == 1);
+    }
+    fsseq_set_trial(NULL);
+}
+
 static void au2a_twin_guard(void)
 {
     FsSeqOp op;
@@ -920,6 +960,7 @@ int main(void)
     swap_loop(1);
     swap_misc();
     au2a_trial_recovery();
+    au3fix_stop_and_unreadable();
     au2a_twin_guard();
     list_loop();
     list_misc();

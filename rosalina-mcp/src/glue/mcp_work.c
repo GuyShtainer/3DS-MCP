@@ -173,6 +173,12 @@ static void start_fail(int code)
     McpMain_SetState(MCP_LINK_START_FAILED, (u32)code);
 }
 
+/* m2: asked by fsseq_module_swap directly before its first rename: 1 = the console is going off (Begin says no again) */
+int fsseq_stop_now(void)
+{
+    return McpMain_SwapBegin() ? 0 : 1;
+}
+
 /* PLAN 4.1 steps 5 to 7. Returns true when the link is started. */
 static bool start_link(bool from_page)
 {
@@ -242,8 +248,8 @@ static bool start_link(bool from_page)
     {
         (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
         McpMain_SwapEnd();
+        cmd_update_stale(); /* M6d: a .new left over is never offered: deleted (only while the module is there; m5: never when recovery was refused) */
     }
-    cmd_update_stale(); /* M6d: a .new left over is never offered: deleted (only while the module is there) */
     McpBoot_Log("recover", 0, false);
     if (!McpStream_WaitIdle()) /* S1: mcp_enc may still be in a pass of the last link: wiping under it would crash it */
     {

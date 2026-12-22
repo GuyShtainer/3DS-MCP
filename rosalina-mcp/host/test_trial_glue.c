@@ -47,6 +47,9 @@ static unsigned g_stop_at_sleep;  /* set g_mcp_stop at this sleep (1-based); 0 n
 static int g_park;                /* the sleep leaves by longjmp when called with this set */
 static jmp_buf g_jb;
 static Result g_rename_result;
+static int g_rename_moves;        /* with g_rename_result: the file moves, and the call still reports the error */
+static int g_blocked;             /* what McpFrozen_ResetBlocked (mcp_early.c) answers: an app or the debugger is open */
+int McpFrozen_ResetBlocked(void) { return g_blocked; }
 
 static File *find(const char *p)
 {
@@ -87,6 +90,8 @@ static void reset(void)
     g_stop_at_sleep = 0;
     g_park = 0;
     g_rename_result = 0;
+    g_rename_moves = 0;
+    g_blocked = 0;
     g_mcp_stop = 0;
     g_mcp_gap = 0;
     preTerminationRequested = false;
@@ -139,7 +144,10 @@ Result FSUSER_RenameFile(FS_Archive sa, FS_Path sp, FS_Archive da, FS_Path dp)
     File *f = find((const char *)sp.data);
     (void)sa; (void)da;
     g_rename_calls++;
-    if (g_rename_result) return g_rename_result;
+    if (g_rename_result) {
+        if (g_rename_moves && f) snprintf(f->path, sizeof f->path, "%s", (const char *)dp.data);
+        return g_rename_result;
+    }
     if (!f) return NOTFOUND;
     snprintf(f->path, sizeof f->path, "%s", (const char *)dp.data);
     return 0;
@@ -266,7 +274,21 @@ static void test_g6b(void)
     reset();
     make(TRIAL_PATH_CXI, &b, 1);
     g_rename_result = OTHER_ERR;
-    expect(TrialFs_Rename(TRIAL_PATH_CXI, TRIAL_PATH_BAD) == TRIAL_FS_ERR && g_mcp_gap == 1, "G6b the first fails after it was sent: flag 1");
+    g_rename_moves = 1;
+    expect(TrialFs_Rename(TRIAL_PATH_CXI, TRIAL_PATH_BAD) == TRIAL_FS_ERR && g_mcp_gap == 1, "G6b the first fails after it was sent and the module moved: flag 1");
+    reset();
+    make(TRIAL_PATH_CXI, &b, 1);
+    g_rename_result = OTHER_ERR;
+    expect(TrialFs_Rename(TRIAL_PATH_CXI, TRIAL_PATH_BAD) == TRIAL_FS_ERR && g_mcp_gap == 0 && find(TRIAL_PATH_CXI), "G6b m4 the first fails and the module never moved: flag back to 0");
+    closed("G6b-3 closed");
+    g_rename_result = 0;
+    g_mcp_stop = 1;
+    g_park = 1;
+    if (setjmp(g_jb) == 0) {
+        TrialFs_Rename(TRIAL_PATH_CXI, TRIAL_PATH_BAD);
+        expect(0, "G6b m4 a second pair after a stop returned instead of parking");
+    }
+    expect(g_mcp_gap == 0 && find(TRIAL_PATH_CXI), "G6b m4 then stop: the second pair parks, nothing renamed, flag 0");
     reset();
     make(TRIAL_PATH_CXI, &b, 1);
     g_archive_refuse = 1;
@@ -356,6 +378,9 @@ static void test_g9(void)
     reset();
     preTerminationRequested = true;
     expect(TrialFs_Reboot() == 1 && g_reset_calls == 0, "G9 pre-termination before the call: 1");
+    reset();
+    g_blocked = 1;
+    expect(TrialFs_Reboot() == 0 && g_sleeps == 0 && g_reset_calls == 0, "G9 m9 an app or the debugger is open: not taken (0), no reset call, no wait");
 }
 
 int main(void)

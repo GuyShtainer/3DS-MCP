@@ -78,6 +78,7 @@ static u32 g_up_at, g_polls;           /* services are up from this poll on (0 =
 static u64 g_pad_from, g_pad_to;       /* the keys L and Y are held in this time window */
 static u32 g_pad_keys;
 static int g_event_fail;
+static unsigned g_early_wakes;         /* the first this many waits end early: 1 ms, signalled (n1) */
 static unsigned g_thr_fail_mask, g_thr_calls;
 static struct {
     void (*fn)(void);
@@ -135,6 +136,12 @@ Result svcWaitSynchronization(Handle h, s64 ns)
 {
     expect(h != 0, "never wait on handle 0");
     g_waits++;
+    if (g_early_wakes != 0u) {
+        g_early_wakes--;
+        g_now += 1u;
+        tick_stop();
+        return 0;
+    }
     g_now += (u64)(ns / 1000000);
     if (g_stop_at_wait != 0u && g_waits == g_stop_at_wait) g_mcp_stop = 1;
     tick_stop();
@@ -318,6 +325,7 @@ static void world(void)
     g_pad_from = g_pad_to = 0;
     g_pad_keys = KEY_LY;
     g_event_fail = 0;
+    g_early_wakes = 0;
     g_thr_fail_mask = 0;
     g_thr_calls = 0;
     memset(g_thr, 0, sizeof g_thr);
@@ -430,6 +438,20 @@ static void test_g12(void)
     expect(g_polls == 1200u && g_now - 1000u >= 300000u, "G12 1200 polls of 250 ms");
     expect(g_checks_called == 1 && g_early_sys == 0 && g_early_ly == 1 && g_mcp_boot.samples == 1u, "G12 one check with sys_ok 0 and the one pad sample");
     expect(g_starts == 1 && g_start_done == 1, "G12 the hand-off follows");
+}
+
+/* ---- G12b n1: the wait is by the clock, an early wake of the event does not shorten it ---- */
+static void test_g12b(void)
+{
+    world();
+    g_up_at = 0;
+    g_early_wakes = 100u;
+    g_pad_from = 0;
+    g_pad_to = ~0ull;
+    guarded(do_init, "g12b init");
+    guarded(do_work, "g12b work");
+    expect(g_now - 1000u >= 300000u && g_polls > 1200u, "G12b 100 early wakes: the wait still lasts 300 s by the clock (more polls)");
+    expect(g_checks_called == 1 && g_early_sys == 0, "G12b then the one check with sys_ok 0");
 }
 
 /* ---- G13 a taken reboot ---- */
@@ -670,6 +692,7 @@ int main(void)
     test_g10();
     test_g11();
     test_g12();
+    test_g12b();
     test_g13();
     test_g14();
     test_g15();
