@@ -9,6 +9,7 @@ see that the page offers the file just sent. Exit code: 0 staged and offered, 1 
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
@@ -19,7 +20,7 @@ from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina import install
 from threeds_mcp.server import latchfiles
-from threeds_mcp.server.consolehold import console_hold
+from threeds_mcp.server.consolehold import TerminalClosed, console_hold, signals_held, stop_signals_raise
 from threeds_mcp.server.machinelock import MachineLock
 
 TRIAL_TEXT = ("a module update is still being tried on the console; nothing was replaced. Wait for it to end, or open the MCP "
@@ -61,7 +62,8 @@ def run_update(
                 print("3ds-mcp rosalina update: `3ds-mcp rosalina update --settle` works while it is locked and tells what the "
                       "console has.", file=err)
             return 2
-        return _stage(out, err, target, build, label, short, number, link_factory, latch_dir, console_id)
+        with stop_signals_raise():
+            return _stage(out, err, target, build, label, short, number, link_factory, latch_dir, console_id)
 
 
 def _stage(out, err, target, build, label, short, number, link_factory, latch_dir, console_id) -> int:
@@ -72,8 +74,9 @@ def _stage(out, err, target, build, label, short, number, link_factory, latch_di
             _before(err, ops.status())
             settled = ops.self_update(build.data, number)
             after = ops.status() if settled.kind is ResultKind.OK else None
-    except KeyboardInterrupt:  # the human cut the settle short; the request may have gone out, so latch (safe side)
-        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir, console_id)
+    except KeyboardInterrupt as exc:  # the human cut the settle short; the request may have gone out, so latch (safe side)
+        what = "a closed Terminal or a stop signal" if isinstance(exc, TerminalClosed) else "Ctrl-C"
+        return _unknown(err, "interrupted", f"the run was interrupted ({what}) while the answer was awaited.", latch_dir, console_id)
     if settled.kind is ResultKind.OK:
         if not _offered(err, after, build.sha256):
             return 1
@@ -137,10 +140,12 @@ def _offered(err: TextIO, settled, sha256: str) -> bool:
 
 def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None, console_id: str | None = None) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
+        with signals_held():
+            latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
-    print(f"3ds-mcp rosalina update: UNKNOWN ({code}): {message} Look at the console's MCP page: it shows \"Update ready\" "
-          f"only for a file that passed its read-back. {latched}", file=err)
+    with contextlib.suppress(OSError):  # a closed Terminal: the latch is already written
+        print(f"3ds-mcp rosalina update: UNKNOWN ({code}): {message} Look at the console's MCP page: it shows \"Update ready\" "
+              f"only for a file that passed its read-back. {latched}", file=err)
     return 1

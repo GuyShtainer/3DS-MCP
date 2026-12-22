@@ -2,6 +2,11 @@
 scripted console. Every state folder is temporary."""
 
 import io
+import os
+import signal
+import threading
+import time
+import warnings
 
 import pytest
 
@@ -10,7 +15,8 @@ from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse
 from threeds_mcp import config
 from threeds_mcp.cli import main
 from threeds_mcp.link import client as link
-from threeds_mcp.rosalina import updatecmds
+from threeds_mcp.rosalina import autoupdate, updatecmds
+from threeds_mcp.rosalina.update import run_update
 from threeds_mcp.server import latchfiles
 from threeds_mcp.server.machinelock import MachineLock
 
@@ -119,8 +125,6 @@ def test_apply_cannot_join_the_other_update_commands():
 
 
 def test_apply_hands_the_configured_consoles_id_to_the_run_so_its_latch_lands_in_its_own_folder(made, monkeypatch):
-    from threeds_mcp.rosalina import autoupdate
-
     w = made("n2")
     real = autoupdate.FsOps.update_apply
 
@@ -156,3 +160,143 @@ def test_the_joined_run_holds_the_console_lock_and_still_goes_end_to_end_with_th
     assert code == 0, (out, err)
     assert seen_hold == [True] and w.sim.count("APPLY") == 1
     assert lock_is_free(config.console_state_dir(config.ONE_CONSOLE_ID))
+
+
+# AU4FIX2 M5: a closed Terminal (SIGHUP) or SIGTERM ends like Ctrl-C: UNKNOWN, latch, the update record kept
+STOPS = [signal.SIGHUP, signal.SIGTERM]
+
+
+def signal_at(w, frame, sig, command):
+    """Run ``command`` in a forked child and send ``sig`` to that child once the console has read ``frame`` (its reply is held
+    until then). Returns the child's exit code, or minus the signal that killed it."""
+    seen, release = threading.Event(), threading.Event()
+    w.sim.hooks[frame] = lambda _s: (seen.set(), release.wait(30))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # the scripted console's threads stay in the parent
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            code = command()
+        finally:
+            os._exit(code)
+    status = None
+    try:
+        assert seen.wait(30), f"the child never sent {frame}"
+        os.kill(pid, sig)
+        end = time.monotonic() + 60
+        while status is None and time.monotonic() < end:
+            done, raw = os.waitpid(pid, os.WNOHANG)
+            status = raw if done else None
+            time.sleep(0.02)
+    finally:
+        release.set()
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+    assert status is not None, "the child did not end"
+    return os.waitstatus_to_exitcode(status)
+
+
+@pytest.mark.parametrize("sig", STOPS)
+def test_m5_a_stop_signal_during_the_apply_latches_and_keeps_the_record_open(made, sig):
+    w = made()
+    code = signal_at(w, "APPLY", sig, lambda: apply(w)[0])
+    assert code == 1
+    assert latchfiles.read_latch(config.console_state_dir(config.ONE_CONSOLE_ID)) is not None and w.ledger().open is not None
+
+
+@pytest.mark.parametrize("sig", STOPS)
+def test_m5_a_stop_signal_latches_the_staging_command_that_runs_under_a_held_lock(made, sig):
+    w = made()
+    directory = config.console_state_dir(config.ONE_CONSOLE_ID)
+
+    def stage():
+        lock = MachineLock(directory)
+        assert lock.acquire() is None
+        return run_update(io.StringIO(), io.StringIO(), target=w.sim.target(), build_dir=w.build_dir, set_name="auto-pack",
+                          link_factory=lambda _t: w.link(), latch_dir=directory, held_lock=lock)
+
+    assert signal_at(w, "SELF_UPDATE", sig, stage) == 1
+    assert latchfiles.read_latch(directory) is not None
+
+
+def test_m5_a_second_ctrl_c_while_the_latch_is_written_does_not_lose_it(made, monkeypatch):
+    w = made()
+    real_apply, real_write = autoupdate.FsOps.update_apply, latchfiles.write_pending
+
+    def broken(self, *a, **k):
+        real_apply(self, *a, **k)
+        raise KeyboardInterrupt
+
+    def interrupted_write(*a, **k):
+        signal.raise_signal(signal.SIGINT)
+        return real_write(*a, **k)
+
+    monkeypatch.setattr(autoupdate.FsOps, "update_apply", broken)
+    monkeypatch.setattr(latchfiles, "write_pending", interrupted_write)
+    before = signal.getsignal(signal.SIGINT)
+    try:
+        code, _out, err, _a = apply(w)
+    except KeyboardInterrupt:
+        pytest.fail("the second Ctrl-C got out before the latch was written")
+    assert code == 1 and "interrupted" in err
+    assert latchfiles.read_latch(config.console_state_dir(config.ONE_CONSOLE_ID)) is not None
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+class Gone(io.StringIO):
+    """A Terminal that was closed: every write fails from the moment the apply is announced."""
+
+    def __init__(self, shared):
+        super().__init__()
+        self.shared = shared
+
+    def write(self, text):
+        if "applying" in text:
+            self.shared["gone"] = True
+        if self.shared.get("gone"):
+            raise OSError(5, "Input/output error")
+        return super().write(text)
+
+
+def test_m5_output_that_can_no_longer_be_written_still_ends_latched_with_exit_1(made):
+    w = made()
+    shared: dict = {}
+    code = updatecmds.run_apply(Gone(shared), Gone(shared), target=w.sim.target(), set_name="auto-pack", build_dir=w.build_dir,
+                                ask=lambda _p: w.build.sha256[:8], is_tty=True, link_factory=lambda _t: w.link(),
+                                now=lambda: 1_700_000_000.0)
+    assert code == 1
+    assert latchfiles.read_latch(config.console_state_dir(config.ONE_CONSOLE_ID)) is not None and w.ledger().open is not None
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_m5_the_signal_handlers_are_set_for_the_run_and_put_back(made, monkeypatch, raises):
+    w = made()
+    before = [signal.getsignal(s) for s in STOPS]
+    during = []
+    real = autoupdate.run_flow
+
+    def spy(*a, **k):
+        during.extend(signal.getsignal(s) for s in STOPS)
+        if raises:
+            raise RuntimeError("boom")
+        return real(*a, **k)
+
+    monkeypatch.setattr(autoupdate, "run_flow", spy)
+    if raises:
+        with pytest.raises(RuntimeError):
+            apply(w)
+    else:
+        assert apply(w)[0] == 0
+    assert all(d is not b for d, b in zip(during, before, strict=True))
+    assert [signal.getsignal(s) for s in STOPS] == before
+
+
+def test_m5_a_run_outside_the_main_thread_sets_no_handler_and_still_runs(made):
+    w = made()
+    codes: list[int] = []
+    worker = threading.Thread(target=lambda: codes.append(apply(w)[0]))
+    worker.start()
+    worker.join(120)
+    assert codes == [0]

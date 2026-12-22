@@ -21,6 +21,7 @@ changed).
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -35,6 +36,7 @@ from threeds_mcp.rosalina import autoupdate, install
 from threeds_mcp.rosalina.guards import frozen_complete, frozen_key_ok
 from threeds_mcp.rosalina.ledger import BuildRow, Ledger, LedgerError, LedgerStore, OpenRow
 from threeds_mcp.server import latchfiles
+from threeds_mcp.server.consolehold import stop_signals_raise
 from threeds_mcp.server.machinelock import MachineLock
 
 NO_TERMINAL = "needs a person at a Terminal; nothing was changed."
@@ -324,7 +326,8 @@ def run_apply(
         print(f"{name}: {held.replace('Nothing was changed.', 'Nothing was sent.')}", file=err)
         return 2
     try:
-        return _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now)
+        with stop_signals_raise():  # a closed Terminal ends like Ctrl-C: UNKNOWN, latch, the update record kept
+            return _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now)
     finally:
         lock.release()
 
@@ -350,8 +353,11 @@ def _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit,
     with link_factory(target) as lk:
         outcome = autoupdate.run_flow(lk, build, store, sitting=sitting, no_commit=no_commit, confirm=confirm,
                                       say=lambda text: print(text, file=out), now=now, console_id=cid)
+    with contextlib.suppress(OSError):  # a closed Terminal: the run is over and its latch, when due, is written
+        if outcome.kind is ResultKind.OK:
+            print(outcome.text, file=out)
+        else:
+            print(f"{name}: {outcome.code}: {outcome.text}", file=err)
     if outcome.kind is ResultKind.OK:
-        print(outcome.text, file=out)
         return 0
-    print(f"{name}: {outcome.code}: {outcome.text}", file=err)
     return 2 if outcome.kind is ResultKind.REFUSED else 1

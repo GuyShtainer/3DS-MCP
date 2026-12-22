@@ -27,6 +27,7 @@ from threeds_mcp.link.fsops import FsOps, settle_by_stat
 from threeds_mcp.rosalina import guards, install
 from threeds_mcp.rosalina.ledger import UNREAD, BuildRow, Ledger, LedgerError, LedgerStore, OpenRow
 from threeds_mcp.server import latchfiles
+from threeds_mcp.server.consolehold import TerminalClosed, signals_held
 
 LOG = logging.getLogger(__name__)
 
@@ -390,6 +391,8 @@ class _Run:
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - from the first byte of 0x52 on, anything ends UNKNOWN with `open` kept
             LOG.warning("the update run broke off: %s", type(exc).__name__)
             what = type(exc).__name__ if not isinstance(exc, KeyboardInterrupt) else "Ctrl-C"
+            if isinstance(exc, TerminalClosed):
+                what = "a closed Terminal or a stop signal"
             if self.level == 0:
                 return Outcome(ResultKind.FAILED, "interrupted", f"the run broke off ({what}) before anything was sent.")
             return self._unknown("interrupted", f"the run broke off ({what}) after a change may have been sent; the update record is kept "
@@ -397,7 +400,8 @@ class _Run:
 
     def _unknown(self, code: str, text: str) -> Outcome:
         try:
-            latchfiles.write_pending(f"rosalina update: {code}", self.store.directory, console_id=self.console_id)
+            with signals_held():  # a second Ctrl-C must not cut the write short
+                latchfiles.write_pending(f"rosalina update: {code}", self.store.directory, console_id=self.console_id)
             note = LATCH_NOTE
         except OSError as exc:
             note = f"The latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
