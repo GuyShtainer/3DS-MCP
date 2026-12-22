@@ -70,6 +70,7 @@ from threeds_mcp.gdb.debugview import DebugSource
 from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
+from threeds_mcp.input.holds import build_hold_tools
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.server.ftprun import FtpRunner
 from threeds_mcp.gdb.hostfence import HostFence, is_host
@@ -416,6 +417,7 @@ def build_wiring(
     hbldr = _hbldr_route(kit_client, client, manifests, arming, run_id_of, link_files, wiring)  # K4b: None (route not_built) without the kit client
     wiring.specs = [
         *inputs,
+        *build_hold_tools(client, console.calibration),  # AT1b: long holds where the app's manifest allows them
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
                         radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens, lambda: _shot_noise(console))),
         *build_inspect_tools(client, debug, console.calibration),

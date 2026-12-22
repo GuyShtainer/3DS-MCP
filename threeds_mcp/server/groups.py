@@ -70,7 +70,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "3dsx_run", "run_diff",
              "find",  # HF-L2
              "catch_log", "catch_end",  # K1
-             "hang_check"),  # K3
+             "hang_check",  # K3
+             "hold"),  # AT1b
     everything=("camera_frame", "peek", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",
                 "probe_mem", "probe_override", "probe_override_clear", "probe_script", "probe_record", "probe_record_get", "probe_ring", "reboot", "soak_summary", "preflight", "keep_awake", "quiet", "net_release", "wireless_off", "record", "grant_folder", "grant_revoke",
                 "grants",
