@@ -197,7 +197,7 @@ NM = "#!/bin/sh\nfor a; do f=$a; done\ncat \"$f\"\n"
 OBJ_LIST = LIST.replace("source core/later.c pending\n", "source core/later.c pending\nsource core/trial.c\n")
 
 
-def objects(tmp_path, files: dict[str, str], extra_list: str = ""):
+def objects(tmp_path, files: dict[str, str], extra_list: str = "", require_all: bool = False):
     rm = make_tree(tmp_path)
     (rm / "frozen.list").write_text(OBJ_LIST + extra_list)
     nm = tmp_path / "nm-stub"
@@ -208,7 +208,7 @@ def objects(tmp_path, files: dict[str, str], extra_list: str = ""):
     for name, text in files.items():
         (objs / name).write_text(text)
     fl = fk.parse_list((rm / "frozen.list").read_text())
-    return fk.check_objects(fl, objs, str(nm))
+    return fk.check_objects(fl, objs, str(nm), require_all)
 
 
 SEAL_O = "00000000 T seal\n00000010 T TrialFs_Open\n         U LightLock_Init\n         U __aeabi_uidiv\n"
@@ -246,6 +246,15 @@ def test_c2_a_listed_file_with_no_object_is_not_an_error(tmp_path):
     assert objects(tmp_path, {}) == ([], [])  # pending, or empty in this build
 
 
+def test_m8_in_an_auto_build_a_listed_file_with_no_object_is_an_error(tmp_path):
+    ok = "00000000 T trial\n         U LightLock_Lock\n"
+    bad, _ = objects(tmp_path / "a", {"trial.o": ok, "seal.o": SEAL_O, "early.o": EARLY_O, "later.o": "00000000 T later\n"}, require_all=True)
+    assert bad == []  # every listed compiled file has its object
+    bad, _ = objects(tmp_path / "b", {"seal.o": SEAL_O, "early.o": EARLY_O, "later.o": "00000000 T later\n"}, require_all=True)
+    assert bad == ["core/trial.c: no object was built for this frozen file"]
+    assert objects(tmp_path / "c", {"seal.o": SEAL_O, "early.o": EARLY_O})[0] == []  # without the flag nothing changes
+
+
 def test_c2_an_object_with_only_lto_bytecode_is_an_error_unless_it_has_a_waive_cold_line(tmp_path):
     lto = "00000000 D __gnu_lto_v1\n"
     bad, _ = objects(tmp_path / "a", {"trial.o": lto})
@@ -280,3 +289,55 @@ def test_the_real_p1_still_has_the_makefile_shape_the_plan_assumes():
     for needle in ("$(MCP_DEFINES)", "COLD_OBJS", "-flto"):
         assert needle in p1
     assert {"autostart.c", "cmd_title.c", "page.c"} <= fk.cold_objs(p1)
+
+
+# AU3b2 (G33, G35 support): the guard lines that run before the trial check, and the cold list
+def _hook_test_lines(src, name):
+    """The first `if (` line of each branch of the function `name`: (auto-update branch, other branch)."""
+    body = src[src.index(f"void {name}(void)"):]
+    body = body[:body.index("\n}\n")]
+    lines = body.splitlines()
+    i = lines.index("#ifdef MCP_AUTO_UPDATE") if "#ifdef MCP_AUTO_UPDATE" in lines else None
+    assert i is not None, f"{name} has no guard under the switch"
+    ifs = [ln for ln in lines[i:] if ln.lstrip().startswith("if (")]
+    return ifs[0], ifs[1]
+
+
+@pytest.mark.parametrize("name", ["Mcp_OnSleepQuery", "Mcp_OnSleepDenied", "Mcp_OnWake"])
+def test_g33_the_sleep_hooks_test_the_check_done_word_first(name):
+    src = (REPO / "rosalina-mcp/src/glue/mcp_main.c").read_text()
+    with_switch, without = _hook_test_lines(src, name)
+    assert "g_mcp_check_done" in with_switch
+    assert "g_mcp_check_done" not in without  # off is off: today's test, word for word
+
+
+def test_g33_pre_term_looks_at_check_done_before_it_disarms_and_waits_before_the_joins():
+    src = (REPO / "rosalina-mcp/src/glue/mcp_preterm.inc").read_text()
+    body = src[src.index("void Mcp_OnPreTerm(void)"):]
+    assert body.index("g_mcp_check_done") < body.index("McpArm_DisarmAll")
+    assert body.index("g_mcp_stop") < body.index("McpArm_DisarmAll")
+    auto = body[body.index("McpArm_DisarmAll"):body.index("#else")]
+    order = [auto.index(x) for x in ("__atomic_store_n(&g_mcp_stop", "McpNet_Wake()", "gap_wait(McpSwap_WaitOut())", "McpNet_Join", "McpStream_Join")]
+    assert order == sorted(order)  # disarm, stop, wake, both file waits, then the joins (review m1)
+
+
+def test_f1_no_frozen_object_is_in_the_cold_list_of_the_real_p1():
+    p1 = (REPO / "rosalina-mcp/patches/P1-makefile-mcp-sources.patch").read_text()
+    assert not {"trial.c", "sha256.c", "bootgate.c", "mcp_trial.c", "mcp_early.c"} & fk.cold_objs(p1)
+
+
+# AU3b2, review m3 and item 4: the stop word is only stored sequentially consistent; no main-thread hook calls a trial function
+def test_m3_no_plain_store_to_the_stop_word_in_the_auto_branch():
+    src = (REPO / "rosalina-mcp/src/glue/mcp_preterm.inc").read_text()
+    auto = src[src.index("void Mcp_OnPreTerm(void)"):]
+    auto = auto[:auto.index("#else")]
+    assert "g_stop = 1u" not in auto and "g_mcp_stop = 1u" not in auto
+    assert auto.count("__atomic_store_n(&g_mcp_stop, 1u, __ATOMIC_SEQ_CST)") == 2
+
+
+@pytest.mark.parametrize("name", ["mcp_main.c", "mcp_preterm.inc", "mcp_page.c", "mcp_arm.c"])
+def test_no_hook_that_runs_on_a_main_thread_calls_a_trial_function(name):
+    import re
+    src = (REPO / "rosalina-mcp/src/glue" / name).read_text()
+    src = re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.S)
+    assert not re.search(r"\b(?:trial_[a-z_]+|TrialFs_[A-Za-z]+|McpTrial_[A-Za-z]+)\s*\(", src)
