@@ -98,6 +98,24 @@ IMAGE_EXTENSIONS = (
 )  # fmt: skip
 
 
+# The extra names of a put over FTP (FTP-PLAN 4.3): the temporary ``X.mcp-ftp-<6 hex digits>`` and ``X.mcp-ftp-old``.
+_PUT_SUFFIX = re.compile(r"\.mcp-ftp-(?:old|[0-9a-f]{6})$", re.IGNORECASE)
+
+
+def strip_put_suffix(canon: str) -> str:
+    """Remove a trailing ``.mcp-ftp-old`` or ``.mcp-ftp-<6 hex digits>`` (again, until none is left); a trailing ``/`` is ignored.
+
+    A leftover of an FTP put (``r.gba.mcp-ftp-old``) must stay as closed as the image it was made from.
+    """
+    name = canon.rstrip("/")
+    while (stripped := _PUT_SUFFIX.sub("", name)) != name:
+        name = stripped
+    return name
+
+
 def is_image_path(canon: str) -> bool:
-    """True when the path (a trailing ``/`` ignored) ends in a game-image or package extension, case-insensitively."""
-    return canon.rstrip("/").casefold().endswith(IMAGE_EXTENSIONS)
+    """True when the path (a trailing ``/`` ignored) ends in a game-image or package extension, case-insensitively.
+
+    The extra names of an FTP put (see :func:`strip_put_suffix`) are looked through.
+    """
+    return strip_put_suffix(canon).casefold().endswith(IMAGE_EXTENSIONS)
