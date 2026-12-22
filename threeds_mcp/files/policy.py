@@ -432,6 +432,21 @@ class Policy:
             owners += [m for m in self.sav_owners(canon) if all(m.name != o.name for o in owners)]
         return owners
 
+    def change_owners(self, canon: str) -> list[Manifest]:
+        """Manifests whose saves a change of ``canon`` may touch: every manifest with a ``saves``, ``optional_saves``
+        or ``backup`` path that covers ``canon`` OR lies below it (so a folder that holds a save counts), plus, for a
+        name ending ``.sav``, the ``sav_owners``. Empty = no running-app check. Not covered: a loose ``.sav`` that no
+        manifest names, inside a folder that is deleted or renamed."""
+        path_key = key(canon)
+        owners = [
+            m for m in self._manifests()
+            if any(is_under(path_key, p) or is_under(p, path_key)
+                   for p in self._keys((*m.saves, *m.optional_saves, *m.backup), f"manifest {m.name} saves"))
+        ]  # fmt: skip
+        if path_key.endswith(".sav"):
+            owners += [m for m in self.sav_owners(canon) if all(m.name != o.name for o in owners)]
+        return owners
+
     @staticmethod
     def allowed_text() -> str:
         """A one-line statement of the rule, for refusals."""
