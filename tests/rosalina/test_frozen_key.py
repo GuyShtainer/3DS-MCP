@@ -260,13 +260,13 @@ def test_the_cli_prints_one_json_line_and_exit_2_on_a_broken_tree(tmp_path, caps
 def test_the_real_frozen_list_parses_and_its_existing_files_preprocess_the_same_twice():
     rm = REPO / "rosalina-mcp"
     fl = fk.parse_list((rm / "frozen.list").read_text())
-    assert {e.path for e in fl.entries if not e.pending} == {"core/trial.c", "core/sha256.c", "core/bootgate.c", "glue/mcp_trial.c", "glue/mcp_frozen.h"}
+    assert {e.path for e in fl.entries if not e.pending} == {"core/trial.c", "core/sha256.c", "core/bootgate.c", "glue/mcp_early.c", "glue/mcp_trial.c", "glue/mcp_frozen.h"}
     mv = {"CURDIR": str(rm), "DEVKITPRO": "/opt/dkp", "CFLAGS": "-std=gnu11 -Os -D__3DS__ -DMCP_BUILD_NUMBER=3u",
           "INCLUDE": f"-I{rm}/src/core -I{rm}/src/glue"}
     a = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     b = fk.compute_key(rm, rm / "src", mv, CC or "cc", "t")
     assert a.key == b.key
-    assert a.missing == []  # AU3b wrote the early file; it stays `pending` in frozen.list until AU3b2 (build.sh refuses to build it)
+    assert a.missing == []  # AU3b2: the early file is joined to the build and nothing in frozen.list is pending any more
     assert len(a.waived) == 0
 
 

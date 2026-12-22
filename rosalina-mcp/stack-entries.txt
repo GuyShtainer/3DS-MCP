@@ -6,6 +6,8 @@
 McpPage_Show               0x1800
 # The link's threads (mcp_work.c, mcp_net.c): static stacks 0x4000 each (mcp_main.c, mcp_net.c).
 McpWork_ThreadMain         0x4000
+# AU3b2: the frozen deadline thread (mcp_early.c, its own 0x2000 stack); only built with the auto-update switch. If stack_sum asks for more, the stack size in mcp_early.c changes with this line.
+McpFrozen_DeadlineMain     0x2000  MCP_AUTO_UPDATE
 McpNet_ThreadMain          0x4000
 McpEnc_ThreadMain          0x4000
 # LF-2B F7: the disarm of an armed launch context runs as a TaskRunner task, on that thread's 0x1000 stack (mcp_app.c, behind
