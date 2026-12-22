@@ -178,8 +178,8 @@ def test_a_link_only_tool_has_no_stock_route():
 async def test_table_detects_again_only_after_a_loss():
     runs = []
     table = RouteTable(lambda: runs.append(1) or det(), lambda: 0.0)
-    assert (await table.resolve("auto", tool="t")).route == "stock"  # nothing detected yet
-    table.refresh()
+    # FTP-F2a (FTP-PLAN 3.1): nothing detected yet is detected first, because FTP is never chosen on "not known"
+    assert (await table.resolve("auto", bit=1, tool="t")).route == "link" and len(runs) == 1
     assert (await table.resolve("auto", bit=1, tool="t")).route == "link" and len(runs) == 1
     table.mark_lost("test")
     await table.resolve("auto", bit=1, tool="t")

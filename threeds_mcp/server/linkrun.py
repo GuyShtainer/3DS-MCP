@@ -119,9 +119,10 @@ class LinkRunner:
         target = self._target()
         return None if target is None else self._observe(self._factory(target))
 
-    async def decide(self, tool: str, *, bit: int = CAP_FILES, link_only: bool = False) -> RouteDecision:
-        """The road for ``tool``: link, or stock for a tool that has one (``auto``)."""
-        return await self.routes.resolve("auto", bit=bit, link_only=link_only, tool=tool)
+    async def decide(self, tool: str, *, bit: int = CAP_FILES, link_only: bool = False, requested: str = "auto") -> RouteDecision:
+        """The road for ``tool``: link, or stock for a tool that has one (``auto``), or the road ``requested`` names (``ftp`` is
+        answered for every tool: the FTP runner makes the look)."""
+        return await self.routes.resolve(requested, bit=bit, link_only=link_only, tool=tool)
 
     async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
