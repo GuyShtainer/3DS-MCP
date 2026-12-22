@@ -512,6 +512,19 @@ def test_sf3_530_says_ftpd_refused_the_login_and_prints_no_login(monkeypatch):
     assert "ftpd refused the login" in text and "guyuser" not in text and "hunter2" not in text
 
 
+def test_t3_430_says_ftpd_refused_the_login_and_prints_no_login(monkeypatch):
+    monkeypatch.setenv("THREEDS_MCP_FTP_USER", "guyuser")
+    monkeypatch.setenv("THREEDS_MCP_FTP_PASS", "hunter2")
+
+    def refuse(host, port):
+        raise ftplib.error_temp("430 Invalid username or password")
+
+    with pytest.raises(install.InstallError) as caught:
+        install.open_target(None, "192.0.2.9:5000", refuse)
+    text = str(caught.value)
+    assert "ftpd refused the login" in text and "guyuser" not in text and "hunter2" not in text
+
+
 def key_on_card(ftp):
     return ftp.files.get("/luma/mcp/key.bin")
 

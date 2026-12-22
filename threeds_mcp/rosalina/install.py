@@ -792,7 +792,7 @@ def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, o
 
 
 def _login_failure(exc: BaseException) -> str:
-    if isinstance(exc, ftplib.error_perm) and str(exc).startswith("530"):
+    if isinstance(exc, (ftplib.error_perm, ftplib.error_temp)) and str(exc).startswith(("530", "430")):
         return ("ftpd refused the login; set THREEDS_MCP_FTP_USER and THREEDS_MCP_FTP_PASS, "
                 "or [ftp] user/password in console.toml")
     return f"cannot reach the console's FTP server: {type(exc).__name__}"
