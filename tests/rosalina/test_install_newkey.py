@@ -159,6 +159,9 @@ def test_replace_with_no_stored_key_is_refused(card, build):
 
 def test_new_key_over_a_non_folder_target_is_refused(build):
     class Fake:
+        def size(self, path):
+            return None
+
         def listdir(self, path):
             return ["luma"]
 
