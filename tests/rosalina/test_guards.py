@@ -12,6 +12,7 @@ from threeds_mcp.rosalina import ledger as L
 NOW = 1_700_000_000.0
 KEY = "ab" * 32
 RUNNING_SHA = "11223344" + "00" * 28
+NEW_SHA = "55667788" + "00" * 28
 FAKE_TITLE = 0x0004000000F00000  # listed in tools/r14_fake_ids.txt
 
 
@@ -34,14 +35,14 @@ def good_ledger() -> L.Ledger:
 
 
 def world(**changes) -> dict:
-    base = dict(manifest=good_manifest(), number=267, ledger=good_ledger(), status=good_status(), cap=True, now=NOW, sitting=False)
+    base = dict(manifest=good_manifest(), number=267, ledger=good_ledger(), status=good_status(), cap=True, now=NOW, sitting=False, sha=NEW_SHA)
     return {**base, **changes}
 
 
 def verdict(w: dict) -> guards.Refusal | None:
     """The three checks in the order a caller runs them."""
     return (guards.check_build(w["manifest"], w["number"]) or guards.check_ledger(w["ledger"], w["manifest"], w["now"], w["sitting"])
-            or guards.check_status(w["status"], w["cap"], w["ledger"], w["number"]))
+            or guards.check_status(w["status"], w["cap"], w["ledger"], w["number"], w["sha"]))
 
 
 def manifest_without(*names, **set_to):
@@ -95,6 +96,7 @@ CASES = [
     ("other_module", "another sha", world(status=good_status(running_sha4=bytes.fromhex("deadbeef")))),
     ("not_newer", "same number", world(number=266)),
     ("not_newer", "lower number", world(number=200)),
+    ("same_digits", "the running module's first 8 digits", world(sha="11223344" + "ff" * 28)),
     ("app_running", "title read", world(status=good_status(running_title=FAKE_TITLE))),
     ("job_running", "a job", world(status=good_status(job=2))),
     ("too_early", "uptime 100 s", world(status=good_status(uptime_s=100))),
@@ -120,7 +122,7 @@ def test_each_guard_refuses_alone_and_says_what_to_do(code, why, w):
 def test_every_code_of_the_table_has_a_case():
     table = {"not_auto_build", "host_tests", "link_tests", "not_committed_source", "frozen_missing", "no_number", "ledger_open", "stopped",
              "unknown_key", "two_rollbacks", "daily_cap", "no_trial_support", "auto_off", "writes_off", "trial_open", "other_module",
-             "not_newer", "app_running", "job_running", "too_early"}
+             "not_newer", "same_digits", "app_running", "job_running", "too_early"}
     assert {c for c, _, _ in CASES} == table
 
 

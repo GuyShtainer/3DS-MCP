@@ -38,6 +38,7 @@ import anyio.from_thread
 import anyio.lowlevel
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
@@ -183,6 +184,18 @@ class CallInfo:
         """Add one play's send times, re-based on this call's anchor."""
         shift = (outcome.anchor_mono - self.anchor_mono) * 1000.0 if outcome.anchor_mono else 0.0
         self.sent_ms.extend(round(shift + ms, 1) for ms in outcome.sent_ms)
+
+
+def module_update_latch(directory: Path) -> str | None:
+    """The latch an open module update stands for, or None. It reads the console's update ledger and changes nothing; no file is
+    "no open update". A run that died between the apply and its end leaves only this row (``kill -9``, a restart left owed), and
+    the console may be in the middle of a trial. It is not part of ``latchfiles.read_latch``: ``--apply`` reads that and must still
+    be able to settle the row."""
+    try:
+        opened = LedgerStore(directory).read().open
+    except LedgerError as exc:
+        return str(exc)
+    return None if opened is None else "a module update is open; run `3ds-mcp rosalina update --settle`"
 
 
 class GateSession:
@@ -413,6 +426,10 @@ class GateSession:
         if latch is not None:
             self.latch_seen = latch
             raise Refused(Reason.LATCH_SET, "clear it with c in the guard window")
+        update = module_update_latch(self._gate.directory)
+        if update is not None:
+            self.latch_seen = update
+            raise Refused(Reason.LATCH_SET, "nothing is pressed until the update is settled on this Mac; c in the guard does not clear it")
         need = 3 if getattr(self._gate.console.guard, "needs_protocol_3", False) else GUARD_PROTOCOL  # protocol 2 serves one console, n1 (B1)
         if status.protocol < need:
             raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {need}")
@@ -667,8 +684,8 @@ class Gate:
         self._note_run_latch(reason)
 
     def peek_latch(self) -> str | None:
-        """The on-disk latch reason (no network); used to name the latch on early refusals."""
-        return read_latch(self.directory)
+        """The on-disk latch reason (no network), an open module update included; used to name the latch on early refusals."""
+        return read_latch(self.directory) or module_update_latch(self.directory)
 
     # ---- the entry points ---------------------------------------------------------------
     async def fence_check(self, spec: ToolSpec, tool_use_id: str | None) -> FenceToken | ToolResult:

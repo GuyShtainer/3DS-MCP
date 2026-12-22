@@ -242,9 +242,10 @@ class KitClient:
         return self._dir / f"{COPIES_PREFIX}{self.console_id}.json"
 
     def _latch_is_clear(self) -> bool:
+        from threeds_mcp.server.gate import module_update_latch  # noqa: PLC0415
         from threeds_mcp.server.latchfiles import read_latch  # noqa: PLC0415
 
-        return read_latch(self._dir) is None
+        return read_latch(self._dir) is None and module_update_latch(self._dir) is None  # an open module update locks too
 
     def _state(self) -> dict[str, Any]:
         data = _load(self.state_path)

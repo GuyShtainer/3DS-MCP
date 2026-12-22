@@ -4,6 +4,7 @@ body. This file holds the context manager itself and the helpers the command tes
 from __future__ import annotations
 
 import json
+import signal
 from pathlib import Path
 
 import pytest
@@ -100,3 +101,29 @@ def test_a_lock_file_that_cannot_be_used_is_a_sentence_never_a_go_ahead(tmp_path
     blocker.write_text("x")
     with console_hold(blocker / "state") as refusal:  # the folder cannot be made under a file
         assert refusal is not None and "Nothing was sent." in refusal
+
+
+@pytest.fixture
+def restore_stop_signals():
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    yield
+    for sig, handler in before.items():
+        signal.signal(sig, handler)
+
+
+@pytest.mark.parametrize("at_entry, taken_over", [(signal.SIG_IGN, False), (signal.SIG_DFL, True)])
+def test_an_ignored_hangup_stays_ignored_and_one_that_would_kill_raises(restore_stop_signals, at_entry, taken_over):
+    from threeds_mcp.server.consolehold import TerminalClosed, stop_signals_raise
+
+    signal.signal(signal.SIGHUP, at_entry)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    with stop_signals_raise():
+        assert (signal.getsignal(signal.SIGHUP) != at_entry) is taken_over
+        with pytest.raises(TerminalClosed):
+            signal.raise_signal(signal.SIGTERM)
+        if taken_over:
+            with pytest.raises(TerminalClosed):
+                signal.raise_signal(signal.SIGHUP)
+        else:
+            signal.raise_signal(signal.SIGHUP)  # a run started with nohup goes on
+    assert signal.getsignal(signal.SIGHUP) == at_entry and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL

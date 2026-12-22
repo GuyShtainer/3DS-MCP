@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from threeds_mcp.config import ONE_CONSOLE_ID
@@ -23,10 +23,11 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import CAP_TRIAL_UPDATE, LinkError, ResultKind, Settled, settle_connect_error
 from threeds_mcp.link.frames import Status, TrialResult, TrialState
-from threeds_mcp.link.fsops import FsOps, settle_by_stat
+from threeds_mcp.link.fsops import DRAIN_PATH, FsOps, settle_by_stat
 from threeds_mcp.rosalina import guards, install
 from threeds_mcp.rosalina.ledger import UNREAD, BuildRow, Ledger, LedgerError, LedgerStore, OpenRow
 from threeds_mcp.server import latchfiles
+from threeds_mcp.server.consolehold import TerminalClosed, signals_held
 
 LOG = logging.getLogger(__name__)
 
@@ -267,10 +268,32 @@ def write_end(store: LedgerStore, end: End, open_row: OpenRow, now: float) -> No
         store.record_stuck(step.reason or "the console could not finish an update", now)
 
 
+def answered_busy(got: Settled) -> bool:
+    """True only for the console's own ERR BUSY: it did nothing. A lost reply, a timeout or a closed connection is never this."""
+    return got.kind is ResultKind.FAILED and got.code == "busy" and got.proof == "console_reply"
+
+
+def again_if_busy(clock: link.Clock, call: Callable[[], Settled], end: float | None = None) -> Settled:
+    """``call()``; while the console ANSWERED BUSY (e.g. a read still closing) ask again on ``clock``, for ``BUSY_WAIT_S`` or until
+    ``end``. Any other answer, and no answer, is returned at once. For reads, the drain ``stat`` and the health checks only: never
+    for SELF_UPDATE or a restart, and UPDATE_APPLY and UPDATE_COMMIT have their own single resend."""
+    limit = clock.now() + BUSY_WAIT_S if end is None else min(clock.now() + BUSY_WAIT_S, end)
+    while True:
+        got = call()
+        if not answered_busy(got) or clock.now() + BUSY_POLL_S > limit:
+            return got
+        clock.sleep(BUSY_POLL_S)
+
+
+def _get_result_file(fs: FsOps) -> Settled:
+    """The update-result file; a BUSY is asked again, so it is not taken for "no digit"."""
+    return again_if_busy(fs.link.clock, lambda: fs.get(RESULT_FILE, RESULT_FILE_CAP))
+
+
 def read_digit_file(fs: FsOps) -> int | str | None:
     """The digit of the console's update-result file for a ledger row: None when the file is missing, ``UNREAD`` when it cannot be
     read or holds anything but one digit."""
-    got = fs.get(RESULT_FILE, RESULT_FILE_CAP)
+    got = _get_result_file(fs)
     if got.kind is ResultKind.OK and isinstance(got.value, bytes):
         digit = parse_result_file(got.value)
         return UNREAD if digit is None else digit
@@ -282,7 +305,7 @@ def result_digit_for(fs: FsOps, status: Status, view: View, open_row: OpenRow) -
     A failed read is "no digit", never UNKNOWN."""
     if view is not View.OLD_RUNS or not needs_result_file(status, open_row):
         return None
-    got = fs.get(RESULT_FILE, RESULT_FILE_CAP)
+    got = _get_result_file(fs)
     if got.kind is ResultKind.OK and isinstance(got.value, bytes):
         return parse_result_file(got.value)
     return None
@@ -301,7 +324,7 @@ RESTART_RETRY_S = 120.0  # how long a restart that the console refuses is asked 
 RESTART_ASK_EVERY_S = 10.0
 TRIAL_BOOT_WAIT_S = 30.0  # a fresh PENDING that still shows 0 boots: the count is read again for this long
 HEALTH_S = 120.0
-BUSY_WAIT_S = 20.0  # a health file call the console answered BUSY (nothing done) is asked again for this long
+BUSY_WAIT_S = 20.0  # a call the console answered BUSY (nothing done) is asked again for this long
 BUSY_POLL_S = 1.0
 WATCH_S = 660.0  # 300 s trial + 2 restarts of 120 s + 120 s
 WATCH_MORE_S = 300.0  # when nothing answered at WATCH_S
@@ -313,8 +336,9 @@ HEALTH_FILE = "/3ds-mcp/au-health.tmp"
 HEALTH_BYTE = b"\x5a"
 TRIAL_NOT_APPLIED_DETAILS = (1, 2, 3, 5)  # ERR TRIAL detail: trial_open, no_trial, trial_ended, key_mismatch
 TRIAL_DUPLICATE = 4
+DISARM_CHECK = "the input disarm"
 SCREEN_SIZES = {"top": ((400, 240), (800, 240)), "bottom": ((320, 240),)}
-LATCH_NOTE = "The server is latched: clear it with c in the guard window after the check."
+LATCH_NOTE = "The server is latched: after the check, clear it in the guard window (`3ds-mcp guard`, then c)."
 
 
 @dataclass(frozen=True)
@@ -324,6 +348,10 @@ class Outcome:
     kind: ResultKind
     code: str
     text: str
+
+
+def _not_written(exc: Exception) -> str:
+    return f"But the record on this Mac could not be written ({exc.__class__.__name__}); run `--settle` again."
 
 
 class _Owed:
@@ -363,7 +391,8 @@ def run_flow(
     console's own store (its folder also takes the UNKNOWN latch). ``confirm(old, new)`` is asked once, after every check and before
     any frame that changes the console. ``sitting`` skips the two counts and marks the rows; ``no_commit`` (a sitting) runs the check and
     sends no commit, so the console goes back by itself. All waits are on ``lk.clock``. An UNKNOWN writes the latch record and
-    never clears one; the apply is never sent twice, the commit at most twice, and a restart is never sent after an UNKNOWN apply."""
+    never clears one; the apply is sent once more only when the console answered BUSY, the commit at most twice, and a restart is
+    never sent after an UNKNOWN apply."""
     return _Run(lk, build, ledger, sitting, no_commit, confirm, say, now, console_id).run()
 
 
@@ -380,9 +409,17 @@ class _Run:
         self.started = 0.0
         self.restart_unknown = False  # the restart of step 6 ended UNKNOWN: send no other
         self.failed_check: str | None = None
+        self.trial_boot: int | None = None  # the boot count of the first TRIAL status: the commit is for that start only
+        self.latched: str | None = None  # the latch sentence of a health check that ended UNKNOWN while the run goes on
 
     # ---- small helpers ----
     def run(self) -> Outcome:
+        out = self._run_to_an_end()
+        if self.latched is None or self.latched in out.text:
+            return out
+        return replace(out, text=f"{out.text} {self.latched}")
+
+    def _run_to_an_end(self) -> Outcome:
         try:
             return self._run()
         except _Stop as stop:
@@ -390,18 +427,35 @@ class _Run:
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - from the first byte of 0x52 on, anything ends UNKNOWN with `open` kept
             LOG.warning("the update run broke off: %s", type(exc).__name__)
             what = type(exc).__name__ if not isinstance(exc, KeyboardInterrupt) else "Ctrl-C"
+            if isinstance(exc, TerminalClosed):
+                what = "a closed Terminal or a stop signal"
             if self.level == 0:
                 return Outcome(ResultKind.FAILED, "interrupted", f"the run broke off ({what}) before anything was sent.")
-            return self._unknown("interrupted", f"the run broke off ({what}) after a change may have been sent; the update record is kept "
-                                                "open. Wait 5 minutes, then `--settle`.")
+            then = ("the update record is kept open. Wait 5 minutes, then `--settle`." if self._record_open()
+                    else "no update record was opened; check the console, then clear the latch.")
+            return self._unknown("interrupted", f"the run broke off ({what}) after a change may have been sent; {then}")
+
+    def _record_open(self) -> bool:
+        """Does the ledger hold an open update? A ledger that cannot be read counts as yes: `--settle` then says more."""
+        if self.open_row is not None:
+            return True
+        try:
+            return self.store.read().open is not None
+        except (LedgerError, OSError):
+            return True
 
     def _unknown(self, code: str, text: str) -> Outcome:
-        try:
-            latchfiles.write_pending(f"rosalina update: {code}", self.store.directory, console_id=self.console_id)
-            note = LATCH_NOTE
-        except OSError as exc:
-            note = f"The latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
+        note = self._latch(code)
         return Outcome(ResultKind.UNKNOWN, code, f"{text} {note}")
+
+    def _latch(self, code: str) -> str:
+        """Write the latch record; the sentence that says so, or that it could not be written."""
+        try:
+            with signals_held():  # a second Ctrl-C must not cut the write short
+                latchfiles.write_pending(f"rosalina update: {code}", self.store.directory, console_id=self.console_id)
+            return LATCH_NOTE
+        except OSError as exc:
+            return f"The latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
 
     def _of_end(self, end: End) -> Outcome:
         if end.kind is ResultKind.UNKNOWN:
@@ -435,10 +489,10 @@ class _Run:
         try:
             write_end(self.store, end, self.open_row, self.now())
         except (LedgerError, OSError) as exc:
-            if view is not View.NEW_RUNS:
-                raise
-            return Outcome(ResultKind.FAILED, "ledger", f"{end.text} But the record on this Mac could not be written "
-                                                        f"({exc.__class__.__name__}); run `--settle` again.")
+            if view is View.NEW_RUNS:  # the module runs, but the run did not finish its work: not "updated"
+                return Outcome(ResultKind.FAILED, "ledger", f"{end.text} {_not_written(exc)}")
+            out = self._of_end(end)
+            return replace(out, text=f"{out.text} {_not_written(exc)}")
         return self._of_end(end)
 
     # ---- the run ----
@@ -451,23 +505,13 @@ class _Run:
         refusal = guards.check_build(self.build.manifest, self.build.build_number) or guards.check_ledger(ledger, manifest, self.now(), self.sitting)
         if refusal is not None:
             return Outcome(ResultKind.REFUSED, refusal.code, refusal.text)
-        try:
-            client = self.lk.client()
-        except LinkError as exc:
-            settled = settle_connect_error(exc)
-            return Outcome(settled.kind, settled.code, f"{settled.message} Nothing was sent.")
-        has_cap = client.hello is not None and bool(client.hello.caps & CAP_TRIAL_UPDATE)
-        status = self._status()
-        if status is None:
-            return Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read; nothing was sent.")
-        refusal = guards.check_status(status, has_cap, ledger, self.build.build_number)
-        if refusal is not None:
-            return Outcome(ResultKind.REFUSED, refusal.code, refusal.text)
+        status = self._guarded_status(ledger)
         assert ledger.running is not None
         new = BuildRow(self.build.build_number, self.build.sha256, str(manifest["frozen_key"]).lower(),
                        install.manifest_set(manifest) or "release", self.now())
         if not self.confirm(ledger.running, new):
             return Outcome(ResultKind.REFUSED, "not_confirmed", "not confirmed; nothing was sent.")
+        status = self._guarded_status(ledger)  # read again: the console went on while the person read and typed
         self.started = self.clock.now()
         self._stage()
         self._keep_awake_before()
@@ -475,8 +519,24 @@ class _Run:
         self.level = 2
         self._apply(before)
         if not self._restart():
-            return self._watch(self.clock.now(), first=None)
+            return self._watch(self.clock.now())
         return self._after_restart()
+
+    def _guarded_status(self, ledger: Ledger) -> Status:
+        """A fresh STATUS that passes the guards of plan 6.3 step 2; else the run stops here, before anything is sent."""
+        try:
+            client = self.lk.client()
+        except LinkError as exc:
+            settled = settle_connect_error(exc)
+            raise _Stop(Outcome(settled.kind, settled.code, f"{settled.message} Nothing was sent.")) from exc
+        has_cap = client.hello is not None and bool(client.hello.caps & CAP_TRIAL_UPDATE)
+        status = self._status()
+        if status is None:
+            raise _Stop(Outcome(ResultKind.REFUSED, "status_unreadable", "the console's state could not be read; nothing was sent."))
+        refusal = guards.check_status(status, has_cap, ledger, self.build.build_number, self.build.sha256)
+        if refusal is not None:
+            raise _Stop(Outcome(ResultKind.REFUSED, refusal.code, refusal.text))
+        return status
 
     def _read_ledger(self) -> Ledger:
         try:
@@ -491,13 +551,7 @@ class _Run:
         view = self._view(status)
         digit = None if status is None else result_digit_for(self.fs, status, view, open_row)
         if status is not None and view is View.OLD_RUNS and old_runs_cause(status, digit, open_row) == NOT_APPLIED:
-            # one STATUS is not enough: an apply still queued on the console would be called harmless (m1); the run sends a file next
-            status = settle_by_stat(self.lk)
-            if status is None:
-                view, digit = View.UNSETTLED, None
-            else:
-                view = self._view(status)
-                digit = result_digit_for(self.fs, status, view, open_row)
+            status, view, digit = self._after_a_stat()  # the run sends a file next
         end = end_of(view, status, digit, open_row)
         try:
             write_end(self.store, end, open_row, self.now())
@@ -509,23 +563,39 @@ class _Run:
         self.say(f"an earlier update was settled first: {end.text}")
         self.open_row = None
 
+    def _after_a_stat(self) -> tuple[Status | None, View, int | None]:
+        """For an end that would read ``not_applied``: one STATUS is not enough, an apply still queued on the console would be called
+        harmless (m1). A ``stat`` the worker answers only after it, then STATUS judged again; ``UNSETTLED`` when none came."""
+        assert self.open_row is not None
+        status = settle_by_stat(self.lk)
+        if status is None:
+            return None, View.UNSETTLED, None
+        view = self._view(status)
+        return status, view, result_digit_for(self.fs, status, view, self.open_row)
+
     # ---- steps 3 to 5 ----
     def _stage(self) -> None:
         self.level = 1
         self.say("staging the new module on the console ...")
+        self._drain()  # a read of this run may still be closing (BUSY); SELF_UPDATE itself is never sent again
         staged = self.fs.self_update(self.build.data, self.build.build_number, budget_s=STAGE_S)
         if staged.kind is not ResultKind.OK:
             if staged.kind is ResultKind.FAILED and staged.code == "low_memory":
-                raise _Stop(Outcome(ResultKind.REFUSED, "low_memory", "the console has no room to stage it: shut the Rosalina menu and "
+                raise _Stop(Outcome(ResultKind.FAILED, "low_memory", "the console has no room to stage it: shut the Rosalina menu and "
                                                                        "run again. Nothing was replaced."))
             raise _Stop(self._of_settled(staged, f"the console did not stage the module ({staged.code}); nothing was replaced"))
-        status = self._status()
-        if status is None or not status.staged_update or status.staged_sha4 != self.sha4:
+        status = self._status_retried()
+        if status is None:
+            raise _Stop(Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read after the module was "
+                                                                         "sent; nothing was replaced."))
+        if not status.staged_update or status.staged_sha4 != self.sha4:
             raise _Stop(Outcome(ResultKind.FAILED, "not_staged", "the console does not offer the module just sent (STATUS says nothing "
                                                                   "is staged, or another file); nothing was replaced."))
 
     def _keep_awake_before(self) -> None:
         kept = self.lk.keep_awake(30)
+        if kept.kind is ResultKind.REFUSED:  # REFUSED means nothing was sent, and the stage already went out
+            kept = replace(kept, kind=ResultKind.FAILED)
         if kept.kind is not ResultKind.OK:
             raise _Stop(self._of_settled(kept, "the console could not be kept awake; nothing was replaced, the file is only staged"))
 
@@ -534,33 +604,51 @@ class _Run:
         before = self._status()
         if before is None or running is None:
             raise _Stop(Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read; nothing was replaced."))
+        if before.running_sha4 != running:  # the guards passed for another module than the one that runs now
+            raise _Stop(Outcome(ResultKind.FAILED, "other_module", "the module on the console changed while the new one was sent; "
+                                                                   "nothing was replaced."))
         try:
-            self.store.open_update(new=new, old=old, old_sha4=running.hex(), now=self.now(), step="apply", sitting=self.sitting,
+            self.store.open_update(new=new, old=old, old_sha4=before.running_sha4.hex(), now=self.now(), step="apply", sitting=self.sitting,
                                    boot_count=before.boot_count, result_file=digit,
                                    before_trial_result=before.trial_result)
             self.open_row = self.store.read().open
         except (LedgerError, OSError) as exc:
             raise _Stop(Outcome(ResultKind.FAILED, "ledger", f"the update record could not be written ({exc.__class__.__name__}); "
-                                                              "nothing was sent.")) from exc
+                                                              "nothing was replaced.")) from exc
         return before
 
     def _clear_open(self, text: str, code: str, kind: ResultKind = ResultKind.FAILED) -> Outcome:
-        self.store.clear_open()
+        try:
+            self.store.clear_open()
+        except (LedgerError, OSError) as exc:
+            text = f"{text} {_not_written(exc)}"
         self.open_row = None
         return Outcome(kind, code, text)
 
     def _apply(self, before: Status) -> None:
         assert self.open_row is not None
         self.say("applying: the console will restart by itself; close any app, leave the console alone ...")
-        got = self.fs.update_apply(self.sha4, guards.key_bytes(self.build.manifest or {}), before, APPLY_S)
+        key8 = guards.key_bytes(self.build.manifest or {})
+
+        def send() -> Settled:
+            return self.fs.update_apply(self.sha4, key8, before, APPLY_S)
+
+        self._drain()
+        got = send()
+        if answered_busy(got):
+            # Safe to send once more: every BUSY the module gives UPDATE_APPLY comes before it begins anything (cmd_fs.c:
+            # transfer_busy, claim_req and the queue at dispatch, and the swap and bulk check of exec_update_apply, all ahead of
+            # upd_applying and trial_apply). A second BUSY is final. No other answer, and no lost reply, is followed by a second send.
+            self._drain()
+            got = send()
         if got.kind is ResultKind.OK:
             return
         if got.kind is ResultKind.UNKNOWN:
             raise _Stop(self._unknown(got.code, "UPDATE_APPLY went out and what became of it is not known; no restart was sent. "
                                                 f"The update record is kept open; {_LATER}."))
         nothing = "nothing was replaced; the old module runs."
-        if got.kind is ResultKind.REFUSED:
-            raise _Stop(self._clear_open(f"{nothing} ({got.message})", got.code, ResultKind.REFUSED))
+        if got.proof == "nothing_sent":  # the frame never left the Mac: that is proof, no restart and no rollback row
+            raise _Stop(self._clear_open(f"UPDATE_APPLY was not sent; {nothing}", got.code))
         if got.code == "trial_stuck":
             status = self._status()
             view = self._view(status)
@@ -575,11 +663,35 @@ class _Run:
         if got.code == "trial" and got.detail == TRIAL_DUPLICATE:
             raise _Stop(self._clear_open(f"{nothing} The console now shows the update as STUCK until it restarts: restart the console "
                                          "before the next try.", got.code))
-        status = self._status()  # any other FAILED code: read what the console shows
-        if status is not None and status.trial_state == TrialState.NONE and status.running_sha4 == bytes.fromhex(self.open_row.old_sha4) \
-                and status.boot_count == self.open_row.boot_count:
-            raise _Stop(self._clear_open(f"{nothing} ({got.code})", "not_applied"))
-        # any other FAILED code and a console that does not show the apply untouched: it may have happened, so go on to the restart
+        self._judge_apply(got.code, nothing)
+
+    def _judge_apply(self, code: str, nothing: str) -> None:
+        """UPDATE_APPLY answered a code that does not say whether it ran, so STATUS decides. Returns only when the console shows
+        the apply in place (go on to the restart); every other view ends the run, and none of those ends sends a restart."""
+        assert self.open_row is not None
+        status = self._status_retried()
+        view = self._view(status)
+        if view is View.OLD_RUNS and status is not None and status.boot_count == self.open_row.boot_count:
+            status = settle_by_stat(self.lk)  # an apply still queued on the console would be called harmless (m1)
+            view = self._view(status)
+            if view is View.OLD_RUNS and status is not None and status.boot_count == self.open_row.boot_count:
+                raise _Stop(self._clear_open(f"{nothing} ({code})", "not_applied"))
+        if view is View.NOT_RESTARTED:
+            return
+        if view is View.STUCK and status is not None:
+            raise _Stop(self._write_end(end_of(view, status, None, self.open_row), view))
+        raise _Stop(self._unknown("apply_unsettled", f"UPDATE_APPLY answered an error ({code}) and the console does not show what "
+                                                     f"became of it; no restart was sent. The update record is kept open; {_LATER}."))
+
+    def _status_retried(self) -> Status | None:
+        """STATUS, asked up to three times, ``POLL_S`` apart; None when none came."""
+        for attempt in range(3):
+            if attempt:
+                self.clock.sleep(POLL_S)
+            status = self._status()
+            if status is not None:
+                return status
+        return None
 
     # ---- step 6: the restart ----
     def _restart(self) -> bool:
@@ -635,6 +747,8 @@ class _Run:
             view = self._view(status)
         if view is not View.TRIAL:
             return self._watch(t_restart)
+        assert status is not None
+        self.trial_boot = status.boot_count
         self.say("the new module runs on trial; checking it ...")
         self.failed_check = self._health(self.clock.now())
         if self.failed_check is not None:
@@ -665,62 +779,66 @@ class _Run:
         """The health check of plan 6.3 step 7, 120 s from the first answer after the restart. None when all pass, else the first that
         did not (in words)."""
         end = began + HEALTH_S
-        checks: list[tuple[str, Callable[[], bool]]] = [
-            ("the console's state read", lambda: self._view(self._status()) is View.TRIAL),
-            ("keep-awake after the restart", lambda: self.lk.keep_awake(30).kind is ResultKind.OK),
-            ("the screenshot", self._shot_ok),
-            ("the test file write", lambda: self.fs.write(HEALTH_FILE, HEALTH_BYTE).kind is ResultKind.OK),
-            ("the test file read", lambda: self._again_if_busy(lambda: self.fs.get(HEALTH_FILE, 16), end).value == HEALTH_BYTE),
-            ("the test file hash", lambda: self._hash_ok(end)),
-            ("the test file delete", lambda: self._again_if_busy(lambda: self.fs.delete(HEALTH_FILE), end).kind is ResultKind.OK),
-            ("the test file gone", lambda: self._again_if_busy(lambda: self.fs.stat(HEALTH_FILE), end).code == "not_found"),
-            ("the input arm", lambda: self.lk.arm(1).kind is ResultKind.OK),
-            ("the input disarm", lambda: self.lk.arm(1, disarm=True).kind is ResultKind.OK),
-            ("the ping", self._ping_ok),
+
+        def ok(got: Settled) -> bool:
+            return got.kind is ResultKind.OK
+
+        checks: list[tuple[str, Callable[[], Settled], Callable[[Settled], bool]]] = [
+            ("the console's state read", self.fs.status, lambda got: ok(got) and self._view(got.value) is View.TRIAL),
+            ("keep-awake after the restart", lambda: self.lk.keep_awake(30), ok),
+            ("the screenshot", lambda: self.lk.read_only(frames.ROLE_CONTROL, lambda c: c.shot(3)), self._shot_ok),
+            ("the test file write", lambda: self.fs.write(HEALTH_FILE, HEALTH_BYTE), ok),
+            ("the test file read", lambda: self.fs.get(HEALTH_FILE, 16), lambda got: got.value == HEALTH_BYTE),
+            ("the test file hash", lambda: self.fs.hash(HEALTH_FILE), self._hash_ok),
+            ("the test file delete", lambda: self.fs.delete(HEALTH_FILE), ok),
+            ("the test file gone", lambda: self.fs.stat(HEALTH_FILE), lambda got: got.code == "not_found"),
+            ("the input arm", lambda: self.lk.arm(1), ok),
+            (DISARM_CHECK, lambda: self.lk.arm(1, disarm=True), ok),
+            ("the ping", lambda: self.lk.read_only(frames.ROLE_CONTROL, lambda c: c.ping()), ok),
         ]
-        for name, check in checks:
+        for name, call, passed in checks:
             if self.clock.now() > end:
                 return "the checks ran out of time (120 s)"
             try:
-                if not check():
-                    return name
+                got = again_if_busy(self.clock, call, end)  # BUSY: the console did nothing, so asking again is safe
+                if passed(got):
+                    continue
+                if name == DISARM_CHECK and got.kind is ResultKind.FAILED:
+                    got = again_if_busy(self.clock, call, end)  # once more: input must not stay armed
+                if got.kind is ResultKind.UNKNOWN:  # never sent again; the console may have acted, so the server latches
+                    self.latched = self._latch(got.code)
             except LinkError:
-                return name
+                pass
+            return name
         return None
 
-    def _shot_ok(self) -> bool:
-        got = self.lk.read_only(frames.ROLE_CONTROL, lambda c: c.shot(3))
+    def _shot_ok(self, got: Settled) -> bool:
         if got.kind is not ResultKind.OK:
             return False
         pixels = got.value.pixels  # type: ignore[attr-defined]
         return all(name in pixels and (pixels[name].width, pixels[name].height) in sizes for name, sizes in SCREEN_SIZES.items())
 
-    def _again_if_busy(self, call: Callable[[], Settled], end: float) -> Settled:
-        """``call()``; while the console ANSWERED BUSY (an ERR reply: it did nothing, e.g. a read still closing; cmd_fs.c ``claim_req`` and
-        ``transfer_busy`` refuse before any work) ask again on the run's clock, for ``BUSY_WAIT_S`` or until ``end``. A timeout, a lost
-        connection or any other answer is returned at once. Only for the health file calls; never for 0x50, 0x52, 0x53 or a restart."""
-        limit = min(self.clock.now() + BUSY_WAIT_S, end)
-        while True:
-            got = call()
-            busy = got.kind is ResultKind.FAILED and got.code == "busy" and got.proof == "console_reply"
-            if not busy or self.clock.now() + BUSY_POLL_S > limit:
-                return got
-            self.clock.sleep(BUSY_POLL_S)
-
-    def _hash_ok(self, end: float) -> bool:
-        got = self._again_if_busy(lambda: self.fs.hash(HEALTH_FILE), end)
+    def _hash_ok(self, got: Settled) -> bool:
         return got.kind is ResultKind.OK and got.value == (hashlib.sha256(HEALTH_BYTE).hexdigest(), len(HEALTH_BYTE))
 
-    def _ping_ok(self) -> bool:
-        self.lk.client().ping()
-        return True
+    def _drain(self) -> None:
+        """One ``stat`` of ``DRAIN_PATH`` before a frame the module answers BUSY to while a transfer is open: asked again while it
+        answers BUSY, at most ``BUSY_WAIT_S``. Its answer is not looked at; the frame that follows has its own."""
+        again_if_busy(self.clock, lambda: self.fs.stat(DRAIN_PATH))
 
     # ---- the commit ----
     def _commit(self, t_restart: float) -> Outcome:
         self.say("the checks passed; keeping the new module ...")
-        for attempt in range(2):  # a lost request that STATUS shows PENDING is sent once more; never a third
+        for attempt in range(2):  # a lost request that STATUS shows PENDING, or an answered BUSY, is sent once more; never a third
+            status = self._status_retried()
+            if self._view(status) is not View.TRIAL or status is None or status.boot_count != self.trial_boot:
+                return self._watch(t_restart)  # not the start that was checked (or nothing answers): no commit
+            self._drain()
             got = self.fs.update_commit(self.sha4)
-            if not (got.kind is ResultKind.FAILED and got.code == "not_committed" and attempt == 0):
+            # An answered BUSY is safe to send once more: exec_update_commit never answers it, so it comes from the dispatch, before
+            # any work (cmd_fs.c transfer_busy, claim_req). No other answer and no other loss is.
+            lost = got.kind is ResultKind.FAILED and got.code == "not_committed"
+            if not ((lost or answered_busy(got)) and attempt == 0):
                 break
         self.lk.close_role(frames.ROLE_CONTROL)  # a new session: only a fresh read counts
         status = self._status()
@@ -741,8 +859,10 @@ class _Run:
             self._check_cap()
             status = self._status()
             view = self._view(status)
+            digit = None if status is None else result_digit_for(self.fs, status, view, self.open_row)
+            if status is not None and view is View.OLD_RUNS and old_runs_cause(status, digit, self.open_row) == NOT_APPLIED:
+                status, view, digit = self._after_a_stat()
             if status is not None and view in (View.OLD_RUNS, View.NEW_RUNS, View.STUCK, View.ESCAPED, View.FOREIGN):
-                digit = result_digit_for(self.fs, status, view, self.open_row)
                 return self._write_end(end_of(view, status, digit, self.open_row, failed_check=self.failed_check), view)
             if view is View.RESTART_OWED and status is not None:
                 self._owed_step(status, owed)
