@@ -247,7 +247,8 @@ def _plain_number(line: str, start: int) -> re.Match[str] | None:
 
 
 def _number(spec: Mapping[str, Any], lines: list[str], notes: tuple[str, ...]) -> CheckResult:
-    """The figure right after ``after`` in each line that holds it, minus the first ``skip_first`` and last ``skip_last`` of those lines."""
+    """The figure right after ``after`` in each line that holds it, minus the first ``skip_first`` and last ``skip_last`` of those lines.
+    Fewer than ``min_lines`` left is false."""
     after, op, value = str(spec.get("after", "")), str(spec.get("op", "")), spec.get("value")
     which, first, last = str(spec.get("which", "all")), int(spec.get("skip_first", 0)), int(spec.get("skip_last", 0))
     expected = f"{which} {op} {value!r}"
@@ -257,6 +258,9 @@ def _number(spec: Mapping[str, Any], lines: list[str], notes: tuple[str, ...]) -
     kept = held[first : len(held) - last] if last else held[first:]
     if not kept:
         return CheckResult(False, None, expected, f"nothing left of {len(held)} line(s) after skipping {first} and {last}", notes)
+    least = int(spec.get("min_lines", 1))
+    if len(kept) < least:
+        return CheckResult(False, len(kept), expected, f"{len(kept)} line(s) left, {least} needed", notes)
     numbers: list[float] = []
     for line in kept:
         at = line.index(after) + len(after)

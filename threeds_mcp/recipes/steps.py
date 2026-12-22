@@ -432,11 +432,13 @@ def _compare(table: Any, what: str) -> dict[str, Any]:
 
 NUMBER_WHICH = ("all", "any", "last")
 SKIP_MAX = 100
+MIN_LINES_MAX = 1000
 
 
 def _number_check(body: Any) -> dict[str, Any]:
-    """``number``: the figure right after a text in each line of the window; ``skip_first``/``skip_last`` drop edge lines."""
-    table = _only(body, {"after", "op", "value", "which", "skip_first", "skip_last"}, "number")
+    """``number``: the figure right after a text in each line of the window; ``skip_first``/``skip_last`` drop edge lines,
+    ``min_lines`` is the fewest lines that must be left."""
+    table = _only(body, {"after", "op", "value", "which", "skip_first", "skip_last", "min_lines"}, "number")
     if "after" not in table:
         raise ParamError("number needs after")
     if "value" not in table:
@@ -453,6 +455,10 @@ def _number_check(body: Any) -> dict[str, Any]:
         if not _is_int(skip) or not 0 <= skip <= SKIP_MAX:
             raise ParamError(f"{key} must be a whole number from 0 to {SKIP_MAX}")
         out[key] = skip
+    least = table.get("min_lines", 1)
+    if not _is_int(least) or not 1 <= least <= MIN_LINES_MAX:
+        raise ParamError(f"min_lines must be a whole number from 1 to {MIN_LINES_MAX}")
+    out["min_lines"] = least
     return out
 
 

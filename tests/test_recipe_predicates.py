@@ -260,3 +260,13 @@ def test_t16_a_sample_outside_the_hold_or_failed_does_not_count(extra, op):
 
 def test_a_hold_check_without_samples_is_false():
     assert not pred.check_samples({"symbol": "g_x", "op": "==", "value": 0}, []).ok
+
+
+# ---- AT5b.3 (ruling m4): a smallest number of lines ------------------------------------------------------------------
+@pytest.mark.parametrize("count, want", [(7, False), (8, True)])
+def test_min_lines_counts_the_lines_left_after_the_skips(count, want):
+    check = {"number": {"after": "fps ", "op": ">=", "value": 29, "skip_first": 2, "skip_last": 2, "min_lines": 4}}
+    got = pred.check_log(check, pred.log_region(b"fps 30\n" * count, "file", None))
+    assert got.ok is want
+    if not want:
+        assert got.text == "3 line(s) left, 4 needed"
