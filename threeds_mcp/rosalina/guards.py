@@ -94,7 +94,7 @@ def check_ledger(ledger: Ledger, manifest: dict[str, object], now: float, sittin
     return None
 
 
-def check_status(status: Status, has_trial_cap: bool, ledger: Ledger, build_number: int) -> Refusal | None:
+def check_status(status: Status, has_trial_cap: bool, ledger: Ledger, build_number: int, new_sha256: str) -> Refusal | None:
     """One STATUS read against the rules of plan 6.3 step 2. ``running_title`` None goes on (an auto build never carries it); the
     module itself checks for an app at the apply and again at the reboot."""
     if not has_trial_cap or status.trial_state is None or status.running_sha4 is None or status.trial_flags is None:
@@ -110,6 +110,9 @@ def check_status(status: Status, has_trial_cap: bool, ledger: Ledger, build_numb
                                    "--set NAME`.")
     if build_number <= status.build:
         return _no("not_newer", f"this build ({build_number}) is not newer than the one on the console ({status.build}); build again.")
+    if new_sha256.startswith(status.running_sha4.hex()):  # STATUS names a module by these digits: it could not tell the two apart
+        return _no("same_digits", "this build's digest begins with the same 8 digits as the module on the console, so the two could "
+                                  "not be told apart; build again.")
     if status.running_title:  # read and not zero; the id is never shown
         return _no("app_running", "an app is running on the console; close it.")
     if status.job:

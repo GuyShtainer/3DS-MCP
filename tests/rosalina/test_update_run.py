@@ -64,9 +64,11 @@ class World:
         self.links.append(lk)
         return lk
 
-    def run(self, *, sitting=False, no_commit=False, yes=True, lk=None):
+    def run(self, *, sitting=False, no_commit=False, yes=True, lk=None, at_prompt=None):
         def confirm(old, new):
             self.asked.append((old.build, new.build))
+            if at_prompt is not None:
+                at_prompt(self.sim)  # what happens to the console while the person reads and types
             return yes
 
         return autoupdate.run_flow(lk or self.link(), self.build, self.store, sitting=sitting, no_commit=no_commit, confirm=confirm,
@@ -558,3 +560,37 @@ def test_m2_an_apply_error_with_an_untouched_console_is_judged_after_a_stat(worl
     else:
         ends_with(world, out, ResultKind.FAILED, "not_applied")
         assert world.sim.count("REBOOT") == 0 and world.ledger().open is None and world.latch() is None
+
+
+def another_module(s):
+    s.running, s.build, s.boot = bytes.fromhex("01020304"), 400, s.boot + 1
+
+
+@pytest.mark.parametrize("change, code", [(another_module, "other_module"), (lambda s: setattr(s, "flags", 0), "auto_off"),
+                                          (lambda s: setattr(s, "uptime", 5), "too_early")])
+def test_m3_the_guards_are_checked_again_after_the_prompt(world, change, code):
+    out = world.run(at_prompt=change)
+    ends_with(world, out, ResultKind.REFUSED, code)
+    assert "Nothing was sent" in out.text and world.sim.count("SELF_UPDATE") == 0 and world.ledger().open is None
+
+
+def test_m3_a_console_that_no_longer_answers_after_the_prompt_is_sent_nothing(world):
+    out = world.run(at_prompt=lose_status)
+    ends_with(world, out, ResultKind.FAILED, "status_unreadable")
+    assert world.sim.count("SELF_UPDATE") == 0
+
+
+def test_m3_a_module_that_changes_after_the_stage_is_not_applied_over(world):
+    world.sim.hooks["KEEP_AWAKE"] = another_module
+    out = world.run()
+    ends_with(world, out, ResultKind.FAILED, "other_module")
+    assert "nothing was replaced" in out.text and world.sim.count("APPLY") == 0 and world.ledger().open is None
+
+
+def test_a_new_build_whose_first_digits_equal_the_running_ones_is_refused(world):
+    shared = world.build.sha256[:8]
+    world.sim.running = bytes.fromhex(shared)
+    world.store.add_running(BuildRow(OLD_BUILD, shared + "0" * 56, FROZEN, "auto-pack", 1.0))
+    out = world.run()
+    ends_with(world, out, ResultKind.REFUSED, "same_digits")
+    assert world.asked == [] and world.sim.count("SELF_UPDATE") == 0 and world.ledger().rollbacks == ()

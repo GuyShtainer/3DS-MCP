@@ -455,23 +455,13 @@ class _Run:
         refusal = guards.check_build(self.build.manifest, self.build.build_number) or guards.check_ledger(ledger, manifest, self.now(), self.sitting)
         if refusal is not None:
             return Outcome(ResultKind.REFUSED, refusal.code, refusal.text)
-        try:
-            client = self.lk.client()
-        except LinkError as exc:
-            settled = settle_connect_error(exc)
-            return Outcome(settled.kind, settled.code, f"{settled.message} Nothing was sent.")
-        has_cap = client.hello is not None and bool(client.hello.caps & CAP_TRIAL_UPDATE)
-        status = self._status()
-        if status is None:
-            return Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read; nothing was sent.")
-        refusal = guards.check_status(status, has_cap, ledger, self.build.build_number)
-        if refusal is not None:
-            return Outcome(ResultKind.REFUSED, refusal.code, refusal.text)
+        status = self._guarded_status(ledger)
         assert ledger.running is not None
         new = BuildRow(self.build.build_number, self.build.sha256, str(manifest["frozen_key"]).lower(),
                        install.manifest_set(manifest) or "release", self.now())
         if not self.confirm(ledger.running, new):
             return Outcome(ResultKind.REFUSED, "not_confirmed", "not confirmed; nothing was sent.")
+        status = self._guarded_status(ledger)  # read again: the console went on while the person read and typed
         self.started = self.clock.now()
         self._stage()
         self._keep_awake_before()
@@ -481,6 +471,22 @@ class _Run:
         if not self._restart():
             return self._watch(self.clock.now())
         return self._after_restart()
+
+    def _guarded_status(self, ledger: Ledger) -> Status:
+        """A fresh STATUS that passes the guards of plan 6.3 step 2; else the run stops here, before anything is sent."""
+        try:
+            client = self.lk.client()
+        except LinkError as exc:
+            settled = settle_connect_error(exc)
+            raise _Stop(Outcome(settled.kind, settled.code, f"{settled.message} Nothing was sent.")) from exc
+        has_cap = client.hello is not None and bool(client.hello.caps & CAP_TRIAL_UPDATE)
+        status = self._status()
+        if status is None:
+            raise _Stop(Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read; nothing was sent."))
+        refusal = guards.check_status(status, has_cap, ledger, self.build.build_number, self.build.sha256)
+        if refusal is not None:
+            raise _Stop(Outcome(ResultKind.REFUSED, refusal.code, refusal.text))
+        return status
 
     def _read_ledger(self) -> Ledger:
         try:
@@ -538,8 +544,11 @@ class _Run:
         before = self._status()
         if before is None or running is None:
             raise _Stop(Outcome(ResultKind.FAILED, "status_unreadable", "the console's state could not be read; nothing was replaced."))
+        if before.running_sha4 != running:  # the guards passed for another module than the one that runs now
+            raise _Stop(Outcome(ResultKind.FAILED, "other_module", "the module on the console changed while the new one was sent; "
+                                                                   "nothing was replaced."))
         try:
-            self.store.open_update(new=new, old=old, old_sha4=running.hex(), now=self.now(), step="apply", sitting=self.sitting,
+            self.store.open_update(new=new, old=old, old_sha4=before.running_sha4.hex(), now=self.now(), step="apply", sitting=self.sitting,
                                    boot_count=before.boot_count, result_file=digit,
                                    before_trial_result=before.trial_result)
             self.open_row = self.store.read().open
