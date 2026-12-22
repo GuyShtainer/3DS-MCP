@@ -13,6 +13,9 @@ from typing import TextIO
 
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
+from threeds_mcp.link.frames import TrialState
+from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.rosalina.update import TRIAL_TEXT
 from threeds_mcp.server import latchfiles
 
 ASK = "Rename the module on the console to rosalina.cxi.off (stock Rosalina from the next boot)? [y/N] "
@@ -45,6 +48,14 @@ def run_remove(
             return 2
     try:
         with link_factory(target) as lk:
+            read = FsOps(lk).status()  # a trial in progress or an unreadable STATUS: nothing is sent
+            if read.kind is not ResultKind.OK:
+                print(f"3ds-mcp rosalina remove: the console's state could not be read ({read.code}); nothing was sent. "
+                      f"Try again.", file=err)
+                return 2
+            if read.value.trial_state not in (None, TrialState.NONE):
+                print(f"3ds-mcp rosalina remove: {TRIAL_TEXT} Nothing was sent.", file=err)
+                return 2
             settled = lk.self_remove()
     except KeyboardInterrupt:  # s3: the human cut the settle short; the request may have gone out, so latch (safe side)
         return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir, console_id)

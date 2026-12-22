@@ -20,6 +20,11 @@ from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina import install
 from threeds_mcp.server import latchfiles
 
+TRIAL_TEXT = ("a module update is still being tried on the console; nothing was replaced. Wait for it to end, or open the MCP "
+              "page: A keeps this module, X goes back.")
+BUSY_TEXT = "the console is busy with another job; an update staged earlier is unchanged; try again."
+
+
 def run_update(
     out: TextIO,
     err: TextIO,
@@ -68,11 +73,24 @@ def run_update(
         print(f"3ds-mcp rosalina update: the console had no work arena ({settled.code}): shut the Rosalina menu (no arena is "
               f"taken while it is open) and run again. An update staged earlier is unchanged.", file=err)
         return 1
+    if settled.kind is ResultKind.FAILED and settled.code == "trial":
+        print(f"3ds-mcp rosalina update: {TRIAL_TEXT}", file=err)
+        return 1
+    if settled.kind is ResultKind.FAILED and settled.code == "busy":
+        print(f"3ds-mcp rosalina update: {BUSY_TEXT}", file=err)
+        return 1
     if settled.kind is ResultKind.FAILED:
-        print(f"3ds-mcp rosalina update: the console did not stage it ({settled.code}): {settled.message} The staged "
-              f"file is deleted; the installed module is unchanged.", file=err)
+        # the console deletes the staged file only for a module it refused (bad_module) and for an upload that was cut
+        deleted = " The staged file is deleted; the installed module is unchanged." if _stage_deleted(settled) else ""
+        print(f"3ds-mcp rosalina update: the console did not stage it ({settled.code}): {settled.message}{deleted}", file=err)
         return 1
     return _unknown(err, settled.code, settled.message, latch_dir, console_id)
+
+
+def _stage_deleted(settled) -> bool:
+    """True when the console removed the half or refused file: a ``bad_module`` answer, or an upload that was cut (settled by a
+    question about the op, not by an ERR reply). Any other ERR reply leaves an earlier stage as it was."""
+    return settled.code == "bad_module" or settled.proof != "console_reply"
 
 
 def _before(err: TextIO, settled) -> None:

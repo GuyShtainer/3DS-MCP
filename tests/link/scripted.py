@@ -73,10 +73,15 @@ class Conn:
 
 
 def status_payload(boot: int = 5, line: int = 40, job: int = 0, call_seconds: int = 0, *, tail: dict[str, int | bytes] | None = None,
-                   length: int | None = None, flags: int = 0, free_system: int = 0, floor: int = 0) -> bytes:
+                   length: int | None = None, flags: int = 0, free_system: int = 0, floor: int = 0,
+                   trial: dict[str, int | bytes] | None = None) -> bytes:
     """A STATUS payload. With no ``tail``: the 72 bytes the console sends today. ``tail`` maps names of ``frames.STATUS_FIELDS``
     to raw values; every field up to the last one named that is not named holds its "not read" value (``staged_sha4``: zeros),
-    and the length is the end of the last one named. ``length`` forces another length (zero padded, or cut)."""
+    and the length is the end of the last one named. ``length`` forces another length (zero padded, or cut). ``trial`` maps names
+    of ``frames.TRIAL_FIELDS`` to raw values and makes the payload the 154 bytes of a console with capability bit 16 (a name left out
+    holds NONE, no seconds left, zero sha4s; byte 153 is 0xFF); bytes 120 to 135 are the filler."""
+    if trial is not None:
+        tail = {"enc_core": 3, **(tail or {})}
     out = bytearray(frames.STATUS_MIN_LEN)
     struct.pack_into("<H", out, 24, flags)
     struct.pack_into("<I", out, 26, boot)
@@ -94,6 +99,12 @@ def status_payload(boot: int = 5, line: int = 40, job: int = 0, call_seconds: in
                 continue
             value = tail.get(name, bytes(4) if code == "4s" else not_read)
             struct.pack_into("<" + code, out, off, value)
+    if trial is not None:
+        out.extend(bytes(frames.STATUS_TRIAL_LEN - len(out)))
+        defaults: dict[str, int | bytes] = {"trial_seconds_left": 0xFFFF, "old_sha4": bytes(4), "running_sha4": bytes(4)}
+        for name, off, code, _, _ in frames.TRIAL_FIELDS:
+            struct.pack_into("<" + code, out, off, trial.get(name, defaults.get(name, 0)))
+        out[153] = 0xFF
     if length is not None:
         out = out[:length] if length <= len(out) else out + bytes(length - len(out))
     return bytes(out)
@@ -109,8 +120,10 @@ class ScriptedConsole:
         *,
         code: str | None = None,
         busy_auths: int = 0,
+        caps: int = 3,
     ) -> None:
         self.key, self.scenario, self.code = key, scenario, code
+        self.hello_caps = caps  # the HELLO_R capability word (bit 16 is the trial update)
         self.busy_auths = busy_auths  # the first N AUTHs get ERR BUSY (an old session still holds the role)
         self.server = socket.socket()
         self.server.bind(("127.0.0.1", 0))
@@ -158,7 +171,7 @@ class ScriptedConsole:
 
     def _hello(self, conn: Conn) -> None:
         flags = (1 if self.key else 0) | (8 if self.code else 0)
-        hello = frames.HelloR(3, 1, 13, 4, b"\0\0\0\0", flags, 3, NC)
+        hello = frames.HelloR(3, 1, 13, 4, b"\0\0\0\0", flags, self.hello_caps, NC)
         conn.send(frames.T_HELLO_R, frames.encode_hello_r(hello))
 
     def _run(self, conn: Conn) -> None:

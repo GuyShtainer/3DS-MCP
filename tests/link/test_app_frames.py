@@ -99,7 +99,7 @@ def test_close_reply_decodes_the_10_bytes():
 def test_new_types_and_codes_are_the_protocol_values():
     assert (frames.T_APP_LAUNCH, frames.T_APP_CLOSE) == (0x44, 0x45)
     assert (frames.ErrorCode.NO_CATCH, frames.ErrorCode.NS) == (30, 31)
-    assert frames.error_name(30) == "NO_CATCH" and frames.error_name(31) == "NS" and frames.error_name(32) == "UNKNOWN_32"
+    assert frames.error_name(30) == "NO_CATCH" and frames.error_name(31) == "NS" and frames.error_name(33) == "UNKNOWN_33"
     assert frames.max_len(frames.T_APP_LAUNCH) == frames.MAX_LEN_CMD
 
 
