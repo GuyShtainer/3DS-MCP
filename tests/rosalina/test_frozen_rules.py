@@ -232,6 +232,16 @@ def test_c2_allow_lines_and_compiler_helpers_pass_and_an_unlisted_libc_name_fail
     assert [b.split(" its object calls ")[1].split(",")[0] for b in bad] == ["strcpy"]
 
 
+EARLY_O = "00000000 T early\n         U handoff_call\n         U LightLock_Init\n"
+
+
+def test_g3_only_the_early_object_may_call_a_handoff_function(tmp_path):
+    bad, _ = objects(tmp_path / "a", {"early.o": EARLY_O, "seal.o": SEAL_O})
+    assert bad == []
+    bad, _ = objects(tmp_path / "b", {"early.o": EARLY_O, "trial.o": "00000000 T trial\n         U handoff_call\n"})
+    assert bad == ["core/trial.c: its object calls handoff_call, which is neither frozen, allowed nor a compiler helper"]
+
+
 def test_c2_a_listed_file_with_no_object_is_not_an_error(tmp_path):
     assert objects(tmp_path, {}) == ([], [])  # pending, or empty in this build
 
@@ -258,11 +268,11 @@ def test_c2_the_real_list_does_not_allow_the_trial_functions_by_name():
 
 
 # the real tree
-def test_the_real_tree_passes_with_exactly_the_two_documented_waivers():
+def test_the_real_tree_passes_with_no_waiver():
     rm = REPO / "rosalina-mcp"
     fl = fk.parse_list((rm / "frozen.list").read_text())
     waived = fk.check_all(fl, rm / "src", rm, include_dirs=[rm / "src" / "core", rm / "src" / "glue"])
-    assert [w.split(":")[0] + ":" + w.split(":")[1] for w in waived] == ["waived include: core/ini.h", "waived cold: core/autostart.c"]
+    assert waived == []  # AU3a: the start gate moved into bootgate.c, so both old waivers are gone
 
 
 def test_the_real_p1_still_has_the_makefile_shape_the_plan_assumes():

@@ -126,3 +126,29 @@ def test_c4_todays_release_holds_neither_switch():
     assert "MCP_AUTO_UPDATE" not in release and "MCP_NO_CHEATS" not in release
     assert set(release) <= set(table_value("RELEASE_OK").split())
     assert not {"MCP_AUTO_UPDATE", "MCP_NO_CHEATS"} & set(table_value("RELEASE_OK").split())
+
+
+# AU3a G1: the debug set "auto" is the release plus both switches; it is a debug set only (never a release member)
+def test_g1_the_auto_set_holds_the_release_and_both_switches_and_is_no_release_member():
+    release = table_value("SET_release").split()
+    members = [m for tok in table_value("SET_auto").split() for m in (release if tok == "$SET_release" else [tok])]
+    needs = dict(pair.split(":") for pair in table_value("NEEDS").split())
+    assert all(re.fullmatch(r"MCP_[A-Z0-9_]+", m) for m in members) and len(set(members)) == len(members)
+    assert all(m not in needs or needs[m] in members for m in members)
+    assert set(release) <= set(members) and {"MCP_AUTO_UPDATE", "MCP_NO_CHEATS"} <= set(members)
+    assert "MCP_AUTO_UPDATE" not in table_value("SET_release").split()
+    assert "auto" in table_value("KNOWN_SETS").split() and "auto" not in table_value("SETS").split()
+
+
+def test_g1_an_auto_set_without_the_cheat_cut_is_refused_naming_both_switches(env, tmp_path):
+    from tests.rosalina.test_build_number import make_tree
+
+    tree = make_tree(tmp_path / "t")
+    path = tree / "rosalina-mcp" / "build.sh"
+    text = path.read_text(encoding="utf-8")
+    text, count = re.subn(r'^(SET_auto="[^"]*?) MCP_NO_CHEATS"', r'\g<1>"', text, count=1, flags=re.M)
+    assert count == 1
+    path.write_text(text, encoding="utf-8")
+    script = 'set -eu; set -- lib; . "$0"; check_set auto; echo NEEDS_OK'
+    done = subprocess.run(["sh", "-c", script, str(path)], cwd=env["work"], env=env["env"], capture_output=True, text=True, timeout=60)
+    assert done.returncode != 0 and "MCP_AUTO_UPDATE" in done.stderr and "MCP_NO_CHEATS" in done.stderr, done.stderr

@@ -43,7 +43,7 @@ TESTS += test_stream test_shot_jpeg
 TESTS += test_shot_speed test_shot_speed_rel
 
 # M2-1: the start-up decisions, the ini's values for the link, the boot.log line, the random fallback's mixing
-TESTS += test_autostart test_autostart_old
+TESTS += test_autostart test_autostart_old test_autostart_off
 
 # M2-2: the network reasons and release timer, the MCP page's lines and keys
 TESTS += test_page
@@ -66,7 +66,7 @@ TESTS += test_touchnav test_touchnav_one
 TESTS += test_arm test_arm_off
 
 # LF-1: launching and closing an SD application (the fake launcher is in plat_posix.c) and the build without MCP_LAUNCH
-TESTS += test_app test_app_off test_app_glue
+TESTS += test_app test_app_off test_app_glue test_trial_glue
 # AU2a: the build without MCP_AUTO_UPDATE (every console set until AU3) answers 0x52 and 0x53 UNSUPPORTED, clears capability bit 16, keeps STATUS at 136 (120 without the radio)
 TESTS += test_update_off test_update_off_nr test_update_nokey
 
@@ -106,11 +106,16 @@ $(BUILD)/test_ini: test_ini.c ../src/core/ini.c ../src/core/numtext.c $(M1A1_H) 
 $(BUILD)/test_page: test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/numtext.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/numtext.c ../src/core/lists.c
 
-$(BUILD)/test_autostart: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
+# AU3a: the delay and the self-check live in bootgate.c with MCP_AUTO_UPDATE and in autostart.c without it, so every target that
+# links autostart.c links bootgate.c too (empty without the switch), and test_autostart runs in both forms
+AUTOSTART_SRC := ../src/core/autostart.c ../src/core/bootgate.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
+$(BUILD)/test_autostart: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_autostart.c $(AUTOSTART_SRC)
+$(BUILD)/test_autostart_off: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -UMCP_AUTO_UPDATE -o $@ test_autostart.c $(AUTOSTART_SRC)
 # the same test with the Old consoles switch on (MULTI-CONSOLE 5.1 item 1): family 0 goes on to the version tests
-$(BUILD)/test_autostart_old: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
+$(BUILD)/test_autostart_old: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c $(AUTOSTART_SRC)
 $(BUILD)/test_sense_probe: test_sense_probe.c ../src/core/sense_probe.c ../src/core/sense_probe.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_sense_probe.c ../src/core/sense_probe.c
 $(BUILD)/test_lists: test_lists.c ../src/core/lists.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
@@ -230,6 +235,9 @@ $(BUILD)/test_update_off_nr: test_update_off.c $(M1S1_DEPS) | $(BUILD)
 $(BUILD)/test_app: test_app.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # LF-2B: the console glue mcp_app.c compiled on the host against a model of the debugger contexts and PM (glue_stub/)
+# AU3a: the frozen card side of the trial (src/glue/mcp_trial.c) over a model of libctru FS
+$(BUILD)/test_trial_glue: test_trial_glue.c ../src/glue/mcp_trial.c ../src/glue/mcp_frozen.h glue_stub/3ds.h ../src/core/trial.h ../src/core/sha256.c | $(BUILD)
+	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_trial_glue.c ../src/core/sha256.c
 $(BUILD)/test_app_glue: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
 $(BUILD)/test_swap: test_swap.c ../src/glue/mcp_swap.h | $(BUILD)

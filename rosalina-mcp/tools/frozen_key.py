@@ -11,7 +11,10 @@ It is the SHA-256 over, in order:
   3. for each compiled frozen file, the output of ``<cc> -E -P`` with the build's flags (headers are covered because
      they are expanded; a listed file that does not exist yet is hashed as MISSING and named in ``missing``);
   4. the flags: the non-``-D``/``-I`` tokens in order, the ``-I`` paths made relative, the ``-D`` list sorted, all
-     minus the per-build stamps (``STAMP_DEFINES``).
+     minus the per-build stamps (``STAMP_DEFINES``);
+  5. ``pack``: the word ``off``, or, for a packed build (``--pack``), one digest over the packer's own files
+     (``PACK_FILES``): the console unpacks the module before any code of ours runs, so a packer change must not
+     go on unattended (AU3a, finding F4).
 
 ``key`` prints one JSON line ``{"frozen_key", "missing", "waived"}``; any rule violation (see ``check_all``) or a
 missing non-pending file exits 2 with the reason on stderr, so a build never writes a key that means nothing.
@@ -23,6 +26,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -32,6 +36,8 @@ from pathlib import Path
 
 STAMP_DEFINES = ("MCP_BUILD_NUMBER", "MCP_SIZE_CAP", "MCP_FROZEN_KEY_A", "MCP_FROZEN_KEY_B")  # per-build values: never in the key, never in a frozen file
 COMPILE_LINE_ONLY = ("P1-makefile-mcp-sources.patch",)  # F1: P1 enters the key without the object names of its COLD_OBJS list (C1)
+PACK_FILES = ("blz.py", "cxi.py", "repack.py")  # under threeds_mcp/rosalina, in this order; repack.py imports only blz and cxi
+PACK_DIR = ("threeds_mcp", "rosalina")  # relative to the project root, the parent of the rosalina-mcp folder
 PIN_KEYS = ("LUMA_COMMIT",)  # the lines of pins.env that enter the key (the rest, BUILD_NAME and the caps, move often)
 BANNED_TOKENS = ("__FILE__", "__DATE__", "__TIME__", "__TIMESTAMP__", "__BASE_FILE__", "assert")
 KINDS = ("early", "source", "header")
@@ -199,9 +205,19 @@ def normalize_flags(make_vars: dict[str, str]) -> Flags:
 # ------------------------------------------------------------------------------------------------------ preprocessing
 
 
+def _native_include(arg: str) -> str:
+    """On Windows a python subprocess does not get MSYS's path translation: an ``-I/d/x`` becomes ``-ID:/x`` there."""
+    m = re.fullmatch(r"-I/([a-zA-Z])/(.*)", arg) if os.name == "nt" else None
+    return f"-I{m.group(1).upper()}:/{m.group(2)}" if m else arg
+
+
 def preprocess(cc: str, flags: Flags, source: Path, forbidden: list[str]) -> bytes:
     """``cc -E -P`` of one file. Fails when the compiler fails or its output holds one of the ``forbidden`` paths."""
-    cmd = [cc, "-E", "-P", *flags.argv, str(source)]
+    # AU3a: the two project source folders by their real path, last: a frozen file under glue/ includes headers of core/, and a
+    # Windows compiler cannot open the MSYS-style -I paths of the build's own flags (the earlier -I still win)
+    sibling = [f"-I{source.parent.parent / name}" for name in ("core", "glue")]
+    argv = [_native_include(a) for a in flags.argv]
+    cmd = [cc, "-E", "-P", *argv, *sibling, str(source)]
     try:
         done = subprocess.run(cmd, capture_output=True, timeout=TIMEOUT_S, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -254,6 +270,22 @@ def pin_part(rm: Path) -> bytes:
     return "".join(f"{k}={lines[k]}\n" for k in PIN_KEYS).encode()
 
 
+def pack_part(rm: Path, packed: bool) -> bytes:
+    """The ``pack`` component: ``off``, or one SHA-256 over the packer's files, each led by its name and length."""
+    if not packed:
+        return b"off"
+    folder = rm.parent.joinpath(*PACK_DIR)
+    digest = hashlib.sha256()
+    for name in PACK_FILES:
+        try:
+            data = (folder / name).read_bytes()
+        except OSError as exc:
+            raise FrozenError(f"a packed build needs {name} of the packer: {exc}") from exc
+        digest.update(f"{name}\0{len(data)}\0".encode())
+        digest.update(data)
+    return digest.hexdigest().encode()
+
+
 @dataclass
 class KeyResult:
     """The frozen key, what is missing, which violations were waived, and each component's digest."""
@@ -265,7 +297,7 @@ class KeyResult:
 
 
 def compute_key(rm: Path, src_root: Path, make_vars: dict[str, str], cc: str, toolchain_line: str,
-                strict: bool = False) -> KeyResult:
+                strict: bool = False, pack: bool = False) -> KeyResult:
     """The frozen key of one build. Runs the rules first; a violation raises ``FrozenError``."""
     rm, src_root = rm.resolve(), src_root.resolve()  # absolute: the path test below must not match a short relative name
     fl = parse_list((rm / "frozen.list").read_text())
@@ -289,6 +321,7 @@ def compute_key(rm: Path, src_root: Path, make_vars: dict[str, str], cc: str, to
     comps["flags:other"] = "\n".join(flags.other).encode()
     comps["flags:includes"] = "\n".join(flags.includes).encode()
     comps["flags:defines"] = "\n".join(flags.defines).encode()
+    comps["pack"] = pack_part(rm, pack)
     digests = {name: _digest(data) for name, data in comps.items()}
     top = hashlib.sha256()
     for name, dig in digests.items():
@@ -492,7 +525,8 @@ def object_symbols(nm: str, obj: Path) -> tuple[set[str], set[str], bool]:
 def check_objects(fl: FrozenList, obj_dir: Path, nm: str) -> tuple[list[str], list[str]]:
     """C2: the calls of every frozen object that was built, read from the object and not from the text.
 
-    Each undefined name must be defined by a frozen object, match an ``allow`` line or be a compiler helper. An object with
+    Each undefined name must be defined by a frozen object, match an ``allow`` line or be a compiler helper; the object of
+    the ``early`` entry may also call the ``handoff`` names (it is the one place that starts the unfrozen side). An object with
     only LTO bytecode cannot be read: an error, except for a file with a ``waive cold`` line (skipped, and said so).
     Returns (violations, notes). A listed file with no object (pending, or empty in this build) is not an error.
     """
@@ -512,8 +546,9 @@ def check_objects(fl: FrozenList, obj_dir: Path, nm: str) -> tuple[list[str], li
             continue
         syms[path] = (defined, undefined)
     own = set().union(*(d for d, _ in syms.values())) if syms else set()
-    patterns = [*fl.allow, *COMPILER_HELPERS]
+    early = next((e.path for e in fl.entries if e.kind == "early"), None)
     for path, (_, undefined) in syms.items():
+        patterns = [*fl.allow, *COMPILER_HELPERS, *(fl.handoff if path == early else ())]
         for name in sorted(undefined - own):
             if not any(fnmatch.fnmatchcase(name, pat) for pat in patterns):
                 bad.append(f"{path}: its object calls {name}, which is neither frozen, allowed nor a compiler helper")
@@ -526,6 +561,9 @@ def check_all(fl: FrozenList, src_root: Path, rm: Path, flags: Flags | None = No
     dirs = include_dirs
     if dirs is None:
         dirs = [Path(p[2:]) for p in (flags.argv if flags else ()) if p.startswith("-I")]
+        # AU3a: the project's own two source folders, by the tree itself (the build's -I paths are MSYS-style on the PC and a
+        # Windows python cannot open them); a frozen file under glue/ includes headers of core/ (trial.h, sha256.h)
+        dirs += [src_root / "core", src_root / "glue"]
     found: list[tuple[str, str]] = [("banned", m) for m in check_banned(fl, src_root)]
     found += [("include", m) for m in check_includes(fl, src_root, dirs)]
     found += [("early", m) for m in check_early_calls(fl, src_root)[0]]
@@ -561,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--toolchain-line", default="")
     ap.add_argument("--obj-dir", type=Path, help="objects: the folder of the built .o files")
     ap.add_argument("--nm", default="arm-none-eabi-nm", help="objects: the nm to read them with")
+    ap.add_argument("--pack", action="store_true", help="key: the build is packed, so the packer's files enter the key")
     ap.add_argument("--strict", action="store_true", help="a pending file that is missing is an error too")
     ap.add_argument("--explain", action="store_true", help="print each component's digest on stderr")
     args = ap.parse_args(argv)
@@ -586,7 +625,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.make_vars is None:
             raise FrozenError("key needs --make-vars")
         result = compute_key(args.rm, args.src_root, read_make_vars(args.make_vars.read_text()), args.cc,
-                             args.toolchain_line, args.strict)
+                             args.toolchain_line, args.strict, args.pack)
     except (FrozenError, OSError) as exc:
         print(f"frozen_key: {exc}", file=sys.stderr)
         return 2

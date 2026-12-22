@@ -55,3 +55,17 @@ def test_a_refused_repack_stops_the_build_and_leaves_the_linked_file_alone():
     line = next(l for l in text.splitlines() if "threeds_mcp.rosalina.repack" in l)
     assert '|| die "repack refused' in line
     assert text.index('|| die "repack refused') < text.index('mv "$OUT/pack-$NAME.cxi.tmp" "$BASE"')
+
+
+# AU3a G2: the one debug set the option accepts is "auto"; it is named debug-auto-pack
+def test_g2_pack_with_the_auto_debug_set_is_accepted_and_named_debug_auto_pack(env, tmp_path):
+    done = names(env, make_tree(tmp_path / "t"), "--pack", "--debug=auto")
+    assert done.returncode == 0 and "NAME=debug-auto-pack SET=auto PACK=1" in done.stdout, done.stderr
+    plain = names(env, make_tree(tmp_path / "u"), "--debug=auto")
+    assert plain.returncode == 0 and "NAME=debug-auto " in plain.stdout, plain.stderr
+
+
+@pytest.mark.parametrize("other", [["--debug=old"], ["--debug=full"], ["--debug=auto", "--stock"]])
+def test_g2_pack_with_any_other_debug_set_is_still_refused(env, tmp_path, other):
+    done = names(env, make_tree(tmp_path / "t"), "--pack", *other)
+    assert done.returncode != 0 and "--pack is for a plain release build only" in done.stderr, done.stderr

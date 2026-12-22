@@ -7,13 +7,13 @@
 #   allow <name-or-pattern>   a libctru/Luma function (fnmatch pattern) the early file may call
 #   waive include|cold <path> a known violation (the offending header / the .c file) accepted until AU3; a waive that
 #                             waives nothing is itself an error, so it cannot outlive its fix
-# The names of the pending files are the plan's words made into paths; AU3 renames them here when it writes them.
+# AU3a: only mcp_early.c is still pending; the start gate moved out of autostart.c into bootgate.c (no ini.h, not cold).
 early  glue/mcp_early.c   pending
-source glue/mcp_trial.c   pending
+source glue/mcp_trial.c
 source core/trial.c
 source core/sha256.c
-source core/autostart.c
-header glue/mcp_frozen.h  pending
+source core/bootgate.c
+header glue/mcp_frozen.h
 
 handoff Mcp_StartWork
 allow svc*
@@ -28,8 +28,6 @@ allow memcpy
 allow memcmp
 allow memset
 allow strlen
-
-# autostart.h includes ini.h (cold, changes often) and autostart.o is in P1's COLD_OBJS (-flto): both break 4.2 / F1 for
-# this file as it stands. AU3 splits auto_selfcheck and autodelay out (or moves them), then deletes these two lines.
-waive include core/ini.h
-waive cold core/autostart.c
+allow fsMakePath
+allow APT_HardwareResetAsync
+allow preTerminationRequested
