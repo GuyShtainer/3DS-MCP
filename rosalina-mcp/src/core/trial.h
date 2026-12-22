@@ -120,6 +120,12 @@ typedef struct {
     uint8_t buf[TRIAL_REC_MAX + 1u]; /* one byte more: a longer file is read whole and refused */
 } Trial;
 
+/* The trial handle: the glue owns exactly one static Trial and passes it to every call below. None of them checks the handle for
+ * NULL (AU1c: the checks cost 140 B of frozen code), so a caller never passes NULL. */
+
+/* The result file TRIAL_PATH_RESULT holds one ASCII digit and nothing else: the TrialResult number above ('0' none ... '7' kept by
+ * page). Nothing on the Mac reads it yet; STATUS byte 137 carries the same value. */
+
 /* What the glue does next. */
 typedef enum {
     TRIAL_ACT_NONE = 0,   /* go on with the boot */

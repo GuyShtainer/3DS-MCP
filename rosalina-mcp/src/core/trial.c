@@ -15,16 +15,6 @@ static int eq32(const uint8_t *a, const uint8_t *b)
     return memcmp(a, b, 32u) == 0;
 }
 
-static size_t put_str(uint8_t *out, size_t cap, size_t at, const char *s)
-{
-    size_t n = strlen(s);
-    if (at > cap || n > cap - at) {
-        return (size_t)-1;
-    }
-    memcpy(out + at, s, n);
-    return at + n;
-}
-
 static void le32_put(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -281,21 +271,14 @@ static int rec_drop(Trial *t)
     return 0;
 }
 
+/* one digit, the TrialResult number (trial.h), no newline: STATUS byte 137 holds the same value */
 static void result_file(Trial *t, uint8_t result)
 {
-    static const char *const names[8] = {"none", "committed", "rolled back (timer)", "rolled back (boots)",
-                                         "rolled back (page)", "apply not done", "stale record dropped", "kept by page"};
-    size_t n;
-    if (result > TRIAL_RES_KEPT_BY_PAGE) {
+    if (result > TRIAL_RES_KEPT_BY_PAGE || fs_del_ok(TRIAL_PATH_RESULT) != 0) {
         return;
     }
-    n = put_str(t->buf, sizeof t->buf, 0, "result = ");
-    n = put_str(t->buf, sizeof t->buf, n, names[result]);
-    n = put_str(t->buf, sizeof t->buf, n, "\n");
-    if (n == (size_t)-1 || fs_del_ok(TRIAL_PATH_RESULT) != 0) {
-        return;
-    }
-    (void)TrialFs_Write(TRIAL_PATH_RESULT, t->buf, n); /* best effort: STATUS byte 137 holds it too */
+    t->buf[0] = (uint8_t)('0' + result);
+    (void)TrialFs_Write(TRIAL_PATH_RESULT, t->buf, 1u); /* best effort */
 }
 
 typedef enum { REC_ABSENT, REC_OK, REC_DAMAGED } RecLoad;
@@ -530,9 +513,6 @@ static TrialAction rollback(Trial *t, int sys_ok)
 
 void trial_init(Trial *t)
 {
-    if (t == NULL) {
-        return;
-    }
     memset(t, 0, sizeof *t);
     t->state = TRIAL_NONE;
 }
@@ -595,7 +575,7 @@ TrialAction trial_early_check(Trial *t, const uint8_t self_sha[32], int self_has
     TrialDecision d;
     RecLoad rl;
     TrialAction a;
-    if (t == NULL || self_sha == NULL) {
+    if (self_sha == NULL) {
         return TRIAL_ACT_NONE;
     }
     lock();
@@ -771,7 +751,7 @@ static TrialReply apply_locked(Trial *t, const uint8_t upd_sha[32], uint32_t new
 TrialReply trial_apply(Trial *t, const uint8_t upd_sha[32], uint32_t new_build, uint32_t bak_build)
 {
     TrialReply rep;
-    if (t == NULL || upd_sha == NULL) {
+    if (upd_sha == NULL) {
         return TRIAL_R_IO;
     }
     lock();
@@ -790,7 +770,7 @@ TrialReply trial_apply(Trial *t, const uint8_t upd_sha[32], uint32_t new_build, 
 TrialReply trial_commit(Trial *t, const uint8_t sha4[4])
 {
     TrialReply rep = TRIAL_R_OK;
-    if (t == NULL || sha4 == NULL) {
+    if (sha4 == NULL) {
         return TRIAL_R_NO_TRIAL;
     }
     lock();
@@ -814,9 +794,6 @@ TrialReply trial_commit(Trial *t, const uint8_t sha4[4])
 
 void trial_set_ready(Trial *t, uint64_t now_ms)
 {
-    if (t == NULL) {
-        return;
-    }
     lock();
     if (t->state == TRIAL_PENDING && t->armed && !t->ready) {
         t->ready = 1;
@@ -836,9 +813,6 @@ static uint64_t deadline_inner(const Trial *t)
 uint64_t trial_deadline_ms(const Trial *t)
 {
     uint64_t d;
-    if (t == NULL) {
-        return 0;
-    }
     lock();
     d = deadline_inner(t);
     unlock();
@@ -869,9 +843,6 @@ static TrialAction deadline_locked(Trial *t, uint64_t now_ms)
 TrialAction trial_deadline_step(Trial *t, uint64_t now_ms)
 {
     TrialAction a;
-    if (t == NULL) {
-        return TRIAL_ACT_NONE;
-    }
     lock();
     a = deadline_locked(t, now_ms);
     unlock();
@@ -882,9 +853,6 @@ TrialAction trial_deadline_step(Trial *t, uint64_t now_ms)
 TrialReply trial_page_keep(Trial *t)
 {
     TrialReply rep = TRIAL_R_OK;
-    if (t == NULL) {
-        return TRIAL_R_NO_TRIAL;
-    }
     lock();
     if (!t->trial_open || t->state == TRIAL_APPLIED) {
         rep = TRIAL_R_NO_TRIAL;
@@ -907,9 +875,6 @@ TrialAction trial_page_go_back(Trial *t, uint64_t now_ms)
 {
     TrialRecord r;
     TrialAction a = TRIAL_ACT_NONE;
-    if (t == NULL) {
-        return TRIAL_ACT_NONE;
-    }
     lock();
     if (t->have_rec && (t->state == TRIAL_PENDING || t->state == TRIAL_STUCK || t->state == TRIAL_ROLLBACK_OWED || t->state == TRIAL_ESCAPED)) {
         uint8_t h[32];
@@ -934,7 +899,7 @@ void trial_status_fill(const Trial *t, uint64_t now_ms, int auto_update, int mar
 {
     uint32_t secs = TRIAL_SECS_NONE;
     uint64_t dl;
-    if (t == NULL || out == NULL) {
+    if (out == NULL) {
         return;
     }
     lock();
@@ -969,9 +934,6 @@ void trial_status_fill(const Trial *t, uint64_t now_ms, int auto_update, int mar
 int trial_is_open(Trial *t)
 {
     int o;
-    if (t == NULL) {
-        return 0;
-    }
     lock();
     o = t->trial_open;
     unlock();

@@ -1167,6 +1167,15 @@ static void test_c30_one_off_undo_failure(void)
     }
 }
 
+static void test_c31_result_digit(void)
+{
+    card_trial(TRIAL_PENDING, 0, 1);
+    (void)boot();
+    expect("C31 the result file holds one digit, the TrialResult number (rolled back by boots = 3)", content_is(TRIAL_PATH_RESULT, "3") && g_t.result == TRIAL_RES_RB_BOOTS);
+    trial_boot_pending();
+    expect("C31 keep by page writes the digit 7", trial_page_keep(&g_t) == TRIAL_R_OK && content_is(TRIAL_PATH_RESULT, "7"));
+}
+
 /* ---- C26: a failure never leaves the card without rosalina.cxi while a good copy is on it ---- */
 typedef struct {
     const char *name;
@@ -1579,6 +1588,7 @@ int main(void)
     test_c30_f5_go_back_needs_a_boot_file();
     test_c30_f6_a_rename_that_did_nothing();
     test_c30_one_off_undo_failure();
+    test_c31_result_digit();
     test_c26_rollback_renames();
     test_c27_record_kept();
     test_c27_rec_drop_cut();
