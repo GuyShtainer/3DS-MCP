@@ -156,7 +156,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.LATCH_SET: ("An earlier UNKNOWN latched the server; look at the console; the human clears the latch in the guard window before anything else.", R_ONLY),
     Reason.GUARD_UNREACHABLE: ("The guard window did not answer; start the guard app on the Mac, then ask again.", R_ONLY),
     Reason.GUARD_TOO_OLD: ("The guard app is older than this server needs; update the guard app, then ask again.", R_ONLY),
-    Reason.GUARD_NOT_BOUND: ("Answer the bind prompt in the guard window (its code is named), then ask again.", R_ONLY),
+    Reason.GUARD_NOT_BOUND: ("Press b in the guard window and answer its bind prompt (the client's code is named), then ask again.", R_ONLY),
     Reason.LEASE_NONE: ("Grant a lease in the guard window, then ask again.", R_ONLY),
     Reason.LEASE_SHORT: ("The guard's lease is shorter than this call needs; grant a longer lease in the guard window, then ask again.", R_ONLY),
     Reason.LUMA_VERSION: ("This Luma3DS version is not accepted (the accepted ones are named); update or roll back Luma by hand, then ask again.", RF),

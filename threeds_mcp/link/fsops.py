@@ -150,8 +150,10 @@ class FsOps:
         return self.link.read_only(frames.ROLE_BULK, lambda c: frames.decode_entry(
             c.call_s(frames.T_FS_STAT, payload, silence_s=self._silence(end), deadline=end)))
 
-    def list(self, path: str, budget_s: float | None = None) -> Settled:
-        """``value`` is the list of ``FsEntry`` (every page)."""
+    def list(self, path: str, budget_s: float | None = None, max_entries: int | None = None) -> Settled:
+        """``value`` is the list of ``FsEntry`` (every page). ``max_entries`` stops the page reads once that many entries
+        arrived (the last page may carry more); None reads up to ``MAX_LIST_ENTRIES``."""
+        cap = MAX_LIST_ENTRIES if max_entries is None else max(1, min(max_entries, MAX_LIST_ENTRIES))
         try:
             frames.encode_path(path)
         except FrameError as exc:
@@ -164,7 +166,7 @@ class FsOps:
                 page, more = frames.decode_entries(client.call_s(
                     frames.T_FS_LIST, frames.encode_fs_list(path, len(entries)), silence_s=self._silence(end), deadline=end))
                 entries += page
-                if not more or not page or len(entries) >= MAX_LIST_ENTRIES:
+                if not more or not page or len(entries) >= cap:
                     return entries
 
         return self.link.read_only(frames.ROLE_BULK, read)

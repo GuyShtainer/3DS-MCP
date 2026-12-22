@@ -36,7 +36,7 @@ from threeds_mcp.files.asklog import AskEntry
 from threeds_mcp.files.ftpls import FTP_ERRORS, FTPD_PROCESS, FtpLister, FtplibLister, Listing, clean_names
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
-from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, Policy, in_probe_tree, shot_paths, valid_stem
+from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, ListSettings, Policy, in_probe_tree, shot_paths, valid_stem
 from threeds_mcp.files.records import OwnRecords, RecordReader
 from threeds_mcp.files.vfile import (
     ERRNO_ENOENT,
@@ -201,8 +201,16 @@ class _PutState:
 def _default_read_paths() -> Sequence[str]:
     try:
         return read_console_config().read_paths
-    except ConfigError:
+    except (ConfigError, OSError, UnicodeDecodeError):
         return ()
+
+
+def _default_list_settings() -> ListSettings:
+    try:
+        config = read_console_config()
+    except (ConfigError, OSError, UnicodeDecodeError):
+        return ListSettings("read", ())
+    return ListSettings(config.list_scope, config.list_roots, config.list_note)
 
 
 class SdFiles:
@@ -219,6 +227,7 @@ class SdFiles:
         record_reader: RecordReader,
         connect: Callable[[str, int, float], socket.socket] | None = None,
         read_paths: Callable[[], Sequence[str]] = _default_read_paths,
+        list_settings: Callable[[], ListSettings] = _default_list_settings,
         lister: FtpLister | None = None,
         mono: Callable[[], float] = time.monotonic,
         pause_s: float = RECONNECT_PAUSE_S,
@@ -229,6 +238,7 @@ class SdFiles:
         self.records = OwnRecords(run, record_reader)
         self.policy = Policy(
             lambda: self._manifests(manifests), read_paths, self.records.stems, lambda canon: self.records.spelling(canon) is not None,
+            list_settings=list_settings,
         )
         self._lock = anyio.Lock()
         self._client_cache: VFileClient | None = None

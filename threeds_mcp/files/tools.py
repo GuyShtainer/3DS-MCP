@@ -9,11 +9,13 @@ the gate turns those into REFUSED and UNKNOWN (and latches).
 from __future__ import annotations
 
 import dataclasses
+import fnmatch
 import hashlib
 import json
 import re
 import shutil
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -29,7 +31,7 @@ from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
-from threeds_mcp.files.paths import basename, is_image_path, is_under, key
+from threeds_mcp.files.paths import IMAGE_EXTENSIONS, PathError, basename, canonical, is_image_path, is_under, key
 from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
@@ -40,7 +42,7 @@ from threeds_mcp.input.tools import MAX_GAP_MS, press_steps
 from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, ToolBudget, transfer_budget
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.link.fsops import MAX_LIST_ENTRIES, FsOps
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
 from threeds_mcp.screens.image import ImageError, encode_png
 from threeds_mcp.screens.templates import TemplateError, TemplateStore
@@ -61,6 +63,14 @@ DUMPS_DIR = "sdmc:/luma/dumps"  # the link route also reads Luma's crash dumps (
 CRASH_DIRS = ("/luma/dumps/arm11", "/luma/dumps/arm9")
 IMAGE_FIX = "a game image or package never leaves the console"
 _CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
+TITLE_NAME = re.compile(r"[0-9A-Fa-f]{16}(\.[^/]*)?")  # a title id as a folder or file name, with or without an extension
+TITLE_MASK = "[a title id]"
+GAME_MASK = "[a game file]"
+HIDDEN_EXTENSIONS = tuple(ext for ext in IMAGE_EXTENSIONS if ext != ".3dsx")  # homebrew stays visible: finding it is what find is for
+FIND_BUDGET = ToolBudget.of(60.0)
+FIND_WALK_S = FIND_BUDGET.deadline_s - FILE_MARGIN_S  # 54 s of walking
+FIND_MIN_LEFT_S = 1.0  # no LIST is sent with less than this left
+FIND_MAX_PATTERN = 128
 
 
 def image_refusal(path: str) -> ToolResult | None:
@@ -135,6 +145,56 @@ def _entry_dict(entry: Any) -> dict[str, Any]:
     return {"name": entry.name, "size": entry.size, "is_dir": entry.is_dir, "mtime": entry.mtime}
 
 
+def _name_of(entry: Any) -> str:
+    return entry["name"] if isinstance(entry, dict) else entry
+
+
+def _renamed(entry: Any, name: str) -> Any:
+    """``entry`` under a mask name. A masked row carries no size and no mtime: they could identify a known game file (J-8)."""
+    if isinstance(entry, dict):
+        return {"name": name, **{k: v for k, v in entry.items() if k not in ("name", "size", "mtime")}}
+    return name
+
+
+def scrub_title_names(entries: Iterable[Any]) -> list[Any]:
+    """A new list in which every name that is exactly a title id (16 hex digits, with or without an extension) reads
+    ``[a title id]``. ``entries`` are names (str) or entry dicts (the ``name`` key)."""
+    return [_renamed(e, TITLE_MASK) if TITLE_NAME.fullmatch(_name_of(e)) else e for e in entries]
+
+
+def hide_game_files(entries: Iterable[Any]) -> list[Any]:
+    """A new list in which every file whose name ends in a game or package extension (not ``.3dsx``) reads ``[a game file]``.
+    A dict entry that is a folder is kept; a bare name (the stock listing has no type) is judged by the name alone."""
+    return [_renamed(e, GAME_MASK) if not (isinstance(e, dict) and e["is_dir"]) and _name_of(e).casefold().endswith(HIDDEN_EXTENSIONS) else e
+            for e in entries]
+
+
+def scrub_path(path: str) -> str:
+    """``path`` with each segment that is a title id shown as ``[a title id]``."""
+    return "/".join(TITLE_MASK if TITLE_NAME.fullmatch(part) else part for part in path.split("/"))
+
+
+def _find_incomplete(state: dict[str, Any]) -> str:
+    """The ``incomplete: <reason>; `` text a find reply starts with when something was not read, else an empty text."""
+    reasons: list[str] = []
+    if state["unread"]:
+        reasons.append(f"{state['unread']} folder(s) could not be listed (first: {state['error']})")
+    if state["link_lost"]:
+        reasons.append("the walk's time ran out in a folder's listing" if state["budget_end"] else f"the link dropped ({state['error']})")
+    elif state["budget_end"]:
+        reasons.append("the walk's time ran out")
+    elif state["truncated"]:
+        reasons.append("stopped at max_entries, more entries or folders are left")
+    return f"incomplete: {'; '.join(reasons)}; " if reasons else ""
+
+
+def shown_entries(policy: Policy, canon: str, entries: Iterable[Any]) -> list[Any]:
+    """The entries of a listing of ``canon`` as the user may see them: title ids scrubbed; game file names hidden in a folder
+    that only the list scope opened."""
+    shown = scrub_title_names(entries)
+    return hide_game_files(shown) if policy.hides_images(canon) else shown
+
+
 class LinkFiles:
     """The link route of the file tools (PLAN 6.2). Every change is checked against the Mac's wall and the console's granted
     folders first; a folder outside the roots is REFUSED ``not_granted`` with nothing sent (PLAN 6.3a)."""
@@ -159,7 +219,7 @@ class LinkFiles:
         dumps = is_under(key(canon), key(DUMPS_DIR))
         if wall_allows("read", path) and (policy_ok or dumps or (kind in ("stat", "read") and path.casefold() == errfcheck.ERRDISP_PATH)):
             return None  # the one extra file (KIT-PLAN K2): Rosalina's error log, exactly this name, never the folder or /luma/errdisp2.txt
-        return link._refused("path_policy", f"the link reads only the policy read list and /luma/dumps; {path} is outside it")
+        return link._refused("path_policy", f"the link reads only the policy read list, the folders list_scope in console.toml opens, and /luma/dumps; {path} is outside it")
 
     def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
         """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs
@@ -287,6 +347,84 @@ def build_link_file_tools(
             return ok(f"{len(found)} crash dumps", dumps=found, route="link")
 
         return await runner.run(session, "n3ds_crash_list", "crash list", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+
+    async def n3ds_find(session: GateSession, pattern: str, root: str, max_depth: int = 6, max_entries: int = 5000) -> ToolResult:
+        """Find files and folders by name under a card folder, through the link (link only, read-only). `pattern` is an fnmatch
+        pattern (at most 128 characters) matched, ignoring case, against each entry's name, not its path. The walk is breadth
+        first from `root`: the root's own listing is depth 1, and no folder deeper than `max_depth` (1-12) is listed. It stops
+        at `max_entries` (1-20000) entries seen (truncated) or when the 54 s walk budget runs out (budget_end), and returns what
+        it found. Folders the policy never lists (saves, extdata, system paths) are skipped and counted in `skipped`, never sent.
+        A name that is a title id is never matched and never reported (it shows as "[a title id]" in a path), so a pattern cannot
+        tell a hidden name from a missing one; in a folder that only the list scope opened, game file names (not .3dsx) are
+        hidden the same way. `seen` counts every entry listed, hidden ones too."""
+        if not isinstance(pattern, str) or not 1 <= len(pattern) <= FIND_MAX_PATTERN:
+            return refused(Reason.BAD_ARGUMENT, f"pattern is 1 to {FIND_MAX_PATTERN} characters")
+        if not 1 <= max_depth <= 12 or not 1 <= max_entries <= MAX_LIST_ENTRIES:
+            return refused(Reason.BAD_ARGUMENT, f"max_depth is 1 to 12 and max_entries is 1 to {MAX_LIST_ENTRIES}")
+        target = link_files.path(root)
+        decision = await runner.decide("n3ds_find", link_only=True)
+        if decision.refusal is None and (barred := link_files.read_refusal("list", target)) is not None:
+            return render(barred, f"find under {scrub_path(root)}")
+        needle = pattern.casefold()
+        state: dict[str, Any] = {"matches": [], "seen": 0, "skipped": 0, "truncated": False, "budget_end": False, "error": None,
+                 "unread": 0, "link_lost": False}
+
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            ops = FsOps(lk)
+            end = lk.clock.now() + min(budget_s, FIND_WALK_S)
+            queue: deque[tuple[str, int]] = deque([(target, 1)])
+            while queue and not state["truncated"]:
+                folder, depth = queue.popleft()
+                if link_files.read_refusal("list", folder) is not None:
+                    state["skipped"] += 1
+                    continue
+                left = end - lk.clock.now()
+                if left < FIND_MIN_LEFT_S:
+                    state["truncated"] = state["budget_end"] = True
+                    break
+                got = ops.list(folder, left, max(max_entries - state["seen"], 0) + 1)  # one more than may still be used: that one tells "left out"
+                if got.kind is not link.ResultKind.OK:
+                    out_of_time = lk.clock.now() >= end
+                    if got.code == "link_lost":
+                        if folder == target and not out_of_time:
+                            return got  # the link really dropped at the root: FAILED, and only then is the route marked lost
+                        state["truncated"] = state["link_lost"] = True
+                        state["budget_end"] = out_of_time
+                        state["error"] = state["error"] or f"{scrub_path(folder)}: {got.code}"
+                        break
+                    if folder == target:
+                        return got
+                    state["unread"] += 1  # one folder the console could not list (gone mid walk, ...): the walk goes on
+                    state["error"] = state["error"] or f"{scrub_path(folder)}: {got.code}"
+                    continue
+                hide = link_files.policy.hides_images(f"sdmc:{folder}")
+                for entry in got.value:  # type: ignore[union-attr]
+                    if state["seen"] >= max_entries:
+                        state["truncated"] = True
+                        break
+                    state["seen"] += 1
+                    child = f"{folder.rstrip('/')}/{entry.name}"
+                    hidden = TITLE_NAME.fullmatch(entry.name) is not None or (
+                        hide and not entry.is_dir and entry.name.casefold().endswith(HIDDEN_EXTENSIONS))
+                    if not hidden and fnmatch.fnmatchcase(entry.name.casefold(), needle):
+                        state["matches"].append({"path": scrub_path(child), "size": entry.size, "is_dir": entry.is_dir, "mtime": entry.mtime})
+                    if entry.is_dir and depth < max_depth:
+                        queue.append((child, depth + 1))
+                if state["seen"] >= max_entries and queue:
+                    state["truncated"] = True  # a folder is still queued; an entry left out was marked above
+            return link.Settled(link.ResultKind.OK, "ok", "console_reply")
+
+        def done(settled: link.Settled) -> ToolResult:
+            shown = scrub_path(root)
+            if settled.kind is not link.ResultKind.OK:
+                return render(settled, f"find under {shown}")
+            extra = {"error": state["error"]} if state["error"] else {}
+            return ok(f"{_find_incomplete(state)}{len(state['matches'])} matches in {state['seen']} entries under {shown}",
+                      matches=state["matches"], seen=state["seen"], skipped=state["skipped"], unread=state["unread"],
+                      truncated=state["truncated"], budget_end=state["budget_end"], route="link", **extra)
+
+        return await runner.run(session, "n3ds_find", f"find under {scrub_path(root)}", call, decision=decision, render_with=done,
+                                margin_s=FILE_MARGIN_S)
 
     async def n3ds_crash_get(session: GateSession, name: str, dir: str = "arm11", decode: bool = False) -> ToolResult:  # noqa: A002
         """Read one crash file (a file name from n3ds_crash_list; dir is arm11 or arm9). Link only, read-only. The text is
@@ -448,10 +586,10 @@ def build_link_file_tools(
                                 margin_s=FILE_MARGIN_S, effect="errf check may be restarting the console")
 
     budgets = {"n3ds_mkdir": LINK_BUDGET, "n3ds_rename": LINK_BUDGET, "n3ds_hash": LINK_BUDGET,
-               "n3ds_crash_list": LINK_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
+               "n3ds_crash_list": LINK_BUDGET, "n3ds_find": FIND_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
     kit_reasons = {"n3ds_crash_get": frozenset({Reason.CRASH_UNDECODABLE, Reason.ELF_MISMATCH, Reason.ELF_TOO_BIG})}
     return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()))
-            for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_crash_get, n3ds_errf_check)]
+            for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_find, n3ds_crash_get, n3ds_errf_check)]
 
 
 def build_file_tools(
@@ -598,7 +736,7 @@ def build_file_tools(
         def done(settled: link.Settled) -> ToolResult:
             if settled.kind is not link.ResultKind.OK:
                 return render(settled, f"ls {path}")
-            rows = [_entry_dict(e) for e in settled.value]  # type: ignore[union-attr]
+            rows = shown_entries(link_files.policy, f"sdmc:{target}", [_entry_dict(e) for e in settled.value])  # type: ignore[union-attr]
             return ok(f"{len(rows)} entries in {path}", entries=rows, truncated=False, seen=len(rows), route="link")
 
         return await _link_run(session, "n3ds_ls", f"ls {path}", _read_call(lambda o, t, b: o.list(t, b), target, "list"), decision, done)
@@ -713,7 +851,8 @@ def build_file_tools(
 
     async def n3ds_ls(session: GateSession, path: str) -> ToolResult:
         """List an SD directory: over ftpd on the stock route (works only while ftpd is the running app), or through the link
-        (read list plus `/luma/dumps`)."""
+        (the read list, the folders `list_scope` in console.toml opens, and `/luma/dumps`). Names that are title ids show as
+        "[a title id]"; in a folder that only `list_scope` opened, game file names show as "[a game file]" (`.3dsx` stays)."""
         if (barred := image_refusal(path)) is not None:
             return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_ls")).route == "link" and road.refusal is None:
@@ -726,7 +865,16 @@ def build_file_tools(
         truncated = bool(getattr(names, "truncated", False))
         seen = int(getattr(names, "seen", len(names)))
         note = f" (truncated: at least {seen} entries exist, showing {len(names)})" if truncated else ""
-        return ok(f"{len(names)} entries in {path}{note}", entries=list(names), truncated=truncated, seen=seen)
+        shown = list(names)
+        policy = getattr(files, "policy", None)
+        if policy is not None:
+            try:
+                shown = shown_entries(policy, canonical(path, allow_trailing_slash=True), shown)
+            except PathError:
+                shown = scrub_title_names(shown)
+        else:
+            shown = scrub_title_names(shown)
+        return ok(f"{len(names)} entries in {path}{note}", entries=shown, truncated=truncated, seen=seen)
 
     return [
         ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET),
