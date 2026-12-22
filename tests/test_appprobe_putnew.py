@@ -317,6 +317,7 @@ async def test_stat_info_reports_existence_only_through_the_generic_stat_in_the_
         await sd.stat_info("sdmc:/luma/config.ini")                        # the policy still applies outside the probe tree
 
 
+@pytest.mark.real_time
 async def test_exists_with_a_time_cap_gives_up_on_a_stalled_stat_instead_of_running_to_the_vfile_timeout(env):
     """Review m3: the verdict's polls and final stat are budgeted at F = probe_put_s; a capped stat cannot run past it."""
     import time
@@ -540,6 +541,7 @@ async def test_the_transcript_refresh_is_part_of_the_delete_cap(env):  # A4-2
     assert len(stub.log) == sent and stub.unlinked == [] and SCR in stub.files
 
 
+@pytest.mark.real_time
 async def test_a_slow_real_delete_ends_at_its_cap_with_a_files_failed(env):  # A4-9 (real FilesService, a stalling console)
     import time  # noqa: PLC0415
 

@@ -7,6 +7,7 @@ import struct
 import pytest
 
 from tests.link.scripted import ScriptedConsole, status_payload
+from tests.link.waitclock import WaitClock
 from tests.rosalina.test_autoupdate import NEW, NEW4, OLD, OLD4, opened
 from threeds_mcp import config
 from threeds_mcp.cli import main
@@ -74,7 +75,7 @@ def consoles():
 
 
 def factory(t):
-    return link.Link(t, clock=link.Clock(20.0), io_timeout=5.0)
+    return link.Link(t, clock=WaitClock(20.0), io_timeout=5.0)
 
 
 def settle(console, *, console_id=None, target=True):

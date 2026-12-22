@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.fakes.cia import make_cia, sd_title
 from tests.fakes.gdb import gdb_calibration, gdb_rig
 from tests.fakes.manifests import FakeManifests
@@ -249,7 +250,7 @@ class TRig:
         self.links: list[link.Link] = []
 
         def factory(t):
-            lk = link.Link(t, clock=link.Clock(5.0), io_timeout=10.0)
+            lk = link.Link(t, clock=WaitClock(5.0), io_timeout=10.0)
             self.links.append(lk)
             return lk
 
@@ -510,7 +511,7 @@ async def test_x7_the_real_hooks_arm_and_disarm_over_the_link(fake, isolated_env
     table.refresh()
     target = link.LinkTarget("127.0.0.1", FAKE_KEY, f.port)
     runner = LinkRunner(table, GrantView(), link_target=lambda: target,
-                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+                        link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
     hooks = build_link_hooks(runner)
     rig = make_screen_rig(state_dir())
     session = SimpleNamespace(time_left_s=lambda: 100.0, mark_effect_pending=lambda e: None, clear_effect_pending=lambda: None)
@@ -649,7 +650,7 @@ def arm_runner(fake_console):
     table = RouteTable(lambda: det(), lambda: 0.0)
     table.refresh()
     target = link.LinkTarget("127.0.0.1", FAKE_KEY, fake_console.port)
-    return LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+    return LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=lambda t: link.Link(t, clock=WaitClock(5.0), io_timeout=10.0))
 
 
 class RealHooks:

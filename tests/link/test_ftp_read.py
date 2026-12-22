@@ -17,6 +17,7 @@ from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from tests.fakes.ftpd_model import ModelFtpd
 from tests.link.test_ftp_exists import free_port, stock_det
 from tests.link.test_routing import SCALE, anyio_backend, det, make  # noqa: F401 - fixtures
+from tests.link.waitclock import WaitClock
 from tests.server_helpers import CALIBRATED, Harness
 from threeds_mcp.config import DEFAULT_LIST_ROOTS, state_dir
 from threeds_mcp.files import ftpconn
@@ -55,7 +56,7 @@ class Rig:
         self.table = RouteTable(lambda: detection or stock_det(), lambda: 0.0)
         target = link.LinkTarget("127.0.0.1", b"k" * 32, console.port) if console is not None else None
         self.runner = LinkRunner(self.table, GrantView(), link_target=lambda: target,
-                                 link_factory=lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0))
+                                 link_factory=lambda t: link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0))
         self.link_files = LinkFiles(self.runner, sd.policy)
         self.look = FtpLook(time.monotonic)
         self.ftp = FtpRunner("127.0.0.1", ftp_port, self.look, self.table, login=None, holds_key=lambda: False, consoles=lambda: 1)

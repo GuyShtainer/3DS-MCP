@@ -9,6 +9,7 @@ import pytest
 from tests.link.scripted import status_payload
 from tests.rosalina.test_cxi import make_file
 from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse
+from tests.link.waitclock import WaitClock, line_now
 from tests.rosalina.update_console import SCALE, Sim
 from threeds_mcp import config
 from threeds_mcp.link import client as link
@@ -60,7 +61,7 @@ class World:
             self.neutral += 1
             return 3
 
-        lk = link.Link(self.sim.target(), clock=link.Clock(SCALE), io_timeout=5.0, neutral_step=step)
+        lk = link.Link(self.sim.target(), clock=WaitClock(SCALE), io_timeout=5.0, neutral_step=step)
         self.links.append(lk)
         return lk
 
@@ -148,10 +149,10 @@ def test_f3_rollback_owed_that_restarts_by_itself_sends_no_reboot_and_is_a_rollb
 
     def going_back(s):
         s.state, s.result = int(S.ROLLBACK_OWED), 0
-        owed["at"] = __import__("time").monotonic() * SCALE
+        owed["at"] = line_now()
 
     def status(s):
-        if "at" in owed and __import__("time").monotonic() * SCALE - owed["at"] >= 30 and s.state == int(S.ROLLBACK_OWED):
+        if "at" in owed and line_now() - owed["at"] >= 30 and s.state == int(S.ROLLBACK_OWED):
             s.state, s.running, s.build, s.result, s.boots, s.boot = int(S.NONE), OLD4, OLD_BUILD, 2, 0, s.boot + 1
         return s.payload()
 
@@ -290,10 +291,10 @@ def test_f9_a_commit_whose_reply_is_lost_while_pending_is_sent_twice_and_never_a
 def test_f11_a_state_that_stays_pending_ends_at_the_cap_unsettled(world, monkeypatch):
     monkeypatch.setattr(autoupdate, "RUN_CAP_S", 100.0)
     world.sim.hooks["REBOOT"] = pending_forever
-    began = __import__("time").monotonic()
+    began = line_now()
     out = world.run()
     ends_with(world, out, ResultKind.UNKNOWN, "unsettled")
-    assert (__import__("time").monotonic() - began) * SCALE < 100 + 40 and world.ledger().open is not None and world.latch() is not None
+    assert line_now() - began < 100 + 40 and world.ledger().open is not None and world.latch() is not None
 
 
 # the real module answers STATUS during an apply with state 7 and a sha of four zero bytes

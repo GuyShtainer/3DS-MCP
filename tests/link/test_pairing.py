@@ -7,6 +7,7 @@ import io
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames, pairing
 from tests.link.scripted import ScriptedConsole
@@ -114,7 +115,7 @@ class Store:
 
 def run(c, store, *, code=CODE, replace=False):
     out, err = io.StringIO(), io.StringIO()
-    status = pairing.run_pair("127.0.0.1", code, out, err, port=c.port, replace=replace, clock=link.Clock(50.0), **store.kwargs())
+    status = pairing.run_pair("127.0.0.1", code, out, err, port=c.port, replace=replace, clock=WaitClock(50.0), **store.kwargs())
     return status, out.getvalue(), err.getvalue()
 
 
@@ -212,7 +213,7 @@ def test_replace_survives_a_crash_between_remove_and_store(console):
         raise OSError("power cut")
 
     status = pairing.run_pair(
-        "127.0.0.1", CODE, io.StringIO(), io.StringIO(), port=c.port, replace=True, clock=link.Clock(50.0),
+        "127.0.0.1", CODE, io.StringIO(), io.StringIO(), port=c.port, replace=True, clock=WaitClock(50.0),
         read_key=lambda: store.key, store_key=store._store, save_host=store._host, replace_key=crash,
     )
     assert status == 1 and store.key == OLD_KEY and not store.removed  # no remove step ran before the failing write

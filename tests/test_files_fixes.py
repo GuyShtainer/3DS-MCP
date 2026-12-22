@@ -212,6 +212,7 @@ def test_a_reconnect_after_the_max_opens_limit_also_waits():
 
 
 # ---------------------------------------------------------------- F13: one meter
+@pytest.mark.real_time
 def test_a_request_stall_is_cut_by_the_budget_not_by_the_socket_timeout():
     stub = FakeVFileStub({"sdmc:/3ds-mcp/a": b"x"})
     try:

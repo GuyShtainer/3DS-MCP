@@ -1,9 +1,11 @@
 """The clock of the link tests (``waitclock.py``): a wait counts only when the scripted console had nothing to say."""
 
 import contextlib
+import re
 import socket
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -231,3 +233,14 @@ def test_a_client_that_only_looks_at_the_clock_for_ever_fails(monkeypatch):
     with pytest.raises(pytest.fail.Exception, match="without a pause"):
         for _ in range(1000):
             clock.now()
+
+
+def test_no_link_test_runs_on_a_fast_real_clock():
+    """``link.Clock(200)`` turns 50 ms without CPU into 10 clock s. Real time (no scale, or 1) is fine. The exceptions: test_m6b_fix's blocked
+    send checks the arithmetic of ``Clock.real`` itself; test_au_flow (all ``real_time``) shares its time line with a fake console that is a
+    process of its own, on real time."""
+    root = Path(__file__).resolve().parents[1]
+    fast = [f"{path.name}: {found}" for path in sorted(root.rglob("*.py")) if path.name not in {"test_waitclock.py", "waitclock.py"}
+            for found in re.findall(r"\bClock\((?!\)|1(?:\.0)?\))[^)]*\)", path.read_text(encoding="utf-8"))]
+    assert fast == ["test_au_flow.py: Clock(float(speed)", "test_au_flow.py: Clock(float(SPEED)", "test_m6b_fix.py: Clock(SCALE)"], \
+        "use tests.link.waitclock.WaitClock"

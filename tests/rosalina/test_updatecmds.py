@@ -8,6 +8,7 @@ import struct
 import pytest
 
 from tests.link.scripted import ScriptedConsole, status_payload
+from tests.link.waitclock import WaitClock
 from tests.rosalina.test_cxi import make_file
 from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse: pins.env with the test cap
 from threeds_mcp import config
@@ -68,7 +69,7 @@ def consoles():
 
 
 def factory(t):
-    return link.Link(t, clock=link.Clock(20.0), io_timeout=5.0)
+    return link.Link(t, clock=WaitClock(20.0), io_timeout=5.0)
 
 
 def record(console, build_dir, *, typed, tty=True, console_id=None, set_name=SET):
