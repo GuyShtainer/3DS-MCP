@@ -23,6 +23,9 @@ BUILD := build$(if $(filter 1,$(SAN)),-san,)
 # M1a-2: policy, journal, replace sequences
 TESTS += test_policy test_journal test_fsseq
 
+# AU1a: the update trial pair (record, boot decision, apply with undo, rollback, timer) over the in-memory card
+TESTS += test_trial test_trial_walk
+
 # M1s-1: shot core and fake console (host/plat_posix.c is the host side of plat.h's screens, time, random, sockets)
 TESTS += test_pixfmt test_session test_shot test_fakeconsole
 
@@ -117,6 +120,12 @@ $(BUILD)/test_journal: test_journal.c ../src/core/journal.c ../src/core/journal.
 $(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c plat_mem.c
 
+$(BUILD)/test_trial: test_trial.c ../src/core/trial.c ../src/core/trial.h ../src/core/sha256.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_trial.c ../src/core/trial.c ../src/core/sha256.c plat_mem.c
+
+$(BUILD)/test_trial_walk: test_trial_walk.c ../src/core/trial.c ../src/core/trial.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_trial_walk.c ../src/core/trial.c
+
 # M1s-1
 M1S1_CORE := ../src/core/numtext.c ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
 M1S1_CORE += ../src/core/cmd_title.c ../src/core/cia.c plat_am.c
@@ -136,7 +145,7 @@ M1S1_LIBS += -lm
 # S2-1: the lossless coder; the shot core calls it only when built with MCP_LOSSLESS, so every target that links it defines that
 M1S1_CORE += ../src/core/lossless.c
 M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
-CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO -DMCP_LAUNCH
+CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO -DMCP_LAUNCH -DMCP_AUTO_UPDATE
 $(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_radio: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)

@@ -436,6 +436,9 @@ void McpPage_Show(void)
         PageLink link = link_of(McpMain_State(NULL));
         bool paired;
         u32 pressed;
+#ifdef MCP_AUTO_UPDATE
+        memset(&ki, 0, sizeof ki); /* AU1b B2: the new inputs default to "not a real press" until the AU3 glue sets them */
+#endif
         if (link == PG_INERT) /* N1: checked before anything that takes plat_lock (McpPlat_Paired, McpMain_GetIni): an inert boot has no lock set up */
         {
             draw_inert();
