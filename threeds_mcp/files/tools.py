@@ -164,6 +164,9 @@ class LinkFiles:
     def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
         """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs
         (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
+        if op == "rename" and path2 is not None and is_image_path(f"sdmc:{path}") and not is_image_path(f"sdmc:{path2}"):
+            # KF1: an image renamed to a plain name would dodge every image rule of the readers (the names, not the bytes, are checked)
+            return link._refused("path_policy", f"the policy never allows renaming a game image or package ({path}) to a name that is not one; {IMAGE_FIX}")
         for one in (path, path2):
             if one is None:
                 continue
