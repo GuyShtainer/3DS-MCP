@@ -114,8 +114,99 @@ before a unit (`3 ms`). Example, the speed holds 29 or more:
 check = { number = { after = "fps ", op = ">=", value = 29, skip_first = 1, skip_last = 1 } }
 ```
 
+`min_lines` (1 to 1000, default 1) is the fewest lines that must be left after the skips; with fewer the check is
+false, so a window that logged almost nothing cannot pass.
+
 In a speed window use `mark`, then the hold, then `expect_log` with the skips: the debugger's reads before and after a
 hold disturb the first and last lines.
+
+## `hold`, `wait_value`, `home_back`
+
+```toml
+[[step]]
+do = "hold"                  # n3ds_hold: hold the script, sample while it is held; HOME is never part of it
+steps = [{ buttons = ["R"], ms = 2000 }]
+samples = [{ ms = 500, read = ["g_score"] }, { ms = 1500, read = ["g_score"] }]
+check = { symbol = "g_score", op = "changed" }
+```
+
+A sample that failed or did not fall wholly inside the hold fails the step, with or without a `check`. `check` is read
+on the host and never sent: `changed` and `same` compare the first and the last sample, the other operators read the
+last one. The manifest's `max_hold_ms` bounds the script.
+
+```toml
+[[step]]
+do = "wait_value"            # n3ds_wait_value: the app runs, the value is polled
+name = "g_score"
+op = "ge"
+value = 10
+timeout_s = 20
+```
+
+A match that the first read already met is FAILED, unless `op` is `changed` or the step says `already_ok = true`. For
+`changed`, start the wait before the action can end, or read the value first: a change that happened before the first
+read is not seen.
+
+```toml
+[[step]]
+do = "home_back"             # n3ds_home_and_back: HOME, then the same app again; the guard asks first
+away_s = 5
+```
+
+## A whole recipe
+
+For an invented app `demo`. It needs the flag `log_read_running`, because its speed lines are read while the app runs.
+
+```toml
+format = 1
+name = "speed"
+revision = 1
+app = "demo"
+title_id = "000400000F3DE7E0"
+
+[build]
+expect = "any"
+
+[[step]]
+do = "launch"
+[[step]]
+do = "screenshot"
+[[step]]
+do = "build"
+
+[[step]]
+do = "hold"
+steps = [{ buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 1000 }]
+samples = [{ ms = 500, read = ["g_score"] }, { ms = 2500, shot = "top" }, { ms = 4500, read = ["g_score"] }]
+check = { symbol = "g_score", op = "changed" }
+
+[[step]]
+do = "mark"
+log = "sdmc:/3ds-mcp/demo/speed.txt"
+[[step]]
+do = "hold"
+steps = [{ buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 1500 }]
+[[step]]
+do = "expect_log"
+log = "sdmc:/3ds-mcp/demo/speed.txt"
+since = "mark"
+check = { number = { after = "fps ", op = ">=", value = 29, skip_first = 2, skip_last = 2, min_lines = 4 } }
+
+[[step]]
+do = "mark"
+log = "sdmc:/3ds-mcp/demo/speed.txt"
+[[step]]
+do = "hold"
+steps = [{ buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 2000 }, { buttons = ["R"], ms = 1500 }]
+[[step]]
+do = "expect_log"
+log = "sdmc:/3ds-mcp/demo/speed.txt"
+since = "mark"
+check = { number = { after = "fps ", op = ">=", value = 29, skip_first = 2, skip_last = 2, min_lines = 4 } }
+```
+
+A speed window has no reads and no pictures. Put and hash saves outside the recipe with `route="link"`, because the
+default may fall back to FTP.
 
 ## Timed windows
 

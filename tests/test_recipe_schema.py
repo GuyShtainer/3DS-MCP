@@ -283,6 +283,12 @@ def test_a_screen_step_needs_a_context_first():
     assert parse(with_steps('do = "catch"', 'do = "screenshot"', final=CATCH_FINALLY))
 
 
+@pytest.mark.parametrize("step", ['do = "home_back"', 'do = "hold"\nsteps = [{ buttons = ["A"], ms = 100 }]'])
+def test_home_back_and_hold_are_actions_that_end_the_closed_proof(step):
+    mark = f'do = "mark"\nlog = "{EDGES}"'
+    refused(held('do = "close"', step, mark), "proven closed")
+
+
 def test_step_ids_are_unique_slugs():
     refused(with_steps('do = "sleep"\nseconds = 1\nid = "a"', 'do = "sleep"\nseconds = 1\nid = "a"'), "used twice")
     refused(with_steps('do = "sleep"\nseconds = 1\nid = "A b"'), "id must be")

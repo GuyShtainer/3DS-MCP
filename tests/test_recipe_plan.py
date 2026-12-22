@@ -74,7 +74,7 @@ def test_each_overrun_equals_its_named_constants():
     assert (gdb, screen) == (11.0, 4.0)
     expected = {
         **dict.fromkeys(["expect_memory", "build", "processes", "launch", "catch", "catch_end", "close", "context", "clock", "hang",
-                         "break", "watchpoint", "var", "crash_check"], gdb),
+                         "break", "watchpoint", "var", "crash_check", "wait_value", "home_back", "hold"], gdb),
         **dict.fromkeys(["screenshot", "wait_change", "expect_screen"], screen),
         "install": steps_module.INSTALL_OVERRUN_S,
         **dict.fromkeys(["press", "sequence", "touch", "swipe", "home", "health", "mark", "expect_log", "pull", "list",
@@ -89,7 +89,8 @@ def test_each_overrun_equals_its_named_constants():
 def test_every_step_type_names_its_tools_and_kind_as_the_table_does():
     kinds = {t.do: t.kind for t in STEP_TYPES.values()}
     assert kinds["install"] == "irreversible" and kinds["close"] == "irreversible" and kinds["sleep"] == "host"
-    assert all(kinds[d] == "act" for d in ("launch", "catch", "context", "press", "sequence", "touch", "swipe", "home", "hang"))
+    assert all(kinds[d] == "act" for d in ("launch", "catch", "context", "press", "sequence", "touch", "swipe", "home", "hang", "home_back", "hold"))
+    assert kinds["wait_value"] == "observe"
     assert STEP_TYPES["mark"].tools == ("n3ds_exists", "n3ds_get")
     assert {d for d, t in STEP_TYPES.items() if t.held} == {"health", "mark", "expect_log", "pull"}
     assert {d for d, t in STEP_TYPES.items() if t.proves_closed} == {"install", "close", "processes"}
