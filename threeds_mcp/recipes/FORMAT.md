@@ -170,7 +170,10 @@ sends nothing to the console. The newest run of the row on the sheet's build dec
 Row keys: `id` (a-z 0-9 -, unique), `title`, `recipe`, `person`, `blocked`, `evidence`. Evidence kinds name what the run
 folder must hold: `log` (a file of the app's log saved in the run's `files/`), `shots` (a `shot-*.png` that starts with a
 picture's first bytes), `values` (a step in `recipe/steps.jsonl` that read the app and checked a value), `hash`
-(recipe/recipe.sha256); an empty file never counts, and a pass with a kind missing is `open`. At most 40 rows; an unknown key is an error that names it.
+(recipe/recipe.sha256); an empty file never counts, and a pass with a kind missing is `open`. The 24 hours of the default `since` run on the host's clock (the one the run folder names carry), never the console's. A row with
+no run in the window whose newest older run failed or is unknown is `open` and not offered as `next`; its text says to call with an
+earlier `since`. A row whose recipe is missing or does not load is `open` ("recipe missing", "recipe invalid") and never offered. A
+`build` that no run has is refused. At most 40 rows; an unknown key is an error that names it.
 
 ```toml
 schema = 1

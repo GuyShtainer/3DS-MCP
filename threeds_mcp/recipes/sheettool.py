@@ -14,6 +14,7 @@ from typing import Any
 
 import anyio
 
+from threeds_mcp.recipes.schema import RecipeError
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.recipes.sheet import PASSED, Row, Sheet, SheetError, SheetResult, find_sheet, judge, read_sheet, sheet_build
 from threeds_mcp.run.results import read_regular
@@ -59,21 +60,36 @@ def _since(value: str, now: float) -> str:
     return dt.datetime.fromtimestamp(now - DAY_S, dt.UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
-def read_runs(root: Path, loader: Any, keys: set[str], since: str) -> list[Outcome]:
-    """The outcomes of the run folders at or after ``since`` (by the stamp in the name), oldest first, only for recipes in ``keys``."""
+class RunsUnreadable(Exception):
+    """The runs folder exists but cannot be listed; the text has no path."""
+
+
+def _order(name: str) -> tuple[str, int, str]:
+    """Run folders in time order: the stamp, then the collision number at the end (a first folder has none; ``-11`` is after ``-2``)."""
+    tail = re.search(r"-(\d{1,4})$", name)
+    return (name[:16], int(tail.group(1)) if tail else 1, name)
+
+
+def read_runs(root: Path, loader: Any, keys: set[str], since: str) -> tuple[list[Outcome], list[Outcome]]:
+    """``(inside, before)``: the outcomes of the run folders at or after ``since`` (by the stamp in the name) and of the earlier ones that
+    are among the newest ``RUNS_MAX``, each oldest first, only for recipes in ``keys``. A missing folder is no runs;
+    ``RunsUnreadable`` for any other failure."""
     try:
-        names = sorted(n for n in os.listdir(root) if STAMP.fullmatch(n[:16]) and n[:16] >= since)
-    except OSError:
-        return []
+        names = sorted((n for n in os.listdir(root) if STAMP.fullmatch(n[:16])), key=_order)
+    except FileNotFoundError:
+        return [], []
+    except OSError as exc:
+        raise RunsUnreadable("the runs folder cannot be read (" + type(exc).__name__ + ")") from None
     snap = _Snapshot(loader)
-    out: list[Outcome] = []
+    inside: list[Outcome] = []
+    before: list[Outcome] = []
     for name in names[-RUNS_MAX:]:
         try:
             found, _shas = report_runs_with_sha([name], root, snap)
         except ReportRefused:
             continue
-        out.extend(o for o in found if o.key in keys)
-    return out
+        (inside if name[:16] >= since else before).extend(o for o in found if o.key in keys)
+    return inside, before
 
 
 def _candidates(folder: Path, kind: str) -> list[Path]:
@@ -137,9 +153,24 @@ def collect_evidence(root: Path, row: Row, run: str) -> tuple[list[dict[str, str
     return found, lacking
 
 
-def sheet_answer(sheet: Sheet, runs: list[Outcome], root: Path, build: str, latched: str | None) -> tuple[SheetResult, dict[str, list[dict[str, str]]]]:
+def _unusable(sheet: Sheet, loader: Any) -> dict[str, str]:
+    """A row id to "recipe missing" or "recipe invalid" for each row whose recipe the loader cannot give."""
+    out: dict[str, str] = {}
+    for row in sheet.rows:
+        if not row.recipe:
+            continue
+        try:
+            loader.find(sheet.app, row.recipe)
+        except RecipeError as exc:
+            out[row.id] = "recipe missing" if exc.code == "unreadable" else "recipe invalid"
+    return out
+
+
+def sheet_answer(sheet: Sheet, runs: list[Outcome], root: Path, build: str, latched: str | None, before: list[Outcome] | None = None,
+                 unusable: dict[str, str] | None = None) -> tuple[SheetResult, dict[str, list[dict[str, str]]]]:  # fmt: skip
     """Judge twice: once to find each row's deciding run, then again with the evidence that run lacks."""
-    first = judge(sheet, runs, build, latched)
+    before = before or []
+    first = judge(sheet, runs, build, latched, hidden=before, unusable=unusable)
     evidence: dict[str, list[dict[str, str]]] = {}
     missing: dict[str, list[str]] = {}
     rows = {r.id: r for r in sheet.rows}
@@ -149,7 +180,7 @@ def sheet_answer(sheet: Sheet, runs: list[Outcome], root: Path, build: str, latc
             evidence[res.id], lacking = collect_evidence(root, row, res.run)
             if lacking:
                 missing[res.id] = lacking
-    return (judge(sheet, runs, build, latched, missing) if missing else first), evidence
+    return (judge(sheet, runs, build, latched, missing, before, unusable) if missing else first), evidence
 
 
 def build_sheet_tool(services: Callable[[], RecipeServices], console: Any) -> list[ToolSpec]:
@@ -164,8 +195,16 @@ def build_sheet_tool(services: Callable[[], RecipeServices], console: Any) -> li
         except SheetError as exc:
             return refused(Reason.BAD_ARGUMENT if exc.code in {"bad_argument", "none", "ambiguous"} else Reason.RECIPE_INVALID, exc.text)
         keys = {f"{sheet.app}/{r.recipe}" for r in sheet.rows if r.recipe}
-        runs = read_runs(root, loader, keys, wanted)
-        result, evidence = sheet_answer(sheet, runs, root, build or sheet_build(sheet, runs), latched)
+        try:
+            runs, before = read_runs(root, loader, keys, wanted)
+        except RunsUnreadable as exc:
+            return failed(Reason.INTERNAL, str(exc))
+        if build:
+            seen = sorted({r.build for r in [*before, *runs] if r.build})
+            if seen and build not in seen:
+                return refused(Reason.BAD_ARGUMENT, f"no run has build {build}; the builds seen: {', '.join(seen[-3:])}")
+        result, evidence = sheet_answer(sheet, runs, root, build or sheet_build(sheet, [*before, *runs]), latched, before,
+                                        _unusable(sheet, loader))  # fmt: skip
         lines = [f"{r.id}  {r.verdict}  {r.why}" for r in result.rows]
         lines.append(f"next: {result.next}" if result.next else f"next: none ({result.next_why})")
         rows = [{"id": r.id, "recipe": r.recipe, "verdict": r.verdict, "why": r.why, "runs": r.runs, "older_build_runs": r.older,
@@ -182,9 +221,7 @@ def build_sheet_tool(services: Callable[[], RecipeServices], console: Any) -> li
         new run then decides."""
         try:
             svc = services()
-            clock = console.clock
-            stamp = clock.console_time()
-            now = stamp.utc if stamp is not None else clock.wall()
+            now = console.clock.wall()  # the host's clock: the run folder names carry it, the console's is never asked
             root = getattr(console.run, "runs_root", None)
             if root is None:
                 return failed(Reason.INTERNAL, "the runs folder is not known")

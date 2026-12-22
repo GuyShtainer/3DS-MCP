@@ -249,16 +249,20 @@ def _stored_run(root: Path, stamp: str, data: bytes, verdict: str, *, build: str
 
 
 class Setup:
-    def __init__(self, tmp_path: Path, latch: str | None = None, kinds: str = '"values", "shots"') -> None:
+    def __init__(self, tmp_path: Path, latch: str | None = None, kinds: str = '"values", "shots"', *, zed: bool = True,
+                 console_ahead_s: float | None = None) -> None:  # fmt: skip
         repo, state = _places(tmp_path)
         self.data = _recipe(repo / "testapp" / "recipes")
+        if zed:
+            _recipe(repo / "testapp" / "recipes", "zed")
         (repo / "testapp" / "testapp.sheet.toml").write_text(
             f'schema = 1\napp = "testapp"\n[[row]]\nid = "m"\ntitle = "Mini"\nrecipe = "mini"\nevidence = [{kinds}]\n'
             '[[row]]\nid = "z"\ntitle = "Z"\nrecipe = "zed"\n', encoding="utf-8")
         self.root = tmp_path / "runs"
         self.root.mkdir()
         loader = RecipeLoader(repo, state, [])
-        clock = SimpleNamespace(console_time=lambda: None, wall=lambda: 1_800_000_000.0)
+        ahead = None if console_ahead_s is None else SimpleNamespace(utc=1_800_000_000.0 + console_ahead_s)
+        clock = SimpleNamespace(console_time=lambda: ahead, wall=lambda: 1_800_000_000.0)
         console = SimpleNamespace(clock=clock, run=SimpleNamespace(runs_root=self.root))
         services = SimpleNamespace(gate=SimpleNamespace(latch_reason=lambda: latch), loader=lambda: loader)
         (self.spec,) = build_sheet_tool(lambda: services, console)  # type: ignore[arg-type]
@@ -359,3 +363,96 @@ async def test_a_run_cut_before_its_end_line_is_unknown_and_a_latch_empties_next
     res = await s.call(app="testapp", since="20270101T000000Z")
     assert res.data["rows"][0]["why"].startswith("outcome unknown") and res.data["next"] == ""
     assert "link lost" in res.data["next_why"] and os.listdir(s.root)
+
+
+# ------------------------------------------------------------------------------------------------ M2: the window, the folder, the order
+async def test_the_window_is_the_hosts_24_hours_whatever_the_consoles_clock_says(tmp_path):
+    s = Setup(tmp_path, console_ahead_s=2 * 86400)  # the console is two days ahead
+    _stored_run(s.root, "20270115T070000Z", s.data, "PASS", end=False)  # an hour before "now" (wall 20270115T080000Z), cut: unknown
+    res = await s.call(app="testapp")
+    assert res.data["since"] == "20270114T080000Z"
+    row = res.data["rows"][0]
+    assert row["why"].startswith("outcome unknown") and res.data["next"] == "zed"  # the row is not offered
+
+
+@pytest.mark.parametrize(("end", "verdict", "word"), [(False, "PASS", "unknown"), (True, "FAIL", "failed")])
+async def test_an_older_failed_or_unknown_run_is_named_and_the_row_is_not_offered(tmp_path, end, verdict, word):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270114T070000Z", s.data, verdict, end=end)  # 25 hours old
+    res = await s.call(app="testapp")
+    row = res.data["rows"][0]
+    assert row["verdict"] == "open" and row["runs"] == 0
+    assert f"an older run is {word}" in row["why"] and "since=" in row["why"]
+    assert res.data["next"] == "zed"
+    again = await s.call(app="testapp", since="20270114T000000Z")  # with the earlier since the run counts
+    assert again.data["rows"][0]["runs"] == 1
+
+
+async def test_an_older_run_that_passed_leaves_the_row_offered(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270114T070000Z", s.data, "PASS", **FULL)
+    res = await s.call(app="testapp")
+    assert res.data["rows"][0]["why"].startswith("no run") and res.data["next"] == "mini"
+
+
+async def test_an_unreadable_runs_folder_is_failed_without_a_path_and_a_missing_one_is_no_runs(tmp_path, monkeypatch):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T070000Z", s.data, "FAIL")
+
+    real = os.listdir
+
+    def deny(path="."):
+        if Path(path) == s.root:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr("threeds_mcp.recipes.sheettool.os.listdir", deny)
+    res = await s.call(app="testapp")
+    assert res.cls.name == "FAILED" and str(tmp_path) not in res.text and "runs folder" in res.text
+    monkeypatch.undo()
+    for child in s.root.iterdir():
+        for leaf in sorted(child.rglob("*"), reverse=True):
+            leaf.rmdir() if leaf.is_dir() else leaf.unlink()
+        child.rmdir()
+    s.root.rmdir()
+    gone = await s.call(app="testapp")
+    assert gone.cls.name == "OK" and gone.data["rows"][0]["runs"] == 0
+
+
+async def test_eleven_runs_in_one_second_are_ordered_by_their_number_and_the_newest_decides(tmp_path):
+    s = Setup(tmp_path)
+    for _ in range(10):
+        _stored_run(s.root, "20270115T070000Z", s.data, "PASS", **FULL)
+    last = _stored_run(s.root, "20270115T070000Z", s.data, "FAIL")  # the 11th folder ends in -11, which sorts before -2 as text
+    assert last.endswith("-11")
+    row = (await s.call(app="testapp")).data["rows"][0]
+    assert row["verdict"] == "failed" and row["run"] == last
+
+
+async def test_a_row_whose_recipe_is_missing_is_open_and_never_next(tmp_path):
+    s = Setup(tmp_path, zed=False)
+    res = await s.call(app="testapp")
+    assert res.data["rows"][1]["verdict"] == "open" and res.data["rows"][1]["why"] == "recipe missing"
+    assert res.data["next"] == "mini"
+    (tmp_path / "again").mkdir()
+    done = Setup(tmp_path / "again", zed=False)
+    _stored_run(done.root, "20270115T070000Z", done.data, "PASS", **FULL)
+    assert (await done.call(app="testapp")).data["next"] == ""
+
+
+async def test_a_row_whose_recipe_does_not_load_is_invalid_and_never_next(tmp_path):
+    s = Setup(tmp_path)
+    (tmp_path / "repo" / "testapp" / "recipes" / "zed.toml").write_text("format = 1\nname = 'zed'\n[[bogus", encoding="utf-8")
+    res = await s.call(app="testapp")
+    assert res.data["rows"][1]["why"] == "recipe invalid" and res.data["next"] == "mini"
+
+
+async def test_a_mistyped_build_is_refused_when_runs_of_other_builds_exist(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270115T070000Z", s.data, "PASS", **FULL)
+    res = await s.call(app="testapp", build="0123456789ac")
+    assert res.cls.name == "REFUSED" and "0123456789ab" in res.text
+    assert (await s.call(app="testapp", build="0123456789ab")).cls.name == "OK"
+    (tmp_path / "e").mkdir()
+    empty = Setup(tmp_path / "e")
+    assert (await empty.call(app="testapp", build="0123456789ac")).cls.name == "OK"  # no run at all: nothing to compare with
