@@ -1133,13 +1133,20 @@ static void test_off_build(void)
     int closed;
     int n;
     world(1);
+#ifdef MCP_AUTO_UPDATE
+    expect(CMD_STATUS_LEN == 154u, "MCP_RADIO undefined: STATUS is 154 bytes (the update trial follows; 120..135 are 0xFF)");
+#else
     expect(CMD_STATUS_LEN == 120u, "MCP_RADIO undefined: STATUS is 120 bytes");
+#endif
     expect((g_c.caps_extra & (1u << 14)) == 0u, "MCP_RADIO undefined: capability bit 14 clear");
     ctl();
     mkid(id, 1);
     n = xchg(0, 0x1Du, pl, off_payload(pl, id, 30u), &closed);
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_UNSUPPORTED, "MCP_RADIO undefined: type 0x1D answers UNSUPPORTED");
-    expect(status() && g_f[0].h.len == 120u, "MCP_RADIO undefined: STATUS reply has 120 bytes");
+    expect(status() && g_f[0].h.len == CMD_STATUS_LEN, "MCP_RADIO undefined: STATUS reply has CMD_STATUS_LEN bytes");
+#ifdef MCP_AUTO_UPDATE
+    expect(g_f[0].p[120] == 0xFFu && g_f[0].p[135] == 0xFFu, "C11: MCP_RADIO undefined: bytes 120..135 are the 0xFF filler");
+#endif
 }
 #endif
 
