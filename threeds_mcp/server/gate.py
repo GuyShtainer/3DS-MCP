@@ -172,6 +172,7 @@ class CallInfo:
     parent_call_id: str = ""  # a recipe step's call: the ``n3ds_recipe_next`` call it ran inside (Phase 4)
     tag: StepTag | None = None  # a recipe step's call: which step (the transcript line carries it)
     record_failed: bool = False  # the transcript line of this call could not be written (``_record`` latched)
+    by_client: bool = False  # the client called this tool itself (its fence token says so); False for a step, a recipe, a runner (CLOSE-SWITCH part B)
 
     @classmethod
     def new(cls, console: Console, tool_use_id: str | None = None) -> CallInfo:
@@ -482,6 +483,7 @@ class FenceToken:
     tool: str
     tool_use_id: str | None
     taken: int = 0
+    by_client: bool = False  # set True only by ``Dispatcher.call(by_client=True)``; ``for_step`` tokens are always False
 
     def take(self, tool: str, tool_use_id: str | None) -> bool:
         """True when this token is for ``tool`` and ``tool_use_id``. A fan-out (one gate per console) takes it once each."""
@@ -858,6 +860,7 @@ class Gate:
         if fence_token is not None:
             if not fence_token.take(spec.name, tool_use_id):  # one call, one fan-out; a token for another call or a used-up one is nothing
                 return self._finish(refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call"))
+            call.by_client = fence_token.by_client
         elif self.token_only:  # R2-N2: under a dispatcher a SAFETY or CONSOLE call without its token never reaches the fence
             return self._finish(refused(Reason.FENCE_NO_RECORD, "no fence token from the dispatcher"))
         else:

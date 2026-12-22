@@ -1253,10 +1253,8 @@ class GdbClient:
                 return True
             return False
 
-    async def confirm_closed(self, target: str, refusal: str) -> bool:
-        """LF-CLOSE (LAUNCH-FIX-PLAN 5): ``n3ds_kill`` of an application whose closes are refused. Sends nothing. True when one fresh
-        process list no longer shows ``target`` (the human closed it from HOME: it leaves ``_owned``); else ``Refused(close_from_home)``
-        with ``refusal``. A list that cannot be read propagates unchanged (nothing was sent, so nothing latches)."""
+    def _confirm_checks(self, target: str, refusal: str) -> Manifest:
+        """What ``confirm_closed`` and ``close_by_hand`` check before they look at the process list; returns the manifest. Sends nothing."""
         self._require_link_launch()
         manifest = self.resolve_target(target)
         name = manifest.process_name
@@ -1267,6 +1265,38 @@ class GdbClient:
             if normalise(session.name) != normalise(name):
                 raise Refused(Reason.CATCH_LIVE, f"a catch run holds {session.name}: {name} cannot be closed until that ends")
             raise Refused(Reason.CLOSE_FROM_HOME, "end the catch (n3ds_catch_end), then " + refusal)
+        return manifest
+
+    async def close_by_hand(self, target: str, refusal: str, close: Callable[[], Awaitable[None]]) -> str:
+        """CLOSE-SWITCH part B: a direct ``n3ds_kill`` with the close switched on. The same checks as ``confirm_closed``, then under one lock: one
+        process list; ``target`` gone: ``"already"`` (nothing is sent). Listed: drop the debugger connection, ``close()`` (the order), list again:
+        gone is ``"closed"``, still listed is ``"listed"``. The proof is that second list, never the module's answer. A first list that cannot
+        be read propagates (nothing was sent); a second one that cannot be read is ``Unknown`` (the order was sent)."""
+        manifest = self._confirm_checks(target, refusal)
+        name = manifest.process_name
+        async with self._lock:
+            _, before = await self._list()
+            if self._unique(before, name) is None:
+                self._owned.discard(normalise(name))
+                return "already"
+            self._event("process_changing", manifest.name)
+            await self._drop()
+            await close()
+            try:
+                _, after = await self._list()
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"APP_CLOSE of {name} was accepted but the process list could not be read: {exc}") from exc
+            if self._unique(after, name) is None:
+                self._owned.discard(normalise(name))
+                return "closed"
+            return "listed"
+
+    async def confirm_closed(self, target: str, refusal: str) -> bool:
+        """LF-CLOSE (LAUNCH-FIX-PLAN 5): ``n3ds_kill`` of an application whose closes are refused. Sends nothing. True when one fresh
+        process list no longer shows ``target`` (the human closed it from HOME: it leaves ``_owned``); else ``Refused(close_from_home)``
+        with ``refusal``. A list that cannot be read propagates unchanged (nothing was sent, so nothing latches)."""
+        manifest = self._confirm_checks(target, refusal)
+        name = manifest.process_name
         async with self._lock:
             _, after = await self._list()
         if self._unique(after, name) is None:

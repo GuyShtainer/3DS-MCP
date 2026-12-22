@@ -532,3 +532,34 @@ async def test_an_undo_all_with_an_unreadable_process_list_still_raises(tmp_path
     r.deps.kill = kill
     with pytest.raises(Refused):
         await r.tools["n3ds_kit_status"](SESSION, undo_all=True)
+
+
+async def test_undo_all_with_the_close_switch_on_and_the_app_listed_still_sends_no_close_and_no_undo(isolated_env, tmp_path, monkeypatch, local):
+    """The opt-in hand close belongs to the client's own n3ds_kill; the kit undo's kill never reaches it."""
+    import dataclasses  # noqa: PLC0415
+
+    from tests.next_app_support import next_app_rig  # noqa: PLC0415
+    from tests.test_kill_app_close import refusing  # noqa: PLC0415
+    from tests.test_launch_link import Man, counts  # noqa: PLC0415
+    from threeds_mcp.gdb.arming import LaunchArming  # noqa: PLC0415
+
+    r = make(tmp_path)
+    await run(r, {"a.bin": local["rom"]})
+    called: list[str] = []
+
+    async def hand_close(session, title_id_hex):
+        called.append(title_id_hex)
+
+    async with next_app_rig(tmp_path / "gdb", monkeypatch) as rig:
+        hooks = dataclasses.replace(refusing(rig, counts(), caught=False), hand_close=hand_close)
+        arming = LaunchArming(rig.client, hooks)
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+
+        async def kill(session, manifest):
+            return await arming.kill(None, Man())  # type: ignore[arg-type]
+
+        r.deps.kill = kill
+        sent = len(r.rig.writes)
+        result = await r.tools["n3ds_kit_status"](SESSION, undo_all=True)
+        assert "not undone" in result.text and result.data["stuck"] == ["listed-app"]
+        assert called == [] and rig.closed == 0 and len(r.rig.writes) == sent

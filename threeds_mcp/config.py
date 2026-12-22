@@ -5,6 +5,10 @@ and ``THREEDS_MCP_GUARD_SOCK`` when set (defaults ``~/.config/3ds-mcp``,
 ``~/.local/state/3ds-mcp``, ``<state>/guard.sock``). ``console.toml`` holds ``host``,
 ``combo``, ``denylist``, ``read_paths``, ``put_sources``, (optional) ``tools`` and (optional) ``recipe_dirs``; it is read with ``tomllib`` and
 written by a tiny stdlib-only writer. The combo is data the tool reads, never something it sets.
+
+The top-level key ``app_close = true`` (read once at server start, off when missing) lets a direct ``n3ds_kill`` close an app through a debug module build
+that has the close switched on; no writer sets it and a rewrite keeps the line. The known fault: the app ends but HOME keeps its card, and the app can freeze
+when opened again, so close the card from HOME first.
 """
 
 from __future__ import annotations
@@ -368,6 +372,33 @@ def read_tools_key(path: Path | None = None) -> str | None:
     except tomllib.TOMLDecodeError as exc:
         raise ToolsKeyUnreadable(f"{target.name} is not valid TOML") from exc
     return _tools_text(data)
+
+
+APP_CLOSE_NOT_BOOL_NOTE = "app_close is not true or false: the close stays off"
+APP_CLOSE_UNREADABLE_NOTE = "console.toml cannot be read: the close stays off"
+
+
+def read_app_close(path: Path | None = None) -> tuple[bool, str]:
+    """The top-level ``app_close`` key of ``console.toml`` as ``(on, note)``; never raises. No file or no key: ``(False, "")``;
+    ``true`` or ``false``: that value and no note; any other value (``1`` is not ``true``), an unreadable file or bad TOML:
+    ``(False, note)`` with a note that names neither the path nor the value. Off is the answer to every doubt."""
+    target = path or console_toml_path()
+    try:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, ""
+    except (OSError, UnicodeDecodeError):
+        return False, APP_CLOSE_UNREADABLE_NOTE
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False, APP_CLOSE_UNREADABLE_NOTE
+    if "app_close" not in data:
+        return False, ""
+    value = data["app_close"]
+    if isinstance(value, bool):
+        return value, ""
+    return False, APP_CLOSE_NOT_BOOL_NOTE
 
 
 def env_tools() -> str | None:

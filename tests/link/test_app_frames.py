@@ -231,6 +231,22 @@ def test_close_of_the_running_app_is_refused_policy_0x4504_and_the_app_stays(lk_
     assert lk.read_only(frames.ROLE_CONTROL, lambda c: c.status_info()).value.running_title == TEST_APP  # STATUS still names the app
 
 
+def test_a_close_of_the_c_module_with_the_switch_on_is_unknown_home_unproven_on_the_host(fakeconsole_close):
+    """CLOSE-SWITCH part B: the C core built with MCP_APP_CLOSE (HOME in front: ``--app-home-route``) accepts the close; the host reads
+    it as UNKNOWN home_unproven, never OK: the module's OK proves nothing about HOME's card, so the caller proves "gone" by a list."""
+    from tests.link.conftest import Fake  # noqa: PLC0415
+
+    started = Fake(fakeconsole_close, *opts("--app-home-route"))
+    lk = open_link(started)
+    try:
+        assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
+        closed = lk.app_close(TEST_APP)
+        assert (closed.kind, closed.code) == (ResultKind.UNKNOWN, "home_unproven") and closed.latches, closed
+    finally:
+        lk.close()
+        started.stop()
+
+
 def test_a_failed_launch_leaves_the_next_one_free_after_the_disarm(lk_for):
     """R6 on the fake: a failed catch drops the arm, so the next catch is not BUSY 0x4401 but fails on its own merits."""
     _, lk = lk_for(*opts("--app-no-launch"))

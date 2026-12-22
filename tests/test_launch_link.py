@@ -13,8 +13,9 @@ from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.client import AppStart
 from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.install.link_launch import CLOSE_FROM_HOME_TEXT, build_link_hooks
+from threeds_mcp.link import frames
 from threeds_mcp.link import client as link
-from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
+from threeds_mcp.server.results import MODULE_CLOSE_OFF_TEXT, Failed, Reason, Refused, Unknown
 
 pytestmark = pytest.mark.anyio
 
@@ -308,3 +309,117 @@ class HomeSession:
 
     async def play(self, script, *a, **kw):
         self.plays += 1
+
+
+# ---- CLOSE-SWITCH part B: ``hand_close``, the one close that is sent (only a direct n3ds_kill with ``app_close = true`` uses it) ----------
+class SeqLink:
+    """A link whose APP_CLOSE answers come from a list, one per frame."""
+
+    last_status = None
+
+    def __init__(self, answers: list[link.Settled]) -> None:
+        self.answers, self.calls = list(answers), []
+
+    def app_close(self, title, **kw):
+        self.calls.append("close")
+        return self.answers.pop(0)
+
+
+class SeqRunner(FakeRunner):
+    def __init__(self, answers: list[link.Settled]) -> None:
+        super().__init__(None)
+        self.lk = SeqLink(answers)
+
+
+class HomeCalls:
+    """A session that records plays in the same list as the close frames, so the order of frames and HOME presses is one list."""
+
+    def __init__(self, calls: list[str], *, fail: bool = False) -> None:
+        self.calls, self.fail = calls, fail
+        self.scripts: list = []
+        self.console = SimpleNamespace(calibration=SimpleNamespace(param=lambda name: {"press_hold_ms": 120, "press_gap_ms": 60}[name]))
+
+    async def play(self, script, *a, **kw):
+        self.calls.append("home")
+        self.scripts.append(script)
+        return SimpleNamespace(ok=not self.fail, error="the guard said no")
+
+
+APT_REFUSED = 0xC8A0CFF0  # an APT-module (RM_APPLET 51) failure result: the order refused because the app is in front
+
+
+def failed_close(code: str, detail: int = 0) -> link.Settled:
+    return link.Settled(link.ResultKind.FAILED, code, "test", "the console said no", b"", None, detail)
+
+
+def home_unproven() -> link.Settled:
+    """What ``Link.app_close`` returns for an accepted order: never OK, UNKNOWN ``home_unproven`` (see tests/link/test_app_frames.py)."""
+    return link.Settled(link.ResultKind.UNKNOWN, "home_unproven", "console_reply", "HOME unproven", b"", SimpleNamespace(gone_ms=900))
+
+
+@pytest.fixture
+def home_fast(monkeypatch):
+    from threeds_mcp.input.tools import home_script as real
+    from threeds_mcp.install import link_launch
+
+    monkeypatch.setattr(link_launch, "CLOSE_HOME_SETTLE_S", 0.0)
+    monkeypatch.setattr(link_launch, "home_script", lambda session: real(session, lambda: "L+Y"))
+
+
+def hand(runner):
+    return build_link_hooks(runner, app_close=True).hand_close
+
+
+def test_the_switch_off_builds_no_hand_close_and_the_automatic_close_is_unchanged() -> None:
+    off = build_link_hooks(FakeRunner(None))
+    assert off.hand_close is None and off.close_refusal == CLOSE_FROM_HOME_TEXT
+    assert build_link_hooks(FakeRunner(None), app_close=True).hand_close is not None
+
+
+async def test_hand_close_of_a_module_without_the_switch_is_refused_with_one_frame_and_no_home(home_fast) -> None:
+    runner = SeqRunner([failed_close("policy", frames.APP_REFUSE_HOME)])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Refused) as caught:
+        await hand(runner)(HomeCalls(order), TITLE)  # type: ignore[arg-type,misc]
+    assert caught.value.reason is Reason.CLOSE_FROM_HOME and MODULE_CLOSE_OFF_TEXT in str(caught.value)
+    assert order == ["close"]  # one frame, no HOME, no second frame
+
+
+async def test_hand_close_with_the_app_in_front_is_close_home_close_and_then_returns(home_fast) -> None:
+    runner = SeqRunner([failed_close("ns", APT_REFUSED), home_unproven()])
+    order: list[str] = []
+    runner.lk.calls = order
+    session = HomeCalls(order)
+    assert await hand(runner)(session, TITLE) is None  # type: ignore[arg-type,misc]  # the order was accepted: HOME's card is not claimed
+    assert order == ["close", "home", "close"]
+    assert [step.buttons for step in session.scripts[0]][0] == ("HOME",)
+
+
+async def test_hand_close_stays_in_front_after_home_is_failed_with_one_home_and_two_frames(home_fast) -> None:
+    runner = SeqRunner([failed_close("ns", APT_REFUSED), failed_close("ns", APT_REFUSED)])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Failed, match="stayed in front after HOME; close it from HOME"):
+        await hand(runner)(HomeCalls(order), TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close", "home", "close"]
+
+
+async def test_hand_close_not_gone_in_five_seconds_is_failed_still_running_with_no_home(home_fast) -> None:
+    runner = SeqRunner([failed_close("io", 0x4503)])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Failed, match="told to close and is still running: close it from HOME, or hold POWER"):
+        await hand(runner)(HomeCalls(order), TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close"]
+
+
+async def test_hand_close_does_not_take_another_unknown_for_gone(home_fast) -> None:
+    """Only ``home_unproven`` goes on to the process list; any other UNKNOWN (here a link restart) is raised, so the gate latches."""
+    other = link.Settled(link.ResultKind.UNKNOWN, "started_new_boot", "test", "the link restarted", b"", None)
+    runner = SeqRunner([other])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Unknown):
+        await hand(runner)(HomeCalls(order), TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close"]

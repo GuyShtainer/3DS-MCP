@@ -302,3 +302,137 @@ async def test_catch_end_of_a_running_next_app_with_a_close_refusal_still_detach
         result = await end_catch_checked(rig.client, arming, object(), kill_if_stopped=True)  # type: ignore[arg-type]
         assert not result.is_error and result.text.startswith("catch ended")
         assert rig.next.sent("D") != [] and c["close"] == [] and rig.closed == 0
+
+
+# ---- CLOSE-SWITCH part B: the effect mark around the hand close -------------------------------------------------------------
+class MarkSession:
+    """Stands in for the gate session: records the effect mark that ``close_by_hand`` sets and clears."""
+
+    def __init__(self) -> None:
+        self.effect_pending: str | None = None
+        self.marks: list[tuple[str, object]] = []
+
+    def mark_effect_pending(self, text: str, reason=None) -> None:
+        self.effect_pending = text
+        self.marks.append((text, reason))
+
+    def clear_effect_pending(self) -> None:
+        self.effect_pending = None
+
+
+async def _hand_arming(rig, hand_close):
+    arming = LaunchArming(rig.client, dataclasses.replace(refusing(rig, counts(), caught=False), hand_close=hand_close))
+    await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+    return arming
+
+
+async def test_close_by_hand_marks_after_the_order_and_clears_only_when_the_fresh_list_was_read(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = MarkSession()
+        seen: list[str | None] = []
+        leave = rig.close_app()
+
+        async def hand_close(s, title):
+            seen.append(s.effect_pending)  # nothing is marked before the order is accepted
+            await leave()
+
+        arming = await _hand_arming(rig, hand_close)
+        assert await arming.close_by_hand(session, Man()) == "closed"  # type: ignore[arg-type]
+        assert seen == [None] and len(session.marks) == 1 and session.effect_pending is None
+
+
+async def test_close_by_hand_with_the_app_still_listed_answers_listed_and_clears_the_mark(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = MarkSession()
+
+        async def hand_close(s, title):
+            return None  # the order was accepted, the app stays
+
+        arming = await _hand_arming(rig, hand_close)
+        assert await arming.close_by_hand(session, Man()) == "listed"  # type: ignore[arg-type]
+        assert len(session.marks) == 1 and session.effect_pending is None
+
+
+async def test_close_by_hand_with_an_unreadable_second_list_is_unknown_and_the_mark_stays(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.gdb.client import GdbError  # noqa: PLC0415
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = MarkSession()
+
+        async def hand_close(s, title):
+            async def unreadable():
+                raise GdbError("the list cannot be read")
+
+            rig.client._list = unreadable  # type: ignore[method-assign]
+
+        arming = await _hand_arming(rig, hand_close)
+        with pytest.raises(Unknown):
+            await arming.close_by_hand(session, Man())  # type: ignore[arg-type]
+        assert session.effect_pending is not None
+
+
+async def test_a_deadline_between_the_close_order_and_the_fresh_list_is_unknown_and_latched_never_failed(isolated_env, tmp_path, monkeypatch) -> None:
+    from tests.server_helpers import build  # noqa: PLC0415
+    from threeds_mcp.server.deadlines import ToolBudget  # noqa: PLC0415
+    from threeds_mcp.server.spec import Kind, ToolSpec  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+
+        async def hand_close(s, title):
+            async def hangs():
+                await anyio.sleep_forever()
+
+            rig.client._list = hangs  # type: ignore[method-assign]  # the order was accepted, then the list never comes
+
+        arming = await _hand_arming(rig, hand_close)
+
+        async def n3ds_t_hand(session):
+            return await arming.close_by_hand(session, Man())  # type: ignore[arg-type]
+
+        gate = build(specs=[ToolSpec("n3ds_t_hand", n3ds_t_hand, Kind.CONSOLE, "", ToolBudget(0.3, 1.0))])
+        text = await gate.text("n3ds_t_hand")
+        assert text.startswith("LATCH SET") and "UNKNOWN" in text and "FAILED deadline" not in text, text
+        assert gate.rig.guard.latch_reason, "the latch was not written"
+
+
+# ---- CLOSE-SWITCH part B: only the client's own n3ds_kill call may send the close --------------------------------------------
+class CallSession(MarkSession):
+    """A gate session reduced to what ``n3ds_kill`` reads: its spec name and the call's ``by_client`` marker."""
+
+    def __init__(self, name: str, by_client: bool) -> None:
+        super().__init__()
+        from types import SimpleNamespace  # noqa: PLC0415
+
+        self.spec, self.call = SimpleNamespace(name=name), SimpleNamespace(by_client=by_client)
+
+
+async def _kill_as(rig, session) -> tuple[object, list[str]]:
+    from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
+
+    sent: list[str] = []
+    leave = rig.close_app()
+
+    async def hand_close(s, title):
+        sent.append(title)
+        await leave()
+
+    arming = await _hand_arming(rig, hand_close)
+    specs = {s.name: s for s in build_gdb_tools(rig.g.rig.console, rig.client, link_hooks=arming._hooks, arming=arming)}
+    return await specs["n3ds_kill"].fn(session, target="testapp"), sent
+
+
+async def test_n3ds_kill_sends_the_close_only_for_the_clients_own_call(isolated_env, tmp_path, monkeypatch) -> None:
+    from threeds_mcp.server.results import CLOSED_CARD_TEXT  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        result, sent = await _kill_as(rig, CallSession("n3ds_kill", True))
+        assert not result.is_error and CLOSED_CARD_TEXT in result.text and sent == [TITLE]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(("name", "by_client"), [("n3ds_kill", False), ("n3ds_t_borrow", True)])
+async def test_n3ds_kill_refuses_a_call_that_is_not_the_clients_own_and_sends_nothing(isolated_env, tmp_path, monkeypatch, name, by_client) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        with pytest.raises(Refused) as caught:
+            await _kill_as(rig, CallSession(name, by_client))
+        assert caught.value.reason is Reason.CLOSE_FROM_HOME and rig.closed == 0

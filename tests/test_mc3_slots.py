@@ -357,3 +357,10 @@ async def test_n3_5_a_group_action_consumes_exactly_one_fence_record_and_every_s
     assert got.cls is ResultClass.OK
     assert fence_log == [GROUP_TOOL], "one fence record for the whole action"
     assert [(n, t.tool_use_id) for n, _k, t, _g in registry.seen] == [("n3ds_keep_awake", "u1")] * 2
+
+
+def test_a_group_step_token_is_never_marked_as_the_clients_own_call():
+    """CLOSE-SWITCH part B: the parent token says the client called it; the step token minted from it does not (a step may not take the new close road)."""
+    parent = FenceToken(GROUP_TOOL, "u1")
+    parent.by_client = True
+    assert parent.for_step("n3ds_kill").by_client is False

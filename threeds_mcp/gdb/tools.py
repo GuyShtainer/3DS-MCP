@@ -28,7 +28,7 @@ from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.deadlines import ToolBudget, read_budget
 from threeds_mcp.server.facade import ClockSample, Console, Manifest
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, failed, ok
+from threeds_mcp.server.results import CLOSED_CARD_TEXT, Reason, Refused, ToolResult, Unknown, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.testapp import TEST_APP_NAME
 
@@ -97,6 +97,10 @@ class LinkHooks:
     #: LF-CLOSE (LAUNCH-FIX-PLAN 4.4, 5): the text of the refusal of every close ("" = closes are sent, as a fake hook or a touch route would).
     #: When set, ``n3ds_kill`` sends nothing: it confirms by a fresh process list that the human closed the app from HOME.
     close_refusal: str = ""
+    #: CLOSE-SWITCH part B: ``hand_close(session, title_id_hex)`` sends APP_CLOSE (and one HOME press when the app is in front) and returns when the
+    #: order was accepted; only a direct ``n3ds_kill`` uses it, and only when ``app_close = true`` in console.toml (None otherwise). No automatic caller
+    #: (recipes, the explorer, group steps, the kit undo, catch end, reboot, reset) names it: they keep ``close_app`` and its refusal.
+    hand_close: Callable[[GateSession, str], Awaitable[None]] | None = None
 
 
 def clock_offset_ms(g_ms: int, host_unix_s: float) -> float:
@@ -268,10 +272,15 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         extra = LINK_STEP_S if link_hooks is not None else 0.0
         return lambda _args: ToolBudget.of(multiple * calibration.param("rsp_timeout_s") + extra)
 
+    def _client_kill(session: GateSession) -> bool:
+        """True only for an ``n3ds_kill`` the client called itself: the call's marker is True and the session is this tool's own (some tools run
+        another tool's body with their own session). A step, a recipe, the explorer and the runners never pass it."""
+        return getattr(getattr(session, "call", None), "by_client", False) is True and session.spec.name == "n3ds_kill"
+
     def kill_budget(_args: Mapping[str, Any]) -> ToolBudget:
         """``n3ds_kill`` (LF-7c1 m5). Stock route: 4 RSP timeouts. Link route, worst case in order: the detach of a stopped catch (D plus
-        clearing a break: 2 RSP timeouts), the time of the old two-call close route (``2 * APP_CLOSE_STEP_S`` and one ``HOME_STEP_S``; since LF-CLOSE
-        no APP_CLOSE or HOME press is sent, and the budget is kept as it was), the process-list proof (1 RSP timeout), then the DISARM and
+        clearing a break: 2 RSP timeouts), the time of the two-call close route (``2 * APP_CLOSE_STEP_S`` and one ``HOME_STEP_S``; since LF-CLOSE
+        nothing is sent unless ``app_close = true`` and the client called this tool itself: then ``hand_close`` uses it, and the budget is kept as it was), the process-list proof (1 RSP timeout; the 3 RSP timeouts also cover the two lists of ``close_by_hand``), then the DISARM and
         the title read (``LINK_STEP_S``). With the defaults: 15 + 42 + 5 + 40 = 102 s, so a slow but good close is not cut into UNKNOWN."""
         rsp = calibration.param("rsp_timeout_s")
         if link_hooks is None:
@@ -336,9 +345,18 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         nothing is detached. The call reads the process list once: the app gone (the human closed it from HOME) is OK "not running (closed
         from HOME)"; still listed is REFUSED close_from_home, with the hand steps; a live catch of it must be ended first (n3ds_catch_end).
         The time budget is unchanged (it covers the detach-and-close routes a touch route will use).
+        Only when ``app_close = true`` in console.toml and the console module has the close switched on, a direct call of this tool sends the close itself (one HOME press at most).
+        Known fault: the app ends but HOME keeps its card, and the app can freeze when opened again, so close the card from HOME first.
         """
         async def run() -> ToolResult:
             manifest = client.resolve_target(target)
+            if arming.link_route(manifest) and arming.hand_close_on and _client_kill(session):  # CLOSE-SWITCH part B: a direct call, the switch on
+                how = await arming.close_by_hand(session, manifest)
+                if how == "listed":
+                    return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list: close it from HOME (press HOME, tap Close, confirm)")
+                note = await arming.owe_disarm(session, manifest.name)
+                said = f"{target} not running (closed from HOME)" if how == "already" else f"{target}: {CLOSED_CARD_TEXT}"
+                return ok(said + ("" if note is None else f"; {note}" if note else "; the debugger the link started is off"))
             if arming.link_route(manifest):  # LF-4: an application is never closed from here (LF-CLOSE: the human closes it from HOME), never ``k``/``vKill``
                 gone = await arming.kill(session, manifest)
                 if not gone:

@@ -21,6 +21,18 @@ def fakeconsole(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return target
 
 
+@pytest.fixture(scope="session")
+def fakeconsole_close(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """CLOSE-SWITCH part B: the same fake console built with ``-DMCP_APP_CLOSE`` (the module's debug build), so a close can be served."""
+    if shutil.which("make") is None or not any(shutil.which(cc) for cc in ("cc", "clang", "gcc")):
+        pytest.skip("no C compiler (cc, clang or gcc) or make on this machine: the fake console cannot be built")
+    build = tmp_path_factory.mktemp("fakeconsole_m4_close")
+    target = build / "fakeconsole_close"
+    done = subprocess.run(["make", "-C", str(HOST_DIR), f"BUILD={build}", str(target)], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return target
+
+
 class Fake:
     """One fakeconsole child on a free loopback port. It serves ONE connection at a time (so a test using it holds one role at
     a time); the fault switches are the options."""

@@ -44,6 +44,7 @@ from threeds_mcp.config import (
     config_dir,
     loopback_port,
     profiles_dir,
+    read_app_close,
     resolve_host,
     state_dir,
 )
@@ -395,11 +396,14 @@ def build_wiring(
     async def play(session: Any, steps: list[dict[str, Any]]) -> Any:
         return await sequence.fn(session, steps=steps)  # n3ds_catch_attach's start action: the same script n3ds_sequence plays
 
-    link_hooks = build_link_hooks(runner)
+    app_close, app_close_note = read_app_close()  # CLOSE-SWITCH part B: once, at start; off unless console.toml says app_close = true
+    link_hooks = build_link_hooks(runner, app_close=app_close)
     arming = LaunchArming(client, link_hooks)  # R1.11: built once; every launcher and every DISARM goes through it
     wiring.arming, wiring.runner = arming, runner
     wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
     wiring.extras.append(lambda: _catch_status(client, arming))
+    if app_close or app_close_note:
+        wiring.extras.append(lambda: {"app_close": {"on": app_close, "note": app_close_note}})
     effects = EffectLedger()  # R15: the one ledger of this server; a dead server's open effects are read before any tool is served
     effects.recover_at_start()
     wiring.effects = effects
