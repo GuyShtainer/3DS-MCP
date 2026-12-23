@@ -79,6 +79,12 @@ def home_and_back_budget_s(rsp_s: float, halt_s: float) -> float:
     return 2 * HOME_PLAY_BUDGET_S + 2 * CLOSE_HOME_SETTLE_S + reads + 2 * rsp_s + (HOME_LOOK_READS - 1) * HOME_LOOK_GAP_S + BUDGET_SLACK_S
 
 
+def second_home_budget_s(rsp_s: float, halt_s: float) -> float:
+    """What is still ahead at the second HOME: the press, the settle, one process list, one boot read and two frame reads. The lease
+    asked there is for this, not for the whole tool: the first press and the time away are already used up."""
+    return HOME_PLAY_BUDGET_S + CLOSE_HOME_SETTLE_S + 20.0 + 5 * (halt_s + rsp_s) + 2 * rsp_s + BUDGET_SLACK_S
+
+
 def build_comeback_tools(client: GdbClient, calibration: Any, arming: LaunchArming, link_hooks: LinkHooks | None = None) -> list[ToolSpec]:
     """``n3ds_home_and_back`` (flag ``gdb_attach``) and ``n3ds_restart`` (flags ``gdb_attach`` and ``link_launch_app``)."""
 
@@ -133,7 +139,8 @@ def build_comeback_tools(client: GdbClient, calibration: Any, arming: LaunchArmi
                 return failed(Reason.EXPECT_FAILED, said("HOME did not take: the app still runs in front"))
             await _wait(away_s)
             try:
-                outcome = await session.play(home_script(session))
+                left = second_home_budget_s(calibration.param("rsp_timeout_s"), calibration.param("halt_budget_s"))
+                outcome = await session.play(home_script(session), ToolBudget.of(left).lease_required_s)
             except Refused as exc:  # the first HOME is out and the app is suspended: this is not a REFUSED
                 raise Unknown(exc.reason, f"one HOME sent, the app is suspended; the second HOME was refused: {exc.text}") from exc
             sent = 2

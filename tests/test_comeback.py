@@ -287,3 +287,46 @@ def test_the_copied_link_step_agrees_with_the_launch_tool():
 
     assert comeback.LINK_STEP_S == tools.LINK_STEP_S
     assert Refused and Reason  # imported for the reasons the tests name
+
+
+# ---- the second HOME asks only for the lease of what is still ahead
+def _runs_down_the_lease(monkeypatch, g, *, drop_to: float | None = None) -> None:
+    """Each wait of the tool takes that long from the guard's lease; ``drop_to``: the lease the away time leaves."""
+
+    async def wait(seconds: float) -> None:
+        g.rig.guard.lease_s -= seconds
+        if drop_to is not None and seconds == 60:
+            g.rig.guard.lease_s = drop_to
+
+    monkeypatch.setattr(comeback, "_wait", wait)
+
+
+async def _home_and_back_with_a_lease(g, monkeypatch, over_s: float, **kw) -> tuple[Harness, str]:
+    seed(g)
+    g.stub.frame_ticks = True
+    tools = comeback_tools(g)
+    spec = next(s for s in tools if s.name == "n3ds_home_and_back")
+    g.rig.guard.lease_s = spec.budget_for({"away_s": 60}).lease_required_s + over_s
+
+    async def on_play(guard, number):
+        g.stub.frame_ticks = number == 2
+
+    g.rig.guard.on_play = on_play
+    _runs_down_the_lease(monkeypatch, g, **kw)
+    h = harness(g, tools)
+    return h, await h.text("n3ds_home_and_back", app="testapp", away_s=60)
+
+
+@pytest.mark.parametrize("over_s", [0, 59])
+async def test_a_lease_that_was_enough_at_the_start_is_enough_for_the_second_home(isolated_env, monkeypatch, over_s):
+    async with gdb_rig(state_dir()) as g:
+        _h, text = await _home_and_back_with_a_lease(g, monkeypatch, over_s)
+        assert text.startswith("OK"), text
+        assert len(g.rig.guard.plays) == 2 and g.rig.guard.latch_calls == []
+
+
+async def test_a_lease_that_ran_out_during_the_away_time_is_still_unknown(isolated_env, monkeypatch):
+    async with gdb_rig(state_dir()) as g:
+        _h, text = await _home_and_back_with_a_lease(g, monkeypatch, 0, drop_to=5.0)
+        assert "UNKNOWN lease_short" in text and g.rig.guard.latch_calls, text
+        assert len(g.rig.guard.plays) == 1
