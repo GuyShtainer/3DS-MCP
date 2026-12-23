@@ -31,7 +31,7 @@ HASH_CAP = 64 << 20
 DAY_S = 24 * 3600
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _APP_LOG = re.compile(r"[0-9a-f]{12}-.+")  # ``files/tools.py`` saves an app's log as ``files/<12 hex>-<name>``
-_READ_STEPS = frozenset({"expect_memory", "expect_probe", "var"})  # the steps whose check holds a value read from the app
+_READ_STEPS = frozenset({"expect_memory", "expect_probe", "var", "hold"})  # the steps whose check holds a value read from the app
 
 
 class _Snapshot:
@@ -141,8 +141,11 @@ def _holds_a_value(data: bytes) -> bool:
     for line in data.splitlines():
         try:
             record = json.loads(line)
+            # wait_value answers the value itself and carries no check block
+            if record.get("class") == "OK" and record.get("do") == "wait_value" and record["data"].get("value") is not None:
+                return True
             check = record["data"]["check"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             continue
         if record.get("class") == "OK" and record.get("do") in _READ_STEPS and isinstance(check, dict) and check.get("observed") is not None:
             return True

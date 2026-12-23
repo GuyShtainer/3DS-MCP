@@ -345,6 +345,27 @@ async def test_an_empty_or_wrong_file_is_no_evidence(tmp_path, kind, kw):
     assert row["verdict"] == "open" and row["why"] == f"evidence missing: {kind}", row
 
 
+HELD = {**CHECKED, "do": "hold"}
+WAITED = {**CHECKED, "do": "wait_value", "data": {"value": 7, "first": 3, "already": False, "polls": 2, "waited_ms": 40}}
+
+
+@pytest.mark.parametrize(
+    ("step", "verdict"),
+    [
+        (HELD, "passed"),  # a checked hold read a value
+        (WAITED, "passed"),  # wait_value answers the value itself, no check block
+        ({**HELD, "data": {}}, "open"),  # a hold without a check read nothing
+        ({**WAITED, "class": "FAILED"}, "open"),
+    ],
+)
+async def test_a_checked_hold_or_a_waited_value_counts_as_values(tmp_path, step, verdict):
+    s = Setup(tmp_path, kinds='"values"')
+    _stored_run(s.root, "20270115T080000Z", s.data, "PASS", steps=(step,))
+    row = (await s.call(app="testapp", since="20270101T000000Z")).data["rows"][0]
+    assert row["verdict"] == verdict, row
+    assert row["why"] == ("evidence missing: values" if verdict == "open" else row["why"])
+
+
 def test_the_hash_kind_is_present_absent_and_empty_in_real_folders(tmp_path):
     root = tmp_path / "runs"
     row = Row("m", "t", recipe="mini", evidence=("hash",))
