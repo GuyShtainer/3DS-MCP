@@ -53,7 +53,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -63,7 +63,20 @@ from threeds_mcp.config import ONE_CONSOLE_ID
 from threeds_mcp.config import state_dir as default_state_dir
 from threeds_mcp.hostdigest import digests_equal, host_digest
 from threeds_mcp.ir import neutral_packet, send_neutral_sequence
-from threeds_mcp.server.latchfiles import Entry, _write_entries, latch_lock, read_entries, write_pending
+from threeds_mcp.server.latchfiles import (
+    OTHER_CLASS,
+    Entry,
+    _write_entries,
+    class_of,
+    latch_lock,
+    log_latch,
+    needs_person,
+    new_serial,
+    read_entries,
+    stricter_class,
+    write_pending,
+)
+from threeds_mcp.server.latchlog import append_event
 from threeds_mcp.script import (
     ScriptError,
     Step,
@@ -301,6 +314,9 @@ class GuardEngine:
         self.state = Path(state) if state is not None else default_state_dir()
         self._latched = False
         self._latch_reason = ""
+        self._latch_serial = ""  # of the guard's own record
+        self._latch_cls = OTHER_CLASS
+        self._unrecorded = False  # an event did not reach the disk: what is there is not all that happened
         self._hello: dict[int, Client] = {}
         self._bound: Client | None = None
         self._enforcing = False  # phase0 only, sticky: set by the first hello
@@ -376,7 +392,8 @@ class GuardEngine:
         so a record the server wrote while the guard ran is noticed (P1). A record that exists
         but cannot be read as ``{"reason": ...}``, or any error other than "file missing" while
         looking (P5), latches the guard. A pending record is copied into ``latch.json`` so the
-        latch no longer depends on it. Never un-latches: only ``clear_latch`` does.
+        latch no longer depends on it, with that record's serial and class: a re-read is not an event. Never un-latches: only
+        ``clear_latch`` and ``clear_checked`` do.
         """
         with self._lock:
             found = {name: _record_reason(self.state / name) for name in (LATCH_FILE, PENDING_FILE)}
@@ -386,6 +403,9 @@ class GuardEngine:
             if not self._latched:
                 self._latched = True
                 self._latch_reason = clean_text(reasons[0])
+                taken = read_entries(self.state / (LATCH_FILE if found[LATCH_FILE] is not None else PENDING_FILE))
+                if taken:
+                    self._latch_serial, self._latch_cls = taken[0].serial, taken[0].cls
                 self._note(f"LATCHED: {self._latch_reason}")
             if found[LATCH_FILE] is None:
                 self._persist_latch()
@@ -393,7 +413,8 @@ class GuardEngine:
     def _persist_latch(self) -> bool:
         """Write ``latch.json`` atomically with mode 0600; return whether it reached the disk."""
         temp = self.state / (LATCH_FILE + ".tmp")
-        record = {"reason": self._latch_reason, "wall": self._wall(), "pid": os.getpid()}
+        record = {"reason": self._latch_reason, "wall": self._wall(), "pid": os.getpid(),
+                  "serial": self._latch_serial, "class": self._latch_cls}
         try:
             self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -407,30 +428,44 @@ class GuardEngine:
             return False
         return True
 
-    def set_latch(self, reason: str) -> bool:
-        """Latch and persist; return whether the reason reached the disk.
+    def set_latch(self, reason: str, cls: str = OTHER_CLASS) -> bool:
+        """Latch and persist; return whether the reason reached the disk. ``cls`` is the latch class (``latchfiles.CLASSES``).
 
         The first reason is the guard's own record (``latch.json``). A reason that arrives while the console is already latched is
         appended to ``latch-pending.json`` under ``latch.lock`` (M2-1), so ``c`` lists it and ``y`` cannot clear a reason nobody was
-        shown. The same text again adds nothing.
+        shown. The guard's own text again is a new event of its record: a new serial (a record that has none keeps none).
         """
         with self._lock:
             text = clean_text(reason) or "latched by a client"
+            cls = class_of(cls)
             if not self._latched:
                 self._latched = True
                 self._latch_reason = text
+                self._latch_serial, self._latch_cls = new_serial(), cls
                 self._note(f"LATCHED: {self._latch_reason}")
-                return self._persist_latch()
-            persisted = self._persist_latch()
+                return self._persist_event()
             if text == self._latch_reason:
-                return persisted
+                self._latch_serial = new_serial() if self._latch_serial else ""
+                self._latch_cls = stricter_class(self._latch_cls, cls)
+                return self._persist_event()
+            persisted = self._persist_latch()
             try:
-                write_pending(text, self.state, console_id=self.console_id)
+                write_pending(text, self.state, console_id=self.console_id, cls=cls)
             except OSError as exc:
+                self._unrecorded = True
                 self._note(f"LATCH REASON NOT PERSISTED: {exc}")
                 return False
             self._note(f"LATCHED (another reason): {text}")
             return persisted
+
+    def _persist_event(self) -> bool:
+        """Write the guard's own record for a new event, then its history line; return whether the record reached the disk."""
+        persisted = self._persist_latch()
+        if not persisted:
+            self._unrecorded = True
+        log_latch(self.state, self.console_id,
+                  Entry(self._latch_reason, self.console_id, serial=self._latch_serial, cls=self._latch_cls))
+        return persisted
 
     def latch_snapshot(self) -> tuple[str | None, list[Entry]]:
         """The reasons this console holds now: the guard's own record (one reason, or None) and the pending entries (S3). What ``c``
@@ -444,6 +479,7 @@ class GuardEngine:
         Under ``latch.lock`` the whole way (m2-3): the guard's record goes only when it is still the one shown, and the pending file is
         rewritten without the entries shown (deleted only when none are left), so a reason added after the list was drawn survives and
         the console stays latched. ``shown`` None takes what is on disk now. Only the ``c`` key calls this: no socket op does.
+        What is taken leaves one ``clear`` line by ``person`` in the history; a history that cannot be written does not stop it.
         """
         return self._clear(shown, strict=False)[0]
 
@@ -460,18 +496,83 @@ class GuardEngine:
                     current = self.latch_snapshot()
                     if strict and current != shown:
                         return False, current
-                    self._remove_shown(shown if shown is not None else current)
+                    taken = shown if shown is not None else current
+                    self._log_person_clear(taken)
+                    self._remove_shown(taken)
             except OSError as exc:
                 self._note(f"latch NOT cleared: {exc}")
                 return False, None
-            self._latched = False
-            self._latch_reason = ""
-            self.load_latch()  # a record left behind (a reason that arrived after the list was shown) latches again
-            if self._latched:
-                self._note("latch NOT fully cleared: a reason arrived after the list was shown")
-                return False, None
-            self._note("latch cleared")
-            return True, None
+            return self._unlatch(), None
+
+    def _unlatch(self) -> bool:
+        """After a clear took records from disk: forget the latch in memory and read again; True when the console is free."""
+        self._latched = False
+        self._latch_reason = ""
+        self._latch_serial, self._latch_cls = "", OTHER_CLASS
+        self.load_latch()  # a record left behind (a reason that arrived after the list was shown) latches again
+        if self._latched:
+            self._note("latch NOT fully cleared: a reason arrived after the list was shown")
+            return False
+        self._unrecorded = False
+        self._note("latch cleared")
+        return True
+
+    def _clear_line(self, by: str, entries: list[Entry]) -> dict[str, object]:
+        """The history line of a clear of ``entries``."""
+        return {"t": self._wall(), "event": "clear", "by": by, "console": self.console_id,
+                "serials": [e.serial for e in entries], "classes": [e.cls for e in entries], "texts": [e.text for e in entries]}
+
+    def _log_person_clear(self, taken: tuple[str | None, list[Entry]]) -> None:
+        """The line for what a person's clear is about to take; the caller holds ``latch.lock``."""
+        own: list[Entry] = []
+        if taken[0] is not None and _record_reason(self.state / LATCH_FILE) == taken[0]:
+            own = read_entries(self.state / LATCH_FILE) or []
+        entries = own + [e for e in read_entries(self.state / PENDING_FILE) or [] if e in taken[1]]
+        if not entries and not self._latched:
+            return
+        try:
+            append_event(self.state, self._clear_line("person", entries))
+        except OSError as exc:
+            self._note(f"clear not written to the latch history: {exc}")
+
+    def clear_checked(self, serials: Collection[str], evidence: Mapping[str, object]) -> bool:
+        """The machine's clear (UNATTENDED-PLAN 3.7): clear this console's latch when what is on disk is exactly what was checked;
+        True only when the console is free. Every refusal changes nothing.
+
+        The caller must have done this: noted ``serials`` before the first step of the check of every latched class, run that
+        check with all of it passing, and read directly before this call that the policy still says ``latch.mode = "recover"``.
+        ``evidence`` (each check and the value it read) is written to the history before anything is removed. No socket op, no key
+        and no tool calls this.
+        """
+        with self._lock:
+            if self.root.rules is None:
+                return self._not_cleared("only a keeper with rules clears by machine")
+            try:
+                with latch_lock(self.state):
+                    current = self.latch_snapshot()
+                    entries = (read_entries(self.state / LATCH_FILE) or []) + current[1]
+                    if not entries:
+                        return self._not_cleared("there is no latch on disk")
+                    if self._unrecorded:
+                        return self._not_cleared("a reason did not reach the disk")
+                    if any(needs_person(e) for e in entries):  # an unreadable record has no serial
+                        return self._not_cleared("a person must look at this one")
+                    if {e.serial for e in entries} != set(serials):
+                        return self._not_cleared("the latch is not the one that was checked")
+                    if not evidence:
+                        return self._not_cleared("there is no evidence")
+                    try:
+                        append_event(self.state, {**self._clear_line("maint_recover", entries), "evidence": dict(evidence)})
+                    except (OSError, TypeError, ValueError, RecursionError) as exc:
+                        return self._not_cleared(f"the evidence could not be written ({type(exc).__name__})")
+                    self._remove_shown(current)
+            except OSError as exc:
+                return self._not_cleared(str(exc))
+            return self._unlatch()
+
+    def _not_cleared(self, why: str) -> bool:
+        self._note(f"latch NOT cleared: {why}")
+        return False
 
     def _remove_shown(self, taken: tuple[str | None, list[Entry]]) -> None:
         """Remove ``taken`` from disk; the caller holds ``latch.lock``. The guard's record goes only when it is still the one taken."""
@@ -943,7 +1044,7 @@ class GuardEngine:
             for engine in playing:
                 engine._abort_own(reason)
             for engine in playing:
-                engine.set_latch(reason)
+                engine.set_latch(reason, cls="input")
             return [engine.console_id for engine in playing]
 
     def close_if_idle(self) -> bool:
@@ -1800,7 +1901,7 @@ class GuardServer:
             if engine is None:
                 return self._reply(conn, {"ok": False, "error": "latch needs the id of a console this guard serves"})
             reason = request.get("reason")
-            persisted = engine.set_latch(reason if isinstance(reason, str) else "")
+            persisted = engine.set_latch(reason if isinstance(reason, str) else "", class_of(request.get("class")))
             return self._reply(conn, {"ok": True, "persisted": persisted})
         return self._reply(conn, {"ok": False, "error": f"unknown op {op!r}"})
 
