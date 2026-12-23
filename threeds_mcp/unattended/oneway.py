@@ -20,6 +20,7 @@ from threeds_mcp.server.gate import GateSession, Look, LookRefused
 from threeds_mcp.server.results import Reason, Refused
 from threeds_mcp.unattended.policy import Policy, PolicyError
 
+STORE_FOLDER = "oneway"  # in a console's state folder; tools/oneway_save.py writes it
 SAME_MAX = 12.0  # the largest mean difference per channel in one block that still counts as the same screen
 BLOCK_PX = 20
 HOME_WAIT_S = 6.0  # STATUS may be 5 s old: a title read this soon after HOME is used for nothing
@@ -181,4 +182,4 @@ class OneWay:
         raise LookRefused(Reason.LOOK_FIRST, f"{why}: look at these pictures, then press again", images)
 
 
-__all__ = ["OneWay", "SAME_MAX", "worst_block"]
+__all__ = ["OneWay", "SAME_MAX", "STORE_FOLDER", "WHOLE_LOWER", "worst_block"]
