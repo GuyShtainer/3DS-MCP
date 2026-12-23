@@ -198,6 +198,12 @@ def elf_build_id(elf: bytes) -> str | None:
         return None
 
 
+def check_elf_build_id(record: BuildRecord, elf: bytes) -> None:
+    """Raise :class:`Untracked` when ``elf`` does not carry the build id the record names."""
+    if elf_build_id(elf) != record.build_id:
+        raise Untracked("the ELF the build record names does not carry the recorded build id")
+
+
 # ---------------------------------------------------------------------------------------------------- R10.2: the scan
 def _bounded(elf: bytes, sec: _Section) -> bytes:
     if sec.kind == SHT_NOBITS or sec.offset > len(elf) or sec.size > len(elf) - sec.offset:
@@ -373,8 +379,7 @@ def vet(binary: Path, repo: Path, *, git: Callable[..., subprocess.CompletedProc
     if hashlib.sha256(data).hexdigest() != record.sha256:
         raise Untracked("the file's SHA-256 is not the one in the build record (it was not made by that build)")
     elf = record_elf(record, repo)
-    if elf_build_id(elf) != record.build_id:
-        raise Untracked("the ELF the build record names does not carry the recorded build id")
+    check_elf_build_id(record, elf)
     try:
         hits = scan_elf(elf)
         if Path(binary).suffix.lower() == ".cia":
@@ -431,5 +436,5 @@ async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, 
     return answer_yes
 
 
-__all__ = ["C10_ON_TITLE_INSTALL", "REASON_SCAN_HIT", "REASON_SECURE_VALUE", "SECURE_VALUE_HEADERS", "SECURE_VALUE_SYMBOLS", "BuildRecord", "Hit", "Untracked", "Vetted", "approve", "check_tracked", "describe", "elf_build_id",
+__all__ = ["C10_ON_TITLE_INSTALL", "REASON_SCAN_HIT", "REASON_SECURE_VALUE", "SECURE_VALUE_HEADERS", "SECURE_VALUE_SYMBOLS", "BuildRecord", "Hit", "Untracked", "Vetted", "approve", "check_elf_build_id", "check_tracked", "describe", "elf_build_id",
            "load_record", "record_elf", "refusal", "scan_cia_services", "scan_elf", "scan_kit_elf", "vet"]
