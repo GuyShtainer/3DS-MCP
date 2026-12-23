@@ -2429,7 +2429,7 @@ static int exec_update_apply(CmdCtx *c, CmdPend *p)
         break;
     default: /* TRIAL_R_IO: detail = the failed step, plus 0x100 when the trial is now STUCK */
         trial_status_fill(t, plat_now_ms(), 0, 0, 0, st);
-        det = (uint32_t)t->fail_step | ((st[0] == (uint8_t)TRIAL_STUCK) ? 0x100u : 0u);
+        det = (uint32_t)t->fail_step | ((st[0] == (uint8_t)TRIAL_STUCK && st[3] != (uint8_t)TRIAL_STUCK_DUPLICATE) ? 0x100u : 0u);
         plat_lock();
         fs->upd_ready = 0;
         plat_unlock();

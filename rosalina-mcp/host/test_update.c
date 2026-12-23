@@ -378,6 +378,38 @@ static void test_au_apply_refusals(void)
            !plat_mem_exists(UPD_CXI ".bak") && plat_trial_reboots() == 0, "C19: nothing staged: NOT_FOUND, the card as it was");
 }
 
+/* F6: 0x100 in the detail means "stuck because of this apply", not "a duplicate was refused earlier": the same card fault gives the
+ * same detail with and without an earlier refused duplicate */
+static unsigned au_faulted(long n, int dup_first, unsigned *detail)
+{
+    unsigned rc;
+    au_world(1);
+    if (dup_first) {
+        plat_mem_put(UPD_CXI ".bak", "OLDMODULE", 9u);
+        rc = au_apply(g_sha, k_key);
+        expect(rc == MCP_E_TRIAL && err_detail() == 4u, "F6 setup: a .bak equal to the module: TRIAL, detail 4");
+        (void)plat_fs_delete(UPD_CXI ".bak");
+    }
+    plat_mem_fail_once(plat_mem_calls() + n);
+    rc = au_apply(g_sha, k_key);
+    plat_mem_fail_once(-1);
+    *detail = err_detail();
+    return rc;
+}
+
+static void test_au_duplicate_then_failed_apply(void)
+{
+    int undone = 0;
+    for (long n = 0; n < 80; n++) {
+        unsigned d0, d1;
+        unsigned r0 = au_faulted(n, 0, &d0);
+        unsigned r1 = au_faulted(n, 1, &d1);
+        undone += r0 == MCP_E_IO && (d0 & 0x100u) == 0u;
+        expect(r0 == r1 && (r0 != MCP_E_IO || d0 == d1), "F6: an earlier refused duplicate changes neither the answer nor the detail");
+    }
+    expect(undone > 0, "F6: some fault ends in an undone apply");
+}
+
 static void test_au_apply_ok_and_commit(void)
 {
     uint8_t tail4[4];
@@ -943,6 +975,7 @@ int main(void)
     RUN(test_au_apply_key_zero);
 #else
     RUN(test_au_apply_refusals);
+    RUN(test_au_duplicate_then_failed_apply);
     RUN(test_au_apply_ok_and_commit);
     RUN(test_au_status_wiring);
 #endif
