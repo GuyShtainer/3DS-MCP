@@ -127,3 +127,38 @@ def test_au3c_the_page_reads_the_button_register_right_after_the_wait_and_sets_e
 def test_au3c_f2_f3_no_link_again_line_and_no_note_over_a_stuck_trial():
     assert "if (link == PG_LOW_MEMORY && g_tr.open == 0u)" in _code("mcp_page.c")
     assert "if (s.note == 0u && s.open && s.state != TRIAL_STUCK)" in _code("mcp_work.c")
+
+
+# AU3c (F5): the wiring between the page and the trial, line by line. These are text asserts: they show what is written, not that it runs.
+def _flat(name):
+    return " ".join(_code(name).split())
+
+
+def test_au3c_f5_a_keeps_x_goes_back_and_only_a_done_go_back_asks_for_the_restart():
+    work = _flat("mcp_work.c")
+    assert "if (keep) { rc = (u32)trial_page_keep(&g_mcp_trial);" in work
+    assert "else { rc = (u32)trial_page_go_back(&g_mcp_trial, McpFrozen_NowMs());" in work
+    assert "if (ok && !keep) __atomic_store_n(&g_mcp_ask_now, 1u, __ATOMIC_SEQ_CST);" in work
+    assert "McpWork_TrialRequest((r & MCP_REQ_TRIAL_KEEP) != 0u);" in _flat("mcp_main.c")
+    page = _flat("mcp_page.c")
+    assert "case PA_TRIAL_KEEP: McpMain_Request(MCP_REQ_TRIAL_KEEP);" in page
+    assert "case PA_TRIAL_BACK: McpMain_Request(MCP_REQ_TRIAL_BACK);" in page
+
+
+def test_au3c_f5_the_keys_get_the_trial_and_whether_the_press_was_physical():
+    page = _flat("mcp_page.c")
+    assert "k->phys = g_narrow == 0u ? 1u : 0u;" in page
+    assert "case PA_PRESET: McpMain_Request(MCP_REQ_PRESET | g_narrow);" in page
+    assert "case PA_AUTO_SET: McpMain_Request(MCP_REQ_AUTO | g_narrow);" in page
+    assert "k->preset_no_widen = page_preset_widens(&g_ini) ? 0u : 1u;" in page
+    assert "k->trial = g_tr.open; k->trial_keep_ok = g_tr.keep_ok; k->trial_back_ok = g_tr.back_ok;" in page
+
+
+def test_au3c_f5_the_trial_is_ticked_drawn_and_offers_x_only_with_a_good_copy():
+    page = _flat("mcp_page.c")
+    assert "if (g_tr.state != 0u && !radio_page(link)) { (void)page_line_trial(&g_tr, g_line, sizeof g_line); put(12); }" in page
+    work = _flat("mcp_work.c")
+    loop = work[work.index("void McpWork_ThreadMain(void)"):]
+    assert "McpMain_ServeRequests(); #ifdef MCP_AUTO_UPDATE trial_tick(); #endif McpArm_Tick();" in loop
+    assert "s.back_ok = s.back_ok && good;" in work
+    assert "return rc == 0 && memcmp(h, want4, 4u) == 0;" in work
