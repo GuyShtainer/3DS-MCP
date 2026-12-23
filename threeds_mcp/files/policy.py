@@ -194,6 +194,18 @@ LUMA_DUMPS = "sdmc:/luma/dumps"
 LIST_NEVER_SEGMENTS = ("saves", "extdata")  # a folder of this name at any depth is never listed (when segments=True)
 
 
+SAVE_ENDINGS = (".sav", ".srm", ".dsv")  # a name that ends so is a save (any letter case)
+_SAV_DOT = re.compile(r"\.sav\.[^/]+$", re.IGNORECASE)  # ``.sav.bak``, ``.sav.1``: a copy of a save
+
+
+def is_save_name(path: str) -> bool:
+    """True for a path that is a save by its name alone: it ends in ``.sav``, ``.srm``, ``.dsv`` or ``.sav.<anything>``, or has a
+    segment ``saves`` or ``extdata`` (any letter case). Both write roads use this one rule."""
+    if path.lower().endswith(SAVE_ENDINGS) or _SAV_DOT.search(path):
+        return True
+    return any(part.casefold() in LIST_NEVER_SEGMENTS for part in path.split("/"))
+
+
 def list_never(path_key: str, *, segments: bool) -> bool:
     """True when ``ls`` must never list ``path_key`` (a canonical case-folded key), whatever any scope says: Luma's tree, the
     ``Nintendo 3DS`` tree, the probe tree, the kit trees and, when ``segments``, any ``saves`` / ``extdata`` folder."""
@@ -420,6 +432,12 @@ class Policy:
         ]  # fmt: skip
         return covering or list(self._manifests())
 
+    def host_manifests(self) -> list[Manifest]:
+        """The accepted manifests of kind ``hbldr_host``: the titles the loader runs a ``.3dsx`` in."""
+        from threeds_mcp.gdb.hostfence import is_host  # noqa: PLC0415 - gdb/ imports files/, so not at module level
+
+        return [m for m in self._manifests() if is_host(m)]
+
     def save_owners(self, canon: str) -> list[Manifest]:
         """Manifests whose save files ``canon`` may be: every manifest whose ``saves`` covers it (whatever its
         suffix), plus, for a ``.sav``, the ``sav_owners``. Empty = not a save file, no running-app check."""
@@ -435,15 +453,15 @@ class Policy:
     def change_owners(self, canon: str) -> list[Manifest]:
         """Manifests whose saves a change of ``canon`` may touch: every manifest with a ``saves``, ``optional_saves``
         or ``backup`` path that covers ``canon`` OR lies below it (so a folder that holds a save counts), plus, for a
-        name ending ``.sav``, the ``sav_owners``. Empty = no running-app check. Not covered: a loose ``.sav`` that no
-        manifest names, inside a folder that is deleted or renamed."""
+        save by its name (``is_save_name``), the ``sav_owners``. Empty = no running-app check. Not covered: a loose save
+        that no manifest names, inside a folder that is deleted or renamed."""
         path_key = key(canon)
         owners = [
             m for m in self._manifests()
             if any(is_under(path_key, p) or is_under(p, path_key)
                    for p in self._keys((*m.saves, *m.optional_saves, *m.backup), f"manifest {m.name} saves"))
         ]  # fmt: skip
-        if path_key.endswith(".sav"):
+        if is_save_name(path_key):
             owners += [m for m in self.sav_owners(canon) if all(m.name != o.name for o in owners)]
         return owners
 

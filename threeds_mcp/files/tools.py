@@ -275,8 +275,14 @@ class LinkFiles:
             return
         async with session.extra_time(SAVE_CHECK_ROOM_S):
             checked = await self.save_check([f"sdmc:{target}" for target in targets], what, session, **words)
-        if checked:
+        if not checked:
+            return
+        try:
             await session.recheck()  # as after an ARM (gate N-3): the window may have closed meanwhile
+        except Refused as exc:
+            if not session.debugger_started_by_link:
+                raise
+            raise Refused(exc.reason, f"{exc.text}; the save check switched the debugger on and it is on now") from exc
 
     def read_refusal(self, kind: str, path: str) -> link.Settled | None:
         """None when the link may read ``path``, else REFUSED ``path_policy`` (nothing is sent). The scope is the Mac's Policy read
