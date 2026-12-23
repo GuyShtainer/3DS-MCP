@@ -4,11 +4,13 @@
 * ``latch-pending.json`` server-written when the guard is gone; the guard loads it at start. It holds a LIST of reasons (S3): each
   entry has its source id, its group id (if any), its words and its time. An old one-reason file reads as a list of one.
 
-The server READS the first and APPENDS to the second; it never deletes either. Only the guard's ``c`` key (then ``y``) clears them,
-and a clear removes only the entries the human was shown (``clear_entries``). Every append and every clear holds one ``flock`` on
+The server READS the first and APPENDS to the second; it never deletes either. Only the guard clears them: its ``c`` key (then ``y``),
+or a keeper's ``clear_checked`` (by serial, evidence first; nothing calls it yet). A person's clear removes only the entries shown. Every append and every clear holds one ``flock`` on
 ``latch.lock`` in the same folder (R2-S2), so the server, the guard and the fan-out's threads never lose a reason. An unreadable
 record counts as latched. Server code names the folder of the console it works for on every call (R2-S1): a test fails a call
 without it. Lane K owns the record format; the server needs only existence plus a best-effort ``reason``.
+
+Each latch event has a serial and a class (UNATTENDED-PLAN 3.7), and leaves a line in the history (``latchlog``).
 """
 
 from __future__ import annotations
@@ -18,14 +20,16 @@ import errno
 import fcntl
 import json
 import os
+import secrets
 import stat
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from threeds_mcp.config import state_dir, validate_console_id
+from threeds_mcp.server.latchlog import append_event
 
 ONE_CONSOLE_ID = "n1"  # the one console's id until MULTI-CONSOLE's slots land (KIT-PLAN R1.14)
 GUARD_LATCH_FILE = "latch.json"
@@ -37,6 +41,10 @@ LOCK_WAIT_S = 10.0  # the longest a writer waits for the kernel lock; past it th
 LOCK_STEP_S = 0.005
 _TEMP_SEQ = 0
 
+CATCH_STOPPED = "catch_lost_stopped"  # a lost catch with the app standing still: only a person clears it
+OTHER_CLASS = "other"  # anything not named: the strictest check a machine has
+CLASSES = ("input", "link_write", "install", "network_fix", CATCH_STOPPED, "catch_lost", "wireless", "group", OTHER_CLASS)
+
 
 def check_console_id(console_id: str) -> str:
     """Return ``console_id`` when it has the id form (``n1``, ``o3``); raise ``ValueError`` otherwise (a coding error)."""
@@ -44,6 +52,24 @@ def check_console_id(console_id: str) -> str:
         return validate_console_id(console_id)
     except Exception as exc:  # ConfigError: the message never repeats the value
         raise ValueError(str(exc)) from exc
+
+
+def class_of(value: object) -> str:
+    """Return ``value`` when it names a latch class, else ``other``."""
+    return value if isinstance(value, str) and value in CLASSES else OTHER_CLASS
+
+
+def stricter_class(old: str, new: str) -> str:
+    """The class of one record that now stands for two events: never one with a lighter check than either asked for. A stopped
+    catch stays person-only; two different classes become ``other``."""
+    if old == new:
+        return old
+    return CATCH_STOPPED if CATCH_STOPPED in (old, new) else OTHER_CLASS
+
+
+def new_serial() -> str:
+    """A fresh serial for one latch event."""
+    return secrets.token_hex(8)
 
 
 @dataclass(frozen=True)
@@ -54,9 +80,17 @@ class Entry:
     id: str | None = None
     gid: str | None = None
     time: float = 0.0
+    serial: str = ""  # one per latch event; empty on a record written before serials
+    cls: str = OTHER_CLASS
 
     def as_json(self) -> dict[str, object]:
-        return {"id": self.id, "gid": self.gid, "text": self.text, "time": self.time}
+        return {"id": self.id, "gid": self.gid, "text": self.text, "time": self.time, "serial": self.serial, "class": self.cls}
+
+
+def needs_person(entry: Entry) -> bool:
+    """True when no machine check may clear ``entry``: a lost catch with the app stopped (by class, or by its words on a record
+    without one), or a record with no serial (an old or unreadable one)."""
+    return entry.cls == CATCH_STOPPED or entry.text.startswith(CATCH_STOPPED) or not entry.serial
 
 
 @contextlib.contextmanager
@@ -119,7 +153,7 @@ def read_latch(directory: Path | None = None) -> str | None:
 
 
 def read_entries(path: Path) -> list[Entry] | None:
-    """The entries of a pending record: None when the file is absent, a list of one "unreadable" entry when it cannot be parsed (it
+    """The entries of a pending or a guard record: None when the file is absent, a list of one "unreadable" entry when it cannot be parsed (it
     still latches). An old one-reason file is a list of one."""
     reason = _reason_of(path)
     if reason is None:
@@ -138,10 +172,17 @@ def read_entries(path: Path) -> list[Entry] | None:
                 return [Entry(reason)]
             ident, gid, when = item.get("id"), item.get("gid"), item.get("time")
             found.append(Entry(str(item.get("text", "")) or reason, ident if isinstance(ident, str) else None,
-                               gid if isinstance(gid, str) else None, float(when) if isinstance(when, (int, float)) and not isinstance(when, bool) else 0.0))
+                               gid if isinstance(gid, str) else None, float(when) if isinstance(when, (int, float)) and not isinstance(when, bool) else 0.0,
+                               _serial_of(item), class_of(item.get("class"))))
         return found
     wall = data.get("wall")
-    return [Entry(reason, None, None, float(wall) if isinstance(wall, (int, float)) and not isinstance(wall, bool) else 0.0)]
+    return [Entry(reason, None, None, float(wall) if isinstance(wall, (int, float)) and not isinstance(wall, bool) else 0.0,
+                  _serial_of(data), class_of(data.get("class")))]
+
+
+def _serial_of(record: dict) -> str:
+    serial = record.get("serial")
+    return serial if isinstance(serial, str) else ""
 
 
 def _write_entries(base: Path, entries: list[Entry]) -> Path:
@@ -165,21 +206,39 @@ def _write_entries(base: Path, entries: list[Entry]) -> Path:
     return target
 
 
-def write_pending(reason: str, directory: Path | None = None, *, console_id: str = ONE_CONSOLE_ID, gid: str | None = None) -> Path:
+def write_pending(reason: str, directory: Path | None = None, *, console_id: str = ONE_CONSOLE_ID, gid: str | None = None,
+                  cls: str = OTHER_CLASS) -> Path:
     """Append ``reason`` to ``latch-pending.json`` under ``latch.lock`` (S3, R2-S2): it no longer keeps only the first. ``console_id`` is
-    the entry's source id and ``gid`` its group. A record that exists and cannot be read is left alone (it latches already)."""
+    the entry's source id, ``gid`` its group and ``cls`` its latch class. The same (text, id, gid) again is a new event: that entry is
+    replaced in place with a new serial and time (one that had no serial keeps none, so it stays a person's). Every call leaves one
+    line in the history, after the record. A record that exists and cannot be read is left alone (it latches already)."""
     check_console_id(console_id)
     base = directory or state_dir()
     base.mkdir(parents=True, exist_ok=True)
     target = base / PENDING_LATCH_FILE
     with latch_lock(base):
         if _reason_of(target) is not None and not _parses(target):
+            log_latch(base, console_id, Entry(reason, console_id, gid, cls=class_of(cls)))
             return target  # an unreadable record stays as it is: a human looks at it
         entries = read_entries(target) or []
-        new = Entry(reason, console_id, gid, time.time())
-        if any((e.text, e.id, e.gid) == (new.text, new.id, new.gid) for e in entries):
-            return target  # the same reason again adds nothing
-        return _write_entries(base, [*entries, new])
+        new = Entry(reason, console_id, gid, time.time(), new_serial(), class_of(cls))
+        for index, old in enumerate(entries):
+            if (old.text, old.id, old.gid) == (new.text, new.id, new.gid):
+                new = replace(new, serial=new.serial if old.serial else "", cls=stricter_class(old.cls, new.cls))
+                entries[index] = new
+                break
+        else:
+            entries.append(new)
+        _write_entries(base, entries)
+        log_latch(base, console_id, new)
+        return target
+
+
+def log_latch(directory: Path, console_id: str, entry: Entry) -> None:
+    """One ``latch`` line in the history. A history that cannot be written never stops or undoes a latch."""
+    with contextlib.suppress(OSError):
+        append_event(directory, {"event": "latch", "console": console_id, "serial": entry.serial, "class": entry.cls,
+                                 "text": entry.text, "gid": entry.gid})
 
 
 def _parses(path: Path) -> bool:
