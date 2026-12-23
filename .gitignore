@@ -51,3 +51,6 @@ rosalina-mcp/tools-win/
 
 # R14: recipes with game steps stay local (tools/r14_recipes.py)
 recipes/local/
+
+# macOS folder files: untracked ones would make a build say its tree was not clean
+.DS_Store
