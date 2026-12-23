@@ -102,7 +102,7 @@ static void page_words(void)
     check_word(PG_INERT, 0, 0, 0, 0, "does not match this Luma");
     check_word(PG_RELEASED, 0, 12, 0, 0, "released for 12 min");
     check_word(PG_SETTLING, 0, 0, 0, 0, "finishing an interrupted write");
-    check_word(PG_INI_DAMAGED, 0, 0, 0, 0, "settings file damaged; A = reset");
+    check_word(PG_INI_DAMAGED, 0, 0, 0, 0, "settings file damaged");
     check_word(PG_LOW_MEMORY, 0, 0, 0, 0, "not enough memory, link off");
     memset(&in, 0, sizeof in);
     in.link = PG_READY;
@@ -559,6 +559,17 @@ static void trial_and_auto_keys(void)
     t.update_ready = 1;
     t.link = PG_INI_DAMAGED;
     expect(page_a_mode(&t) == PAGE_A_TRIAL && keyx(&t, PAGE_K_A, 1, 0) == PA_TRIAL_KEEP, "trial comes before update and damaged");
+    {
+        char line[PAGE_COLS + 1u];
+        PageLinkIn li;
+        size_t n;
+        memset(&li, 0, sizeof li);
+        li.link = PG_INI_DAMAGED;
+        n = page_line_link(&li, line, sizeof line);
+        line_is(line, n, "settings file damaged", "F1 damaged file with an open trial: the link line names no key");
+        n = page_line_trial_keys(1, 1, 0, line, sizeof line);
+        line_is(line, n, "A: keep the new module", "F1 damaged file with an open trial: A is named only as keep");
+    }
     t.link = PG_RADIO_OFF;
 #ifdef MCP_RADIO
     expect(page_a_mode(&t) == PAGE_A_RADIO, "the radio states come before trial");
@@ -761,15 +772,20 @@ static void trial_views(void)
     line_is(b, n, "Trial: went back to the old module (page)", "G25 rolled back: the result, not the verdict; the other flag bits say nothing");
     v = view(TRIAL_STUCK, TRIAL_RES_RB_TIMER, TRIAL_STUCK_DUPLICATE, 0, 0, 0);
     n = page_line_trial(&v, b, sizeof b);
-    line_is(b, n, "Trial: stuck, duplicate file", "G25 stuck: the stuck code, not the result");
-    expect(!v.open && !v.keep_ok && !v.back_ok, "G25 a refused duplicate has no record: neither key, normal page");
+    line_is(b, n, "", "G25 a refused duplicate has no record: nothing is said");
+    expect(!v.open && !v.keep_ok && !v.back_ok && v.state == TRIAL_NONE, "G25 a refused duplicate has no record: neither key, normal page");
+    v = view(TRIAL_STUCK, 0, TRIAL_STUCK_RECORD_DAMAGED, 0, 0, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: stuck, record damaged", "G25 a damaged record stays visible without an open trial");
     v = view(TRIAL_STUCK, 0, TRIAL_STUCK_DUPLICATE, 0, 0, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: stuck, duplicate file", "G25 stuck: the stuck code, not the result");
     expect(v.open && v.keep_ok && v.back_ok, "G25 a duplicate found by a rollback has a record: both keys");
     v = view(TRIAL_ESCAPED, 0, 0, 2u, 0, 1);
     expect(v.keep_ok && v.back_ok && v.note == 0u, "G25 escaped: both keys");
     v.note = PAGE_NOTE_CARD;
     n = page_line_trial(&v, b, sizeof b);
-    line_is(b, n, "Card error, nothing was changed.", "G25 the card note stands in for the state");
+    line_is(b, n, "That was not done.", "G25 the card note stands in for the state");
 }
 
 static size_t tline(unsigned state, unsigned reason, uint32_t secs, char *out, size_t cap)

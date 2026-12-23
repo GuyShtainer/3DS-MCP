@@ -367,7 +367,11 @@ static void draw_page(PageLink link, bool paired)
     put(9);
     (void)page_line_memory(freeb, McpMem_Floor(), c->low_memory != 0u, g_line, sizeof g_line);
     put(10);
+#ifdef MCP_AUTO_UPDATE
+    if (link == PG_LOW_MEMORY && g_tr.open == 0u) /* as below; with a trial open A keeps the module, so "A = link again" would be false */
+#else
     if (link == PG_LOW_MEMORY) /* PLAN 4.4: the link ended by itself; what it armed stays on for the Mac, and the user is told */
+#endif
     {
         uint8_t st[2] = { 0u, 0u };
         (void)plat_arm_state(st);

@@ -135,7 +135,7 @@ size_t page_line_link(const PageLinkIn *in, char *out, size_t cap)
         break;
     case PG_LOW_MEMORY: w_s(&w, "not enough memory, link off"); break;
     case PG_START_FAILED: w_s(&w, "paused after a failed start 0x"); w_hex(&w, in->code); break;
-    case PG_INI_DAMAGED: w_s(&w, "settings file damaged; A = reset"); break;
+    case PG_INI_DAMAGED: w_s(&w, "settings file damaged"); break;
     case PG_INERT: w_s(&w, "does not match this Luma"); break;
     case PG_SKIPPED: w_s(&w, "skipped this boot"); break;
     case PG_PAUSED: w_s(&w, "paused after a failed start"); break;
@@ -486,6 +486,9 @@ void page_trial_view(const uint8_t st[TRIAL_STATUS_LEN], unsigned verdict, int o
                 : verdict == TRIAL_VERDICT_TIMER   ? (uint8_t)TRIAL_RES_RB_TIMER
                 : verdict == TRIAL_VERDICT_PAGE    ? (uint8_t)TRIAL_RES_RB_PAGE
                                                    : (uint8_t)TRIAL_RES_RB_BOOTS;
+    if (s == TRIAL_STUCK && !open && st[3] == TRIAL_STUCK_DUPLICATE) { /* a refused apply wrote nothing: no trial to speak of */
+        o->state = TRIAL_NONE;
+    }
     if (s == TRIAL_ROLLED_BACK && (st[16] & 16u) != 0u) { /* bit 4: a restart is owed */
         o->note = PAGE_NOTE_RESTART;
     }
@@ -507,7 +510,7 @@ size_t page_line_trial(const PageTrial *t, char *out, size_t cap)
         return 0;
     }
     if (t->note != 0u) {
-        w_s(&w, t->note == PAGE_NOTE_RESTART ? "The old module is back. Restart to finish." : "Card error, nothing was changed.");
+        w_s(&w, t->note == PAGE_NOTE_RESTART ? "The old module is back. Restart to finish." : "That was not done.");
         return finish(&w);
     }
     switch (state) {

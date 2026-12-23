@@ -96,7 +96,7 @@ size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *ou
  * page_line_trial_keys: row 0 and 1 of the keys while a trial record exists; A is named only when keep_ok, X only when back_ok.
  * page_line_auto: row 0 "Auto update:  on|off", row 1 the key for the other value and the way out. */
 #define PAGE_NOTE_RESTART 1u /* the old module's file is back, the restart did not happen */
-#define PAGE_NOTE_CARD 2u    /* the last keep or go back changed nothing */
+#define PAGE_NOTE_CARD 2u    /* the last keep or go back was not done; never shown over a stuck trial */
 typedef struct {
     uint8_t open;    /* a record exists: trial mode */
     uint8_t state;   /* TrialState */

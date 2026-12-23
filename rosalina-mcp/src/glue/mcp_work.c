@@ -243,7 +243,7 @@ static void trial_look(u8 note)
         }
     }
     s.back_ok = s.back_ok && good;
-    if (s.note == 0u && s.open)
+    if (s.note == 0u && s.open && s.state != TRIAL_STUCK) /* a stuck trial's reason is never hidden */
         s.note = kept_note;
     plat_lock();
     g_snap = s;

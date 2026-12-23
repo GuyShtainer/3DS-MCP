@@ -122,3 +122,8 @@ def test_au3c_the_page_reads_the_button_register_right_after_the_wait_and_sets_e
         assert fill.count(f"k->{field} = ") == 1, field
         assert len(re.findall(rf"(?:->|\.){field} = ", code)) == 1, field  # nowhere else
     assert show.index("PG_INERT") < show.index("take_trial(link)") < show.index("draw_auto()") < wait
+
+
+def test_au3c_f2_f3_no_link_again_line_and_no_note_over_a_stuck_trial():
+    assert "if (link == PG_LOW_MEMORY && g_tr.open == 0u)" in _code("mcp_page.c")
+    assert "if (s.note == 0u && s.open && s.state != TRIAL_STUCK)" in _code("mcp_work.c")
