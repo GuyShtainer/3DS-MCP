@@ -107,6 +107,7 @@ class AsyncGuard:
         self._token: str | None = None  # the hello reply's token: sent with every play and confirm, never logged
         self.hosts: Mapping[str, str] = {}  # id -> host the server's slot uses; only ever turned into digests (B1), never printed
         self.expected_ids: tuple[str, ...] = ()  # the enabled ids this server serves; a protocol-2 guard fits only ("n1",)
+        self._last_mode: str | None = None
         self._guard_digests: dict[str, object] = {}  # what the guard's last status said per id; ``repr=False`` is on GuardStatus, not here: nothing prints this
 
     @property
@@ -163,6 +164,7 @@ class AsyncGuard:
             self._guard_digests = {}
         mode = reply.get("mode", "window")
         mode = mode if isinstance(mode, str) else "unreadable"
+        self._last_mode = mode
         refused: dict[str, str] | None = None
         parks: dict[str, dict[str, Any]] | None = None
         policy: dict[str, Any] | None = None
@@ -184,6 +186,11 @@ class AsyncGuard:
             refused=refused,
             parks=parks,
         )
+
+    @property
+    def last_mode(self) -> str | None:
+        """The mode of the last status the guard answered (``window``, ``unattended``, ...), or None when none has. No network."""
+        return self._last_mode
 
     @property
     def needs_protocol_3(self) -> bool:

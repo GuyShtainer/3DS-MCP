@@ -42,6 +42,8 @@ from threeds_mcp.server.wiring import Wiring, build_wiring
 
 LOG = logging.getLogger("threeds_mcp.server")
 IDLE_CHECK_S = 60.0
+EXIT_DISARM_EACH_S = 10.0  # one console's DISARM at the server's exit
+EXIT_DISARM_TOTAL_S = 20.0  # all consoles together
 
 
 class DirectNeutralSender:
@@ -185,6 +187,19 @@ async def _prepare_slot(slot: Any) -> None:
             LOG.exception("route detection failed")
 
 
+async def _disarm_at_exit(guard: AsyncGuard, slot: Any, budget_s: float) -> None:
+    """With nobody at the window, stop what the link armed on a console this server holds the lock of. At a latch nothing is
+    sent: what stands there is evidence, and an app may be standing still."""
+    if guard.last_mode != "unattended" or not slot.gate.lock.held or slot.gate.latch_reason() is not None:
+        return
+    if budget_s <= 0:
+        LOG.warning("console %s: exit DISARM skipped, the time for it is used up", slot.console_id)
+        return
+    did = await anyio.to_thread.run_sync(slot.wiring.shutdown_disarm, budget_s)
+    if did is not None:
+        LOG.warning("console %s: %s", slot.console_id, did)
+
+
 async def _serve_async() -> None:
     from threeds_mcp import consoles  # noqa: PLC0415 - consoles imports server.results; kept out of the import cycle at module load
     from threeds_mcp.config import using_console  # noqa: PLC0415
@@ -221,6 +236,7 @@ async def _serve_async() -> None:
             await registry.serve_stdio(server)
         finally:
             with anyio.CancelScope(shield=True):
+                disarm_left_s = EXIT_DISARM_TOTAL_S
                 for slot in dispatcher.slots.values():
                     with using_console(slot.console_id):
                         try:  # R1.10: the catch session first (stopped: latch; running: checked D), before the guard and the files close
@@ -231,6 +247,12 @@ async def _serve_async() -> None:
                             await anyio.to_thread.run_sync(slot.wiring.shutdown_jobs)
                         except Exception:  # noqa: BLE001 - the exit must go on; the log says what was missed
                             LOG.exception("folder copy shutdown failed")
+                        started = time.monotonic()
+                        try:  # while it is still ours: before the guard closes and the lock goes, so no other server starts in between
+                            await _disarm_at_exit(guard, slot, min(EXIT_DISARM_EACH_S, disarm_left_s))
+                        except Exception as exc:  # noqa: BLE001 - the exit must go on; only the type: a socket error can name the host
+                            LOG.error("console %s: exit DISARM step failed: %s", slot.console_id, type(exc).__name__)
+                        disarm_left_s -= time.monotonic() - started
                 await guard.aclose()
             for slot in dispatcher.slots.values():
                 slot.gate.lock.release()
