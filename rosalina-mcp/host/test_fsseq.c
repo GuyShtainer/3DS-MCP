@@ -505,6 +505,13 @@ static void au3fix_stop_and_unreadable(void)
     expect("F3: the next start finishes the swap",
            fsseq_recover(&g_j, 30, &rep) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9) && content_is(CXI ".bak", "OLDMODULE", 9) &&
            state_of(45) == JOP_DONE_OK && fsseq_swap_left_open() == 0);
+    /* the second rename of a swap failed and the console is going off: no module on the card, so the retry runs anyway */
+    twin_world(NULL, "OLDMODULE", "NEWMODULE", 1, 47);
+    plat_mem_set_stop(1);
+    expect("stop set, no module, .new and .bak there: the recovery still puts the new module in place",
+           fsseq_recover(&g_j, 20, &rep) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9) && content_is(CXI ".bak", "OLDMODULE", 9) &&
+           !plat_mem_exists(CXI ".new") && state_of(47) == JOP_DONE_OK && fsseq_swap_left_open() == 0);
+    plat_mem_set_stop(0);
     /* F3: only .bak is left: putting it back is a move too */
     twin_world(NULL, "OLDMODULE", NULL, 1, 46);
     plat_mem_set_stop(1);
