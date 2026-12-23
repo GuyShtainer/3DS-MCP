@@ -320,3 +320,72 @@ def covers(policy: Policy, console_id: str, enabled_ids: Collection[str]) -> boo
     if console_id not in enabled_ids:
         return False
     return policy.consoles == EVERY_PAIRED or console_id in policy.consoles
+
+
+# --------------------------------------------------------------------------------------------- the installed file
+class _RealFs:
+    """The two file calls ``load_installed`` makes; tests pass a fake to set the owner and mode."""
+
+    def lstat(self, path: Path) -> os.stat_result:
+        return os.lstat(path)
+
+    def read_bytes(self, path: Path) -> bytes:
+        return path.read_bytes()
+
+
+REAL_FS = _RealFs()
+
+
+def _check_owned(fs: _RealFs, path: Path, *, folder: bool) -> None:
+    """Refuse ``path`` unless it is no link, root's, and not writable by group or others."""
+    what = "a folder above the policy file" if folder else "the policy file"
+    try:
+        info = fs.lstat(path)
+    except FileNotFoundError:
+        raise PolicyError("absent", f"{what}: is not there") from None
+    except OSError:
+        raise PolicyError("unreadable", f"{what}: cannot be examined") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise PolicyError("symlink", f"{what}: must not be a symbolic link")
+    if info.st_uid != 0:
+        raise PolicyError("not_root_owned", f"{what}: must belong to root")
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise PolicyError("folder_writable" if folder else "writable", f"{what}: must not be writable by group or others")
+    if not folder and not stat.S_ISREG(info.st_mode):
+        raise PolicyError("unreadable", f"{what}: is not a plain file")
+
+
+def _check_term(policy: Policy, today: date) -> None:
+    if (policy.expires - today).days > MAX_TERM_DAYS:
+        raise PolicyError("term_too_long", f"expires: may be at most {MAX_TERM_DAYS} days ahead")
+
+
+def load_installed(*, today: date, fs: _RealFs = REAL_FS) -> Policy:
+    """The policy at ``POLICY_PATH``, the only place read. Raises PolicyError when it or a folder above it is not safe."""
+    _check_owned(fs, POLICY_PATH, folder=False)
+    for above in POLICY_PATH.parents:
+        _check_owned(fs, above, folder=True)
+    try:
+        text = fs.read_bytes(POLICY_PATH).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise PolicyError("unreadable", "the policy file: cannot be read as text") from None
+    policy = parse_policy(text, today=today)
+    _check_term(policy, today)  # also here: a file copied into place without the check must not run for years
+    return policy
+
+
+def check_draft(text: str, *, today: date) -> Policy:
+    """Judge a file not installed yet: the router lines may be empty, the term limit holds."""
+    policy = parse_policy(text, today=today, draft=True)
+    _check_term(policy, today)
+    return policy
+
+
+def days_left(policy: Policy, today: date) -> int:
+    """Days from ``today`` to ``expires`` (0 on the last day that counts)."""
+    return (policy.expires - today).days
+
+
+def warns(policy: Policy, today: date) -> bool:
+    """True when ``WARN_DAYS`` or fewer are left."""
+    return days_left(policy, today) <= WARN_DAYS

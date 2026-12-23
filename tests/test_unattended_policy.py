@@ -4,7 +4,11 @@ Each test names the change that must turn it red. Every id, path and address her
 run time so no address-shaped text is in the file.
 """
 
+import ast
+import stat
 from datetime import date, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -160,3 +164,102 @@ def test_p7_every_paired_covers_a_console_added_later():
     listed = parse(edit('consoles = "every-paired"', 'consoles = ["n1"]'))
     assert pol.covers(listed, "n1", ("n1", "o3")) and not pol.covers(listed, "o3", ("n1", "o3"))
     assert not pol.covers(listed, "n1", ("o3",)) and not pol.covers(policy, "x9", ("n1", "o3"))
+
+
+# --- the installed file: a fake owner and mode for the file and each folder above it
+SALT = "ab" * 16
+
+
+def mac(last: str = "01") -> str:
+    return ":".join(["02", "1b", "00", "0c", "0d", last])
+
+
+def installed_text(text: str = FIXTURE) -> str:
+    """``text`` with the two router lines filled, as an installed file has them."""
+    digest = "cd" * 32
+    return edit('gateway_salt = ""', f'gateway_salt = "{SALT}"',
+                edit('gateway_hash = ""', f'gateway_hash = "{digest}"', text))
+
+
+class FakeFs:
+    """Every path is root's and safe unless ``changes`` gives it another (uid, mode)."""
+
+    def __init__(self, text: str, changes: dict | None = None) -> None:
+        self.text, self.changes, self.read = text, changes or {}, []
+
+    def lstat(self, path):
+        default = (0, stat.S_IFREG | 0o644) if path == pol.POLICY_PATH else (0, stat.S_IFDIR | 0o755)
+        uid, mode = self.changes.get(path, default)
+        return SimpleNamespace(st_uid=uid, st_mode=mode)
+
+    def read_bytes(self, path):
+        self.read.append(path)
+        return self.text.encode()
+
+
+MIDDLE = pol.POLICY_PATH.parents[1]
+UNSAFE = {
+    "owner": ({pol.POLICY_PATH: (501, stat.S_IFREG | 0o644)}, "not_root_owned"),
+    "file-mode": ({pol.POLICY_PATH: (0, stat.S_IFREG | 0o664)}, "writable"),
+    "folder-mode": ({MIDDLE: (0, stat.S_IFDIR | 0o777)}, "folder_writable"),
+    "symlink": ({pol.POLICY_PATH: (0, stat.S_IFLNK | 0o755)}, "symlink"),
+}
+
+
+def test_a_safe_installed_file_loads_and_an_absent_one_is_refused():
+    """No red proof: the plain load."""
+    fs = FakeFs(installed_text())
+    assert pol.load_installed(today=TODAY, fs=fs).consoles == "every-paired" and fs.read == [pol.POLICY_PATH]
+
+    class Absent(FakeFs):
+        def lstat(self, path):
+            raise FileNotFoundError
+
+    assert refused(pol.load_installed, today=TODAY, fs=Absent("")).code == "absent"
+
+
+@pytest.mark.parametrize(("changes", "code"), UNSAFE.values(), ids=UNSAFE.keys())
+def test_p1_a_file_that_is_not_roots_alone_is_refused(changes, code):
+    """Red when the owner check goes, or the walk over the folders goes."""
+    fs = FakeFs(installed_text(), changes)
+    assert refused(pol.load_installed, today=TODAY, fs=fs).code == code and fs.read == []
+
+
+# --- P3: expiry and term
+def test_p3_the_whole_last_day_counts():
+    """Red when ``<`` becomes ``<=``."""
+    last = parse(today=date(2027, 3, 1))
+    assert pol.days_left(last, date(2027, 3, 1)) == 0
+    assert refused(parse, today=date(2027, 3, 2)).code == "expired"
+    assert pol.warns(last, date(2027, 2, 26)) and not pol.warns(last, date(2027, 2, 25))
+
+
+@pytest.mark.parametrize("call", ["draft", "installed"])
+def test_p3_the_term_limit_holds_for_the_draft_and_the_installed_file(call):
+    """Red when ``load_installed`` skips the term."""
+
+    def load(ahead: int):
+        text = edit("expires = 2027-03-01", f"expires = {TODAY + timedelta(days=ahead)}")
+        if call == "draft":
+            return pol.check_draft(text, today=TODAY)
+        return pol.load_installed(today=TODAY, fs=FakeFs(installed_text(text)))
+
+    load(90)
+    assert refused(load, 91).code == "term_too_long"
+
+
+# --- P5: the path cannot be moved
+def test_p5_no_variable_moves_the_path(monkeypatch, tmp_path):
+    """Red when a variable is read."""
+    other = tmp_path / "unattended.toml"
+    other.write_text(installed_text(), encoding="utf-8")
+    for name in ("HOME", "XDG_CONFIG_HOME", "THREEDS_MCP_POLICY", "THREEDS_MCP_CONFIG_DIR"):
+        monkeypatch.setenv(name, str(other))
+    fs = FakeFs(installed_text())
+    pol.load_installed(today=TODAY, fs=fs)
+    assert fs.read == [pol.POLICY_PATH]
+    tree = ast.parse(Path(pol.__file__).read_text(encoding="utf-8"))
+    names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    names |= {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    names |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
+    assert not names & {"environ", "environb", "getenv", "argv", "expanduser", "expandvars", "home"}
