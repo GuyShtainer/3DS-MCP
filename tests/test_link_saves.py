@@ -11,7 +11,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import FakeVFileStub, build_sdfiles
+from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from tests.fakes.manifests import FakeManifests
 from tests.link.conftest import _no_real_build_folder, fake, fakeconsole  # noqa: F401 - fixtures
 from tests.link.test_m6c import Rig, wait_for_job
@@ -298,3 +298,26 @@ def test_the_wiring_hands_the_link_tools_the_real_check(isolated_env, monkeypatc
 
     wiring.build_wiring(neutral=neutral)
     assert seen and seen[0]["save_check"].__name__ == "check_saves"
+
+
+@pytest.mark.parametrize("listed_in", ["saves", "optional_saves", "backup"])
+async def test_the_stock_rm_asks_the_running_app_check(isolated_env, tmp_path, listed_in):
+    path = "sdmc:/3ds/demo/state.bin"
+    base = make_rig(loaded(tmp_path / "cal", ""))
+    base.manifests = FakeManifests(Manifest("demo", "0004000000ABCDEF", "demo", writable=("sdmc:/3ds/demo/",), **{listed_in: (path,)}))
+    stub = FakeVFileStub({})
+    try:
+        sd = build_sdfiles(base, stub)
+        base.gdb.process_list = [ProcessInfo(11, "menu")]
+        sd._gdb = base.gdb  # noqa: SLF001
+        stub.dirs.update({"sdmc:/3ds", "sdmc:/3ds/demo"})
+        open_run(base, tmp_path / "run")
+        await sd.put(path, b"new state")
+        base.gdb.process_list.append(ProcessInfo(42, "demo"))
+        with pytest.raises(Refused, match="is running"):
+            await sd.rm(path)
+        assert not stub.unlinked and path in stub.files
+        base.gdb.process_list.pop()
+        assert await sd.rm(path) is True and path not in stub.files
+    finally:
+        stub.close()

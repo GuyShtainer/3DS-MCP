@@ -1020,6 +1020,7 @@ class SdFiles:
             raise Refused(Reason.BAD_ARGUMENT, f"rm refused: {canon} was not created by this server in this run{why}")
         if not self.policy.can_write(canon):
             raise Refused(Reason.PATH_POLICY, f"rm refused: {canon} is not a path this server may write")
+        await self.check_saves(canon, "save-file rm")
         gone = await self._thread(self._unlink_sync, canon)
         self.records.file_removed(canon)
         return gone
