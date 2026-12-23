@@ -21,7 +21,12 @@ class FakeGuard:
     """Records everything sent to it; every behaviour is a plain attribute a test sets."""
 
     def __init__(self, *, protocol: int = 2, bound: bool = True, lease_s: float | None = 3600.0,
-                 reachable: bool = True) -> None:  # fmt: skip
+                 reachable: bool = True, mode: str = "window", policy: dict | None = None,
+                 refused: dict[str, str] | None = None, parks: dict[str, dict] | None = None) -> None:  # fmt: skip
+        self.mode = mode
+        self.policy = policy
+        self.refused = refused
+        self.parks = parks
         self.protocol = protocol
         self.bound = bound
         self.lease_s = lease_s
@@ -50,7 +55,8 @@ class FakeGuard:
         self.log.append("status")
         if not self.reachable:
             return GuardStatus(reachable=False, error="guard unreachable")
-        return GuardStatus(True, self.protocol, self.bound, self.lease_s, self.latch_reason, self.playing)
+        return GuardStatus(True, self.protocol, self.bound, self.lease_s, self.latch_reason, self.playing,
+                           mode=self.mode, policy=self.policy, refused=self.refused, parks=self.parks)  # fmt: skip
 
     async def hello(self, *, pid: int, name: str, code: str) -> bool:
         self.log.append("hello")
@@ -66,7 +72,7 @@ class FakeGuard:
             return PlayOutcome(False, "guard unreachable", reached=False)
         # The real guard refuses these (guard.start_play; lane K adds bound and latch): no packet is sent.
         refusal = ""
-        if not self.lease_s or self.lease_s <= 0:
+        if self.mode != "unattended" and (not self.lease_s or self.lease_s <= 0):  # a keeper grants no minutes
             refusal = "no lease"
         elif not self.bound:
             refusal = "client not bound"

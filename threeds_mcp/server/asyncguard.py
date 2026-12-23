@@ -24,6 +24,7 @@ from threeds_mcp.server.facade import ConfirmResult, GuardStatus, PlayOutcome
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, write_pending
 
 STATUS_TIMEOUT_S = CONNECT_TIMEOUT_S * 3
+HELLO_ERROR_CHARS = 300  # the most of a refused hello's text that is kept
 MAX_REPLY_BYTES = 1 << 20
 CONFIRM_EXCHANGE_S = 130.0  # a confirm without ``timeout_s``: the guard's default wait plus its slack (unchanged since lane K)
 CONFIRM_EXCHANGE_MARGIN_S = 10.0  # PLAN 19 X7 v5: with ``timeout_s`` the exchange waits ``timeout_s`` + 10
@@ -77,6 +78,24 @@ def _latch_of(reply: dict[str, Any], protocol: int) -> str | None:
     if flag is True:
         return str(reason or "latched")
     return str(reason or "latched (the guard's latched field was not true/false)")
+
+
+def _keeper_entries(raw_ids: object) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """``(refused, parks)`` of a keeper's per-console entries. An entry that cannot be read reads as refused, never as free; a
+    park of None (the park file could not be read) is a value, and its console is refused."""
+    refused: dict[str, str] = {}
+    parks: dict[str, dict[str, Any]] = {}
+    for key, entry in (raw_ids.items() if isinstance(raw_ids, dict) else ()):
+        entry = entry if isinstance(entry, dict) else {}
+        text, park = entry.get("refused"), entry.get("park")
+        if isinstance(park, dict):
+            parks[str(key)] = park
+        if not isinstance(text, str):
+            text = "policy_unreadable: the guard's entry for this console has no answer"
+        elif not text and not isinstance(park, dict):
+            text = "policy_unreadable: the guard could not say whether this console is parked"
+        refused[str(key)] = text
+    return refused, parks
 
 
 class AsyncGuard:
@@ -142,6 +161,15 @@ class AsyncGuard:
         else:  # below protocol 3 (a guard restarted as an older build): no per-id routing or digests may survive from an earlier status (n2-1)
             self.listed_ids = None
             self._guard_digests = {}
+        mode = reply.get("mode", "window")
+        mode = mode if isinstance(mode, str) else "unreadable"
+        refused: dict[str, str] | None = None
+        parks: dict[str, dict[str, Any]] | None = None
+        policy: dict[str, Any] | None = None
+        if mode == "unattended":
+            refused, parks = _keeper_entries(raw_ids if protocol >= 3 else None)
+            raw_policy = reply.get("policy")
+            policy = raw_policy if isinstance(raw_policy, dict) else None
         return GuardStatus(
             reachable=True,
             protocol=protocol,
@@ -151,6 +179,10 @@ class AsyncGuard:
             playing=reply.get("playing") is True,
             latches=latches,
             digests=dict(self._guard_digests) if self.listed_ids is not None else None,  # type: ignore[arg-type]
+            mode=mode,
+            policy=policy,
+            refused=refused,
+            parks=parks,
         )
 
     @property
@@ -209,6 +241,7 @@ class AsyncGuard:
     async def hello(self, *, pid: int, name: str, code: str) -> bool:
         """Send ``hello`` and KEEP the connection open (closing it unbinds this server)."""
         await self.aclose()
+        self.last_hello_error = None
         try:
             stream = await self._connect()
         except GuardUnreachable:
@@ -225,6 +258,8 @@ class AsyncGuard:
             await stream.aclose()
             return False
         token = reply.get("token")
+        if reply.get("ok") is not True and reply.get("error"):
+            self.last_hello_error = str(reply["error"])[:HELLO_ERROR_CHARS]
         if reply.get("ok") is not True or not isinstance(token, str) or not token:
             await stream.aclose()  # a hello without a token cannot be used for play or confirm
             return False
@@ -282,6 +317,8 @@ class AsyncGuard:
         """Write the server-side ``latch-pending`` record for ``console_id``."""
         check_console_id(console_id)
         write_pending(reason, console_state_dir(console_id), console_id=console_id)
+
+    last_hello_error: str | None = None  # why the guard refused the last hello; None after a success or with no answer
 
     listed_ids: frozenset[str] | None = None  # the ids a protocol-3 guard lists (status fills it); None: a protocol-2 guard, which serves ``n1`` alone
 
