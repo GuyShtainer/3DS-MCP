@@ -25,6 +25,8 @@ def build_manifest_tools(registry: ManifestRegistry) -> list[ToolSpec]:
         """Ask the human, in the guard window, to accept the pending manifest ``name``."""
         outcome = await registry.accept(name, session)
         if not outcome.accepted:
+            if getattr(outcome, "needs_human", False):
+                return refused(Reason.NEEDS_HUMAN, f"manifest '{name}': {outcome.reason}")
             return refused(Reason.BAD_ARGUMENT, f"manifest '{name}': {outcome.reason}")
         return ok(f"manifest '{name}' accepted" + (f" ({outcome.reason})" if outcome.reason else ""), name=name)
 
@@ -36,5 +38,6 @@ def build_manifest_tools(registry: ManifestRegistry) -> list[ToolSpec]:
             "Ask the user to accept a manifest that is new or whose safety-relevant fields changed. "
             "The question appears in the guard window; only an explicit yes counts.",
             budget=ACCEPT_BUDGET,
+            reasons=frozenset({Reason.NEEDS_HUMAN}),
         )
     ]

@@ -39,6 +39,7 @@ from threeds_mcp.link.client import (
     settle_console_error,
 )
 from threeds_mcp.link.detect import CAP_GRANTS
+from threeds_mcp.server.answers import NOBODY, under_keeper
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
@@ -215,6 +216,8 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
                 return refused(Reason.GRANT_NEVER, f"{folder} can never be granted (system and Luma paths, the card root, a root file or an alias form)")
             if folder.lower() not in (w.lower() for w in wanted):
                 wanted.append(folder)
+        if await under_keeper(session.console.guard):
+            return refused(Reason.NEEDS_HUMAN, f"{NOBODY}; a folder is granted at the window, nothing was sent")
         box: dict[str, Any] = {}
 
         def call(lk: link.Link, budget_s: float) -> Settled:
@@ -305,7 +308,8 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
         "sentence, quoted as typed. A lost reply is asked with OP_QUERY, then settled with GRANT_LIST within 30 s, else UNKNOWN (latched)."
     )
     return [
-        ToolSpec("n3ds_grant_folder", n3ds_grant_folder, Kind.CONSOLE, n3ds_grant_folder.__doc__ or "", budget),
+        ToolSpec("n3ds_grant_folder", n3ds_grant_folder, Kind.CONSOLE, n3ds_grant_folder.__doc__ or "", budget,
+                 reasons=frozenset({Reason.NEEDS_HUMAN})),
         ToolSpec("n3ds_grant_revoke", n3ds_grant_revoke, Kind.CONSOLE, n3ds_grant_revoke.__doc__ or "", budget),
         ToolSpec("n3ds_grants", n3ds_grants, Kind.CONSOLE, n3ds_grants.__doc__ or "", ToolBudget.of(45.0)),
     ]
