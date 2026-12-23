@@ -774,6 +774,18 @@ void McpMain_Request(u32 req)
     (void)svcSignalEvent(g_work_event);
 }
 
+#ifdef MCP_AUTO_UPDATE
+bool McpMain_AutoOn(void)
+{
+    return g_ini.auto_update != 0u; /* only mcp_work writes g_ini, and only it calls this: no lock */
+}
+
+bool McpMain_MarkerOn(void)
+{
+    return g_marker_on;
+}
+#endif
+
 /* Writes tmp as /luma/mcp/mcp.ini through the two-file replace; on success it becomes the running copy. 0 = saved. */
 static int save_ini(const McpIni *tmp)
 {
@@ -788,6 +800,9 @@ static int save_ini(const McpIni *tmp)
         g_ini = *tmp;
         plat_unlock();
         auto_cfg(tmp, MCP_FLOOR_DEFAULT, &g_cfg);
+#ifdef MCP_AUTO_UPDATE
+        cmd_fs_set_trial_auto(McpWork_Cmd(), tmp->auto_update); /* AU3c: STATUS shows the bit at once, whoever saved */
+#endif
     }
     return rc;
 }
@@ -832,6 +847,21 @@ void McpMain_ServeRequests(void)
         return;
     if ((r & MCP_REQ_RESET) != 0u)
         req_reset();
+#ifdef MCP_AUTO_UPDATE
+    if ((r & (MCP_REQ_TRIAL_KEEP | MCP_REQ_TRIAL_BACK)) != 0u)
+        McpWork_TrialRequest((r & MCP_REQ_TRIAL_KEEP) != 0u);
+    if ((r & (MCP_REQ_PRESET | MCP_REQ_AUTO)) != 0u && McpMain_State(NULL) != MCP_LINK_INI_DAMAGED)
+    {
+        bool narrow = (r & MCP_REQ_NARROW) != 0u; /* judged again here: an earlier press may have changed the file since the page looked */
+        McpMain_GetIni(&t);
+        if ((r & MCP_REQ_AUTO) != 0u)
+            t.auto_update = (t.auto_update == 0u && !narrow) ? 1u : 0u;
+        if ((r & MCP_REQ_PRESET) != 0u && !(narrow && page_preset_widens(&t)))
+            page_preset_next(&t);
+        if (save_ini(&t) == 0)
+            apply_live();
+    }
+#else
     if ((r & MCP_REQ_PRESET) != 0u && McpMain_State(NULL) != MCP_LINK_INI_DAMAGED)
     {
         McpMain_GetIni(&t);
@@ -839,6 +869,7 @@ void McpMain_ServeRequests(void)
         if (save_ini(&t) == 0)
             apply_live();
     }
+#endif
     if ((r & MCP_REQ_FORGET) != 0u)
         McpBoot_Log("key_forget", (u32)McpPlat_KeyForget(), true);
     if ((r & (MCP_REQ_UPDATE_DISCARD | MCP_REQ_UPDATE_USE)) != 0u)

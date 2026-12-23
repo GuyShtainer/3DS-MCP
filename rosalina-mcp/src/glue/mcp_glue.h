@@ -20,6 +20,9 @@
 #include "autostart.h"
 #include "ini.h"
 #include "lists.h"
+#ifdef MCP_AUTO_UPDATE
+#include "page.h"
+#endif
 
 #define MCP_CORE_SYS 1
 #define MCP_PRIO_NET 0x21
@@ -83,11 +86,23 @@ bool McpMain_TakeHoldRequest(void);
 #define MCP_REQ_FORGET 16u  /* Y: key.bin deleted, the RAM key cleared, every session closed */
 #define MCP_REQ_UPDATE_USE 32u     /* M6d, A with an update ready: the module swap of PLAN 6.2a (cmd_update_use) */
 #define MCP_REQ_UPDATE_DISCARD 64u /* M6d, X with an update ready: the staged file deleted (cmd_update_discard) */
+#ifdef MCP_AUTO_UPDATE
+#define MCP_REQ_TRIAL_KEEP 128u /* AU3c, A in trial mode: this module stays */
+#define MCP_REQ_TRIAL_BACK 256u /* X in trial mode: the old module comes back at the restart this asks for */
+#define MCP_REQ_AUTO 512u       /* A in the auto view: auto_update the other way, saved */
+#define MCP_REQ_NARROW 1024u    /* with PRESET or AUTO: not a press on the console itself, so mcp_work lets it only take rights away */
+void McpWork_TrialSnap(PageTrial *o);     /* the page: a copy, never waits for the trial lock */
+void McpWork_TrialRequest(bool keep);     /* mcp_work: MCP_REQ_TRIAL_KEEP or _BACK */
+bool McpMain_MarkerOn(void);              /* mcp_work only: this boot's marker file is there */
+#endif
 void McpMain_Request(u32 req);
 void McpMain_RequestUpdate(u32 req, const u8 sha4[4]); /* S2: MCP_REQ_UPDATE_USE or _DISCARD for the file whose first 4 SHA bytes the page showed */
 bool McpMain_SwapBegin(void);       /* UPD-SWAP: before a module file swap; false = the stop flag is set, skip it (the next start recovers) */
 void McpMain_SwapEnd(void);         /* UPD-SWAP: after it, whatever the result */
 void McpMain_ServeRequests(void);  /* mcp_work, every pass */
+#ifdef MCP_AUTO_UPDATE
+bool McpMain_AutoOn(void);          /* mcp_work only: auto_update of the settings as last read or saved */
+#endif
 void McpMain_GetIni(McpIni *out);  /* a copy of the settings as last read or saved (the page's lines) */
 const GrantList *McpMain_Grants(void); /* the granted folders; read-only, may change between two reads (a shown line can be stale) */
 bool McpMain_LinkRunning(void);    /* up or on its way (ready, waiting for Wi-Fi, listen failed, starting, settling, released) */

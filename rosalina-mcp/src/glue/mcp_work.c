@@ -183,6 +183,100 @@ int fsseq_stop_now(void)
     return McpMain_SwapBegin() ? 0 : 1;
 }
 
+#ifdef MCP_AUTO_UPDATE
+/* ---- AU3c: the trial as the page and STATUS see it. All of it runs on this thread: a look or an action may hold the trial lock over a
+ * whole-file hash, so neither the page nor the net thread may wait for it. Around each long hold the busy flag is on (STATUS then
+ * answers state 7 and dispatch BUSY); it is a plain on/off flag that apply uses too, so it is never nested. ---- */
+#define SEEN_TRIAL 0x7Fu /* state, stuck code, a record exists; bit 7 = this boot's marker is there */
+static PageTrial g_snap;      /* guarded by plat_lock; zero until the first look */
+static u32 g_seen = ~0u;      /* what the last look saw; ~0 = look again, hash included */
+
+void McpWork_TrialSnap(PageTrial *o)
+{
+    plat_lock();
+    *o = g_snap;
+    plat_unlock();
+}
+
+static bool file_there(const char *path)
+{
+    PlatStat st;
+    return plat_fs_stat(path, &st) == PLAT_OK;
+}
+
+static bool good_copy(const char *path, const uint8_t want4[4])
+{
+    uint8_t h[32];
+    int rc;
+    TrialFs_Lock();
+    rc = TrialFs_Hash(path, h);
+    TrialFs_Unlock();
+    return rc == 0 && memcmp(h, want4, 4u) == 0;
+}
+
+/* Hashes only when the trial itself moved to a state where go back is possible, never once a second; without an open trial it takes no
+ * lock and does nothing. note stays until the trial moves again. */
+static void trial_look(u8 note)
+{
+    static bool good;
+    static u8 kept_note;
+    static u32 last;
+    uint8_t st[TRIAL_STATUS_LEN];
+    PageTrial s;
+    u32 now = (u32)g_mcp_trial.state | ((u32)g_mcp_trial.stuck << 3) | (g_mcp_trial.trial_open != 0 ? 0x40u : 0u) | (McpMain_MarkerOn() ? 0x80u : 0u);
+    u32 moved = now ^ g_seen;
+    if (moved == 0u && (!g_snap.open || (u32)(plat_now_ms() - last) < 1000u))
+        return;
+    trial_status_fill(&g_mcp_trial, McpFrozen_NowMs(), 0, 0, 0, st);
+    page_trial_view(st, g_mcp_trial.rec.verdict, trial_is_open(&g_mcp_trial), &s);
+    if (moved != 0u)
+        cmd_fs_set_trial_flags(&g_cmd, file_there(MARKER_PATH), file_there(TRIAL_PATH_BAD));
+    if ((moved & SEEN_TRIAL) != 0u)
+    {
+        kept_note = note;
+        good = false;
+        if (s.back_ok)
+        {
+            cmd_fs_set_trial_busy(&g_cmd, 1);
+            good = good_copy(TRIAL_PATH_BAK, st + 8) || good_copy(TRIAL_PATH_NEW, st + 8); /* the rollback takes either */
+            cmd_fs_set_trial_busy(&g_cmd, 0);
+        }
+    }
+    s.back_ok = s.back_ok && good;
+    if (s.note == 0u && s.open && s.state != TRIAL_STUCK) /* a stuck trial's reason is never hidden */
+        s.note = kept_note;
+    plat_lock();
+    g_snap = s;
+    plat_unlock();
+    g_seen = now;
+    last = plat_now_ms();
+}
+
+/* The page's A (keep) or X (go back) in trial mode, from McpMain_ServeRequests. */
+void McpWork_TrialRequest(bool keep)
+{
+    u32 rc;
+    bool ok;
+    cmd_fs_set_trial_busy(&g_cmd, 1);
+    if (keep)
+    {
+        rc = (u32)trial_page_keep(&g_mcp_trial);
+        ok = rc == (u32)TRIAL_R_OK;
+    }
+    else
+    {
+        rc = (u32)trial_page_go_back(&g_mcp_trial, McpFrozen_NowMs());
+        ok = rc == (u32)TRIAL_ACT_REBOOT_ASK;
+    }
+    cmd_fs_set_trial_busy(&g_cmd, 0);
+    McpBoot_Log(keep ? "trial_keep" : "trial_back", rc, false);
+    g_seen = ~0u;
+    trial_look(ok ? 0u : PAGE_NOTE_CARD); /* page_trial_view's "the old module is back" goes before this note */
+    if (ok && !keep)
+        __atomic_store_n(&g_mcp_ask_now, 1u, __ATOMIC_SEQ_CST); /* last: the frozen thread restarts the console, nothing else does */
+}
+#endif
+
 /* PLAN 4.1 steps 5 to 7. Returns true when the link is started. */
 static bool start_link(bool from_page)
 {
@@ -248,6 +342,9 @@ static bool start_link(bool from_page)
     memset(&g_journal, 0, sizeof g_journal);
     (void)journal_load(&g_journal, boot);
     memset(&rep, 0, sizeof rep);
+#ifdef MCP_AUTO_UPDATE
+    fsseq_set_trial(&g_mcp_trial); /* AU3c: before the recovery and cmd_update_stale, the two calls that would move or delete module files under an open trial */
+#endif
     if (McpMain_SwapBegin()) /* UPD-SWAP: false = the console is going off; the journal stays and the next start recovers */
     {
         (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
@@ -269,6 +366,11 @@ static bool start_link(bool from_page)
 #endif
     g_cmd.journal = &g_journal;
     cmd_fs_attach(&g_cmd, &g_fs, cfg->perm_bits); /* B0: every link start; job arena taken per job, allow_write = mcp.ini perm bit 0 */
+#ifdef MCP_AUTO_UPDATE
+    cmd_fs_set_trial(&g_cmd, &g_mcp_trial, McpMain_AutoOn()); /* AU3c: at every link start, because g_cmd was wiped above; never trial_init here */
+    g_seen = ~0u;
+    trial_look(0u); /* the wiped flags again, and the hash while no net thread runs that could wait for it */
+#endif
 #ifdef MCP_TITLES
     cmd_title_init(&g_cmd, &g_title);
     {
@@ -351,6 +453,19 @@ static void stop_check(void)
 }
 
 #ifdef MCP_AUTO_UPDATE
+/* AU3c: every pass. READY starts the trial's 3 minutes, once per boot. trial_deadline_step is never called here: an ask this thread
+ * took would never reach the frozen thread that restarts the console. */
+static void trial_tick(void)
+{
+    static bool ready;
+    if (!ready && McpMain_State(NULL) == MCP_LINK_READY)
+    {
+        ready = true;
+        trial_set_ready(&g_mcp_trial, McpFrozen_NowMs());
+    }
+    trial_look(0u);
+}
+
 /* AU3b2: the frozen McpWork_ThreadMain (mcp_early.c) ends with this call, after the trial check; the loop below is the same. */
 void Mcp_StartWork(void)
 {
@@ -375,6 +490,9 @@ void McpWork_ThreadMain(void)
         McpMain_SleepTick();
         McpPlat_WorkTick();
         McpMain_ServeRequests();
+#ifdef MCP_AUTO_UPDATE
+        trial_tick();
+#endif
         McpArm_Tick();
         if (g_started && !g_stopping && !McpNet_Running()) /* the page turned the link off (or mcp_net ended on low memory) */
         {

@@ -102,7 +102,7 @@ static void page_words(void)
     check_word(PG_INERT, 0, 0, 0, 0, "does not match this Luma");
     check_word(PG_RELEASED, 0, 12, 0, 0, "released for 12 min");
     check_word(PG_SETTLING, 0, 0, 0, 0, "finishing an interrupted write");
-    check_word(PG_INI_DAMAGED, 0, 0, 0, 0, "settings file damaged; A = reset");
+    check_word(PG_INI_DAMAGED, 0, 0, 0, 0, "settings file damaged");
     check_word(PG_LOW_MEMORY, 0, 0, 0, 0, "not enough memory, link off");
     memset(&in, 0, sizeof in);
     in.link = PG_READY;
@@ -194,6 +194,10 @@ static void page_lines(void)
     n = page_line_keys(PAGE_A_OFF, 1, b, sizeof b);
     line_is(b, n, "Y: forget the Mac  SELECT: change what is allowed", "keys row 1");
     n = page_line_keys(PAGE_A_OFF, 2, b, sizeof b);
+#ifdef MCP_AUTO_UPDATE
+    line_is(b, n, "R: folder list     L: auto update     B: back", "keys row 2 names L where L works");
+    n = page_line_keys(PAGE_A_RESET, 2, b, sizeof b);
+#endif
     line_is(b, n, "R: folder list     B: back", "keys row 2");
 }
 
@@ -542,6 +546,9 @@ static void trial_and_auto_keys(void)
     t.enabled = 1;
     t.trial = 1;
     t.trial_back_ok = 1;
+    expect(keyx(&t, PAGE_K_A, 1, 0) == PA_NONE && keyx(&t, PAGE_K_A, 0, 0) == PA_NONE, "trial: A does nothing until keep is allowed (APPLIED, ROLLED_BACK, or not set)");
+    t.trial_keep_ok = 1;
+    expect(keyx(&t, PAGE_K_A, 0, 0) == PA_NOT_PHYSICAL && keyx(&t, PAGE_K_X, 0, 0) == PA_NOT_PHYSICAL, "trial: keep and go back from the Mac are refused");
     expect(page_a_mode(&t) == PAGE_A_TRIAL, "trial: the A mode is trial");
     expect(keyx(&t, PAGE_K_A, 1, 0) == PA_TRIAL_KEEP, "trial: A keeps the new module");
     expect(keyx(&t, PAGE_K_X, 1, 0) == PA_TRIAL_BACK, "trial: X goes back when the old build is there");
@@ -552,6 +559,17 @@ static void trial_and_auto_keys(void)
     t.update_ready = 1;
     t.link = PG_INI_DAMAGED;
     expect(page_a_mode(&t) == PAGE_A_TRIAL && keyx(&t, PAGE_K_A, 1, 0) == PA_TRIAL_KEEP, "trial comes before update and damaged");
+    {
+        char line[PAGE_COLS + 1u];
+        PageLinkIn li;
+        size_t n;
+        memset(&li, 0, sizeof li);
+        li.link = PG_INI_DAMAGED;
+        n = page_line_link(&li, line, sizeof line);
+        line_is(line, n, "Link:       settings file damaged", "F1 damaged file with an open trial: the link line names no key");
+        n = page_line_trial_keys(1, 1, 0, line, sizeof line);
+        line_is(line, n, "A: keep the new module", "F1 damaged file with an open trial: A is named only as keep");
+    }
     t.link = PG_RADIO_OFF;
 #ifdef MCP_RADIO
     expect(page_a_mode(&t) == PAGE_A_RADIO, "the radio states come before trial");
@@ -587,7 +605,7 @@ static void page_a_physical_exhaustive(void)
     unsigned l, bits, ki;
     unsigned long seen_np = 0;
     for (l = 0; l < (unsigned)PG_LINK_KINDS; l++) {
-        for (bits = 0; bits < 512u; bits++) {
+        for (bits = 0; bits < 1024u; bits++) {
             PageKeyIn in;
             memset(&in, 0, sizeof in);
             in.link = (PageLink)l;
@@ -597,6 +615,7 @@ static void page_a_physical_exhaustive(void)
             in.folder_view = (int)((bits >> 3) & 1u);
             in.trial = (uint8_t)((bits >> 4) & 1u);
             in.trial_back_ok = (uint8_t)((bits >> 5) & 1u);
+            in.trial_keep_ok = (uint8_t)((bits >> 9) & 1u);
             in.auto_view = (uint8_t)((bits >> 6) & 1u);
             in.auto_on = (uint8_t)((bits >> 7) & 1u);
             in.preset_no_widen = (uint8_t)((bits >> 8) & 1u);
@@ -702,40 +721,119 @@ static void page_preset_widening(void)
     }
 }
 
+/* one STATUS reply's 18 bytes -> the page's view (AU3c, G25) */
+static PageTrial view(unsigned state, unsigned result, unsigned stuck, unsigned flags, unsigned verdict, int open)
+{
+    uint8_t st[TRIAL_STATUS_LEN];
+    PageTrial v;
+    memset(st, 0, sizeof st);
+    st[0] = (uint8_t)state;
+    st[1] = (uint8_t)result;
+    st[2] = 2u;
+    st[3] = (uint8_t)stuck;
+    st[4] = 0x8Eu;
+    st[5] = 0x01u;
+    st[16] = (uint8_t)flags;
+    memset(&v, 0xFF, sizeof v);
+    page_trial_view(st, verdict, open, &v);
+    return v;
+}
+
+/* what the page says and offers in every state of a trial; the numbers of an earlier trial never show */
+static void trial_views(void)
+{
+    char b[PAGE_COLS + 1u];
+    PageTrial v;
+    size_t n;
+    v = view(TRIAL_NONE, TRIAL_RES_RB_TIMER, 0, 0, 0, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "", "G25 none: the result of an earlier trial does not show");
+    expect(!v.open && !v.keep_ok && !v.back_ok && v.note == 0u, "G25 none: nothing offered");
+    v = view(TRIAL_APPLIED, TRIAL_RES_RB_TIMER, TRIAL_STUCK_DUPLICATE, 0, 0, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: new module in place, restart next", "G25 applied: no reason of an earlier trial");
+    expect(v.open && !v.keep_ok && !v.back_ok, "G25 applied: trial mode, neither key");
+    v = view(TRIAL_PENDING, 0, 0, 0, 0, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: testing the new module, 398 s left", "G25 pending: the seconds, low byte first");
+    expect(v.keep_ok && v.back_ok, "G25 pending: both keys");
+    v = view(TRIAL_ROLLBACK_OWED, 0, 0, 0, TRIAL_VERDICT_TIMER, 1);
+    expect(v.reason == TRIAL_RES_RB_TIMER && v.keep_ok && v.back_ok, "G25 owed by the timer");
+    v = view(TRIAL_ROLLBACK_OWED, 0, 0, 0, TRIAL_VERDICT_PAGE, 1);
+    expect(v.reason == TRIAL_RES_RB_PAGE, "G25 owed by the page");
+    v = view(TRIAL_ROLLBACK_OWED, 0, 0, 0, TRIAL_VERDICT_NONE, 1);
+    expect(v.reason == TRIAL_RES_RB_BOOTS, "G25 owed with no verdict: too many starts");
+    v = view(TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 0, 16u, TRIAL_VERDICT_TIMER, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "The old module is back. Restart to finish.", "G25 rolled back, restart owed: says so");
+    expect(v.open && !v.keep_ok && !v.back_ok, "G25 rolled back: neither key");
+    v = view(TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 0, 15u, TRIAL_VERDICT_TIMER, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: went back to the old module (page)", "G25 rolled back: the result, not the verdict; the other flag bits say nothing");
+    v = view(TRIAL_STUCK, TRIAL_RES_RB_TIMER, TRIAL_STUCK_DUPLICATE, 0, 0, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "", "G25 a refused duplicate has no record: nothing is said");
+    expect(!v.open && !v.keep_ok && !v.back_ok && v.state == TRIAL_NONE, "G25 a refused duplicate has no record: neither key, normal page");
+    v = view(TRIAL_STUCK, 0, TRIAL_STUCK_RECORD_DAMAGED, 0, 0, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: stuck, record damaged", "G25 a damaged record stays visible without an open trial");
+    v = view(TRIAL_STUCK, 0, TRIAL_STUCK_DUPLICATE, 0, 0, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: stuck, duplicate file", "G25 stuck: the stuck code, not the result");
+    expect(v.open && v.keep_ok && v.back_ok, "G25 a duplicate found by a rollback has a record: both keys");
+    v = view(TRIAL_ESCAPED, 0, 0, 2u, 0, 1);
+    expect(v.keep_ok && v.back_ok && v.note == 0u, "G25 escaped: both keys");
+    v.note = PAGE_NOTE_CARD;
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "That was not done.", "G25 the card note stands in for the state");
+}
+
+static size_t tline(unsigned state, unsigned reason, uint32_t secs, char *out, size_t cap)
+{
+    PageTrial v;
+    memset(&v, 0, sizeof v);
+    v.state = (uint8_t)state;
+    v.reason = (uint8_t)reason;
+    v.secs = (uint16_t)secs;
+    return page_line_trial(&v, out, cap);
+}
+
 /* B4: the trial and auto lines. */
 static void trial_and_auto_lines(void)
 {
     char b[96];
     size_t n;
-    n = page_line_trial(TRIAL_PENDING, 0, 142u, b, sizeof b);
+    n = tline(TRIAL_PENDING, 0, 142u, b, sizeof b);
     line_is(b, n, "Trial: testing the new module, 142 s left", "trial line: pending with seconds left");
-    n = page_line_trial(TRIAL_PENDING, 0, TRIAL_SECS_NONE, b, sizeof b);
+    n = tline(TRIAL_PENDING, 0, TRIAL_SECS_NONE, b, sizeof b);
     line_is(b, n, "Trial: testing the new module", "trial line: pending without a timer");
-    n = page_line_trial(TRIAL_ROLLED_BACK, TRIAL_RES_RB_TIMER, 0, b, sizeof b);
+    n = tline(TRIAL_ROLLED_BACK, TRIAL_RES_RB_TIMER, 0, b, sizeof b);
     line_is(b, n, "Trial: went back to the old module (timer)", "trial line: rolled back by the timer");
-    n = page_line_trial(TRIAL_ROLLBACK_OWED, TRIAL_RES_RB_BOOTS, 0, b, sizeof b);
+    n = tline(TRIAL_ROLLBACK_OWED, TRIAL_RES_RB_BOOTS, 0, b, sizeof b);
     line_is(b, n, "Trial: going back to the old module (boots)", "trial line: rollback owed after boots");
-    n = page_line_trial(TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 0, b, sizeof b);
+    n = tline(TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 0, b, sizeof b);
     line_is(b, n, "Trial: went back to the old module (page)", "trial line: rolled back from the page");
-    n = page_line_trial(TRIAL_STUCK, TRIAL_STUCK_NO_GOOD_COPY, 0, b, sizeof b);
+    n = tline(TRIAL_STUCK, TRIAL_STUCK_NO_GOOD_COPY, 0, b, sizeof b);
     line_is(b, n, "Trial: stuck, no good copy", "trial line: stuck with its reason");
-    n = page_line_trial(TRIAL_STUCK, TRIAL_STUCK_NONE, 0, b, sizeof b);
+    n = tline(TRIAL_STUCK, TRIAL_STUCK_NONE, 0, b, sizeof b);
     line_is(b, n, "Trial: stuck", "trial line: stuck, no reason");
-    n = page_line_trial(TRIAL_ESCAPED, 0, 0, b, sizeof b);
+    n = tline(TRIAL_ESCAPED, 0, 0, b, sizeof b);
     line_is(b, n, "Trial: paused, L+Y was held at start", "trial line: escaped");
-    n = page_line_trial(TRIAL_APPLIED, 0, 0, b, sizeof b);
+    n = tline(TRIAL_APPLIED, 0, 0, b, sizeof b);
     line_is(b, n, "Trial: new module in place, restart next", "trial line: applied");
-    n = page_line_trial(TRIAL_NONE, 0, 0, b, sizeof b);
+    n = tline(TRIAL_NONE, 0, 0, b, sizeof b);
     line_is(b, n, "", "trial line: no trial is blank");
-    expect(page_line_trial(TRIAL_PENDING, 0, 1u, b, 8u) == 0u, "trial line: a buffer too small gives nothing");
-    n = page_line_trial(TRIAL_STUCK, 99u, 0, b, sizeof b);
+    expect(tline(TRIAL_PENDING, 0, 1u, b, 8u) == 0u, "trial line: a buffer too small gives nothing");
+    n = tline(TRIAL_STUCK, 99u, 0, b, sizeof b);
     line_is(b, n, "Trial: stuck", "trial line: an unknown reason is not printed");
-    n = page_line_trial_keys(1, 0, b, sizeof b);
+    n = page_line_trial_keys(1, 1, 0, b, sizeof b);
     line_is(b, n, "A: keep the new module", "trial keys: row 0");
-    n = page_line_trial_keys(1, 1, b, sizeof b);
+    n = page_line_trial_keys(1, 1, 1, b, sizeof b);
     line_is(b, n, "X: go back to the old one   B: back", "trial keys: row 1 with go back");
-    n = page_line_trial_keys(0, 1, b, sizeof b);
+    n = page_line_trial_keys(1, 0, 1, b, sizeof b);
     line_is(b, n, "B: back", "trial keys: row 1 without go back");
+    n = page_line_trial_keys(0, 0, 0, b, sizeof b);
+    line_is(b, n, "", "trial keys: row 0 without keep is blank");
     n = page_line_auto(0, 0, b, sizeof b);
     line_is(b, n, "Auto update:  off", "auto line: off");
     n = page_line_auto(1, 0, b, sizeof b);
@@ -765,6 +863,7 @@ int main(void)
     unset_inputs_refuse();
     page_preset_widening();
     trial_and_auto_lines();
+    trial_views();
 #endif
 #ifdef MCP_RADIO
     page_radio();
