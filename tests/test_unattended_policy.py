@@ -149,3 +149,14 @@ def test_latch_recover_loads_now(monkeypatch):
     assert refused(parse, edit('mode = "recover"', 'mode = "auto"')).code == "bad_value"
     monkeypatch.setattr(pol, "RECOVER_ALLOWED", False)
     assert refused(parse).code == "recover_not_signed"
+
+
+# --- P7: consoles
+def test_p7_every_paired_covers_a_console_added_later():
+    """Red when the ids are stored at load."""
+    policy = parse()
+    assert pol.covers(policy, "n1", ("n1",)) and not pol.covers(policy, "o3", ("n1",))
+    assert pol.covers(policy, "o3", ("n1", "o3"))
+    listed = parse(edit('consoles = "every-paired"', 'consoles = ["n1"]'))
+    assert pol.covers(listed, "n1", ("n1", "o3")) and not pol.covers(listed, "o3", ("n1", "o3"))
+    assert not pol.covers(listed, "n1", ("o3",)) and not pol.covers(policy, "x9", ("n1", "o3"))

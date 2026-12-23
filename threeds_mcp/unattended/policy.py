@@ -312,3 +312,11 @@ def proofs_on_other_build(policy: Policy, running_build: int) -> list[str]:
     return sorted(row_id
                   for switch, rows in REQUIRED_ROWS.items() if _switched_on(policy, switch)
                   for row_id in rows if policy.proofs.rows[row_id].build != running_build)
+
+
+# ----------------------------------------------------------------------------------------------------------- consoles
+def covers(policy: Policy, console_id: str, enabled_ids: Collection[str]) -> bool:
+    """True when ``console_id`` is enabled now and the policy takes it. Pass the ids of ``consoles.audit().slots``."""
+    if console_id not in enabled_ids:
+        return False
+    return policy.consoles == EVERY_PAIRED or console_id in policy.consoles
