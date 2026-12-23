@@ -402,3 +402,13 @@ def test_the_wiring_hands_the_3dsx_tool_the_real_check(isolated_env, monkeypatch
 
     wiring.build_wiring(neutral=neutral)
     assert seen and type(seen[0]["saves"]).__name__ == "SdFiles"
+
+
+@pytest.mark.parametrize(("manifest_name", "listed_name"), [("longappname", "longappn"), ("longappn", "longappname")],
+                         ids=["the_manifests_cut", "the_lists_cut"])
+async def test_a_process_name_longer_than_8_characters_is_matched_by_its_first_8(world, manifest_name, listed_name):
+    w = world(listed=False)
+    w.manifests(Manifest("demo", "0004000000ABCDEF", manifest_name, saves=(f"sdmc:{SAVE}",)))
+    w.gdb.process_list.append(ProcessInfo(42, listed_name))
+    text = await w.call("n3ds_put", local="@source", path=SAVE)
+    assert text.startswith("REFUSED") and "is running" in text, text
