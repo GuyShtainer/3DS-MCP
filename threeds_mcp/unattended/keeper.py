@@ -41,8 +41,8 @@ from threeds_mcp.guard import (
     make_udp_sender,
 )
 from threeds_mcp.unattended import windowlock
-from threeds_mcp.unattended.notify import notify_once
-from threeds_mcp.unattended.park import clear_park, read_park, unpark_due, write_park
+from threeds_mcp.unattended.notify import notify_once, retry_notice, send_message
+from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, unpark_due, write_park
 from threeds_mcp.unattended.peer import read_peer
 from threeds_mcp.unattended.policy import Policy, PolicyError, load_installed, read_gateway_mac
 from threeds_mcp.unattended.rules import Peer, PolicyRules
@@ -57,6 +57,11 @@ LOOP_S = 0.1
 LATCH_LOOK_S = 2.0  # of the sleep clock
 RESUME_RETRY_S = 1.0  # after a try to serve again that failed
 CONSOLE_LOOK_S = 2.0  # of the sleep clock
+POLICY_LOOK_S = 60.0  # of the sleep clock
+NOTICE_AGAIN_S = (30.0, 120.0, 600.0, 3600.0)  # the waits after a failed phone send; the last one repeats
+POLICY_GONE_TEXT = (
+    "3ds-mcp: the policy file cannot be used any more ({code}), so nothing plays. In Terminal, run: 3ds-mcp policy check"
+)
 REBUILD_LOOP_S = 0.01  # the main loop's sleep while a rebuild waits for the scripts to end
 SLEPT_REASON = "the Mac slept during a play: the end of the script is not proven"
 # What of a refusal may be logged: the op and the code. The rest can hold a pid, a folder or a client's own text.
@@ -140,6 +145,24 @@ class KeeperParts:
 # --- the keeper ------------------------------------------------------------------
 
 
+@dataclass
+class _Again:
+    """When a message that did not reach the phone is tried next; kept in memory only, on the sleep clock."""
+
+    due: float
+    tries: int = 0
+    delivered: bool = False
+    key: object = None  # which park it is about
+
+    def take(self, now: float) -> bool:
+        """True when a try is due; the one after it is then set."""
+        if self.delivered or now < self.due:
+            return False
+        self.due = now + NOTICE_AGAIN_S[min(self.tries, len(NOTICE_AGAIN_S) - 1)]
+        self.tries += 1
+        return True
+
+
 class AlreadyRunning(Exception):
     """The socket could not be claimed; nothing was sent."""
 
@@ -218,6 +241,18 @@ class Keeper:
         # These outlive a step aside: what was parked, who is being told, what was logged.
         self._parked: set[str] = set()  # latched consoles whose park is written
         self._telling: dict[str, threading.Thread] = {}
+        self._again: dict[str, _Again] = {}  # parks whose phone message failed
+        self._phone: list[str] = []  # the phone command of the last policy that could be read
+        self._policy_good = False
+        self._policy_again: _Again | None = None  # the message "the policy cannot be used" still to be delivered
+        self._policy_code = ""
+        self._policy_telling: threading.Thread | None = None
+        self._next_policy_look = 0.0
+        try:
+            self._phone = list(parts.load().notify_command)
+            self._policy_good = True
+        except PolicyError:
+            pass  # run_keeper does not start on such a policy
         self._logged: set[str] = set()
         self._next_look = 0.0
         self.rebuild_due = False  # the console list is no longer what the engines serve
@@ -357,7 +392,8 @@ class Keeper:
         """Every ``LATCH_LOOK_S``: park a console that newly latched, and tell the owner about any park not yet told.
 
         The message goes out on its own thread, one at a time per console. A failure is logged and tried again at the
-        next look.
+        next look; a phone message that failed is tried again after ``NOTICE_AGAIN_S``. A latched console counts as
+        parked only while the park that stands is ``latched_wait``, so another park's end does not lose its message.
         """
         assert self.engine is not None
         now = self.parts.sleep_clock()
@@ -371,24 +407,80 @@ class Keeper:
                 if not engine.latch_state()[0]:
                     self._parked.discard(ident)
                 elif ident not in self._parked:
-                    write_park(folder, "latched_wait", clock=self.parts.wall)
-                    self._parked.add(ident)
+                    if write_park(folder, "latched_wait", clock=self.parts.wall).reason == "latched_wait":
+                        self._parked.add(ident)
             except OSError as exc:
                 self._log_once(f"the park of {ident} could not be written (error {exc.errno})")
                 continue
             record = read_park(folder)
+            if record is not None and record.reason not in REPLACEABLE:
+                self._parked.discard(ident)  # it replaced ours: park again once it is cleared
             telling = self._telling.get(ident)
-            if record is None or record.notified or (telling is not None and telling.is_alive()):
+            if telling is not None and telling.is_alive():
                 continue
+            again = None
+            if record is None or (record.notified and not record.notify_failed):
+                self._again.pop(ident, None)
+                continue
+            if record.notified:
+                again = self._again.get(ident)
+                if again is None or again.key != (record.reason, record.since):
+                    again = self._again[ident] = _Again(now + NOTICE_AGAIN_S[0], 1, key=(record.reason, record.since))
+                if not again.take(now):
+                    continue
             # Not a daemon: a stop waits for a message that is on its way (the park is already marked as told).
-            thread = self._telling[ident] = threading.Thread(target=self._tell, args=(folder, ident), name="keeper-notify")
+            thread = self._telling[ident] = threading.Thread(target=self._tell, args=(folder, ident, again),
+                                                             name="keeper-notify")  # fmt: skip
             thread.start()
 
-    def _tell(self, folder: Path, ident: str) -> None:
+    def _tell(self, folder: Path, ident: str, again: _Again | None = None) -> None:
+        """The first message of a park, or with ``again`` one more try of a phone message that failed."""
         try:
-            self.parts.notify(folder, ident, list(self.parts.load().notify_command))
+            try:
+                self._phone = list(self.parts.load().notify_command)
+            except Exception as exc:  # noqa: BLE001 - an unusable policy must not silence the owner's message
+                self._log_once(f"the policy cannot be read for a message ({type(exc).__name__}); using the last command")
+            if again is None:
+                self.parts.notify(folder, ident, list(self._phone))
+            elif retry_notice(folder, ident, list(self._phone)):
+                again.delivered = True
         except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, try at the next look
             self._log_once(f"the owner could not be told about {ident} ({type(exc).__name__})")
+
+    def look_at_policy(self) -> None:
+        """Every ``POLICY_LOOK_S``: tell the owner once when a policy that was good can no longer be used.
+
+        The message goes out on its own thread and names only the refusal's code; a failed send is tried again after
+        ``NOTICE_AGAIN_S``, until the policy is good again. It also keeps the phone command of a good policy.
+        """
+        now = self.parts.sleep_clock()
+        if now >= self._next_policy_look:
+            self._next_policy_look = now + POLICY_LOOK_S
+            try:
+                self._phone = list(self.parts.load().notify_command)
+            except PolicyError as exc:
+                if self._policy_good:
+                    self._policy_good = False
+                    self._policy_code = exc.code
+                    self._policy_again = _Again(now)
+                    log(f"the policy cannot be used any more ({exc.code})")
+            except Exception as exc:  # noqa: BLE001 - not a refusal of the policy: log the type, look again
+                self._log_once(f"the policy could not be looked at ({type(exc).__name__})")
+            else:
+                self._policy_good, self._policy_again = True, None
+        again, telling = self._policy_again, self._policy_telling
+        if again is None or (telling is not None and telling.is_alive()) or not again.take(now):
+            return
+        text, argv, first = POLICY_GONE_TEXT.format(code=self._policy_code), list(self._phone), again.tries == 1
+
+        def tell() -> None:
+            try:
+                again.delivered = send_message(text, argv, banner=first)
+            except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, try again when due
+                self._log_once(f"the owner could not be told about the policy ({type(exc).__name__})")
+
+        self._policy_telling = threading.Thread(target=tell, name="keeper-notify-policy")  # not a daemon, as above
+        self._policy_telling.start()
 
     def log_refusals(self) -> None:
         """Log each refused hello, play or confirm by its code, each line once, so that repeats cannot flood the log."""
@@ -469,6 +561,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
             keeper.retry_failed_sends()
             keeper.look_at_latches()
             keeper.look_at_consoles()
+            keeper.look_at_policy()
             assert keeper.engine is not None
             if keeper.rebuild_due and keeper.latches_saved() and keeper.engine.close_if_idle():
                 serving, next_try = False, 0.0  # served again below the window check, at the next pass
