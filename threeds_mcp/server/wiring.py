@@ -469,7 +469,7 @@ def build_wiring(
         *build_file_tools(console, files, link_files=link_files, ftp=ftp),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols, ftp=ftp),
         *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched, on_unknown=wiring.job_latch),
-        *build_grant_tools(runner, grant_view),
+        *build_grant_tools(runner, grant_view, GrantLog.for_console(console_id), load=lambda: load_installed(today=date.today())),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where),
