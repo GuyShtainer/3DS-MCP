@@ -11,6 +11,10 @@
     <string>probe</string>
     <string>--mode</string>
     <string>launchd</string>
+    <string>--tries</string>
+    <string>4</string>
+    <string>--gap</string>
+    <string>5</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
