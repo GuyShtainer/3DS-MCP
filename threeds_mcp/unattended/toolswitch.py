@@ -1,0 +1,172 @@
+"""Which switch of the unattended policy each console tool needs (UNATTENDED-PLAN revision 4, 3.4 to 3.6 and 3.8).
+
+The keeper judges whether a console may be used at all; the server judges what may be done, because it knows the tool. The
+gate asks here, only while the guard's status says ``unattended``. Nothing is sent from here: what has to be read from the
+console comes through a ``read`` callable the gate hands over.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+from threeds_mcp.config import ConfigError, read_console_config
+from threeds_mcp.server.results import Reason
+from threeds_mcp.testapp import TEST_APP_NAME
+from threeds_mcp.unattended.policy import REQUIRED_ROWS, Policy, PolicyError, allows
+
+COVERED = "covered"  # reads and bookkeeping; the debugger tools are asked at gate check 7 (``debugger_own``)
+PERSON = "person"
+
+
+def _table(groups: Mapping[str, str]) -> Mapping[str, str]:
+    return MappingProxyType({f"n3ds_{name}": switch for switch, names in groups.items() for name in names.split()})
+
+
+# Every registered ``Kind.CONSOLE`` tool, and nothing else (tests/test_unattended_switches.py compares both ways). A tool that
+# is not here is refused ``needs_human``.
+TOOL_SWITCH: Mapping[str, str] = _table({
+    "input": "press sequence touch swipe circle cstick home keep_awake probe_script probe_override probe_override_clear "
+             "hold home_and_back explore",
+    "screens": "screenshot screen stream_start wait_for wait_for_change watch template_save ir_health record emu_vs_hw "
+               "errf_check",
+    "sound": "audio_capture",  # ``input="room"`` needs ``room_mic`` instead
+    "files_own": "exists ls get put rm mkdir rename hash find tree_put grants grant_folder grant_revoke crash_list "
+                 "crash_get save_copy",
+    "install_own": "title_install title_delete title_list manifest_accept",
+    "wireless_off": "wireless_off",
+    COVERED: "context preflight group recipe_next quiet processes "
+             "probe_status probe_counters probe_log probe_hush probe_frame probe_mem probe_record probe_record_get probe_ring "
+             "launch kill restart read peek wait_value wait_for_global clock_refresh hang_check catch_attach catch_end "
+             "catch_log regs threads backtrace memmap var break watchpoint continue step_over_break",
+    # ``reset_to`` reboots, installs, copies and deletes by calling those tools' bodies inside its own call, where no switch
+    # is asked: a person, until each part passes the gate by itself.
+    PERSON: "3dsx_run net_release module_update reboot reset_to plugin_run mod_run kit_status kit_save kit_locale",
+})  # fmt: skip
+
+# The tools that open an app: it must be a manifest the policy lists. The console does not report its own launch setting.
+APP_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back", "n3ds_hold", "n3ds_catch_attach", "n3ds_audio_capture"})
+FIRST_SETUP_TOOLS = frozenset({"n3ds_title_install", "n3ds_title_delete"})
+
+LUMA_CONFIG = "/luma/config.ini"
+CONFIG_CAP = 64 * 1024
+KEEP_S = 600.0  # a good answer of the console is used this long (monotonic clock)
+_COMBO_LINE = re.compile(r"^[ \t]*rosalina_menu_combo[ \t]*=(.*)$", re.MULTILINE)
+HAND_STEP = "Rosalina menu, MCP, choose what the Mac may do: files, install, delete own"
+
+Read = Callable[[], Awaitable["str | None"]]
+
+
+@dataclass(frozen=True)
+class Refusal:
+    reason: Reason
+    text: str
+
+
+def _console_combo(console_id: str) -> str:
+    return read_console_config(console_id=console_id).combo
+
+
+class SwitchBoard:
+    """The installed policy, asked at every use, and the two things a console is asked about before it is trusted."""
+
+    def __init__(self, load: Callable[[], Policy], manifest_names: Callable[[], Collection[str]], *,
+                 combo: Callable[[str], str] = _console_combo) -> None:  # fmt: skip
+        self._load = load
+        self._manifest_names = manifest_names
+        self._combo = combo
+        self._own_until: dict[str, float] = {}  # console id -> monotonic time the delete setting "own" is believed until
+        self._combo_until: dict[str, float] = {}  # the same for an equal menu combo
+
+    def check(self, console_id: str, tool: str, args: Mapping[str, Any]) -> Refusal | None:
+        """Why the policy does not let ``tool`` run with these arguments, or None. Sends nothing."""
+        try:
+            policy = self._load()
+        except PolicyError as exc:
+            return _refused_policy(exc)
+        switch = TOOL_SWITCH.get(tool, PERSON)
+        if switch == PERSON:
+            return Refusal(Reason.NEEDS_HUMAN, f"{tool} needs a person")
+        if tool == "n3ds_audio_capture" and args.get("input") == "room":
+            switch = "room_mic"
+        if switch != COVERED and (refusal := _switch(policy, console_id, switch)) is not None:
+            return refusal
+        return self._check_app(policy, tool, args)
+
+    def check_switch(self, console_id: str, switch: str) -> Refusal | None:
+        """The same for one switch: ``input`` before a play, ``debugger_own`` before the debugger."""
+        try:
+            policy = self._load()
+        except PolicyError as exc:
+            return _refused_policy(exc)
+        return _switch(policy, console_id, switch)
+
+    def _check_app(self, policy: Policy, tool: str, args: Mapping[str, Any]) -> Refusal | None:
+        if tool not in APP_TOOLS:
+            return None
+        app = args.get("app") or (TEST_APP_NAME if tool == "n3ds_launch" else "")
+        if tool == "n3ds_audio_capture" and not app and args.get("input") != "link":
+            return None  # a capture through the Mac's own input opens nothing
+        if app in policy.titles and app in self._manifest_names():
+            return None
+        return Refusal(Reason.NEEDS_HUMAN, "this app is not in the policy")
+
+    async def first_setup(self, console_id: str, tool: str, read: Read, now: float) -> Refusal | None:
+        """An install or a title delete needs the console's delete setting to be ``own``; ``read`` gives the setting."""
+        if tool not in FIRST_SETUP_TOOLS or now < self._own_until.get(console_id, 0.0):
+            return None
+        setting = await read()
+        if setting == "own":
+            self._own_until[console_id] = now + KEEP_S
+            return None
+        found = "cannot be read" if setting is None else f"is {setting}"
+        return Refusal(Reason.FIRST_SETUP_MISSING, f"the console's delete setting {found}: {HAND_STEP}")
+
+    async def check_combo(self, console_id: str, read: Read, now: float) -> Refusal | None:
+        """Input needs the console's own menu combo to be the one in ``console.toml``, or the combo wall guards the wrong
+        keys; ``read`` gives the text of Luma's settings file. A combo changed in the menu and not saved is not seen."""
+        if now < self._combo_until.get(console_id, 0.0):
+            return None
+        from threeds_mcp.input._rules import parse_combo, to_dpad  # noqa: PLC0415 - deferred: input imports the gate
+
+        try:
+            wanted = to_dpad(parse_combo(self._combo(console_id)))
+        except (ConfigError, ValueError):
+            return Refusal(Reason.FIRST_SETUP_MISSING, "the menu combo in console.toml cannot be read")
+        text = await read()
+        found = [] if text is None else [value.strip() for value in _COMBO_LINE.findall(text)]
+        if not found:
+            why = f"{LUMA_CONFIG} could not be read" if text is None else f"{LUMA_CONFIG} names none"
+            return _wrong_combo(f"not known ({why})")
+        for value in found:
+            try:
+                same = to_dpad(parse_combo(value)) == wanted
+            except ValueError:
+                return _wrong_combo(f"not known ({LUMA_CONFIG} holds one that cannot be read)")
+            if not same:
+                return _wrong_combo(value)
+        self._combo_until[console_id] = now + KEEP_S
+        return None
+
+
+def _wrong_combo(combo: str) -> Refusal:
+    return Refusal(Reason.FIRST_SETUP_MISSING, f"this console's menu combo is {combo}: put it in console.toml")
+
+
+def _refused_policy(exc: PolicyError) -> Refusal:
+    return Refusal(Reason.POLICY_REFUSED, f"{exc.code}: {exc}")
+
+
+def _switch(policy: Policy, console_id: str, switch: str) -> Refusal | None:
+    if not policy.tools[switch]:
+        return Refusal(Reason.SWITCHED_OFF, f"the policy switches {switch} off")
+    if not allows(policy, console_id, switch):
+        rows = ", ".join(REQUIRED_ROWS[switch])
+        return Refusal(Reason.NOT_PROVEN_YET, f"{switch} has no proof for this console; rows {rows}")
+    return None
+
+
+__all__ = ["CONFIG_CAP", "LUMA_CONFIG", "TOOL_SWITCH", "Refusal", "SwitchBoard"]

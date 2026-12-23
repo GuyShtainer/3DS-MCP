@@ -21,9 +21,11 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.armstate import started_by_link, with_low_memory
 from threeds_mcp.link.detect import CAP_ARM
+from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.gate import ArmOutcome, GateSession
 from threeds_mcp.server.linkrun import LinkRunner
 from threeds_mcp.server.results import ok
+from threeds_mcp.unattended.toolswitch import CONFIG_CAP, LUMA_CONFIG
 
 INPUT_BIT = 1
 DEBUGGER_BIT = 2
@@ -87,6 +89,20 @@ class ArmLink:
         if _nothing_sent(got):  # no time, no route, unreachable: nothing was sent, so check 7 refuses ``debugger_off`` as before
             return ArmOutcome("refused", f"ARM of the debugger: {got.message or got.code}")
         return _outcome(got, "ARM of the debugger")
+
+    async def delete_setting(self, session: GateSession) -> str | None:
+        """What the console lets the Mac delete ("off", "own", "any"), from one STATUS read; None when it cannot be read."""
+        seen = await self._link_call(session, "n3ds_arm", lambda lk, _b: lk.read_only(frames.ROLE_CONTROL, lambda c: c.status_info()), None)
+        if seen is None or seen.kind is not link.ResultKind.OK:
+            return None
+        return seen.value.delete_setting  # type: ignore[union-attr]
+
+    async def menu_config(self, session: GateSession) -> str | None:
+        """The text of Luma's settings file on the card; None when it cannot be read."""
+        got = await self._link_call(session, "n3ds_arm", lambda lk, b: FsOps(lk).get(LUMA_CONFIG, CONFIG_CAP, b), None)
+        if got is None or got.kind is not link.ResultKind.OK:
+            return None
+        return got.value.decode("utf-8", "replace")  # type: ignore[union-attr]
 
     async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome:
         """``strict`` (two or more consoles configured, R2-B1): a STATUS that cannot be read is ``unproven``, not "the old way". The
