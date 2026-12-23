@@ -1,13 +1,16 @@
 """The persisted count of unresolved UNKNOWN calls (``<state dir>/unknown-pending.json``).
 
 An UNKNOWN call means the console may have done something the server cannot prove. While the count is above zero
-no run may end PASS, in this run, in a later run, or after a restart. Only a human clears it:
+no run may end PASS, in this run, in a later run, or after a restart. A human clears it:
 ``python -m threeds_mcp unknowns --clear`` asks ``y/N`` on the terminal and refuses unless stdin AND stdout are
 both a TTY (the model's Bash tool has none).
 
 Limits, said plainly: this stops the model from clearing the count by accident or by the obvious route. A process
 of the same user can still delete the file, edit it, or run the command under a pseudo-terminal; the same limit
 as the sub-agent fence.
+
+The one other way out is ``UnknownLedger.recover`` (UNATTENDED-PLAN 3.7): named entries only, their evidence written first.
+Every clear leaves a ``ledger_clear`` line in the latch history.
 
 The file is created 0600, opened ``O_NOFOLLOW``, checked with ``fstat`` (a regular file, owned by this user, no
 group/other bits), written atomically (temp file, fsync, rename, fsync of the directory). An unreadable, foreign or
@@ -21,11 +24,14 @@ import datetime as dt
 import fcntl
 import json
 import os
+import secrets
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
+
+from threeds_mcp.server.latchlog import append_event
 
 UNKNOWN_FILE = "unknown-pending.json"
 SCHEMA = 1
@@ -109,6 +115,7 @@ class UnknownLedger:
             before = self.state()
             entry: dict[str, Any] = {
                 "t": dt.datetime.fromtimestamp(when, dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "tool": tool[:80], "run": run[:80],
+                "id": secrets.token_hex(8),
             }
             if before.corrupt:
                 entry["replaced_corrupt_file"] = before.problem
@@ -123,6 +130,32 @@ class UnknownLedger:
                 os.unlink(self._path)
             self._fsync_dir()
             return 1 if before.corrupt else before.count
+
+    def recover(self, ids: Collection[str], evidence: Mapping[str, object]) -> int:
+        """Remove the entries with these ids, after their evidence reached the latch history; return how many went.
+
+        Raises ``LedgerError``, with nothing removed, when the file is corrupt, ``evidence`` is empty or cannot be written. What
+        stays a person's: an entry without an id, the count above the listed entries, and the entry that replaced a corrupt file
+        (it stands for an unknown number of UNKNOWNs). The caller must have checked each named call with the policy in
+        ``recover`` mode.
+        """
+        with self._exclusive():
+            before = self.state()
+            if before.corrupt:
+                raise LedgerError(before.problem)
+            if not evidence:
+                raise LedgerError("there is no evidence")
+            gone = [e for e in before.entries if isinstance(e.get("id"), str) and e["id"] in ids and "replaced_corrupt_file" not in e]
+            if not gone:
+                return 0
+            try:
+                append_event(self._dir, {"event": "ledger_clear", "by": "maint_recover", "ids": [e["id"] for e in gone],
+                                         "entries": gone, "evidence": dict(evidence)})
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
+                raise LedgerError(f"the evidence could not be written ({type(exc).__name__})") from exc
+            keep = [e for e in before.entries if e not in gone]
+            self._write({"schema": SCHEMA, "count": max(before.count - len(gone), len(keep)), "entries": keep})
+            return len(gone)
 
     @contextlib.contextmanager
     def _exclusive(self):
@@ -198,6 +231,10 @@ def run_unknowns(
     if answer != "y":
         print("not cleared", file=out)
         return 2
+    try:
+        append_event(state_dir, {"event": "ledger_clear", "by": "person", "count": pending.count, "entries": pending.entries})
+    except OSError as exc:
+        print(f"could not write the latch history ({exc.strerror or exc}); clearing anyway", file=out)
     try:
         cleared = ledger.clear()
     except LedgerError as exc:
