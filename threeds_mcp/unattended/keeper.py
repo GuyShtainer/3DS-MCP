@@ -4,8 +4,9 @@
 ``run_keeper`` is the whole program. ``Keeper`` is one life of it: ``build`` makes the engines new from disk, ``serve``
 claims the socket and starts, ``close`` ends neutral and frees the socket. While a guard window holds its lock the
 keeper is closed and waits; then it builds and serves again, the same way as at a start (3.2 point 5). A console that
-latches is parked and the owner is told once (3.2 point 6). Log lines go to stderr with a time and never
-hold an address, a folder or a title id.
+latches is parked and the owner is told once (3.2 point 6). A play the machine slept through is aborted and latched,
+and a changed console list rebuilds the keeper once no script plays (3.2 points 7 and 8). Log lines go to stderr with a
+time and never hold an address, a folder or a title id.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ from threeds_mcp.config import console_state_dir, ir_port, read_console_config
 from threeds_mcp.consoles import audit, host_of
 from threeds_mcp.guard import (
     EXIT_ALREADY_RUNNING,
+    LATCH_FILE,
+    STALL_S,
     GuardEngine,
     GuardServer,
     Ticker,
@@ -47,11 +50,15 @@ from threeds_mcp.unattended.rules import Peer, PolicyRules
 EXIT_STOPPED = 0
 EXIT_TICK_FAILED = 1
 EXIT_NOT_STARTED = 2  # no valid policy, or no console
-ROUTER_REFRESH_S = 30.0  # well under GATEWAY_MAX_AGE_S
+ROUTER_REFRESH_S = 30.0  # of the sleep clock; well under GATEWAY_MAX_AGE_S
+ROUTER_POLL_S = 1.0  # how often the router thread looks at the sleep clock
 RETRY_SEND_S = 10.0  # of the sleep clock
 LOOP_S = 0.1
 LATCH_LOOK_S = 2.0  # of the sleep clock
 RESUME_RETRY_S = 1.0  # after a try to serve again that failed
+CONSOLE_LOOK_S = 2.0  # of the sleep clock
+REBUILD_LOOP_S = 0.01  # the main loop's sleep while a rebuild waits for the scripts to end
+SLEPT_REASON = "the Mac slept during a play: the end of the script is not proven"
 # What of a refusal may be logged: the op and the code. The rest can hold a pid, a folder or a client's own text.
 _REFUSED_OP = re.compile(r"REFUSED (hello|play|confirm)\b")
 _REFUSED_CODE = re.compile(r": ([a-z_]+)(?::|$)|\((GUARD_HOST_MISMATCH)\)")
@@ -108,7 +115,9 @@ class KeeperParts:
 
     ``load()`` is read at every use; ``consoles()`` gives ``{id: host}``; ``folder(id)`` is a console's state folder;
     ``read_mac(host)`` reads the router; ``combo(id)`` is the menu combo text; ``sender(host)`` returns ``(send,
-    socket)``; ``clock`` times the ticks; ``sleep_clock`` must go on during sleep; ``peer_of(conn)`` says who connected;
+    socket)``; ``clock`` times the ticks; ``sleep_clock`` must go on during sleep and times the keeper's waits;
+    ``ticker_sleep_clock`` is the same clock as the ticker reads it, against ``clock``, to see a sleep (its own field, so
+    that a fake can move the waits without saying the machine slept); ``peer_of(conn)`` says who connected;
     ``start_awake()`` keeps the machine up; ``notify(folder, id, argv)`` tells the owner about a park, once; ``stop`` ends ``run_keeper``.
     """
 
@@ -120,6 +129,7 @@ class KeeperParts:
     sender: Callable[[str], Sender] = udp_sender
     clock: Callable[[], float] = time.monotonic
     sleep_clock: Callable[[], float] = sleep_seconds
+    ticker_sleep_clock: Callable[[], float] = sleep_seconds
     wall: Callable[[], float] = time.time
     peer_of: Callable[[socket.socket], Peer | None] = read_peer
     start_awake: Callable[[], None] = keep_awake
@@ -152,6 +162,43 @@ class _WatchedSend:
         self.failed_at = None
 
 
+class KeeperTicker(Ticker):
+    """The guard's ticker, which also sees that the machine slept: ``sleep_clock`` moved on further than ``clock``.
+
+    A sleep longer than ``STALL_S`` during a script aborts it and latches that console, before any further packet of it.
+    A sleep with no script playing changes nothing.
+    """
+
+    def __init__(self, engine: GuardEngine, clock: Callable[[], float], sleep_clock: Callable[[], float]) -> None:
+        super().__init__(engine, clock)
+        self._sleep_clock = sleep_clock
+        self._last = self._read()
+
+    def _read(self) -> tuple[float, float, float]:
+        """``(clock, sleep_clock, clock)``: the sleep clock read between two reads of the tick clock."""
+        return self._clock(), self._sleep_clock(), self._clock()
+
+    def step(self, now: float) -> bool:
+        """As ``Ticker.step``, after the look for a sleep."""
+        last_before, last_asleep, _ = self._last
+        self._last = self._read()
+        _, asleep, after = self._last
+        # At most what was really slept: a thread held up between two reads must not look like a sleep.
+        if (asleep - last_asleep) - (after - last_before) > STALL_S:
+            ids = self.engine.abort_and_latch(SLEPT_REASON)
+            if ids:
+                log(f"the machine slept during a play; latched {', '.join(ids)}")
+            self._last = self._read()
+        return super().step(now)
+
+
+def _servable(consoles: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
+    """``({id: host}, left out)`` in id order; ids that share a host are all left out."""
+    uses = Counter(_host_key(host) for host in consoles.values())
+    served = {ident: consoles[ident] for ident in sorted(consoles) if uses[_host_key(consoles[ident])] == 1}
+    return served, sorted(set(consoles) - set(served))
+
+
 class Keeper:
     """One life of the keeper on ``sock_path``. ``engine`` and ``server`` are None until ``build`` succeeds."""
 
@@ -173,6 +220,8 @@ class Keeper:
         self._telling: dict[str, threading.Thread] = {}
         self._logged: set[str] = set()
         self._next_look = 0.0
+        self.rebuild_due = False  # the console list is no longer what the engines serve
+        self._next_console_look = 0.0
 
     @property
     def error(self) -> BaseException | None:
@@ -185,21 +234,17 @@ class Keeper:
         Two ids on one host are both left out.
         """
         parts = self.parts
-        consoles = dict(parts.consoles())
-        uses = Counter(_host_key(host) for host in consoles.values())
-        served = []
-        for ident in sorted(consoles):
-            if uses[_host_key(consoles[ident])] > 1:
-                log(f"{ident} shares its host with another console; it is left out")
-            else:
-                served.append((ident, consoles[ident]))
+        self.rebuild_due = False
+        served, shared = _servable(dict(parts.consoles()))
+        for ident in shared:
+            self._log_once(f"{ident} shares its host with another console; it is left out")
         if not served:
             return False
         self.rules = PolicyRules(load=parts.load, consoles=parts.consoles, folder=parts.folder, read_mac=parts.read_mac,
                                  combo=parts.combo, sleep_clock=parts.sleep_clock, uid=os.getuid())  # fmt: skip
         engine: GuardEngine | None = None
         self._watched = {}
-        for ident, host in served:
+        for ident, host in served.items():
             send, udp = parts.sender(host)
             self._udps.append(udp)
             watched = self._watched[ident] = _WatchedSend(send, parts.sleep_clock)
@@ -225,23 +270,55 @@ class Keeper:
             raise AlreadyRunning(type(exc).__name__) from exc
         self._claimed = True
         self._next_look = self.parts.sleep_clock() + LATCH_LOOK_S
+        self._next_console_look = self.parts.sleep_clock() + CONSOLE_LOOK_S
         self._stop = threading.Event()
         atexit.register(self.engine.shutdown_neutral)
         self.engine.neutral_burst()  # neutral on start
         self._judge_parks()  # before the first look at the latches
-        self._ticker = Ticker(self.engine, self.parts.clock)
+        self._ticker = KeeperTicker(self.engine, self.parts.clock, self.parts.ticker_sleep_clock)
         self._tick_thread = threading.Thread(target=self._ticker.run, args=(self._stop,), name="keeper-ticks")
         self._tick_thread.start()
         threading.Thread(target=self._read_router, args=(self.rules, self._stop), name="keeper-router", daemon=True).start()
 
     def _read_router(self, rules: PolicyRules, stop: threading.Event) -> None:
-        """At once, then every ``ROUTER_REFRESH_S``. A failure is logged; the kept address grows old by itself."""
+        """At once, then every ``ROUTER_REFRESH_S`` of the sleep clock, so a wake reads again at once. A failure is logged;
+        the kept address grows old by itself."""
         while not stop.is_set():
             try:
                 rules.refresh_gateway()
             except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, read again later
                 log(f"the router could not be read ({type(exc).__name__})")
-            stop.wait(ROUTER_REFRESH_S)
+            awake_due = time.monotonic() + ROUTER_REFRESH_S
+            due = self.parts.sleep_clock() + ROUTER_REFRESH_S
+            while not stop.wait(min(ROUTER_REFRESH_S, ROUTER_POLL_S)):
+                if time.monotonic() >= awake_due or self.parts.sleep_clock() >= due:
+                    break
+
+    def look_at_consoles(self) -> None:
+        """Every ``CONSOLE_LOOK_S``: compare the console list with what the engines serve and set ``rebuild_due``.
+
+        Waiting with the rebuild is safe: the rules refuse a moved or removed console from its next play on.
+        """
+        assert self.engine is not None
+        now = self.parts.sleep_clock()
+        if now < self._next_console_look:
+            return
+        self._next_console_look = now + CONSOLE_LOOK_S
+        try:
+            wanted = _servable(dict(self.parts.consoles()))[0]
+        except Exception as exc:  # noqa: BLE001 - a console file mid-change: the rules refuse; look again
+            self._log_once(f"the console list could not be read ({type(exc).__name__})")
+            return
+        self.rebuild_due = wanted != {engine.console_id: engine.host for engine in self.engine.all_engines()}
+
+    def latches_saved(self) -> bool:
+        """False while a console is latched only in memory: engines made new from disk would forget that latch."""
+        assert self.engine is not None
+        for engine in self.engine.all_engines():
+            if engine.latch_state()[0] and not os.path.exists(engine.state / LATCH_FILE):
+                self._log_once(f"the latch of {engine.console_id} is not on disk; the console list change waits")
+                return False
+        return True
 
     def retry_failed_sends(self) -> None:
         """Ask again for neutral on a console whose last send failed (macOS may still be asking about the local
@@ -391,12 +468,19 @@ def _run(keeper: Keeper, serving: bool) -> None:
         elif serving:
             keeper.retry_failed_sends()
             keeper.look_at_latches()
+            keeper.look_at_consoles()
+            assert keeper.engine is not None
+            if keeper.rebuild_due and keeper.latches_saved() and keeper.engine.close_if_idle():
+                serving, next_try = False, 0.0  # served again below the window check, at the next pass
+                keeper.log_refusals()
+                keeper.close()
+                log("the console list changed; building again")
         elif time.monotonic() >= next_try:
             serving = _serve_again(keeper)
             next_try = 0.0 if serving else time.monotonic() + RESUME_RETRY_S
         if serving:
             keeper.log_refusals()
-        time.sleep(LOOP_S)
+        time.sleep(REBUILD_LOOP_S if keeper.rebuild_due else LOOP_S)
     if keeper.engine is not None:
         keeper.log_refusals()
 
