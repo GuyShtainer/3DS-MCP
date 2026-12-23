@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import random
+import resource
 import threading
 import time
 
@@ -367,3 +369,31 @@ def test_close_is_quiet_when_the_server_is_gone(card):
     card.close()
     conn.close()
     assert not conn.alive
+
+
+def test_a_socket_numbered_over_1024_is_not_taken_for_a_reply_nobody_asked_for(card):
+    """``select.select`` raises for such a socket, and the raise read as "ftpd sent a reply that no command asked for"."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 1400
+    if soft != resource.RLIM_INFINITY and soft < want:
+        if hard != resource.RLIM_INFINITY and hard < want:
+            pytest.skip("this machine does not allow 1,400 open files")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    held: list[int] = []
+    try:
+        while not held or held[-1] < 1100:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        opened = FtpConn.open("127.0.0.1", card.port)
+        assert isinstance(opened, Done), opened
+        conn = opened.value
+        assert conn._ftp.sock.fileno() > 1024
+        assert isinstance(conn.list("/"), Done)
+        card._sessions[-1].reply("226 late")  # the guard itself still works up there
+        time.sleep(0.2)
+        late = conn.list("/")
+        assert isinstance(late, Fault) and late.kind == "lost" and "no command asked for" in late.text
+        conn.hard_close()
+    finally:
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

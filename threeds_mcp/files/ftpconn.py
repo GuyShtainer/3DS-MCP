@@ -72,7 +72,9 @@ class _Replies:
         if self._buf:
             return True
         try:
-            return bool(select.select([self._sock], [], [], 0)[0])
+            look = select.poll()  # not select.select: that raises for a socket numbered 1,024 or more, which read as an unasked line
+            look.register(self._sock, select.POLLIN)
+            return bool(look.poll(0))
         except (OSError, ValueError):
             return True
 
