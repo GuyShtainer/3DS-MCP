@@ -935,6 +935,28 @@ class GuardEngine:
             self.abort(reason)
             return True
 
+    def abort_and_latch(self, reason: str) -> list[str]:
+        """In one locked section: abort every script that is playing, send neutral, and latch exactly those consoles;
+        return their ids. A console with no script is left alone."""
+        with self._lock:
+            playing = [engine for engine in self.all_engines() if engine._play is not None]
+            for engine in playing:
+                engine._abort_own(reason)
+            for engine in playing:
+                engine.set_latch(reason)
+            return [engine.console_id for engine in playing]
+
+    def close_if_idle(self) -> bool:
+        """In one locked section: mark every console's engine closing and return True when none plays; else return False
+        and change nothing. No script can start between the look and the mark."""
+        with self._lock:
+            engines = self.all_engines()
+            if any(engine._play is not None for engine in engines):
+                return False
+            for engine in engines:
+                engine._closed = True
+            return True
+
     def abort_play(self, play: _Play, reason: str) -> None:
         """Abort ``play`` only if it is still the one playing on its console (a disconnected client); no other console is touched."""
         with self._lock:
