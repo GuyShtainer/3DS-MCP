@@ -66,6 +66,13 @@ def forbidden_combos(source: ComboSource = configured_combo) -> tuple[frozenset[
     return (to_dpad(configured), to_dpad(parse_combo(DEFAULT_COMBO)))
 
 
+def refuse_combo(index: int, held: frozenset[str], combos: Sequence[frozenset[str]]) -> None:
+    """Raise ``Refused`` (``MENU_COMBO``) when step ``index``, which holds ``held``, holds a whole menu combo."""
+    for combo in combos:
+        if combo <= held:
+            raise Refused(Reason.MENU_COMBO, f"step {index}: holds the menu combo {'+'.join(sorted(combo))}; refused")
+
+
 def hold_cap_ms(calibration: CalibrationFacade) -> int:
     """The longest requested hold of a button or touch step: the calibrated ``press_hold_ms``."""
     return int(calibration.param("press_hold_ms"))
@@ -142,9 +149,7 @@ def check_script(
         held = held_set(step)
         if "TOUCH" in held and not allow_touch:
             raise _refuse(f"step {index}: touch is only available through n3ds_touch and n3ds_swipe")
-        for combo in combos:
-            if combo <= held:
-                raise Refused(Reason.MENU_COMBO, f"step {index}: holds the menu combo {'+'.join(sorted(combo))}; refused")
+        refuse_combo(index, held, combos)
         digital = held if not touch_drag else held - {"TOUCH"}
         ticks = ticks_for(step.ms)
         for name in list(run_ms):  # inputs not held now: the gap grows; enough neutral ends the run

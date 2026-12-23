@@ -996,3 +996,12 @@ def test_a_bad_hold_step_does_not_parse(step, words):
 ])
 def test_a_hold_with_nothing_held_where_it_looks_is_not_planned(step, words):
     refused("invalid", words, text=MINI + f'[[step]]\ndo = "hold"\n{step}\n', name="mini")
+
+
+@pytest.mark.parametrize("step, words", [
+    ('steps = [{ buttons = ["L", "DOWN", "SELECT"], ms = 100 }]', "holds the menu combo DOWN\\+L\\+SELECT"),
+    ('steps = [{ buttons = ["A"], ms = 2000 }]\nsamples = [{ ms = 500, read = ["g_wide"] }]', "g_wide: type u64 needs 8 bytes"),
+])
+def test_what_the_hold_tool_would_refuse_is_refused_at_plan_time(step, words):
+    symbols = (*make_manifest().symbols, SymbolSpec("g_wide", 0x131000, 4, "u64"))
+    refused("invalid", words, text=MINI + f'[[step]]\ndo = "hold"\n{step}\n', name="mini", manifest=make_manifest(symbols=symbols))
