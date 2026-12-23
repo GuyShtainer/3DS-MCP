@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -148,6 +149,7 @@ def bench(guard: FakeGuard | None = None, *, value: pol.Policy | pol.PolicyError
     load, arm = Loader(value if value is not None else policy()), FakeArm()
     gate.switches = SwitchBoard(load, lambda: MANIFESTS)
     gate.arm_link = arm
+    gate.oneway = MagicMock(before_play=AsyncMock())  # every press passes
     return Bench(Harness(rig, registry, gate, registry.build_mcp()), load, arm, ran)
 
 
