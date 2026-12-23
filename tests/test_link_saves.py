@@ -412,3 +412,11 @@ async def test_a_process_name_longer_than_8_characters_is_matched_by_its_first_8
     w.gdb.process_list.append(ProcessInfo(42, listed_name))
     text = await w.call("n3ds_put", local="@source", path=SAVE)
     assert text.startswith("REFUSED") and "is running" in text, text
+
+
+@pytest.mark.parametrize("path", ["/3ds/demo/a.srm", "/3ds/demo/a.DSV", "/3ds/demo/a.sav.bak", "/3ds/demo/saves/slot1", "/3ds/demo/ExtData/a"])
+async def test_a_save_by_its_name_alone_waits_for_the_app_to_close(world, path):
+    w = world()
+    before = len(w.t.links)
+    text = await w.call("n3ds_put", local="@source", path=path)
+    assert text.startswith("REFUSED") and RUNNING in text and len(w.t.links) == before, text
