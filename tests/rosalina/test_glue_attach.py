@@ -107,3 +107,18 @@ def test_au3c_a_press_that_was_not_physical_can_only_take_rights_away():
     body = _function(_code("mcp_main.c"), "void McpMain_ServeRequests(void)")
     assert "t.auto_update = (t.auto_update == 0u && !narrow) ? 1u : 0u;" in body
     assert "!(narrow && page_preset_widens(&t))" in body
+
+
+# AU3c step 4 (G23, G24): the page
+def test_au3c_the_page_reads_the_button_register_right_after_the_wait_and_sets_every_new_key_input_in_one_place():
+    import re
+    code = _code("mcp_page.c")
+    show = code[code.index("void McpPage_Show(void)"):]
+    wait = show.index("pressed = waitInputWithTimeout(REDRAW_MS);")
+    between = show[wait:show.index("g_narrow = (HID_PAD & pressed & ALL_KEYS) == (pressed & ALL_KEYS) ? 0u : MCP_REQ_NARROW;")]
+    assert between.split() == ["pressed", "=", "waitInputWithTimeout(REDRAW_MS);", "#ifdef", "MCP_AUTO_UPDATE"]
+    fill = _function(code, "static void keys_fill(")
+    for field in ("trial", "trial_keep_ok", "trial_back_ok", "auto_view", "auto_on", "preset_no_widen", "phys"):
+        assert fill.count(f"k->{field} = ") == 1, field
+        assert len(re.findall(rf"(?:->|\.){field} = ", code)) == 1, field  # nowhere else
+    assert show.index("PG_INERT") < show.index("take_trial(link)") < show.index("draw_auto()") < wait

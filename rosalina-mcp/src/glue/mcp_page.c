@@ -120,6 +120,12 @@ static u32 g_open_ms;
 static bool g_folders;
 static int g_shown_ready; /* S2: what draw_page last drew: an update offered, and its first 4 SHA bytes; the keys act on this */
 static u8 g_shown_sha[4];
+#ifdef MCP_AUTO_UPDATE
+static PageTrial g_tr;   /* AU3c: the trial as this pass draws it; the keys of the pass act on the same copy */
+static bool g_auto_view; /* L: the auto-update view is open */
+static bool g_not_phys;  /* the last press was refused because it did not come from the console's own buttons */
+static u32 g_narrow;     /* MCP_REQ_NARROW when the last press was not made on the console itself, else 0 */
+#endif
 
 static void say(u32 row, u32 color, const char *s)
 {
@@ -142,6 +148,12 @@ static bool radio_page(PageLink link)
 {
     return link == PG_RADIO_OFF || link == PG_RADIO_RETRY;
 }
+#elif defined(MCP_AUTO_UPDATE)
+static bool radio_page(PageLink link)
+{
+    (void)link;
+    return false;
+}
 #endif
 
 /* What the keys mean now, for the legend and for the press: one place, so the two cannot differ. Reads the ini into g_ini. */
@@ -152,6 +164,15 @@ static void keys_fill(PageKeyIn *k, PageLink link)
     k->link = link;
     k->enabled = g_ini.enabled;
     k->link_running = McpMain_LinkRunning() ? 1 : 0;
+#ifdef MCP_AUTO_UPDATE
+    k->trial = g_tr.open;
+    k->trial_keep_ok = g_tr.keep_ok;
+    k->trial_back_ok = g_tr.back_ok;
+    k->auto_view = g_auto_view ? 1u : 0u;
+    k->auto_on = g_ini.auto_update;
+    k->preset_no_widen = page_preset_widens(&g_ini) ? 0u : 1u;
+    k->phys = g_narrow == 0u ? 1u : 0u; /* never 2: the register is always readable here, so input_free stays 0 */
+#endif
 #ifdef MCP_RADIO
     if (radio_page(link))
     {
@@ -169,6 +190,40 @@ static void page_clear(void)
     Draw_ClearFramebuffer();
     frame_end();
 }
+
+#ifdef MCP_AUTO_UPDATE
+/* Once per pass, before anything is drawn. A trial that starts, moves or ends clears the screen (its line has no other eraser) and
+ * closes the auto view; so does a link state in which the auto view's keys would mean something else than it says. */
+static void take_trial(PageLink link)
+{
+    u8 was = g_tr.state;
+    McpWork_TrialSnap(&g_tr);
+    if (g_tr.state != was || (g_auto_view && (g_tr.open != 0u || link == PG_INI_DAMAGED || radio_page(link))))
+    {
+        g_auto_view = false;
+        page_clear();
+    }
+}
+
+static void say_not_phys(void) /* row 1: free in both views */
+{
+    if (g_not_phys)
+        say(1, COLOR_WHITE, "Press it on the console itself");
+}
+
+static void draw_auto(void)
+{
+    McpMain_GetIni(&g_ini);
+    Draw_Lock();
+    say(0, COLOR_TITLE, McpPage_MenuTitle);
+    say_not_phys();
+    (void)page_line_auto(g_ini.auto_update, 0, g_line, sizeof g_line);
+    put(3);
+    (void)page_line_auto(g_ini.auto_update, 1, g_line, sizeof g_line);
+    say(17, COLOR_TITLE, g_line);
+    frame_end();
+}
+#endif
 
 /* The pairing code: made once the link is ready and the page has been open a second, never while paired; replaced by the core
  * when it expires; cleared when the page closes (PLAN 8.3). */
@@ -334,6 +389,14 @@ static void draw_page(PageLink link, bool paired)
 #endif
     if (McpNet_BadSockets() != 0u)
         Draw_DrawFormattedString(10, ROW_Y(11), COLOR_WHITE, "not non-blocking, closed: %-6lu             ", McpNet_BadSockets());
+#ifdef MCP_AUTO_UPDATE
+    say_not_phys();
+    if (g_tr.state != 0u && !radio_page(link)) /* after the low memory rows: the trial's line wins row 12 */
+    {
+        (void)page_line_trial(&g_tr, g_line, sizeof g_line);
+        put(12);
+    }
+#endif
 #ifdef MCP_DEBUG
     say(20, COLOR_WHITE, k_debug_tools);
 #endif
@@ -347,6 +410,11 @@ static void draw_page(PageLink link, bool paired)
     }
     for (u32 row = 0; row < 3u; row++)
     {
+#ifdef MCP_AUTO_UPDATE
+        if (a_mode == PAGE_A_TRIAL)
+            (void)page_line_trial_keys(g_tr.keep_ok, g_tr.back_ok, (int)row, g_line, sizeof g_line);
+        else
+#endif
         (void)((a_mode == PAGE_A_UPDATE) ? page_line_update(upd_build, g_shown_sha, (int)row, g_line, sizeof g_line) /* A and X answer it, B leaves */
                             : page_line_keys(a_mode, (int)row, g_line, sizeof g_line));
         say(17u + row, COLOR_TITLE, g_line);
@@ -427,7 +495,19 @@ static bool act(PageAct a, PageLink link)
         case PA_DISABLE: McpMain_Request(MCP_REQ_DISABLE); page_close(); return true;
         case PA_START: McpMain_RequestStart(); page_close(); return true;
         case PA_RESET: McpMain_Request(MCP_REQ_RESET); break;
+#ifdef MCP_AUTO_UPDATE
+        case PA_PRESET: McpMain_Request(MCP_REQ_PRESET | g_narrow); break;
+        case PA_AUTO_SET: McpMain_Request(MCP_REQ_AUTO | g_narrow); break;
+        case PA_AUTO:
+            g_auto_view = !g_auto_view;
+            page_clear();
+            break;
+        case PA_TRIAL_KEEP: McpMain_Request(MCP_REQ_TRIAL_KEEP); page_close(); return true;
+        case PA_TRIAL_BACK: McpMain_Request(MCP_REQ_TRIAL_BACK); page_close(); return true;
+        case PA_NOT_PHYSICAL: g_not_phys = true; break;
+#else
         case PA_PRESET: McpMain_Request(MCP_REQ_PRESET); break;
+#endif
         case PA_FORGET: McpMain_Request(MCP_REQ_FORGET); break;
         case PA_NEWCODE:
             if (link == PG_READY)
@@ -454,6 +534,10 @@ void McpPage_Show(void)
     g_have_code = false;
     g_folders = false;
     g_shown_ready = 0;
+#ifdef MCP_AUTO_UPDATE
+    g_auto_view = false;
+    g_not_phys = false;
+#endif
     page_clear();
     for (u32 waits = 0; waits < PAGE_MAX_WAITS && !menuShouldExit; waits++)
     {
@@ -470,6 +554,15 @@ void McpPage_Show(void)
         }
         paired = McpPlat_Paired();
         code_tick(link, paired);
+#ifdef MCP_AUTO_UPDATE
+        take_trial(link);
+        if (g_auto_view)
+        {
+            g_shown_ready = 0; /* as the folder view: nothing is offered here */
+            draw_auto();
+        }
+        else
+#endif
         if (g_folders)
         {
             g_shown_ready = 0; /* the folder view offers nothing */
@@ -478,8 +571,20 @@ void McpPage_Show(void)
         else
             draw_page(link, paired);
         pressed = waitInputWithTimeout(REDRAW_MS);
+#ifdef MCP_AUTO_UPDATE
+        /* first, before anything slow: the button register, which input from the Mac does not change. A key let go already reads as not
+         * pressed here: refused, the safe side. */
+        g_narrow = (HID_PAD & pressed & ALL_KEYS) == (pressed & ALL_KEYS) ? 0u : MCP_REQ_NARROW;
+#endif
         if (pressed == 0u)
             continue;
+#ifdef MCP_AUTO_UPDATE
+        if (g_not_phys)
+        {
+            g_not_phys = false;
+            page_clear();
+        }
+#endif
         McpPlat_RandomFeed(pressed);
 #ifdef MCP_TOOL_PROBE
         if ((pressed & KEY_START) && probes_page())
