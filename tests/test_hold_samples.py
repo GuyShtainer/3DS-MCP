@@ -496,6 +496,25 @@ async def test_a_process_that_is_gone_is_failed_after_the_release_proof(isolated
         assert marks[0] == "abort" and s.r.order[-3:] == ["procs", "abort", "procs"], s.r.order
 
 
+async def test_a_process_missing_from_one_list_is_failed_even_when_it_answers_again(isolated_env, monkeypatch, tmp_path):
+    async with sampled(monkeypatch, tmp_path) as s:
+        state = _fail_sample_read(s, GdbError("one bad read"))
+        real, missed = s.r.g.client.processes, []
+
+        async def processes():
+            found = await real()
+            if "failed" in state and not missed:
+                missed.append(True)
+                return [p for p in found if p.name != "HOLDAPP"]
+            return found
+
+        s.r.g.client.processes = processes
+        s.script(seconds=0.6, during=lambda: state.append("playing"))
+        with anyio.fail_after(20):
+            text = await s.hold([{"ms": 0, "read": READ}])
+        assert missed and text.startswith("FAILED gdb_unavailable") and not latched(s.r), text
+
+
 async def test_an_error_with_the_process_still_there_is_only_that_samples_error(isolated_env, monkeypatch, tmp_path):
     async with sampled(monkeypatch, tmp_path) as s:
         state = _fail_sample_read(s, GdbError("one bad read"))

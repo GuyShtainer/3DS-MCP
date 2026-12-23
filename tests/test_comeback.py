@@ -15,6 +15,7 @@ from tests.test_launch_link import counts, hooks
 from threeds_mcp.config import ConsoleConfig, state_dir, write_console_config
 from threeds_mcp.gdb import comeback
 from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.client import HaltExpired
 from threeds_mcp.input import input_specs
 from threeds_mcp.input.tools import MAX_GAP_MS, play_budget
 from threeds_mcp.server.app import assemble
@@ -71,14 +72,17 @@ async def test_home_and_back_is_ok_when_the_frames_stop_then_run_again(isolated_
         seed(g)
         g.stub.frame_ticks = True
         h = harness(g, comeback_tools(g))
+        at_play: list[int] = []
 
         async def on_play(guard, number):
+            at_play.append(len(no_waiting))
             g.stub.frame_ticks = number == 2  # the first HOME freezes the app, the second frees it
 
         g.rig.guard.on_play = on_play
         text = await h.text("n3ds_home_and_back", app="testapp", away_s=7)
         assert text.startswith("OK") and '"start_ms": 2' in text and '"away_ms": 7000' in text and '"pid": 42' in text, text
         assert len(g.rig.guard.plays) == 2 and 7 in no_waiting
+        assert [no_waiting[at] for at in at_play] == [comeback.CLOSE_HOME_SETTLE_S] * 2  # a settle wait follows each HOME
         assert g.rig.guard.latch_calls == []
 
 
@@ -227,6 +231,39 @@ async def test_the_tools_are_hidden_without_their_flags(isolated_env):
         assert "n3ds_home_and_back" in names and "n3ds_restart" not in names
 
 
+async def test_a_halt_that_expires_after_the_first_home_with_frames_still_is_unknown(isolated_env, monkeypatch):
+    async with gdb_rig(state_dir()) as g:
+        seed(g)
+        g.stub.frame_ticks = True
+
+        async def expired(*_args):
+            raise HaltExpired(1.0, True)
+
+        monkeypatch.setattr(comeback, "_stood_still", expired)
+
+        async def on_play(guard, number):
+            g.stub.frame_ticks = False
+
+        g.rig.guard.on_play = on_play
+        text = await harness(g, comeback_tools(g)).text("n3ds_home_and_back", app="testapp")
+        assert text.startswith("LATCH SET") and "UNKNOWN deadline" in text and "not proven running again" in text, text
+        assert len(g.rig.guard.plays) == 1 and g.rig.guard.latch_calls
+
+
+async def test_a_second_home_that_answers_not_ok_is_failed_play_failed(isolated_env):
+    async with gdb_rig(state_dir()) as g:
+        seed(g)
+        g.stub.frame_ticks = True
+
+        async def on_play(guard, number):
+            g.stub.frame_ticks = False
+            guard.fail_next = 1 if number == 2 else 0
+
+        g.rig.guard.on_play = on_play
+        text = await harness(g, comeback_tools(g)).text("n3ds_home_and_back", app="testapp")
+        assert text.startswith("FAILED play_failed") and "2 HOME presses sent" in text, text
+
+
 # ---- T13: restart, the start half
 async def restart_rig(tmp_path, monkeypatch, *, listed: bool, new_boot: str | None):
     async with next_app_rig(tmp_path, monkeypatch) as rig:
@@ -270,6 +307,13 @@ async def test_restart_with_the_same_boot_text_is_failed(isolated_env, tmp_path,
         text = await h.text("n3ds_restart", app="testapp")
         assert text.startswith("FAILED expect_failed") and "boot file did not change" in text, text
         assert len(c["launch"]) == 1
+
+
+async def test_restart_with_a_new_start_ms_and_still_frames_is_failed(isolated_env, tmp_path, monkeypatch):
+    async for h, c, g in restart_rig(tmp_path, monkeypatch, listed=False, new_boot=BOOT_5):
+        g.stub.frame_ticks = False
+        text = await h.text("n3ds_restart", app="testapp")
+        assert text.startswith("FAILED expect_failed") and "frame counter does not advance" in text, text
 
 
 async def test_restart_polls_one_second_apart_for_at_most_twenty_reads(isolated_env, tmp_path, monkeypatch, no_waiting):

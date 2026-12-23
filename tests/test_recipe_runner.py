@@ -505,6 +505,16 @@ async def test_a_hold_with_a_bad_sample_is_failed(rows, want, words):
         assert got.data["samples"][1]["file"] == "hold-during.png"
 
 
+async def test_a_hold_whose_check_is_false_is_failed_and_fails_the_run():
+    text = HOLD_TEXT + 'check = { symbol = "g_frame", op = "==", value = 99 }\n'
+    run, _, _ = make(text, ex=FakeExec(n3ds_hold=ok("held", samples=_hold_rows(), timing="guard")))
+    while not (out := await run.next(FakeParent())).done:
+        pass
+    got = out.records[-1]
+    assert got.cls is ResultClass.FAILED and got.reason is Reason.EXPECT_FAILED and got.data["check"]["ok"] is False, got.text
+    assert run.verdict()[0] == "FAIL", run.verdict()
+
+
 async def test_a_hold_whose_sample_times_are_estimated_is_failed():
     run, _, _ = make(HOLD_TEXT, ex=FakeExec(n3ds_hold=ok("held", samples=_hold_rows(), timing="estimated")))
     while not (out := await run.next(FakeParent())).done:
