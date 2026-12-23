@@ -494,6 +494,7 @@ def _hold_rows(**shot):
     (_hold_rows(error="torn"), ResultClass.FAILED, "1000 ms failed: torn"),
     (_hold_rows(during=False), ResultClass.FAILED, "1000 ms failed"),
     (_hold_rows()[:1], ResultClass.FAILED, "2 sample(s) asked, 1 answered"),
+    (_hold_rows(file=""), ResultClass.FAILED, "1000 ms failed: no picture file"),
 ])
 async def test_a_hold_with_a_bad_sample_is_failed(rows, want, words):
     run, _, _ = make(HOLD_TEXT, ex=FakeExec(n3ds_hold=ok("held", samples=rows, timing="guard")))

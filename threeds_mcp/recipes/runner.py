@@ -935,6 +935,8 @@ class Runner:
         for row in rows:
             if row.get("error") or row.get("during") is not True:
                 return bad(f"the sample at {row.get('ms')} ms failed: {row.get('error') or 'it was not wholly inside the hold'}")
+            if row.get("kind") == "shot" and not row.get("file"):
+                return bad(f"the sample at {row.get('ms')} ms failed: no picture file")
         if asked and data.get("timing") != "guard":  # counted from before the arming: "during" proves nothing then
             return bad("the sample times are estimated (the guard gave no start time), so none is proven inside the hold")
         check = step.params.get("check")
