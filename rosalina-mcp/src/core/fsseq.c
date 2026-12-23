@@ -361,7 +361,7 @@ static int recover_swap_in(Journal *j, const Pending *p, const FsSeqOp *op, Clos
     }
 #endif
     if (exists(neu)) {
-        if (swap_steps(p->target, bak, neu) != 0) {
+        if (fsseq_stop_now() != 0 || swap_steps(p->target, bak, neu) != 0) { /* the console is going off: nothing moves, the line stays open */
             return FSSEQ_E_IO;
         }
         return close_line(j, op, JSTEP_DONE, p->target, 0, c);
@@ -370,7 +370,7 @@ static int recover_swap_in(Journal *j, const Pending *p, const FsSeqOp *op, Clos
         return close_line(j, op, JSTEP_DONE, p->target, 0, c); /* the swap had finished */
     }
     if (exists(bak)) { /* no staged file and no module: put the old one back */
-        if (plat_fs_rename(bak, p->target) != PLAT_OK) {
+        if (fsseq_stop_now() != 0 || plat_fs_rename(bak, p->target) != PLAT_OK) {
             return FSSEQ_E_IO;
         }
         return close_line(j, op, JSTEP_CANCEL, p->target, 0, c);

@@ -494,6 +494,27 @@ static void au3fix_stop_and_unreadable(void)
     op.command = "SELF_UPDATE";
     expect("m2: control: stop word clear, the swap goes through",
            fsseq_module_swap(&g_j, &op, CXI) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9));
+    /* F3: the same stop in the start-up recovery: an open swap line, the stop word set */
+    twin_world("OLDMODULE", NULL, "NEWMODULE", 1, 45);
+    plat_mem_set_stop(1);
+    expect("F3: stop set: the recovery moves nothing and keeps the line open",
+           fsseq_recover(&g_j, 20, &rep) == FSSEQ_E_IO && content_is(CXI, "OLDMODULE", 9) && content_is(CXI ".new", "NEWMODULE", 9) &&
+           !plat_mem_exists(CXI ".bak") && !journal_has(" done ") && !journal_has(" cancel ") && fsseq_swap_left_open() == 1);
+    plat_mem_set_stop(0);
+    boot_again(3);
+    expect("F3: the next start finishes the swap",
+           fsseq_recover(&g_j, 30, &rep) == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9) && content_is(CXI ".bak", "OLDMODULE", 9) &&
+           state_of(45) == JOP_DONE_OK && fsseq_swap_left_open() == 0);
+    /* F3: only .bak is left: putting it back is a move too */
+    twin_world(NULL, "OLDMODULE", NULL, 1, 46);
+    plat_mem_set_stop(1);
+    expect("F3: stop set, only .bak: nothing moves, the line stays open",
+           fsseq_recover(&g_j, 20, &rep) == FSSEQ_E_IO && !plat_mem_exists(CXI) && content_is(CXI ".bak", "OLDMODULE", 9) &&
+           fsseq_swap_left_open() == 1);
+    plat_mem_set_stop(0);
+    boot_again(3);
+    (void)fsseq_recover(&g_j, 30, &rep);
+    expect("F3: the next start puts .bak back", content_is(CXI, "OLDMODULE", 9) && !plat_mem_exists(CXI ".bak") && fsseq_swap_left_open() == 0);
     /* m7: a journal that cannot be read counts as a swap line left open */
     twin_world("OLDMODULE", NULL, "NEWMODULE", 1, 43);
     expect("m7: before: the flag is clear", fsseq_recover(&g_j, 20, &rep) != FSSEQ_E_INVAL);
