@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import json
 import os
@@ -25,6 +26,8 @@ SCHEMA = 1
 MAX_BYTES = 65536
 MAX_DETAIL = 2000
 MAX_SINCE = 1e11  # seconds since the epoch; a later value is not a time this file can have been written at
+PARK_LOCK_WAIT_S = 2.0  # the keeper's main loop takes this lock: it must reach its stop signal
+PARK_LOCK_STEP_S = 0.05
 
 HAND_STEPS: dict[str, str] = {
     "app_open": (
@@ -74,17 +77,26 @@ class ParkRecord:
 
 @contextlib.contextmanager
 def park_lock(directory: Path) -> Iterator[None]:
-    """An exclusive ``flock`` on the console's own folder (made first when missing); ``OSError`` when it cannot be taken.
+    """An exclusive ``flock`` on the console's own folder (made first when missing); ``OSError`` when it cannot be taken,
+    with ``ETIMEDOUT`` when another holder does not free it within ``PARK_LOCK_WAIT_S``.
 
     Held only around a read and the write that follows from it, never while a command runs. It does not nest: a second
-    ``flock`` of the same folder on a new descriptor waits for ever, also in the same process. The unknown-list locks the
+    ``flock`` of the same folder on a new descriptor times out, also in the same process. The unknown-list locks the
     same folder for the one-console id, so never call one inside the other.
     """
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + PARK_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise OSError(errno.ETIMEDOUT, "the park lock is held too long") from None
+                time.sleep(PARK_LOCK_STEP_S)
         yield
     finally:
         os.close(fd)
@@ -134,7 +146,7 @@ def save_park(directory: Path, record: ParkRecord) -> None:
     """Write ``record`` whole (temp file, fsync, rename), replacing whatever is there, a symlink included.
 
     Unconditional: ``write_park`` is the call that respects an existing park. Raises ``OSError``. It takes no lock
-    (``read_park`` neither): it is called under ``park_lock``, and taking that again would wait for ever.
+    (``read_park`` neither): it is called under ``park_lock``, and taking that again would time out.
     """
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
