@@ -30,7 +30,7 @@ from threeds_mcp.manifests.schema import (
     to_facade,
     valid_name,
 )
-from threeds_mcp.server.answers import REASK_GAP_S, ReaskBook, is_human_no, is_human_yes
+from threeds_mcp.server.answers import NOBODY, REASK_GAP_S, ReaskBook, is_human_no, is_human_yes, is_unattended
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.results import Reason, Refused
 
@@ -121,6 +121,7 @@ class AcceptReply(AcceptOutcome):
     """An ``AcceptOutcome`` that can carry the bind code as data (never in ``reason``: result text is not redacted)."""
 
     guard_code: str | None = None
+    needs_human: bool = False  # a keeper answered: nobody was asked
 
 
 class ManifestRegistry:
@@ -258,6 +259,8 @@ class ManifestRegistry:
         except OSError:
             self._reasks.note_unanswered(key, self._clock())
             return AcceptOutcome(False, f"the guard did not answer: not a no; ask again in {int(REASK_GAP_S)} s")
+        if is_unattended(answer):  # nobody was asked: no re-ask is spent and nothing is declined
+            return AcceptReply(False, f"{NOBODY}; it is accepted later at the window", needs_human=True)
         if not is_human_yes(answer):
             if is_human_no(answer):
                 self._declined.add(key)  # only a pressed `n`: not asked again for this version of the manifest

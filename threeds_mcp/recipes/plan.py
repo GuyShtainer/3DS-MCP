@@ -732,7 +732,7 @@ def _unroll(block: Any, templates: list[PlannedStep], planned: list[PlannedStep]
 def _repeat_note(repeat: RepeatPlan, lease_s: float) -> str:
     risky = repeat.late_risk
     late = f"; {len(risky)} pass(es) may be late (worst case over {repeat.every_s} s): {', '.join(map(str, risky[:12]))}{'...' if len(risky) > 12 else ''}" if risky else ""
-    return f"repeat: {repeat.times} passes, one every {repeat.every_s} s; lease about {lease_s / 60:.0f} min{late}"
+    return f"repeat: {repeat.times} passes, one every {repeat.every_s} s; needs about {lease_s / 60:.0f} min{late}"
 
 
 def _crash_legs(recipe: Recipe) -> dict[str, str]:

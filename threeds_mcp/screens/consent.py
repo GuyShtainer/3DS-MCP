@@ -10,13 +10,17 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from threeds_mcp.config import state_dir
 from threeds_mcp.run.transcript import RecordError
+from threeds_mcp.server.answers import NOBODY, is_unattended
 from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.unattended.policy import Policy, PolicyError, allows, in_quiet_hours, load_installed
 
 ROOM_MIC_FLAG = "room-mic-yes"
 STIMULI_FLAG = "stimuli-ok"
@@ -106,6 +110,32 @@ def _guard_error(reason: str) -> bool:
     return reason not in HUMAN_REASONS and not reason.startswith("key ")
 
 
+# ---- under a keeper the policy stands in for the person's yes ----------------------------------------------------------
+POLICY_REASONS = frozenset({Reason.POLICY_REFUSED, Reason.SWITCHED_OFF, Reason.QUIET_HOURS})
+
+
+def installed_policy() -> Policy:
+    """The installed policy as of today; raises ``PolicyError``."""
+    return load_installed(today=date.today())
+
+
+def policy_refusal(policy: Callable[[], Policy], now: Callable[[], datetime], console_id: str, switch: str,
+                   seconds: float) -> ToolResult | None:
+    """None when the policy lets ``switch`` run for ``seconds`` from ``now()`` (local time) on ``console_id``; else the
+    REFUSED result: no usable policy, the switch off, or quiet hours at the start or at the end. No flag file is read."""
+    try:
+        rules = policy()
+    except PolicyError as exc:
+        return refused(Reason.POLICY_REFUSED, f"{exc.code}: {exc}")
+    if not allows(rules, console_id, switch):
+        return refused(Reason.SWITCHED_OFF, f"the policy switch {switch} is off for this console")
+    start = now()
+    if in_quiet_hours(rules, start) or in_quiet_hours(rules, start + timedelta(seconds=seconds)):
+        hours = rules.quiet_hours
+        return refused(Reason.QUIET_HOURS, f"the policy's quiet hours are {hours.start:%H:%M} to {hours.end:%H:%M}; nothing was played or recorded")
+    return None
+
+
 def run_name_of(console: Any) -> str | None:
     """The open run folder's base name, or None with no run open."""
     run = getattr(console, "run", None)
@@ -133,6 +163,8 @@ def build_consent_tools(console: Any, *, directory: Any = state_dir) -> list[Too
             answer = await guard.confirm(QUESTIONS[what], TOOL)
         except OSError:
             return refused(Reason.NEEDS_CONFIRM, "this needs a human at the guard window, and the guard did not answer")
+        if is_unattended(answer):
+            return refused(Reason.NEEDS_HUMAN, f"{NOBODY}; nothing was written")
         if answer.yes is not True and _guard_error(answer.reason):  # no one answered: the guard failed, which is not a no
             return refused(Reason.NEEDS_CONFIRM, f"this needs a human at the guard window, and the guard did not answer ({answer.reason})")
         if answer.yes is not True:
@@ -151,7 +183,8 @@ def build_consent_tools(console: Any, *, directory: Any = state_dir) -> list[Too
         return ok(f"yes for {what} during this run", what=what)
 
     return [ToolSpec(TOOL, n3ds_sitting_consent, Kind.LOCAL, n3ds_sitting_consent.__doc__ or "", read_only=False,
-                     reasons=frozenset({Reason.NEEDS_CONFIRM, Reason.ANSWERED_NO, Reason.PATH_POLICY}))]
+                     reasons=frozenset({Reason.NEEDS_CONFIRM, Reason.ANSWERED_NO, Reason.PATH_POLICY, Reason.NEEDS_HUMAN}))]
 
 
-__all__ = ["FLAGS", "ROOM_MIC_FLAG", "STIMULI_FLAG", "STIMULI_MAX_SECONDS", "build_consent_tools", "clear_flag", "clear_flags", "flag_yes"]
+__all__ = ["FLAGS", "POLICY_REASONS", "ROOM_MIC_FLAG", "STIMULI_FLAG", "STIMULI_MAX_SECONDS", "build_consent_tools", "clear_flag", "clear_flags",
+           "flag_yes", "installed_policy", "policy_refusal"]

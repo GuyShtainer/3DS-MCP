@@ -56,7 +56,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.NOT_CAUGHT: ("No catch run is live; start one with n3ds_launch(catch=true).", frozenset({R})),
     # K4a
     Reason.C10_UNTRACKED: ("Build it from a clean, committed tree of a manifest project (build-record.json), then send.", frozenset({R})),
-    Reason.C10_SCAN_HIT: ("The human must say yes at the guard window to send it.", frozenset({R})),
+    Reason.C10_SCAN_HIT: ("A person says yes at the guard window to send it, or names the finds in the policy.", frozenset({R})),
     Reason.NETLOADER_ABSENT: ("Open the Homebrew Menu's network loader (press Y) and use route=\"3dslink\".", frozenset({F})),
     Reason.PROBE_WRITE_RACE: ("another request took this id; send the request again.", frozenset({F})),
     # K2
@@ -152,7 +152,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.NEEDS_ADOPT: ("Report it and go on with other work; a person adopts the item named, once.", R_ONLY),
     Reason.FIRST_SETUP_MISSING: ("Report it and go on with other work; a person does the first set-up step named.", R_ONLY),
     Reason.ONE_WAY_SCREEN: ("Send no input there; report it and go on with other work; a person takes the console on from that screen.", R_ONLY),
-    Reason.LOOK_FIRST: ("Look at the screen (n3ds_screenshot), then ask again; if it still refuses, report it and a person looks.", R_ONLY),
+    Reason.LOOK_FIRST: ('Look at the lower screen (n3ds_screen which="bottom" scale=1), then ask again; if still refused, report it and a person looks.', R_ONLY),
     Reason.NOT_PROVEN_YET: ("Report it and go on with other work; a person runs it attended until it is proven.", R_ONLY),
     Reason.SWITCHED_OFF: ("Report it and go on with other work; a person switches it on in the policy file if they want it.", R_ONLY),
     Reason.QUIET_HOURS: ("Go on with other work and ask again after the quiet hours; a person may change them in the policy file.", R_ONLY),
@@ -165,8 +165,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.LOCK_HELD: ("Another server session holds the machine lock (its pid is named); end that session or wait for it, then ask again.", R_ONLY),
     Reason.STATE_DIR_UNUSABLE: ("The server's state folder cannot be written; free space or fix its permissions, then ask again.", RF),
     Reason.BUSY: ("Another job of this server is still running; wait for it to end or cancel it, then ask again.", RF),
-    Reason.LATCH_SET: ("An earlier UNKNOWN latched the server; look at the console; the human clears the latch in the guard window before anything else.", R_ONLY),
-    Reason.GUARD_UNREACHABLE: ("The guard window did not answer; start the guard app on the Mac, then ask again.", R_ONLY),
+    Reason.LATCH_SET: ("An earlier UNKNOWN latched the server; a person opens the guard, looks at the console and the human clears the latch there first.", R_ONLY),
+    Reason.GUARD_UNREACHABLE: ("The guard did not answer; a person starts it (its window, or the unattended keeper), then ask again.", R_ONLY),
     Reason.GUARD_TOO_OLD: ("The guard app is older than this server needs; update the guard app, then ask again.", R_ONLY),
     Reason.GUARD_NOT_BOUND: ("Press b in the guard window and answer its bind prompt (the client's code is named), then ask again.", R_ONLY),
     Reason.LEASE_NONE: ("Grant a lease in the guard window, then ask again.", R_ONLY),

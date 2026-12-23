@@ -40,6 +40,7 @@ from threeds_mcp.run.results import ResultsContext, read_regular, write_results
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.screens.audio import COVERAGE_PARTIAL
 from threeds_mcp.screens.consent import clear_flags
+from threeds_mcp.server.answers import NOBODY, is_unattended
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_TRY_EVERY_S,
@@ -49,6 +50,7 @@ from threeds_mcp.server.deadlines import (
     RECIPE_BOUNDARY_MARGIN_S,
     RECIPE_RUN_MAX_S,
 )
+from threeds_mcp.server.facade import ConfirmResult
 from threeds_mcp.server.gate import GateSession, StepOutcome, StepTag, step_sent_state
 from threeds_mcp.server.results import APP_MAY_STILL_RUN_TEXT, CLOSE_FROM_HOME_TEXT, Reason, ResultClass, refused
 from threeds_mcp.server.spec import Kind
@@ -356,6 +358,7 @@ class Runner:
         self.soft_failed: list[str] = []  # rule 3: observations that failed with on_fail = "continue"
         self.latched: str | None = None
         self._close_asked = False  # LF-CLOSE FIX1: the person is asked to close the app from HOME at most once per run
+        self._keeper = False  # the last lease read found a keeper: there is nobody to ask
         self._touch_catch = touch_catch  # K23 (rev2 B1): the run's own live catch is touched at the end of each repeat pass
         self._repeat_t0: float | None = None  # monotonic start of pass 0; pass k's mark is this + k * every_s
         self._pass_log: list[dict[str, Any]] = []  # one entry per pass that ran (written to recipe/soak-passes.jsonl)
@@ -420,6 +423,7 @@ class Runner:
         reserve = self.plan.finally_budget_s
         need = sum(p.budget_s for p in items) + reserve + RECIPE_BOUNDARY_MARGIN_S
         status = await parent.recheck(reserve + FINALLY_LEASE_MARGIN_S)  # raises Refused when not even the finally fits
+        self._keeper = getattr(status, "unattended", False)
         lease = _lease_of(status)
         if lease < need + wait:  # K23 S4: the lease is read before the sleep, so a short one stops here and the finally runs in this call
             self._lease_short(new, items, lease, need + wait, k)
@@ -430,6 +434,7 @@ class Runner:
             if self.stop is not None:
                 return
             status = await parent.recheck(reserve + FINALLY_LEASE_MARGIN_S)
+            self._keeper = getattr(status, "unattended", False)
             lease = _lease_of(status)
             if lease < need:
                 self._lease_short(new, items, lease, need, k)
@@ -978,6 +983,13 @@ class Runner:
         s = item.step
         return StepRecord(s.index, s.id, s.do, s.final, cls, reason, text, sent, call_ids=ids, data=data)
 
+    @staticmethod
+    def _not_yes(yes: bool, why: str) -> tuple[Reason, str]:
+        """The reason and text of an answer that is not a yes: a keeper's ``unattended`` is not a person's no."""
+        if is_unattended(ConfirmResult(yes, why)):
+            return Reason.NEEDS_HUMAN, NOBODY
+        return Reason.HUMAN_NO, f"no answer of yes: {why}"
+
     async def _question(self, item: PlannedStep) -> tuple[bool, str]:
         params = item.step.params
         timeout = float(params.get("timeout_s", ASK_HUMAN_TIMEOUT_DEFAULT_S))
@@ -1001,11 +1013,13 @@ class Runner:
 
     async def _ask_class(self, parent: GateSession, item: PlannedStep) -> StepRecord:
         step = item.step
+        if self._keeper:  # before the catch end and the boot read: nothing is asked, nothing changes
+            return self._ask_record(item, ResultClass.REFUSED, Reason.NEEDS_HUMAN, f"{NOBODY}; nothing was asked")
         if not step.params.get("drops_link", False):
             yes, why = await self._question(item)
             if yes:
                 return self._ask_record(item, ResultClass.OK, None, "Guy answered yes")  # A1
-            return self._ask_record(item, ResultClass.REFUSED, Reason.HUMAN_NO, f"no answer of yes: {why}")  # A2
+            return self._ask_record(item, ResultClass.REFUSED, *self._not_yes(yes, why))  # A2
         state = await self._catch_state()
         if state == "stopped":  # D1: nothing sent, no question
             return self._ask_record(item, ResultClass.REFUSED, Reason.CATCH_STOPPED, "a stopped catch is collected first; nothing was asked")
@@ -1058,8 +1072,8 @@ class Runner:
         if yes:  # D6
             return self._ask_record(item, ResultClass.OK, None, "Guy answered yes; the link is back", sent=sent_before, ids=tup)
         if sent_before:  # D8: the pre-question catch_end sent state, so the no is FAILED (B1)
-            return self._ask_record(item, ResultClass.FAILED, Reason.HUMAN_NO, f"no answer of yes: {why}", sent=True, ids=tup)
-        return self._ask_record(item, ResultClass.REFUSED, Reason.HUMAN_NO, f"no answer of yes: {why}", ids=tup)  # D7
+            return self._ask_record(item, ResultClass.FAILED, *self._not_yes(yes, why), sent=True, ids=tup)
+        return self._ask_record(item, ResultClass.REFUSED, *self._not_yes(yes, why), ids=tup)  # D7
 
     # ---- close: the person closes the app from HOME (LF-CLOSE FIX1 A and C) -------------------------------------------------------
     async def _close(self, parent: GateSession, item: PlannedStep, calls: tuple[PlannedCall, ...] | None) -> StepRecord:
@@ -1087,6 +1101,8 @@ class Runner:
 
         if self._close_asked:
             return unproven("the person was already asked once in this run")
+        if self._keeper:
+            return unproven(NOBODY)
         call_s = sum(c.budget_s for c in item.calls)
         timeout = CLOSE_ASK_TIMEOUT_S
         reserve = 0.0 if item.step.final else self.plan.finally_budget_s
@@ -1100,7 +1116,7 @@ class Runner:
             yes, why = False, f"the guard did not answer ({type(exc).__name__})"
         parent.absorb_class(ResultClass.OK if yes else ResultClass.REFUSED, Reason.HUMAN_NO, acts=False)
         if not yes:
-            return unproven(f"no yes from the person ({why})")
+            return unproven(NOBODY if is_unattended(ConfirmResult(yes, why)) else f"no yes from the person ({why})")
         second = await self._run_calls(parent, item, calls)
         if second.cls is ResultClass.REFUSED and second.reason is Reason.CLOSE_FROM_HOME:
             return dataclasses.replace(second, text=f"{second.text}; still listed after the yes: {APP_MAY_STILL_RUN_TEXT}")

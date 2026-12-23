@@ -7,12 +7,14 @@ a re-ask is spaced by a gap and capped per (name, digest) in this process.
 
 from __future__ import annotations
 
-from threeds_mcp.server.facade import ConfirmResult
+from threeds_mcp.server.facade import ConfirmResult, GuardFacade
 
 HUMAN_NO_REASON = "key n"
 HUMAN_YES_REASONS = ("", "key y")  # the guard socket sends no reason on a yes (``guard.py`` ``_confirm``); an engine caller sees "key y"
 REASK_GAP_S = 30.0
 REASK_CAP = 3
+UNATTENDED_REASON = "unattended"  # the keeper's answer to every question, given at once
+NOBODY = "the console runs unattended: nobody is at the guard window"
 
 
 def is_human_no(answer: ConfirmResult) -> bool:
@@ -23,6 +25,24 @@ def is_human_no(answer: ConfirmResult) -> bool:
 def is_human_yes(answer: ConfirmResult) -> bool:
     """True only for a yes the key handler gave: ``yes is True`` and no other reason (a standing grant's text is not one)."""
     return answer.yes is True and answer.reason in HUMAN_YES_REASONS
+
+
+def is_unattended(answer: ConfirmResult) -> bool:
+    """True when nobody was asked: a non-yes whose reason is exactly ``unattended``. It is neither a no nor a late answer."""
+    return answer.yes is not True and answer.reason == UNATTENDED_REASON
+
+
+async def under_keeper(guard: GuardFacade | None) -> bool:
+    """True when the guard that answers ``status()`` is not the window (an unknown mode counts as a keeper).
+
+    False with no guard, a guard with no ``status`` method, or one that is not reachable: those keep the window's path,
+    which still needs a person's yes.
+    """
+    status_of = getattr(guard, "status", None)
+    if status_of is None:
+        return False
+    status = await status_of()
+    return status.reachable and status.mode != "window"
 
 
 class ReaskBook:
