@@ -532,3 +532,11 @@ async def test_a_run_of_a_recipe_edited_since_is_counted_and_said(tmp_path):
     res = await s.call(app="testapp", since="20270101T000000Z")
     assert "1 runs of recipes that are not on this computer in that version are not counted" in res.text
     assert res.data["rows"][0]["verdict"] == "open"
+
+
+# ------------------------------------------------------------------------------------------------ APPTEST-ASBUILT-2 minors 14 and 15
+def test_a_cut_run_ended_by_a_run_of_another_build_is_still_named():
+    one = sheet_of(Row("a", "t", recipe="a"))
+    cut = run("a", Verdict.NOT_RUN, build="", cause="no verdict")
+    result = judge(one, [run("a", Verdict.PASS), cut, run("a", Verdict.PASS, build="b" * 12)], B1)
+    assert table(result)["a"] == ("passed", "passed; unknown 1 of 2 runs (1 run(s) of an older build not counted)")
