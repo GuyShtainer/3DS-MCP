@@ -31,6 +31,7 @@ class Console:
     def __init__(self, run, display):
         self.run = run
         self.console_id = "n1"
+        self.guard = None
         self.calibration = SimpleNamespace(param=lambda name: {"stimuli_display": display}[name])
 
     def __getattr__(self, name):

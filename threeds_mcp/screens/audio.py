@@ -43,12 +43,14 @@ from threeds_mcp.appprobe.transport_files import ProbeFailed
 from threeds_mcp.config import state_dir
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
-from threeds_mcp.screens.consent import ROOM_MIC_FLAG, clear_flag, flag_yes
+from threeds_mcp.screens.consent import POLICY_REASONS, ROOM_MIC_FLAG, clear_flag, flag_yes, installed_policy, policy_refusal
+from threeds_mcp.server.answers import under_keeper
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.fixlines import STIMULUS_BUSY_PREFIX
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Failed, Reason, Refused, ToolResult, Unknown, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.unattended.policy import Policy
 
 MIN_SECONDS = 1.0
 MAX_SECONDS = 30.0  # the room microphone's cap
@@ -739,10 +741,13 @@ def build_audio_tools(
     sound_source: SoundSource | None = None,
     sleep: Callable[[float], Awaitable[object]] = anyio.sleep,
     mono: Callable[[], float] = time.monotonic,
+    policy: Callable[[], Policy] = installed_policy,
+    now: Callable[[], dt.datetime] = dt.datetime.now,
 ) -> list[ToolSpec]:
     """The ``n3ds_audio_capture`` spec. ``runner`` is injected as in ``screens/camera.py``; ``dry_reader`` reads the ndsp "ran
     dry" counter of the running helper v2 app (None where nothing can); ``directory`` is the state folder. ``sound_source`` is the
-    console side of ``input="link"`` (None: that input is refused); ``sleep`` and ``mono`` are the link pull's clock."""
+    console side of ``input="link"`` (None: that input is refused); ``sleep`` and ``mono`` are the link pull's clock. Under a
+    keeper ``policy`` and ``now`` (local time) decide about the room microphone instead of the run's yes."""
 
     def budget(args: Any) -> ToolBudget:
         return audio_budget(args, SOUND_START_BUDGET_S if sound_source is None else sound_source.start_budget_s())
@@ -752,7 +757,7 @@ def build_audio_tools(
         with ffmpeg and report numbers: peak and RMS in dBFS, a loudness figure per 100 ms, the strongest frequency, clicks and
         gaps (near-silent stretches inside a tone). With a helper v2 build running the ndsp "ran dry" counter is read before
         and after and put beside the gaps. input="room" uses the Mac's own microphone and is REFUSED unless Guy said yes for
-        this run; the reply then says "room sound". The clip stays in the run folder; the reply carries numbers only.
+        this run (unattended, the policy's room_mic switch and quiet hours decide); the reply then says "room sound". The clip stays in the run folder; the reply carries numbers only.
         input="link" (1 to 300 s) takes the sound over the link from an MCPPROBE app built with the sound tap (app: its manifest name,
         optional when one manifest has a probe): no cable, no ffmpeg. mode is "mono" (16,364 Hz, the default), "stereo" or "full"
         (32,728 Hz); the last two are REFUSED while the debugger is on. The reply adds the chunks, the coverage, the lists of link,
@@ -770,7 +775,10 @@ def build_audio_tools(
         run = getattr(console, "run", None)
         current = run.current() if run is not None else None
         run_name = Path(str(current.folder)).name if current is not None else None
-        if room and not room_mic_yes(state, run_name):
+        if room and await under_keeper(getattr(console, "guard", None)):
+            if (no := policy_refusal(policy, now, getattr(console, "console_id", "n1"), "room_mic", float(seconds))) is not None:
+                return no
+        elif room and not room_mic_yes(state, run_name):
             return refused(Reason.ROOM_MIC_NOT_ALLOWED, "the room microphone needs Guy's yes for this run")
         if input == LINK:
             if sound_source is None:
@@ -927,8 +935,8 @@ def build_audio_tools(
 
     # STREAM_BUSY is left out on purpose: it is MULTI-CONSOLE's reason (MC_REASONS), its line is written by MC-1b2.
     return [ToolSpec("n3ds_audio_capture", n3ds_audio_capture, Kind.CONSOLE, n3ds_audio_capture.__doc__ or "", budget,
-                     reasons=frozenset({Reason.AUDIO_INPUT_ABSENT, Reason.ROOM_MIC_NOT_ALLOWED, Reason.AUDIO_BUSY, Reason.SOUND_TAP_ABSENT,
-                                        Reason.SOUND_RATE_TOO_HIGH, Reason.SOUND_NONE_RECEIVED, Reason.SOUND_STARTED_SILENT}))]
+                     reasons=POLICY_REASONS | {Reason.AUDIO_INPUT_ABSENT, Reason.ROOM_MIC_NOT_ALLOWED, Reason.AUDIO_BUSY, Reason.SOUND_TAP_ABSENT,
+                                        Reason.SOUND_RATE_TOO_HIGH, Reason.SOUND_NONE_RECEIVED, Reason.SOUND_STARTED_SILENT})]
 
 
 __all__ = ["Analysis", "AudioError", "AudioRun", "analyse", "build_audio_tools", "capture_locks", "clear_room_mic_yes", "stimulus_lock"]

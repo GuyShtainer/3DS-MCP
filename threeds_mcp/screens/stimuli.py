@@ -38,10 +38,20 @@ from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
 from threeds_mcp.run.transcript import RecordError
 from threeds_mcp.screens.audio import stimulus_lock
-from threeds_mcp.screens.consent import STIMULI_FLAG, STIMULI_MAX_SECONDS, flag_yes, run_name_of
+from threeds_mcp.screens.consent import (
+    POLICY_REASONS,
+    STIMULI_FLAG,
+    STIMULI_MAX_SECONDS,
+    flag_yes,
+    installed_policy,
+    policy_refusal,
+    run_name_of,
+)
+from threeds_mcp.server.answers import under_keeper
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.unattended.policy import Policy
 
 MIN_SECONDS_EXCLUSIVE = 0.0  # seconds is above this and at most STIMULI_MAX_SECONDS (60 s)
 TONE_HZ_MIN = 20
@@ -160,13 +170,18 @@ def build_stimuli_tools(
     sources: Callable[[], Sequence[str]] = default_put_sources,
     clock: Callable[[], float] = time.time,
     monotonic: Callable[[], float] = time.monotonic,
+    policy: Callable[[], Policy] = installed_policy,
+    now: Callable[[], dt.datetime] = dt.datetime.now,
 ) -> list[ToolSpec]:
     """The ``n3ds_show_picture`` and ``n3ds_play_sound`` specs bound to ``console`` (its ``run`` and ``calibration``).
 
     ``runner`` runs every command (injected by the tests), ``which`` finds ``qrencode``, ``directory`` returns the state
-    folder, ``sources`` the host folders a file may be read from besides the run folder."""
+    folder, ``sources`` the host folders a file may be read from besides the run folder. Under a keeper ``policy`` and
+    ``now`` (local time) decide instead of the run's yes."""
 
-    def need_yes(seconds: float) -> ToolResult | None:
+    async def need_yes(seconds: float) -> ToolResult | None:
+        if await under_keeper(getattr(console, "guard", None)):
+            return policy_refusal(policy, now, getattr(console, "console_id", "n1"), "stimuli", seconds)
         if flag_yes(directory(), STIMULI_FLAG, run_name_of(console)):
             return None
         return refused(Reason.BAD_ARGUMENT, f"your Mac's second screen goes full screen for {seconds:g} s: Guy must say yes first "
@@ -224,7 +239,8 @@ def build_stimuli_tools(
         -fs. Pass exactly one of file (an absolute path to a picture in the run folder or a put_sources folder) or qr_text (1 to 256 characters,
         made into a QR picture with qrencode when it is installed). REFUSED display_absent until the calibration's stimuli_display
         (1 to 8, the display to use; 0 = none) is set. The Mac's screen is taken over for that time, so it is REFUSED unless Guy
-        said yes for this run (n3ds_sitting_consent with what="stimuli"). Nothing is sent to the console."""
+        said yes for this run (n3ds_sitting_consent with what="stimuli"); unattended, the policy's stimuli switch and quiet hours decide.
+        Nothing is sent to the console."""
         for name, value in (("file", file), ("qr_text", qr_text)):
             if not isinstance(value, str):
                 return refused(Reason.BAD_ARGUMENT, f"{name} is text")
@@ -234,7 +250,7 @@ def build_stimuli_tools(
             return refused(Reason.BAD_ARGUMENT, f"qr_text is 1 to {QR_MAX_CHARS} characters, no NUL")
         if not _seconds_ok(seconds):
             return refused(Reason.BAD_ARGUMENT, f"seconds is above 0 and at most {STIMULI_MAX_SECONDS:g}")
-        if (no := need_yes(float(seconds))) is not None:
+        if (no := await need_yes(float(seconds))) is not None:
             return no
         display = _display_of(console)
         if display < 1:
@@ -292,7 +308,7 @@ def build_stimuli_tools(
         """Play a sound through the Mac's speakers for 0 to 60 s (default 3) with ffplay -nodisp -autoexit. Pass exactly one of file
         (an absolute path to a sound in the run folder or a put_sources folder; at most the first seconds of it play) or tone_hz (a sine tone of 20 to
         20000 Hz, written to the run folder first). REFUSED unless Guy said yes for this run (n3ds_sitting_consent with
-        what="stimuli"). Nothing is sent to the console."""
+        what="stimuli"); unattended, the policy's stimuli switch and quiet hours decide. Nothing is sent to the console."""
         if not isinstance(file, str):
             return refused(Reason.BAD_ARGUMENT, "file is text")
         if isinstance(tone_hz, bool) or not isinstance(tone_hz, int):
@@ -303,7 +319,7 @@ def build_stimuli_tools(
             return refused(Reason.BAD_ARGUMENT, f"tone_hz is {TONE_HZ_MIN} to {TONE_HZ_MAX}")
         if not _seconds_ok(seconds):
             return refused(Reason.BAD_ARGUMENT, f"seconds is above 0 and at most {STIMULI_MAX_SECONDS:g}")
-        if (no := need_yes(float(seconds))) is not None:
+        if (no := await need_yes(float(seconds))) is not None:
             return no
         player = need_player()
         if not isinstance(player, str):
@@ -340,9 +356,9 @@ def build_stimuli_tools(
 
     return [
         ToolSpec("n3ds_show_picture", n3ds_show_picture, Kind.LOCAL, n3ds_show_picture.__doc__ or "", stimulus_budget, read_only=False,
-                 reasons=frozenset({Reason.DISPLAY_ABSENT, Reason.AUDIO_BUSY})),
+                 reasons=POLICY_REASONS | {Reason.DISPLAY_ABSENT, Reason.AUDIO_BUSY}),
         ToolSpec("n3ds_play_sound", n3ds_play_sound, Kind.LOCAL, n3ds_play_sound.__doc__ or "", stimulus_budget, read_only=False,
-                 reasons=frozenset({Reason.AUDIO_BUSY})),
+                 reasons=POLICY_REASONS | {Reason.AUDIO_BUSY}),
     ]  # fmt: skip
 
 
