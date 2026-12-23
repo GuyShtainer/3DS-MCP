@@ -49,3 +49,34 @@ def test_au3fix_m2_the_glue_answers_the_swaps_stop_question_from_the_same_guard(
     text = SRC.read_text()
     assert "int fsseq_stop_now(void)" in text
     assert "McpMain_SwapBegin() ? 0 : 1" in text
+
+
+# AU3c (G21, G22): the orders that could cost a module file
+def _code(name):
+    import re
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", "", (SRC.parent / name).read_text(), flags=re.S)
+    return text
+
+
+def test_au3c_g21_the_recovery_knows_the_trial_before_it_looks_and_the_new_command_layer_after_the_wipe():
+    code = _code("mcp_work.c")
+    body = code[code.index("static bool start_link("):code.index("static void stop_check(")]
+    order = ["fsseq_set_trial(&g_mcp_trial)", "McpMain_SwapBegin()", "fsseq_recover(", "cmd_update_stale()", "memset(&g_cmd, 0",
+             "cmd_fs_attach(&g_cmd", "cmd_fs_set_trial(&g_cmd, &g_mcp_trial", "McpNet_Start("]
+    at = [body.index(x) for x in order]
+    assert at == sorted(at)
+    titles = body.index("#ifdef MCP_TITLES")
+    assert body.index("cmd_fs_set_trial(") < titles  # not inside another switch's block
+
+
+def test_au3c_g22_one_owner_for_the_trials_start_and_timer():
+    users = {"trial_init": set(), "trial_deadline_step": set(), "trial_set_ready": set()}
+    for path in SRC.parent.glob("*.[ch]"):
+        for name in users:
+            if name + "(" in _code(path.name):
+                users[name].add(path.name)
+    assert users == {"trial_init": {"mcp_early.c"}, "trial_deadline_step": {"mcp_early.c"}, "trial_set_ready": {"mcp_work.c"}}
+    code = _code("mcp_work.c")
+    assert code.count("trial_set_ready(") == 1
+    before = code[:code.index("trial_set_ready(")]
+    assert before.rindex("if (!ready &&") < before.rindex("ready = true;")

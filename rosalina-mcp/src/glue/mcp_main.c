@@ -774,6 +774,13 @@ void McpMain_Request(u32 req)
     (void)svcSignalEvent(g_work_event);
 }
 
+#ifdef MCP_AUTO_UPDATE
+bool McpMain_AutoOn(void)
+{
+    return g_ini.auto_update != 0u; /* only mcp_work writes g_ini, and only it calls this: no lock */
+}
+#endif
+
 /* Writes tmp as /luma/mcp/mcp.ini through the two-file replace; on success it becomes the running copy. 0 = saved. */
 static int save_ini(const McpIni *tmp)
 {
@@ -788,6 +795,9 @@ static int save_ini(const McpIni *tmp)
         g_ini = *tmp;
         plat_unlock();
         auto_cfg(tmp, MCP_FLOOR_DEFAULT, &g_cfg);
+#ifdef MCP_AUTO_UPDATE
+        cmd_fs_set_trial_auto(McpWork_Cmd(), tmp->auto_update); /* AU3c: STATUS shows the bit at once, whoever saved */
+#endif
     }
     return rc;
 }

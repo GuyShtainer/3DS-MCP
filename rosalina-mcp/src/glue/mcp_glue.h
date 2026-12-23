@@ -88,6 +88,9 @@ void McpMain_RequestUpdate(u32 req, const u8 sha4[4]); /* S2: MCP_REQ_UPDATE_USE
 bool McpMain_SwapBegin(void);       /* UPD-SWAP: before a module file swap; false = the stop flag is set, skip it (the next start recovers) */
 void McpMain_SwapEnd(void);         /* UPD-SWAP: after it, whatever the result */
 void McpMain_ServeRequests(void);  /* mcp_work, every pass */
+#ifdef MCP_AUTO_UPDATE
+bool McpMain_AutoOn(void);          /* mcp_work only: auto_update of the settings as last read or saved */
+#endif
 void McpMain_GetIni(McpIni *out);  /* a copy of the settings as last read or saved (the page's lines) */
 const GrantList *McpMain_Grants(void); /* the granted folders; read-only, may change between two reads (a shown line can be stale) */
 bool McpMain_LinkRunning(void);    /* up or on its way (ready, waiting for Wi-Fi, listen failed, starting, settling, released) */

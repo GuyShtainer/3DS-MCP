@@ -248,6 +248,9 @@ static bool start_link(bool from_page)
     memset(&g_journal, 0, sizeof g_journal);
     (void)journal_load(&g_journal, boot);
     memset(&rep, 0, sizeof rep);
+#ifdef MCP_AUTO_UPDATE
+    fsseq_set_trial(&g_mcp_trial); /* AU3c: before the recovery and cmd_update_stale, the two calls that would move or delete module files under an open trial */
+#endif
     if (McpMain_SwapBegin()) /* UPD-SWAP: false = the console is going off; the journal stays and the next start recovers */
     {
         (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
@@ -269,6 +272,9 @@ static bool start_link(bool from_page)
 #endif
     g_cmd.journal = &g_journal;
     cmd_fs_attach(&g_cmd, &g_fs, cfg->perm_bits); /* B0: every link start; job arena taken per job, allow_write = mcp.ini perm bit 0 */
+#ifdef MCP_AUTO_UPDATE
+    cmd_fs_set_trial(&g_cmd, &g_mcp_trial, McpMain_AutoOn()); /* AU3c: at every link start, because g_cmd was wiped above; never trial_init here */
+#endif
 #ifdef MCP_TITLES
     cmd_title_init(&g_cmd, &g_title);
     {
@@ -351,6 +357,18 @@ static void stop_check(void)
 }
 
 #ifdef MCP_AUTO_UPDATE
+/* AU3c: every pass. READY starts the trial's 3 minutes, once per boot. trial_deadline_step is never called here: an ask this thread
+ * took would never reach the frozen thread that restarts the console. */
+static void trial_tick(void)
+{
+    static bool ready;
+    if (!ready && McpMain_State(NULL) == MCP_LINK_READY)
+    {
+        ready = true;
+        trial_set_ready(&g_mcp_trial, McpFrozen_NowMs());
+    }
+}
+
 /* AU3b2: the frozen McpWork_ThreadMain (mcp_early.c) ends with this call, after the trial check; the loop below is the same. */
 void Mcp_StartWork(void)
 {
@@ -375,6 +393,9 @@ void McpWork_ThreadMain(void)
         McpMain_SleepTick();
         McpPlat_WorkTick();
         McpMain_ServeRequests();
+#ifdef MCP_AUTO_UPDATE
+        trial_tick();
+#endif
         McpArm_Tick();
         if (g_started && !g_stopping && !McpNet_Running()) /* the page turned the link off (or mcp_net ended on low memory) */
         {
