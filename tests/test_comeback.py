@@ -20,6 +20,9 @@ from threeds_mcp.input import input_specs
 from threeds_mcp.input.tools import MAX_GAP_MS, play_budget
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.link.client import LinkError, LinkNotPaired
+from threeds_mcp.screens.image import Pixels
+from threeds_mcp.screens.service import Screens
 from threeds_mcp.server.results import Reason, Refused
 
 pytestmark = pytest.mark.anyio
@@ -217,7 +220,7 @@ async def test_the_budget_is_a_function_of_away_s_and_covers_both_presses(isolat
         spec = next(s for s in comeback_tools(g) if s.name == "n3ds_home_and_back")
         home = play_budget([199, MAX_GAP_MS]).deadline_s
         reads = 10.0 + 30.0 + 10 * (0.5 + 1.0) + 1.0  # rsp 1.0 s, halt 0.5 s in the rig's calibration
-        fixed = 2 * home + 2 * 1.5 + reads + 2 * 1.0 + 3 * 0.35 + 2.0
+        fixed = 2 * home + 2 * 1.5 + reads + 2 * 1.0 + 3 * 0.35 + 2 * 6.0 + 2.0  # 2 * 6.0: a picture of each screen after a failed read
         assert spec.budget_for({"away_s": 60}).deadline_s == pytest.approx(60 + fixed)
         assert spec.budget_for({"away_s": 1}).deadline_s == pytest.approx(1 + fixed)
         assert spec.requires_flag == "gdb_attach"
@@ -404,3 +407,107 @@ async def test_a_read_that_fails_after_a_home_press_is_unknown_and_latches(isola
             assert g.rig.guard.latch_calls
         else:
             assert text.startswith("FAILED gdb_unavailable") and g.rig.guard.latch_calls == [], text
+
+
+# ---- the look at the screens after a failed read (the user's rule of 2026-12-23)
+PICTURE = Pixels(4, 2, bytes(range(24)))
+
+
+class Look:
+    """A ``shot``: ``answers`` maps a screen to an exception to raise, or ``"hang"``; every other screen gives a picture."""
+
+    def __init__(self, **answers):
+        self.answers, self.asked = answers, []
+
+    async def __call__(self, screen: str, deadline_s: float) -> Pixels:
+        self.asked.append(screen)
+        answer = self.answers.get(screen)
+        if answer == "hang":
+            await comeback.anyio.sleep_forever()
+        if answer is not None:
+            raise answer
+        return PICTURE
+
+
+async def _read_fails(g, monkeypatch, tmp_path, look, *, after: int, how=None):
+    """Run the tool with the debugger silent from the ``after``-th HOME press on; the gate's own result and text."""
+    seed(g)
+    g.stub.frame_ticks = True
+    g.rig.console.screens = Screens(shots_dir=lambda: tmp_path / "shots")
+    real = comeback.front.read_frame
+
+    async def read(*args):
+        if len(g.rig.guard.plays) >= after:
+            raise how or comeback.GdbError("the debugger did not answer")
+        return await real(*args)
+
+    monkeypatch.setattr(comeback.front, "read_frame", read)
+
+    async def on_play(guard, number):
+        g.stub.frame_ticks = False
+
+    g.rig.guard.on_play = on_play
+    h = harness(g, comeback_tools(g, shot=look))
+    return await h.mcp.call_tool("n3ds_home_and_back", {"app": "testapp"})
+
+
+@pytest.mark.parametrize("after", [1, 2])
+@pytest.mark.parametrize("how", [None, Refused(Reason.BAD_ARGUMENT, "the read was refused")])
+async def test_a_failed_read_after_a_press_with_both_pictures_is_failed_and_carries_them(isolated_env, monkeypatch, tmp_path, after, how):
+    async with gdb_rig(state_dir()) as g:
+        look = Look()
+        result = await _read_fails(g, monkeypatch, tmp_path, look, after=after, how=how)
+        text = result.content[0].text
+        assert text.startswith("FAILED bad_argument" if how else "FAILED gdb_unavailable"), text
+        assert f"{after} HOME press" in text and "picture of each screen is attached" in text and "ask the user" in text, text
+        assert [block.type for block in result.content] == ["text", "image", "image"] and look.asked == ["top", "bottom"]
+        assert len(list((tmp_path / "shots").glob("shot-after-home-*.png"))) == 2
+        assert len(g.rig.guard.plays) == after and g.rig.guard.latch_calls == []
+
+
+@pytest.mark.parametrize("answers", [
+    {"top": LinkNotPaired("no link key")}, {"top": LinkError("torn")}, {"bottom": LinkError("torn")}, {"bottom": "hang"}, {"top": OSError("gone")},
+])  # fmt: skip
+async def test_a_failed_read_without_both_pictures_is_unknown_and_latches(isolated_env, monkeypatch, tmp_path, answers):
+    monkeypatch.setattr(comeback, "LOOK_PICTURE_S", 0.05)  # only the hanging picture waits for it
+    async with gdb_rig(state_dir()) as g:
+        result = await _read_fails(g, monkeypatch, tmp_path, Look(**answers), after=1)
+        text = result.content[0].text
+        assert text.startswith("LATCH SET") and "UNKNOWN gdb_unavailable" in text and "may be suspended" in text, text
+        assert "attached" not in text and len(result.content) == 1 and g.rig.guard.latch_calls
+
+
+async def test_pictures_that_cannot_be_stored_are_no_pictures(isolated_env, monkeypatch, tmp_path):
+    (tmp_path / "shots").write_text("a file where the folder should be")
+    async with gdb_rig(state_dir()) as g:
+        result = await _read_fails(g, monkeypatch, tmp_path, Look(), after=1)
+        assert "UNKNOWN gdb_unavailable" in result.content[0].text and g.rig.guard.latch_calls
+
+
+async def test_no_picture_is_taken_before_a_press(isolated_env, monkeypatch, tmp_path):
+    async with gdb_rig(state_dir()) as g:
+        look = Look()
+        result = await _read_fails(g, monkeypatch, tmp_path, look, after=0)
+        assert result.content[0].text.startswith("FAILED gdb_unavailable") and look.asked == [] and g.rig.guard.plays == []
+
+
+async def test_no_picture_is_taken_when_no_read_failed(isolated_env):
+    look = Look()
+    async with gdb_rig(state_dir()) as g:
+        seed(g)
+        g.stub.frame_ticks = True
+
+        async def on_play(guard, number):
+            g.stub.frame_ticks = number == 2
+
+        g.rig.guard.on_play = on_play
+        text = await harness(g, comeback_tools(g, shot=look)).text("n3ds_home_and_back", app="testapp")
+        assert text.startswith("OK") and look.asked == [], text
+
+
+async def test_a_halt_that_ran_out_is_unknown_even_with_pictures(isolated_env, monkeypatch, tmp_path):
+    """The app may still be halted by the debugger: a picture does not show that, so it is not a failed read."""
+    async with gdb_rig(state_dir()) as g:
+        look = Look()
+        result = await _read_fails(g, monkeypatch, tmp_path, look, after=1, how=HaltExpired(1.0, True))
+        assert "UNKNOWN deadline" in result.content[0].text and look.asked == [] and g.rig.guard.latch_calls

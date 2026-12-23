@@ -422,7 +422,7 @@ def build_wiring(
         *build_hold_tools(client, console.calibration, hush_check=service.check_hush, shot=link_picture),  # AT1b, AT2
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
                         radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens, lambda: _shot_noise(console))),
-        *build_comeback_tools(client, console.calibration, arming, link_hooks),
+        *build_comeback_tools(client, console.calibration, arming, link_hooks, shot=link_picture),
         *build_inspect_tools(client, debug, console.calibration),
         *build_wait_value_tool(client, console.calibration, hush_check=service.check_hush),  # AT3
         *build_break_tools(client, debug, console.calibration, WatchBook(), effects),  # N8: one book per wiring (one client, so one per console)

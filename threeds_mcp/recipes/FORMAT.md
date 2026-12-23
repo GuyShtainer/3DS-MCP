@@ -155,7 +155,9 @@ do = "home_back"             # n3ds_home_and_back: HOME, then the same app again
 away_s = 5
 ```
 
-A `home_back` whose reads fail after a HOME press is UNKNOWN and latches (the app may be suspended). One whose frames stand
+A `home_back` whose reads fail after a HOME press is FAILED with a picture of each screen when the link can take them, so the
+recipe stops and the pictures show where the console is; without both pictures it is UNKNOWN and latches (the app may be
+suspended). One whose frames stand
 still after the second press is FAILED, and the app is left suspended.
 
 ## A whole recipe
