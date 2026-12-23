@@ -80,3 +80,30 @@ def test_au3c_g22_one_owner_for_the_trials_start_and_timer():
     assert code.count("trial_set_ready(") == 1
     before = code[:code.index("trial_set_ready(")]
     assert before.rindex("if (!ready &&") < before.rindex("ready = true;")
+
+
+# AU3c step 3: the page's keep and go back, and the hashes, hold the trial lock for long: the busy flag stands around each
+def _function(code, head):
+    body = code[code.index(head):]
+    return body[:body.index("\n}\n")]
+
+
+def test_au3c_g23_keep_and_go_back_run_between_busy_on_and_off_and_the_restart_is_asked_last():
+    code = _code("mcp_work.c")
+    body = _function(code, "void McpWork_TrialRequest(bool keep)")
+    order = ["cmd_fs_set_trial_busy(&g_cmd, 1)", "trial_page_keep(", "trial_page_go_back(", "cmd_fs_set_trial_busy(&g_cmd, 0)",
+             "trial_look(", "__atomic_store_n(&g_mcp_ask_now, 1u, __ATOMIC_SEQ_CST)"]
+    at = [body.index(x) for x in order]
+    assert at == sorted(at) and body.count("cmd_fs_set_trial_busy(") == 2
+    assert code.count("trial_page_keep(") == 1 and code.count("trial_page_go_back(") == 1
+    look = _function(code, "static void trial_look(u8 note)")
+    busy = look[look.index("cmd_fs_set_trial_busy(&g_cmd, 1)"):look.index("cmd_fs_set_trial_busy(&g_cmd, 0)")]
+    assert busy.count("good_copy(") == look.count("good_copy(") == 2
+    start = code[code.index("static bool start_link("):]
+    assert start.index("cmd_fs_set_trial(") < start.index("trial_look(0u)") < start.index("McpNet_Start(")
+
+
+def test_au3c_a_press_that_was_not_physical_can_only_take_rights_away():
+    body = _function(_code("mcp_main.c"), "void McpMain_ServeRequests(void)")
+    assert "t.auto_update = (t.auto_update == 0u && !narrow) ? 1u : 0u;" in body
+    assert "!(narrow && page_preset_widens(&t))" in body
