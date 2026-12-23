@@ -818,6 +818,15 @@ class GuardEngine:
                 self._note("lease ended")
             self._lease_until = None
 
+    def neutral_if_idle(self) -> bool:
+        """Ask for the neutral tail again on THIS console, from the next tick; nothing is sent or stopped while a script
+        plays on it (False). The keeper's retry after a send that failed."""
+        with self._lock:
+            if self._play is not None:
+                return False
+            self._start_tail()
+            return True
+
     # -- playing -----------------------------------------------------------------
     def start_play(self, steps: object, owner: int | None = None) -> tuple[_Play | None, str]:
         """Validate and start a script; return ``(play, "")`` or ``(None, error)``.
