@@ -1,0 +1,432 @@
+"""One-way screens: a look before each press outside an app (brief UN-U2d; UNATTENDED-PLAN 6.1 row W2).
+
+Each test names the change that must turn it red. Every id, path and picture here is made up.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from tests.fakes.calibration import loaded
+from tests.fakes.console import make_rig
+from tests.fakes.guard import FakeGuard
+from tests.link.conftest import fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
+from tests.link.test_m5_1 import ArmRig, sent_frames  # noqa: F401 - fixture
+from tests.server_helpers import CALIBRATED, Harness
+from tests.test_gate_run_step import tag
+from tests.test_unattended_gate import keeper_guard
+from tests.test_unattended_policy import FIXTURE, TITLE_ID, TODAY
+from threeds_mcp.config import state_dir
+from threeds_mcp.input.tools import play_budget
+from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
+from threeds_mcp.screens.image import Pixels, Region, downscale, encode_png
+from threeds_mcp.screens.templates import TemplateStore
+from threeds_mcp.screens.tools import ImageResult
+from threeds_mcp.script import Step
+from threeds_mcp.server import gate as gate_module
+from threeds_mcp.server.app import assemble
+from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, ServerIdentity
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok
+from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.unattended import policy as pol
+from threeds_mcp.unattended.oneway import OneWay
+
+pytestmark = pytest.mark.anyio
+LISTED, UNLISTED = int(TITLE_ID, 16), 0x000400000F3DE701
+TOUCH = [Step(ms=100, touch=(160, 120))]
+PRESS_A = [Step(("A",), 100)]
+TWO_A = [Step(("A",), 100), Step(ms=200), Step(("A",), 100)]
+SWIPE = [Step(ms=17, touch=(x, 100)) for x in (20, 60, 100, 140, 180)]
+HOME = [Step(("HOME",), 100)]
+HOME_AND_A = [*HOME, Step(ms=200), Step(("A",), 100)]
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def plain(shade: int, width: int = 320, height: int = 240) -> Pixels:
+    return Pixels(width, height, bytes([shade]) * (width * height * 3))
+
+
+def with_notice(base: Pixels) -> Pixels:
+    """``base`` with a 40x40 notice: about 2 of mean difference over the whole screen."""
+    rows = bytearray(base.rgb)
+    for y in range(100, 140):
+        rows[(y * base.width + 100) * 3 : (y * base.width + 140) * 3] = bytes([200]) * 120
+    return Pixels(base.width, base.height, bytes(rows))
+
+
+X = plain(40)
+ONE_WAY = plain(160)
+
+
+@dataclass
+class FakeConsole:
+    """What the console answers to a look, and the gate's link service around it."""
+
+    title: int | None = 0
+    lower: Pixels = X
+    gone: bool = False  # the whole link call fails
+    no_picture: bool = False  # what ``ArmLink.look`` gives for a torn shot
+    looks: int = 0
+    pictures: int = 0
+
+    async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome:
+        return ArmOutcome("none")
+
+    async def look(self, session: GateSession, wants_picture):
+        self.looks += 1
+        if self.gone:
+            return None
+        if not wants_picture(self.title):
+            return Look(self.title, None)
+        self.pictures += 1
+        return Look(self.title, None if self.no_picture else {"top": plain(10, 400), "bottom": self.lower})
+
+
+@dataclass
+class Bench:
+    h: Harness
+    console: FakeConsole
+    oneway: OneWay
+    saved: Path
+    now: list[float]
+    script: list[Step]
+    shown_as: list[tuple[str, Pixels]]
+
+    async def show(self) -> None:
+        assert (await self.h.text("n3ds_screen")).startswith("OK")
+
+    async def press(self, script: list[Step] = TOUCH) -> str:
+        self.script[:] = script
+        return await self.h.text("n3ds_t_script")
+
+    @property
+    def plays(self) -> int:
+        return len(self.h.rig.guard.plays)
+
+
+def bench(guard: FakeGuard | None = None, *, save: bool = True, load=None) -> Bench:
+    """The real gate and a real ``OneWay``; the tools carry our bodies, the switch table lets everything pass."""
+    script: list[Step] = []
+    console, now = FakeConsole(), [1000.0]
+    shown_as: list[tuple[str, Pixels]] = []  # what the screen tool returns instead of the lower screen
+    specs: dict[str, ToolSpec] = {}
+
+    async def t_script(session: GateSession) -> ToolResult:
+        outcome = await session.play(script)
+        return ok("pressed") if outcome.ok else failed(Reason.PLAY_FAILED, outcome.error)
+
+    async def screen(session: GateSession) -> ToolResult:
+        name, pixels = shown_as[0] if shown_as else ("bottom", console.lower)
+        return ImageResult(ResultClass.OK, None, "shot", {}, None, ((name, encode_png(pixels)),))
+
+    async def launch(session: GateSession) -> ToolResult:
+        return ok("launched")
+
+    async def recipe_next(session: GateSession, child: str) -> ToolResult:
+        step = await session._gate.run_step(session, specs[child], {}, tag=tag())  # noqa: SLF001 - as the recipe runner does
+        return ok(f"step: {step.result.cls.name} {step.result.reason.value if step.result.reason else ''} {step.result.text}")
+
+    for name, body in (("n3ds_t_script", t_script), ("n3ds_screen", screen), ("n3ds_launch", launch), ("n3ds_recipe_next", recipe_next)):
+        specs[name] = ToolSpec(name, body, Kind.CONSOLE, f"test {name}", play_budget([100]))
+    directory = state_dir()
+    saved = directory / "oneway"
+    if save:
+        TemplateStore(saved).save("update-notice", "bottom", Region(0, 0, 320, 240), ONE_WAY)
+    rig = make_rig(loaded(directory, CALIBRATED), fence_allow_all=True)
+    rig.console.guard = rig.guard = guard or keeper_guard()
+    registry, gate = assemble(rig.console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=list(specs.values()),
+                              directory=directory, console_id="n1")  # fmt: skip
+    gate.bind_validator(registry.validate_args)
+    passes = {"check.return_value": None, "check_switch.return_value": None}
+    gate.switches = MagicMock(first_setup=AsyncMock(return_value=None), check_combo=AsyncMock(return_value=None), **passes)
+    gate.arm_link = console
+    policy = pol.parse_policy(FIXTURE, today=TODAY, draft=True)
+    gate.oneway = OneWay(load or (lambda: policy), TemplateStore(saved), clock=lambda: now[0])
+    return Bench(Harness(rig, registry, gate, registry.build_mcp()), console, gate.oneway, saved, now, script, shown_as)
+
+
+def look_first(reply: str) -> bool:
+    return reply.startswith("REFUSED look_first")
+
+
+async def test_a_look_serves_one_press():
+    """Red when the look is not used up."""
+    b = bench()
+    await b.show()
+    assert (await b.press()).startswith("OK") and b.plays == 1
+    assert look_first(await b.press()) and b.plays == 1
+
+
+async def test_w2a_a_saved_one_way_screen_is_never_pressed():
+    """Red when the comparison with the saved screens is skipped."""
+    b = bench()
+    b.console.lower = ONE_WAY
+    await b.show()
+    reply = await b.press()
+    assert reply.startswith("REFUSED one_way_screen") and "update-notice" in reply and b.plays == 0, reply
+
+
+async def test_w2b_a_screen_that_changed_is_shown_first():
+    """Red when a mean over the whole screen is used, or the refusal's picture is not noted."""
+    b = bench()
+    await b.show()
+    b.console.lower = with_notice(X)
+    b.script[:] = TOUCH
+    result = await b.h.call("n3ds_t_script")
+    text = result.content[0].text
+    assert look_first(text) and "worst block 160.0" in text and b.plays == 0, text
+    assert [block.type for block in result.content].count("image") == 2
+    assert (await b.press()).startswith("OK") and b.plays == 1
+
+
+@pytest.mark.parametrize("how", ["gone", "no_picture"], ids=["the call fails", "no whole picture"])
+async def test_w2c_no_picture_is_never_the_same_picture(how):
+    """Red when a missing picture reads as "the same"."""
+    b = bench()
+    await b.show()
+    setattr(b.console, how, True)
+    reply = await b.press()
+    assert look_first(reply) and "could not be read" in reply and b.plays == 0, reply
+
+
+async def test_w2d_with_no_saved_screen_nothing_is_pressed_and_no_picture_taken():
+    """Red when an empty store lets a press through."""
+    b = bench(save=False)
+    await b.show()
+    reply = await b.press()
+    assert reply.startswith("REFUSED first_setup_missing") and "OW-1" in reply, reply
+    assert (b.plays, b.console.pictures) == (0, 0)
+
+
+@pytest.mark.parametrize("damage", ["cut", "crop"])
+async def test_w2d_a_damaged_saved_screen_is_named_never_skipped(damage):
+    """Red when the damaged one is skipped."""
+    b = bench()
+    if damage == "cut":
+        TemplateStore(b.saved).save("zz-format", "bottom", Region(0, 0, 320, 240), plain(90))
+        png = b.saved / "zz-format.png"
+        png.write_bytes(png.read_bytes()[:40])
+    else:
+        TemplateStore(b.saved).save("zz-format", "bottom", Region(0, 0, 40, 40), plain(90))
+    await b.show()
+    reply = await b.press()
+    assert reply.startswith("REFUSED first_setup_missing") and "zz-format" in reply and b.plays == 0, reply
+
+
+@pytest.mark.parametrize(
+    ("script", "said"),
+    [(TWO_A, "one touch or one A per call"), (SWIPE, ""), (HOME_AND_A, "HOME first")],
+    ids=["two presses", "a swipe is one", "HOME then A"],
+)
+async def test_w2e_one_protected_hold_per_call(script, said):
+    """Red when steps are counted instead of holds, or HOME is not seen."""
+    b = bench()
+    await b.show()
+    reply = await b.press(script)
+    if said:
+        assert reply.startswith("REFUSED bad_argument") and said in reply and b.plays == 0, reply
+    else:
+        assert reply.startswith("OK") and b.plays == 1, reply
+
+
+async def test_other_buttons_need_no_look():
+    """Red when every press looks."""
+    b = bench()
+    assert (await b.press([Step(("DOWN",), 100), Step(ms=200), Step(("B",), 100)])).startswith("OK")
+    assert (b.plays, b.console.looks) == (1, 0)
+
+
+async def arrive(b: Bench) -> None:
+    """This server sees the listed app arrive: a reading of 0 (refused, nothing shown yet), then the title."""
+    assert look_first(await b.press())
+    b.console.title = LISTED
+
+
+async def test_w2f_a_listed_app_seen_to_arrive_is_pressed_with_no_picture():
+    """Red when the rule for a listed app goes."""
+    b = bench()
+    await arrive(b)
+    pictures = b.console.pictures
+    for count in (1, 2):
+        assert (await b.press(TWO_A)).startswith("OK") and b.plays == count
+    assert b.console.pictures == pictures
+
+
+async def test_the_same_app_behind_home_is_not_in_front():
+    """Red when the title alone counts as in front."""
+    b = bench()
+    await arrive(b)
+    assert (await b.press()).startswith("OK")
+    assert (await b.press(HOME)).startswith("OK")
+    b.now[0] += 7
+    assert look_first(await b.press()) and b.plays == 2
+
+
+async def test_a_title_read_soon_after_home_is_used_for_nothing():
+    """Red when the 6 s are not kept."""
+    b = bench()
+    assert (await b.press(HOME)).startswith("OK")
+    b.now[0] += 2
+    assert look_first(await b.press())
+    b.console.title, b.console.lower = LISTED, with_notice(X)
+    b.now[0] += 5
+    assert look_first(await b.press()) and b.plays == 1
+
+
+@pytest.mark.parametrize("from_home", [False, True], ids=["first call", "right after HOME"])
+@pytest.mark.parametrize(("title", "plays"), [(LISTED, True), (UNLISTED, False)], ids=["listed", "unlisted"])
+async def test_an_app_this_server_launched_is_in_front(from_home, title, plays):
+    """Red when the launch counts for any app, or does not end the wait after HOME."""
+    b = bench()
+    if from_home:
+        assert (await b.press(HOME)).startswith("OK")
+    assert (await b.h.text("n3ds_launch")).startswith("OK")
+    b.console.title = title
+    reply = await b.press()
+    assert reply.startswith("OK") if plays else look_first(reply), reply
+
+
+async def test_a_launch_inside_a_step_counts_too():
+    """Red when only the agent's own launch is noted."""
+    b = bench()
+    assert "step: OK" in await b.h.text("n3ds_recipe_next", child="n3ds_launch")
+    b.console.title = LISTED
+    assert (await b.press()).startswith("OK")
+
+
+async def test_a_step_cannot_look():
+    """Red when the tag is not read."""
+    b = bench()
+    await b.show()
+    b.script[:] = PRESS_A
+    reply = await b.h.text("n3ds_recipe_next", child="n3ds_t_script")
+    assert "step: REFUSED look_first" in reply and "call of its own" in reply, reply
+    assert (b.plays, b.console.pictures) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [("bottom", downscale(X, 2)), ("top", plain(40, 400)), None],
+    ids=["a smaller copy", "the upper screen alone", "a group member's picture"],
+)
+async def test_what_does_not_count_as_a_look(shown):
+    """Red when any image is noted."""
+    b = bench()
+    if shown is None:
+        assert "step: OK" in await b.h.text("n3ds_recipe_next", child="n3ds_screen")
+    else:
+        b.shown_as.append(shown)
+        await b.show()
+    reply = await b.press()
+    assert look_first(reply) and "was shown yet" in reply and b.plays == 0, reply
+
+
+async def test_a_window_press_never_looks_and_forgets():
+    """Red when the mode is not read."""
+    b = bench(FakeGuard(), save=False)
+    b.oneway.note_shown(X)
+    assert (await b.press()).startswith("OK")
+    assert (b.plays, b.console.looks, b.oneway._shown) == (1, 0, None)  # noqa: SLF001
+
+
+async def test_an_unreadable_policy_refuses_before_any_look():
+    """Red when the press goes on without the list of apps."""
+
+    def gone() -> pol.Policy:
+        raise pol.PolicyError("expired", "expires: that day has passed")
+
+    b = bench(load=gone)
+    reply = await b.press()
+    assert reply.startswith("REFUSED policy_refused") and "expired" in reply, reply
+    assert (b.plays, b.console.looks) == (0, 0)
+
+
+@pytest.mark.parametrize(("tool", "goes"), [("n3ds_screen", False), ("n3ds_t_script", True)], ids=["a real tool", "a test tool"])
+async def test_with_no_record_a_real_tool_may_not_press(tool, goes):
+    """Red when a server with no ``OneWay`` lets a listed tool press."""
+    b = bench()
+    b.h.gate.oneway = None
+
+    async def presses(session: GateSession) -> ToolResult:
+        await session.play(PRESS_A)
+        return ok("pressed")
+
+    if tool == "n3ds_screen":
+        b.h.registry._specs[tool] = ToolSpec(tool, presses, Kind.CONSOLE, "test", play_budget([100]))  # noqa: SLF001
+        b.h.mcp = b.h.registry.build_mcp()
+    b.script[:] = PRESS_A
+    reply = await b.h.text(tool)
+    assert reply.startswith("OK" if goes else "REFUSED policy_refused") and b.plays == int(goes), reply
+
+
+@pytest.mark.parametrize("latch", ["update", "memory"])
+async def test_a_keepers_latch_texts_name_the_persons_step(latch, monkeypatch):
+    """Red when a keeper is told to press c in a guard window."""
+    b = bench()
+    if latch == "update":
+        monkeypatch.setattr(gate_module, "module_update_latch", lambda _d: "a module update is open")
+    else:
+        b.h.gate.memory_latch = "lost"
+    reply = await b.press()
+    assert reply.startswith("REFUSED latch_set") or "LATCH SET" in reply, reply
+    assert "person" in reply and "c in the guard" not in reply and b.plays == 0, reply
+
+
+# ---- the real link ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ["wanted", "not wanted", "torn late", "torn header"])
+async def test_the_look_over_the_link(fake, isolated_env, sent_frames, monkeypatch, case):
+    """Red when the shot is always taken, the title is another field, or a torn picture is handed on."""
+    r = ArmRig(fake, isolated_env, "--running-title", TITLE_ID)
+    if case.startswith("torn"):
+        real = link.LinkClient.shot_exact
+
+        def torn(self, *args, **kwargs):
+            got = real(self, *args, **kwargs)
+            if case == "torn late":
+                return dataclasses.replace(got, late_torn=True)
+            return dataclasses.replace(got, headers={**got.headers, "bottom": MagicMock(torn=True)})
+
+        monkeypatch.setattr(link.LinkClient, "shot_exact", torn)
+    seen: list[tuple[int | None, Look | None]] = []
+
+    async def body(session: GateSession) -> ToolResult:
+        asked: list[int | None] = []
+        got = await session._gate.arm_link.look(session, lambda title: asked.append(title) or case != "not wanted")  # noqa: SLF001
+        seen.append((asked[0], got))
+        return ok("looked")
+
+    r.h.registry.add(ToolSpec("n3ds_t_look", body, Kind.CONSOLE, "test look", play_budget([100])))
+    r.h.mcp = r.h.registry.build_mcp()
+    assert (await r.text("n3ds_t_look")).startswith("OK")
+    title, got = seen[0]
+    assert title == got.title == LISTED
+    assert (frames.T_SHOT in sent_frames) is (case != "not wanted")
+    if case == "wanted":
+        assert {name: (p.width, p.height) for name, p in got.pixels.items()} == {"top": (400, 240), "bottom": (320, 240)}
+    else:
+        assert got.pixels is None
+
+
+def test_the_built_server_holds_a_record_of_the_one_way_screens():
+    """Red when the wiring hands no ``OneWay`` to the gate."""
+    from tests.test_tool_groups import IDENT, no_neutral  # noqa: PLC0415
+    from threeds_mcp.config import ConsoleConfig, write_console_config  # noqa: PLC0415
+    from threeds_mcp.server import app  # noqa: PLC0415
+    from threeds_mcp.server.wiring import build_wiring  # noqa: PLC0415
+
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Down+Select", tools=None))
+    wiring = build_wiring(neutral=no_neutral)
+    _, gate = app.assemble_wiring(wiring, identity=IDENT)
+    assert isinstance(gate.oneway, OneWay) and gate.oneway is wiring.oneway

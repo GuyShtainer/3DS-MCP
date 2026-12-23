@@ -22,7 +22,7 @@ from threeds_mcp.link import frames
 from threeds_mcp.link.armstate import started_by_link, with_low_memory
 from threeds_mcp.link.detect import CAP_ARM
 from threeds_mcp.link.fsops import FsOps
-from threeds_mcp.server.gate import ArmOutcome, GateSession
+from threeds_mcp.server.gate import ArmOutcome, GateSession, Look
 from threeds_mcp.server.linkrun import LinkRunner
 from threeds_mcp.server.results import ok
 from threeds_mcp.unattended.toolswitch import CONFIG_CAP, LUMA_CONFIG
@@ -96,6 +96,26 @@ class ArmLink:
         if seen is None or seen.kind is not link.ResultKind.OK:
             return None
         return seen.value.delete_setting  # type: ignore[union-attr]
+
+    async def look(self, session: GateSession, wants_picture: Callable[[int | None], bool]) -> Look | None:
+        """The running title from one STATUS and, when ``wants_picture`` says so of it, both screens, on the same link call. A torn
+        or refused picture is no picture; None when the call failed (nothing is known then)."""
+
+        def read(client: link.LinkClient) -> Look:
+            title = client.status_info().running_title
+            if not wants_picture(title):
+                return Look(title, None)
+            try:
+                got = client.shot_exact(frames.SCREEN_TOP | frames.SCREEN_BOTTOM)
+            except link.LinkUnsupported:
+                return Look(title, None)
+            torn = got.late_torn or any(header.torn for header in got.headers.values())
+            return Look(title, None if torn else got.pixels)
+
+        seen = await self._link_call(session, "n3ds_arm", lambda lk, _b: lk.read_only(frames.ROLE_CONTROL, read), None)
+        if seen is None or seen.kind is not link.ResultKind.OK:
+            return None
+        return seen.value  # type: ignore[return-value]
 
     async def menu_config(self, session: GateSession) -> str | None:
         """The text of Luma's settings file on the card; None when it cannot be read."""

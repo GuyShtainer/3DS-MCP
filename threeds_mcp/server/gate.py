@@ -32,7 +32,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import anyio
 import anyio.from_thread
@@ -62,9 +62,15 @@ from threeds_mcp.server.results import (
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.unattended.toolswitch import TOOL_SWITCH, Refusal, SwitchBoard
 
+if TYPE_CHECKING:
+    from threeds_mcp.screens.image import Pixels
+    from threeds_mcp.unattended.oneway import OneWay  # it imports this module
+
 LOG = logging.getLogger("threeds_mcp.gate")
 
 JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long before the pending record is written
+LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"})  # an OK one opened an app (``OneWay``)
+LOOK_TOOLS = frozenset({"n3ds_screen", "n3ds_screenshot"})  # their pictures are what the agent was shown
 JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
 
@@ -149,6 +155,23 @@ class ArmOutcome:
     started: bool = False  # ``armed`` only: the console's answer says the LINK started the service (state 1), not that it was on already
 
 
+@dataclass(frozen=True)
+class Look:
+    """One look at the console: the running title (0: none, None: the build does not say) and, when a picture was asked for and
+    is whole, the pixels by "top" and "bottom"."""
+
+    title: int | None
+    pixels: dict[str, Pixels] | None
+
+
+class LookRefused(Refused):
+    """A ``Refused`` that hands the agent the pictures it has to look at: ``(name, png)`` pairs."""
+
+    def __init__(self, reason: Reason, text: str, images: tuple[tuple[str, bytes], ...]) -> None:
+        super().__init__(reason, text)
+        self.images = images
+
+
 class ArmService(Protocol):
     """The link's ARM for the gate; the wiring supplies it (the gate may not import ``link/`` or ``server/linkrun``)."""
 
@@ -159,6 +182,8 @@ class ArmService(Protocol):
     async def delete_setting(self, session: GateSession) -> str | None: ...
 
     async def menu_config(self, session: GateSession) -> str | None: ...
+
+    async def look(self, session: GateSession, wants_picture: Callable[[int | None], bool]) -> Look | None: ...
 
 
 @dataclass
@@ -416,7 +441,9 @@ class GateSession:
         guard = self._gate.console.guard
         if self._gate.memory_latch is not None:
             self.latch_seen = self._gate.memory_latch
-            raise Refused(Reason.LATCH_SET, "the durable latch could not be written; restart the server after c in the guard")
+            keeper = (await guard.status()).unattended
+            after = "a person clears the latch" if keeper else "c in the guard"
+            raise Refused(Reason.LATCH_SET, f"the durable latch could not be written; restart the server after {after}")
         status = await guard.status()
         self._check_status(status)
         if not status.bound:
@@ -455,7 +482,9 @@ class GateSession:
         update = module_update_latch(self._gate.directory)
         if update is not None:
             self.latch_seen = update
-            raise Refused(Reason.LATCH_SET, "nothing is pressed until the update is settled on this Mac; c in the guard does not clear it")
+            how = ("a person settles the update on this Mac; nothing is pressed until then" if status.unattended else
+                   "nothing is pressed until the update is settled on this Mac; c in the guard does not clear it")
+            raise Refused(Reason.LATCH_SET, how)
         need = 3 if getattr(self._gate.console.guard, "needs_protocol_3", False) else GUARD_PROTOCOL  # protocol 2 serves one console, n1 (B1)
         if status.protocol < need:
             raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {need}")
@@ -509,6 +538,7 @@ class GateSession:
         if link.due and self.spec.name not in HEALTH_TOOLS:
             raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_ir_health (test app) or n3ds_screenshot first")
         await self.recheck(lease_required_s)
+        await self._gate.check_one_way(self, steps)  # under a keeper a touch or an A needs a look; before any input
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
@@ -631,6 +661,7 @@ class Gate:
         self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.switches: SwitchBoard | None = None  # the unattended policy's switches, set by the wiring; None refuses every listed tool
+        self.oneway: OneWay | None = None  # the look before a press under a keeper, set by the wiring; None refuses like ``switches``
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
         self._observers: list[Observer] = []
@@ -989,6 +1020,7 @@ class Gate:
                 await self._ensure_latched(session, self._halt_note(session))
             raise
         if self.console.gdb.unconfirmed_halts == halts_before:
+            self._note_look(session, result)
             return result
         note = self._halt_note(session)
         await self._ensure_latched(session, note)
@@ -997,6 +1029,25 @@ class Gate:
         reason = result.reason or Reason.INTERNAL
         text = f"{result.text}; {note}" if result.text else note
         return self._finish(self._unknown(session, reason, text), session)
+
+    def _note_look(self, session: GateSession, result: ToolResult) -> None:
+        """Tell ``oneway`` what this call did: an app it opened (also from a step) and, for a call of the agent's own, the lower
+        screen it was handed. It never raises: the call's result stands."""
+        oneway = self.oneway
+        if oneway is None:
+            return
+        name = session.spec.name
+        try:
+            if result.cls is ResultClass.OK and name in LAUNCH_TOOLS:
+                oneway.note_launch()
+            shown = (result.cls is ResultClass.OK and name in LOOK_TOOLS) or result.reason is Reason.LOOK_FIRST
+            png = dict(getattr(result, "images", ())).get("bottom")
+            if session.call.tag is None and shown and png is not None:
+                from threeds_mcp.screens.image import decode_png  # noqa: PLC0415 - deferred: the screens import the gate
+
+                oneway.note_shown(decode_png(png))
+        except Exception:  # noqa: BLE001 - a note that fails only means the next press is asked to look again
+            LOG.exception("the one-way note failed")
 
     def _halt_note(self, session: GateSession) -> str:
         detail = self.console.gdb.unconfirmed_halt or "a halt was not confirmed as resumed"
@@ -1073,7 +1124,12 @@ class Gate:
                 return self._finish(self._unknown(session, exc.reason, f"{exc.text} (after a play was sent)"), session)
             if session.state_sent:  # a state change went out and nothing is pending: the state is known, it is not "nothing sent"
                 return self._finish(failed(exc.reason, f"{exc.text} (after a state change was sent)"), session)
-            return self._finish(refused(exc.reason, exc.text), session)
+            done = self._finish(refused(exc.reason, exc.text), session)
+            if isinstance(exc, LookRefused):
+                from threeds_mcp.screens.tools import ImageResult  # noqa: PLC0415 - deferred: the screens import the gate
+
+                return ImageResult(done.cls, done.reason, done.text, done.data, done.latch, images=exc.images)
+            return done
         except Unknown as exc:
             await self._ensure_latched(session, exc.text or exc.reason.value)
             return self._finish(self._unknown(session, exc.reason, exc.text), session)
@@ -1209,6 +1265,24 @@ class Gate:
             return None if self.arm_link is None else await self.arm_link.menu_config(session)
 
         self._obey(await board.check_combo(self._console_id, read, self.console.clock.mono()))
+
+    async def check_one_way(self, session: GateSession, steps: Sequence[Step]) -> None:
+        """A script about to be played: under a keeper ``oneway`` judges it (``Refused`` before any input); under a window
+        everything known is forgotten, so nothing from then counts later."""
+        oneway = self.oneway
+        if not session.unattended:
+            if oneway is not None:
+                oneway.forget()
+            return
+        if oneway is None:  # the rule of ``_board``: only a test registers a tool the table does not hold
+            if session.spec.name in TOOL_SWITCH:
+                raise Refused(Reason.POLICY_REFUSED, "this server holds no record of the one-way screens")
+            return
+
+        async def look(wants_picture: Callable[[int | None], bool]) -> Look | None:
+            return None if self.arm_link is None else await self.arm_link.look(session, wants_picture)
+
+        await oneway.before_play(session, steps, look)
 
     # ---- check 7 -------------------------------------------------------------------------
     async def check_gdb(self, session: GateSession | None = None) -> None:

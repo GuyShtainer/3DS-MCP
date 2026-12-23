@@ -117,6 +117,8 @@ from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import FtpLook, RouteTable
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
+from threeds_mcp.screens.templates import TemplateStore
+from threeds_mcp.unattended.oneway import OneWay
 from threeds_mcp.unattended.policy import load_installed
 from threeds_mcp.unattended.toolswitch import SwitchBoard
 
@@ -155,6 +157,7 @@ class Wiring:
     release: Any = None  # L5: this console's release-pending reader (``releaserecord.ReleaseWatch``)
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
     switches: SwitchBoard | None = None  # which tools the unattended policy lets run
+    oneway: OneWay | None = None  # the look before a press under a keeper
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
@@ -164,6 +167,7 @@ class Wiring:
         gate.radio = self.radio  # WO-3: a console tool meets the record of a Wi-Fi off the Mac asked for
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.switches = self.switches  # the unattended policy's switches (None: refused while unattended)
+        gate.oneway = self.oneway  # the one-way screens under a keeper (None: refused while unattended)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
             self._configure_catch(gate)
@@ -384,6 +388,7 @@ def build_wiring(
     console_ref.append(console)
     wiring.console = console
     wiring.switches = SwitchBoard(lambda: load_installed(today=date.today()), manifests.names)
+    wiring.oneway = OneWay(lambda: load_installed(today=date.today()), TemplateStore(where / "oneway"))
     screens.bind(console)
     wiring.extras.append(lambda: _manifest_status(manifests))
     wiring.extras.append(lambda: {"clock": {"load_problem": clock.load_problem, "save_error": clock.save_error}})
