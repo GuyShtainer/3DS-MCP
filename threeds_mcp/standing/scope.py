@@ -111,7 +111,7 @@ def _facts_problem(klass: str, facts: Mapping[str, Any]) -> str | None:
     return None if ok else "bad_facts"
 
 
-def _install_problem(title_id: str, facts: Mapping[str, Any]) -> str | None:
+def install_problem(title_id: str, facts: Mapping[str, Any]) -> str | None:
     if facts["cia_title_id"] != title_id:
         return "cia_title_mismatch"
     if facts["slot"] not in _OK_SLOTS:
@@ -172,5 +172,5 @@ def allows(
     if _facts_problem(block.klass, block.facts) is not None:
         return "bad_facts"
     if block.klass == "install_own":
-        return _install_problem(block.title_id, block.facts)
+        return install_problem(block.title_id, block.facts)
     return _save_problem(entry, block.facts)
