@@ -86,7 +86,7 @@ def build_small_tools(
         data = {
             "latch": {"set": latch is not None, "reason": latch, "guard": guard_latch, "record": record},
             "fence": console.fence.hint(),
-            "lock": None if holder is None else dataclasses.asdict(holder),
+            "lock": None if holder is None else {k: v for k, v in dataclasses.asdict(holder).items() if k != "last_used_wall"},
             "guard": {
                 "reachable": guard.reachable, "protocol": guard.protocol, "bound": guard.bound,
                 "lease_s": guard.lease_s, "playing": guard.playing, "error": guard.error,
@@ -105,6 +105,11 @@ def build_small_tools(
             data["tools"] = dict(tools_status())
         if status_extras is not None:
             data.update(status_extras())
+        if guard.reachable:
+            data["guard"]["mode"] = guard.mode
+        if guard.unattended:
+            data["guard"].update(policy=guard.policy, refused=guard.refusal_of(gate.console_id),
+                                 park=(guard.parks or {}).get(gate.console_id))  # fmt: skip
         radio = None if gate.radio is None else await gate.radio.status_section()  # WO-3: a connect-only try, no frame at all; the gate settles the record under the lock
         if radio:
             data["radio"] = radio

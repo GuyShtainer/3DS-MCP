@@ -40,6 +40,20 @@ class GuardStatus:
     error: str = ""
     digests: Mapping[str, str] | None = field(default=None, repr=False)  # a protocol-3 guard's host digest per id (B1, R2-N4): repr=False so a log or a repr of the status never prints a value derived from a host
     latches: Mapping[str, str] | None = None  # a protocol-3 guard's latch per console id (R2-S1); None: a protocol-2 guard, whose one latch is n1's
+    mode: str = "window"  # "unattended": a keeper with no window answers; any other text than these two is refused
+    policy: dict[str, Any] | None = None  # keeper only: {code, days_left, warn}
+    refused: dict[str, str] | None = None  # keeper only, per console id: "" or "<code>: <text>"
+    parks: dict[str, dict[str, Any]] | None = None  # keeper only, per console id: the park summary (absent: it could not be read)
+
+    @property
+    def unattended(self) -> bool:
+        """True when a keeper answers: there is no person, no bind and no lease."""
+        return self.mode == "unattended"
+
+    def refusal_of(self, console_id: str) -> str:
+        """The keeper's refusal of ``console_id``, "" when served. A console it said nothing about is refused (fail closed)."""
+        text = (self.refused or {}).get(console_id)
+        return "policy_unreadable: the guard said nothing about this console" if text is None else text
 
 
 @dataclass(frozen=True)

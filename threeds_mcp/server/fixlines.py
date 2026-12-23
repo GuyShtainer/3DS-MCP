@@ -145,6 +145,17 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.EMULATOR_UNAVAILABLE: ("The emulator harness is not installed here; install libazahar-py (or run the emulator half on the PC worker), then ask again.", frozenset({R})),
     # K16: the reasons that predate the kit (the tools' own codes). A line that says nothing about what was sent is for every kind the code raises it as.
     # Gate, steps 1 to 7.
+    # mcp-354, unattended use: what the agent does, then what a person does.
+    Reason.PARKED: ("Report it and go on with other work; a person must do the hand step in the text.", R_ONLY),
+    Reason.POLICY_REFUSED: ("Report it and go on with other work; a person runs `3ds-mcp policy doctor` and fixes what it names.", R_ONLY),
+    Reason.NEEDS_HUMAN: ("Report it and go on with other work; a person does this at the Mac or the console.", R_ONLY),
+    Reason.NEEDS_ADOPT: ("Report it and go on with other work; a person adopts the item named, once.", R_ONLY),
+    Reason.FIRST_SETUP_MISSING: ("Report it and go on with other work; a person does the first set-up step named.", R_ONLY),
+    Reason.ONE_WAY_SCREEN: ("Send no input there; report it and go on with other work; a person takes the console on from that screen.", R_ONLY),
+    Reason.LOOK_FIRST: ("Look at the screen (n3ds_screenshot), then ask again; if it still refuses, report it and a person looks.", R_ONLY),
+    Reason.NOT_PROVEN_YET: ("Report it and go on with other work; a person runs it attended until it is proven.", R_ONLY),
+    Reason.SWITCHED_OFF: ("Report it and go on with other work; a person switches it on in the policy file if they want it.", R_ONLY),
+    Reason.QUIET_HOURS: ("Go on with other work and ask again after the quiet hours; a person may change them in the policy file.", R_ONLY),
     Reason.NOT_REGISTERED: ("That tool is not registered on this server; check its name and the tool group the server started with, then ask again.", R_ONLY),
     Reason.INERT: ("The server is inert; fix the console setting its start-up report names, restart it, then ask again.", R_ONLY),  # no raise site today
     Reason.FLAG_OFF: ("Flag off: a calibration flag comes from its sitting, a console permission by hand; n3ds_kill checks an app closed from HOME, else close the app at the console.", R_ONLY),

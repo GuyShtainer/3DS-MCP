@@ -8,6 +8,7 @@ writes ``{"pid", "session_dir", "since_wall"}`` into the lock file so ``status``
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -20,6 +21,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 
 LOCK_FILE = "console.lock"
+LAST_USED_WRITE_S = 5.0  # the last use goes into the lock file at most this often (``touch`` runs after every tool)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -42,6 +44,7 @@ class LockHolder:
     session_dir: str
     since_wall: float
     is_self: bool = False
+    last_used_wall: float | None = None  # the wall time of the holder's last use; None: an older holder that writes none
 
 
 class MachineLock:
@@ -52,6 +55,9 @@ class MachineLock:
         self._clock = clock
         self._fd: int | None = None
         self._last_used = 0.0
+        self._info: dict[str, object] = {}  # what this process wrote into the lock file
+        self._written_at = 0.0
+        self._width = 0  # the longest record written: a shorter one is padded to it, so no tail of an old one stays
         self.generation = 0  # +1 on every release this process makes (``release``, hence ``release_if_idle``): Phase 4's taint source
 
     @property
@@ -67,7 +73,7 @@ class MachineLock:
     def acquire(self) -> LockHolder | None:
         """Take the lock (or refresh idle time). Return None on success, the other holder on refusal."""
         if self._fd is not None:
-            self._last_used = self._clock()
+            self.touch()
             return None
         self._dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -77,16 +83,27 @@ class MachineLock:
             other = self._read_info(fd)
             os.close(fd)
             return other or LockHolder(0, "unknown", 0.0)
-        info = {"pid": os.getpid(), "session_dir": os.getcwd(), "since_wall": time.time()}
+        now = time.time()
+        self._info = {"pid": os.getpid(), "session_dir": os.getcwd(), "since_wall": now, "last_used_wall": now}
+        data = json.dumps(self._info).encode("utf-8")
         os.ftruncate(fd, 0)
-        os.pwrite(fd, json.dumps(info).encode("utf-8"), 0)
+        os.pwrite(fd, data, 0)
         self._fd = fd
-        self._last_used = self._clock()
+        self._width = len(data)
+        self._last_used = self._written_at = self._clock()
         return None
 
     def touch(self) -> None:
-        """Mark the lock as used just now (a console tool finished)."""
+        """Mark the lock as used just now (a console tool finished); tell the lock file, at most every ``LAST_USED_WRITE_S``."""
         self._last_used = self._clock()
+        if self._fd is None or self._last_used - self._written_at < LAST_USED_WRITE_S:
+            return
+        self._written_at = self._last_used
+        self._info["last_used_wall"] = time.time()
+        data = json.dumps(self._info).encode("utf-8")
+        self._width = max(self._width, len(data))
+        with contextlib.suppress(OSError):  # one write and never a truncate, so a reader finds a whole record; only the hint is lost
+            os.pwrite(self._fd, data.ljust(self._width), 0)
 
     def release(self) -> bool:
         """Release the lock; True when it was held. The caller checks that the server is idle."""
@@ -154,6 +171,8 @@ class MachineLock:
     def _read_info(fd: int) -> LockHolder | None:
         try:
             data = json.loads(os.pread(fd, 4096, 0) or b"{}")
-            return LockHolder(int(data["pid"]), str(data["session_dir"]), float(data["since_wall"]))
-        except (OSError, ValueError, KeyError, TypeError):
+            used = data.get("last_used_wall")
+            used = float(used) if isinstance(used, int | float) else None
+            return LockHolder(int(data["pid"]), str(data["session_dir"]), float(data["since_wall"]), last_used_wall=used)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None

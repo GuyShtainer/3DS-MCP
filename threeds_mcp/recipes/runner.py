@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import math
 import re
 import time
 from collections import Counter
@@ -83,6 +84,13 @@ class RunnerRefused(Exception):
 class Taint:
     text: str
     no_finally: bool  # a stop or neutral was seen: no finally (PLAN 5.6)
+
+
+def _lease_of(status: Any) -> float:
+    """The seconds of lease a segment may count on: endless under a keeper; a window that names none gives none."""
+    if getattr(status, "unattended", False):
+        return math.inf
+    return status.lease_s if status.lease_s is not None else 0.0
 
 
 class TaintWatch:
@@ -412,7 +420,7 @@ class Runner:
         reserve = self.plan.finally_budget_s
         need = sum(p.budget_s for p in items) + reserve + RECIPE_BOUNDARY_MARGIN_S
         status = await parent.recheck(reserve + FINALLY_LEASE_MARGIN_S)  # raises Refused when not even the finally fits
-        lease = status.lease_s if status.lease_s is not None else 0.0
+        lease = _lease_of(status)
         if lease < need + wait:  # K23 S4: the lease is read before the sleep, so a short one stops here and the finally runs in this call
             self._lease_short(new, items, lease, need + wait, k)
             return
@@ -422,7 +430,7 @@ class Runner:
             if self.stop is not None:
                 return
             status = await parent.recheck(reserve + FINALLY_LEASE_MARGIN_S)
-            lease = status.lease_s if status.lease_s is not None else 0.0
+            lease = _lease_of(status)
             if lease < need:
                 self._lease_short(new, items, lease, need, k)
                 return

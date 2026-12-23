@@ -50,9 +50,14 @@ FTP_REASONS = frozenset({  # FTP-F2a (FTP-PLAN 4.4): the FTP road's reasons; F2b
 
 AU_REASONS = frozenset({"module_update_off"})  # AU4d: the module update's reasons (a person runs it; the tool only refuses)
 
+UNATTENDED_REASONS = frozenset({  # mcp-354: the keeper's reasons; the gate raises the first two, wave U2 the rest
+    "parked", "policy_refused", "needs_human", "needs_adopt", "first_setup_missing", "one_way_screen", "look_first",
+    "not_proven_yet", "switched_off", "quiet_hours",
+})  # fmt: skip
+
 
 def kit_reasons() -> set[str]:
-    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS - FTP_REASONS - AU_REASONS
+    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS - FTP_REASONS - AU_REASONS - UNATTENDED_REASONS
 
 
 def declared_reasons() -> set[str]:

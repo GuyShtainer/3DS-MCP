@@ -26,6 +26,7 @@ import dataclasses
 import hashlib
 import logging
 import math
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -40,12 +41,12 @@ import anyio.lowlevel
 from threeds_mcp.config import state_dir
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
-from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
+from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, read_latch
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
-from threeds_mcp.server.machinelock import MachineLock
+from threeds_mcp.server.machinelock import LockHolder, MachineLock
 from threeds_mcp.server.results import (
     Failed,
     Reason,
@@ -184,6 +185,15 @@ class CallInfo:
         """Add one play's send times, re-based on this call's anchor."""
         shift = (outcome.anchor_mono - self.anchor_mono) * 1000.0 if outcome.anchor_mono else 0.0
         self.sent_ms.extend(round(shift + ms, 1) for ms in outcome.sent_ms)
+
+
+def _lock_held_text(holder: LockHolder) -> str:
+    """Who holds the machine lock and, when the holder's last use is known, about when it frees by itself."""
+    text = f"held by pid {holder.pid} in {holder.session_dir}"
+    if holder.last_used_wall is None:
+        return text
+    minutes = max(1, math.ceil((LOCK_IDLE_RELEASE_S - (time.time() - holder.last_used_wall)) / 60))
+    return f"{text}; frees by itself in about {minutes} min unless a run or a catch keeps it"
 
 
 def module_update_latch(directory: Path) -> str | None:
@@ -404,12 +414,20 @@ class GateSession:
         status = await guard.status()
         self._check_status(status)
         if not status.bound:
+            keeper = status.unattended  # read before the hello: a status that goes unreadable after it names no mode
             ident = self._gate.identity
             if await guard.hello(pid=ident.pid, name=ident.name, code=ident.code):
                 status = await guard.status()
             if not status.reachable or not status.bound:
+                if keeper or status.unattended:  # nobody can press b: say why the keeper did not take us
+                    why = getattr(guard, "last_hello_error", None)
+                    if why is None and not status.reachable:
+                        raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
+                    raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
                 raise Refused(Reason.GUARD_NOT_BOUND, f"press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
+        if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
+            return status
         if status.lease_s is None or status.lease_s <= 0:
             raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
         if self.call.lease_left_s is None:
@@ -425,7 +443,8 @@ class GateSession:
         latch = self._gate.status_latch(status) or read_latch(self._gate.directory) or self._gate.group_latch_reason()
         if latch is not None:
             self.latch_seen = latch
-            raise Refused(Reason.LATCH_SET, "clear it with c in the guard window")
+            how = "open 3ds-mcp guard, look at the console, press c" if status.unattended else "clear it with c in the guard window"
+            raise Refused(Reason.LATCH_SET, how)
         update = module_update_latch(self._gate.directory)
         if update is not None:
             self.latch_seen = update
@@ -437,6 +456,22 @@ class GateSession:
         text = mismatch(self._gate.console_id) if mismatch is not None else None
         if text is not None:
             raise Refused(Reason.GUARD_HOST_MISMATCH, text)
+        self._check_keeper(status)
+
+    def _check_keeper(self, status: GuardStatus) -> None:
+        """What a keeper's status says of this console: parked, or refused by its policy; Raises Refused. Parks and policy
+        refusals come from the guard's status only: the gate opens no park file and no policy."""
+        if status.mode == "window":
+            return
+        if not status.unattended:
+            raise Refused(Reason.POLICY_REFUSED, "the guard names a mode this server does not know")
+        console_id = self._gate.console_id
+        park = (status.parks or {}).get(console_id)
+        if park is not None and park.get("parked") is not False:
+            raise Refused(Reason.PARKED, f"{park.get('reason')}: {park.get('hand_step')}")
+        refusal = status.refusal_of(console_id)
+        if refusal:
+            raise Refused(Reason.POLICY_REFUSED, refusal)
 
     async def play(
         self, script: Sequence[Step], lease_required_s: float | None = None, *, origin: Origin = "tool"
@@ -904,7 +939,7 @@ class Gate:
         except OSError as exc:
             return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
         if holder is not None:
-            return self._finish(refused(Reason.LOCK_HELD, f"held by pid {holder.pid} in {holder.session_dir}"))
+            return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
         async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
