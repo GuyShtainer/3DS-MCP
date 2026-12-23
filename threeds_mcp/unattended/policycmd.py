@@ -33,6 +33,8 @@ WARNING = "warning"  # a line that does not fail ``doctor``
 _NO_COMMAND = "no phone command: only a banner on this Mac"
 _SCAN_OK = re.compile(r"(service|svc) [!-~]{1,32}")  # the form ``parse_policy`` takes in scan_ok
 _UNSAFE_IN_QUOTES = ("'", "\n", "\r")
+_STALE_ELF = "the ELF is not the recorded build; commit, build, install"
+_CIA_NOT_HERE = "the .cia's own service list is checked at install and is not known here"
 
 # The second line's inner script. It holds no single quote, and the paths reach it as arguments. The hash is taken from the
 # root-owned temporary file, never from the source: the source could change between a comparison and a later copy.
@@ -90,6 +92,8 @@ def _app_lines(name: str, title: pol.Title, registry: ManifestRegistry,
     if manifest is None:
         return [f"App {name}: no accepted manifest; not scanned"]
     lines = [f"App {name}: manifest accepted"]
+    if manifest.title_id.upper() not in title.title_ids:  # no id is printed: it may be on the local denylist
+        lines.append(f"  {name}: the manifest's title id is not in the draft's title_ids; installs will be refused")
     if not manifest.repo:
         return [*lines, "  its manifest has no repo line; not scanned"]
     repo = Path(manifest.repo)
@@ -98,11 +102,19 @@ def _app_lines(name: str, title: pol.Title, registry: ManifestRegistry,
     try:
         record = scan.load_record(repo)
         scan.check_tracked(record, repo, **({"git": git} if git else {}))
-        hits = scan.scan_elf(scan.record_elf(record, repo))
+        elf = scan.record_elf(record, repo)
+        if record.elf_sha256 is not None and hashlib.sha256(elf).hexdigest() != record.elf_sha256:
+            return [*lines, f"  {_STALE_ELF}"]
+        try:
+            scan.check_elf_build_id(record, elf)
+        except scan.Untracked:
+            return [*lines, f"  {_STALE_ELF}"]
+        hits = scan.scan_elf(elf)
     except scan.Untracked as exc:
         return [*lines, f"  {exc}", "  commit, build, install"]
     except ElfError as exc:
         return [*lines, f"  the ELF cannot be scanned ({exc})", "  commit, build, install"]
+    lines.append(f"  {_CIA_NOT_HERE}")
     allowable = []
     for hit in hits:
         find = f"{hit.kind} {hit.name}"
@@ -111,6 +123,8 @@ def _app_lines(name: str, title: pol.Title, registry: ManifestRegistry,
             lines.append(f"  {find}: " + ("named in scan_ok" if find in title.scan_ok else "**stops every install**"))
         else:
             lines.append(f"  {find}: cannot be allowed")
+    found = {f"{hit.kind} {hit.name}" for hit in hits}
+    lines += [f"  {find}: named, not found now" for find in title.scan_ok if find not in found]
     if not hits:
         lines.append(f"  no finds ({scan.SCAN_NOTE})")
     if allowable:

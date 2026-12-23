@@ -17,7 +17,7 @@ import pytest
 
 from tests.fakes.elfgen import BUILD_ID, elf
 from tests.test_c10_scan import git_ok
-from tests.test_unattended_policy import FIXTURE, TODAY, WIRELESS_ROWS, FakeFs, edit
+from tests.test_unattended_policy import FIXTURE, TITLE_ID, TODAY, WIRELESS_ROWS, FakeFs, edit
 from threeds_mcp import cli, config, consoles
 from threeds_mcp.rosalina.ledger import BuildRow, LedgerStore
 from threeds_mcp.unattended import policy as pol
@@ -51,9 +51,9 @@ def app_repo(folder: Path, image: bytes | None) -> Path:
     return folder
 
 
-def registry(**repos: Path) -> SimpleNamespace:
+def registry(title_id: str = TITLE_ID.lower(), **repos: Path) -> SimpleNamespace:
     """Accepted manifests by name (``fake_app`` stands for the app ``fake-app``)."""
-    table = {name.replace("_", "-"): SimpleNamespace(repo=str(repo)) for name, repo in repos.items()}
+    table = {name.replace("_", "-"): SimpleNamespace(repo=str(repo), title_id=title_id) for name, repo in repos.items()}
     return SimpleNamespace(get=table.get)
 
 
@@ -122,6 +122,43 @@ def test_an_app_without_a_record_does_not_end_the_scan(tmp_path):
     assert code == 0, out
     assert "no readable build-record.json" in out and "commit, build, install" in out
     assert "service am:u: **stops every install**" in out
+
+
+@pytest.mark.parametrize("wrong", [{"build_id": "another-build"}, {"elf_sha256": "0" * 64}], ids=["build-id", "elf-sha"])
+def test_a_stale_elf_gives_no_finds_and_no_line(tmp_path, wrong):
+    """Red when the ELF is scanned without being compared with the record."""
+    repo = app_repo(tmp_path / "repo", elf(services=("am:u",)))
+    record = json.loads((repo / "build-record.json").read_text())
+    (repo / "build-record.json").write_text(json.dumps(record | wrong))
+    code, out = run_check(tmp_path, FIXTURE, apps=registry(fake_app=repo))
+    assert code == 0 and policycmd._STALE_ELF in out
+    assert "am:u" not in out and "scan_ok = " not in out and "not found now" not in out
+
+
+def test_a_named_find_that_is_not_there_is_said_and_left_out_of_the_line(tmp_path):
+    """Red when the draft's scan_ok is carried into the line, or the missing name is not said."""
+    repo = app_repo(tmp_path / "repo", elf(services=("cfg:s",)))
+    code, out = run_check(tmp_path, FIXTURE, apps=registry(fake_app=repo))
+    assert code == 0 and "  service ptm:sysm: named, not found now\n" in out
+    assert 'scan_ok = ["service cfg:s"]\n' in out and "service cfg:s: named, not found" not in out
+
+
+def test_each_scanned_app_says_the_cia_list_is_not_known(tmp_path):
+    """Red when the line is not printed, or printed for an app that was not scanned."""
+    apps = registry(fake_app=app_repo(tmp_path / "repo", elf()))
+    assert run_check(tmp_path, FIXTURE, apps=apps)[1].count(policycmd._CIA_NOT_HERE) == 1
+    assert policycmd._CIA_NOT_HERE not in run_check(tmp_path, FIXTURE, apps=registry(fake_app=app_repo(tmp_path / "bare", None)))[1]
+
+
+def test_a_title_id_the_draft_does_not_list_is_said_without_any_id(tmp_path):
+    """Red when the manifest's id is not compared (or compared as written), or an id is printed."""
+    repo = app_repo(tmp_path / "repo", elf())
+    said = "installs will be refused"
+    assert said not in run_check(tmp_path, FIXTURE, apps=registry(fake_app=repo))[1]  # lower case in the manifest
+    other = "000400000F3DE701"
+    code, out = run_check(tmp_path, FIXTURE, apps=registry(other, fake_app=repo))
+    assert code == 0 and said in out and "fake-app: the manifest's title id" in out
+    assert other not in out.upper() and TITLE_ID not in out.upper()
 
 
 def test_an_app_with_no_accepted_manifest_is_said_so_with_the_real_registry(tmp_path):
