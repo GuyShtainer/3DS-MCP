@@ -430,9 +430,10 @@ do_build() {
 do_pc() {
     PCB=${BUILD_PC:-$ROOT/../../tools/pc/build-pc}
     LIST="$OUT/pc.list"
+    # never the Mac's own host-test programs: make on the PC takes them for up to date and runs them ("Exec format error")
     printf '%s\n' rosalina-mcp/build.sh rosalina-mcp/pins.env rosalina-mcp/frozen.list rosalina-mcp/patches rosalina-mcp/host rosalina-mcp/tools-win \
         rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
-        '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
+        '!*__pycache__*' '!*/.upstream/**/build/*' '!rosalina-mcp/host/build/*' '!rosalina-mcp/host/build-san/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
     flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-$MEASURE"; [ "$PACK" = 0 ] || flags="$flags --pack"
     [ "$HOST_TESTS" = 1 ] || flags="$flags --no-host-tests"
