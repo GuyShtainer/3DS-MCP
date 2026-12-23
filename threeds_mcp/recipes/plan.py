@@ -19,10 +19,13 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from threeds_mcp.config import DEFAULT_COMBO
 from threeds_mcp.files.paths import canonical, is_under
 from threeds_mcp.files.paths import key as path_key
+from threeds_mcp.gdb.tools import peek_length
 from threeds_mcp.guard import LEASE_MAX_MINUTES
-from threeds_mcp.input.samples import parse_samples
+from threeds_mcp.input._rules import forbidden_combos, held_set, refuse_combo
+from threeds_mcp.input.samples import held_spans, parse_samples
 from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.schema import (
     GDB_KILL,
@@ -42,6 +45,7 @@ from threeds_mcp.recipes.steps import (
     LITERAL_MAX,
     STEP_TYPES,
 )
+from threeds_mcp.script import step_from_dict
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_REPLY_MARGIN_S,
     CLOSE_ASK_TIMEOUT_S,
@@ -456,6 +460,22 @@ def _wait_value_args(ctx: _Context, step: Step) -> dict[str, Any]:
     return {"app": ctx.manifest.name, **_only(p, "name", "op", "value", "timeout_s", "poll_ms")}
 
 
+def _plan_combos() -> tuple[frozenset[str], ...]:
+    """The tool's forbidden combos. With no readable console.toml only the default one: the tool itself refuses then."""
+    try:
+        return forbidden_combos()
+    except Refused:
+        return forbidden_combos(lambda: DEFAULT_COMBO)
+
+
+def _readable(ctx: _Context, step: Step, symbol: Any) -> None:
+    """``n3ds_hold``'s own size rule, so a symbol it cannot read is refused before the launch."""
+    try:
+        peek_length(symbol.type or "bytes", symbol.size)
+    except ValueError as exc:
+        raise RecipeError("invalid", f"{ctx.where(step)}: {symbol.name}: {exc}") from None
+
+
 def _hold_args(ctx: _Context, step: Step) -> dict[str, Any]:
     """The arguments of ``n3ds_hold``. ``check`` is the runner's key and is never sent. The samples are parsed with the
     tool's own rules; a checked symbol must be read in a sample (in two for ``changed`` and ``same``)."""
@@ -468,9 +488,21 @@ def _hold_args(ctx: _Context, step: Step) -> dict[str, Any]:
         samples = parse_samples(p["samples"], total) if "samples" in p else ()
     except Refused as exc:
         raise RecipeError("invalid", f"{ctx.where(step)}: {exc.text}") from None
-    for sample in samples:
+    script = [step_from_dict(item) for item in p["steps"]]
+    try:
+        for index, one in enumerate(script):
+            refuse_combo(index, held_set(one), _plan_combos())
+    except Refused as exc:
+        raise RecipeError("invalid", f"{ctx.where(step)}: {exc.text}") from None
+    spans = held_spans(script)
+    if not spans:
+        raise RecipeError("invalid", f"{ctx.where(step)}: nothing is held in these steps")
+    for number, sample in enumerate(samples, start=1):
+        if not any(first <= sample.ms <= last for first, last in spans):
+            held = ", ".join(f"{first}-{last} ms" for first, last in spans)
+            raise RecipeError("invalid", f"{ctx.where(step)}: sample {number} at {sample.ms} ms lies in no held stretch (held: {held})")
         for name in sample.read:
-            _symbol(ctx, step, name)
+            _readable(ctx, step, _symbol(ctx, step, name))
     check = p.get("check")
     if check:
         symbol = _symbol(ctx, step, check["symbol"])

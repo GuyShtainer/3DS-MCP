@@ -130,7 +130,9 @@ samples = [{ ms = 500, read = ["g_score"] }, { ms = 1500, read = ["g_score"] }]
 check = { symbol = "g_score", op = "changed" }
 ```
 
-A sample that failed or did not fall wholly inside the hold fails the step, with or without a `check`. `check` is read
+A sample that failed or did not fall wholly inside the hold fails the step, with or without a `check`; so does a hold whose
+sample times are only estimated. "Inside" is inside one stretch of held input, 200 ms from both of its ends: a neutral step
+ends the stretch. A hold that holds nothing, or a sample whose `ms` lies in no held stretch, is not planned. `check` is read
 on the host and never sent: `changed` and `same` compare the first and the last sample, the other operators read the
 last one. The manifest's `max_hold_ms` bounds the script.
 
@@ -152,6 +154,9 @@ read is not seen.
 do = "home_back"             # n3ds_home_and_back: HOME, then the same app again; the guard asks first
 away_s = 5
 ```
+
+A `home_back` whose reads fail after a HOME press is UNKNOWN and latches (the app may be suspended). One whose frames stand
+still after the second press is FAILED, and the app is left suspended.
 
 ## A whole recipe
 

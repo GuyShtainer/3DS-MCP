@@ -258,6 +258,18 @@ def test_t16_a_sample_outside_the_hold_or_failed_does_not_count(extra, op):
     assert not got.ok and "no sample inside the hold" in got.text
 
 
+NAN = float("nan")
+
+
+@pytest.mark.parametrize("first, second, op, value", [
+    (NAN, NAN, "changed", None), (1.0, NAN, "changed", None), (NAN, NAN, "same", None), (5.0, NAN, "!=", 0.0), (5.0, 5.0, "!=", NAN),
+])
+def test_a_nan_on_either_side_is_false_and_says_so(first, second, op, value):
+    got = pred.check_samples({"symbol": "g_x", "op": op, **({} if value is None else {"value": value})}, _rows(first, second))
+    assert not got.ok and "not a number" in got.text, got.text
+    assert pred.compare("!=", NAN, 0.0) is False and "not a number" in pred.check_memory({"op": "!=", "value": 0.0}, NAN).text
+
+
 def test_a_hold_check_without_samples_is_false():
     assert not pred.check_samples({"symbol": "g_x", "op": "==", "value": 0}, []).ok
 

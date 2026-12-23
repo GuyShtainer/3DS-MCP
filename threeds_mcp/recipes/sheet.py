@@ -287,7 +287,10 @@ def _row(sheet: Sheet, row: Row, runs: Sequence[Outcome], build: str, missing: S
             return RowResult(verdict=OPEN, why=why, **base)  # type: ignore[arg-type]
         return RowResult(verdict=OPEN, why=f"no run on this build{older_note}", waiting=True, **base)  # type: ignore[arg-type]
     newest = counted[-1]
-    shaky = _shaky(counted)
+    # A cut run has no build of its own: one ended only by a run of another build may have been of this one, so it is named.
+    last_here = max((i for i, r in enumerate(mine) if not _cut(r) and r in counted), default=len(mine))
+    ended_elsewhere = [r for i, r in enumerate(mine) if _cut(r) and last_here < i < last_finished]
+    shaky = _shaky([*ended_elsewhere, *counted])
     common = {**base, "runs": len(counted), "run": newest.run_private}
     if stands is not None:
         return RowResult(verdict=OPEN, why=UNKNOWN_TEXT + shaky + older_note, **{**common, "run": stands.run_private})  # type: ignore[arg-type]
