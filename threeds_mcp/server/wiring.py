@@ -390,7 +390,8 @@ def build_wiring(
     console_ref.append(console)
     wiring.console = console
     wiring.switches = SwitchBoard(lambda: load_installed(today=date.today()), manifests.names)
-    wiring.oneway = OneWay(lambda: load_installed(today=date.today()), TemplateStore(where / STORE_FOLDER))
+    wiring.oneway = OneWay(lambda: load_installed(today=date.today()), TemplateStore(where / STORE_FOLDER),
+                           recent_title=routes.recent_title)  # fmt: skip
     screens.bind(console)
     wiring.extras.append(lambda: _manifest_status(manifests))
     wiring.extras.append(lambda: {"clock": {"load_problem": clock.load_problem, "save_error": clock.save_error}})
