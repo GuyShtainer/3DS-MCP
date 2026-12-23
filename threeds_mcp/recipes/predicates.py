@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import math
 import io
 import operator
 import re
@@ -59,11 +60,21 @@ def sha1_hex(data: bytes) -> str:
     return hashlib.sha1(data).hexdigest()  # noqa: S324 - an identity checksum, not security
 
 
+def _is_nan(*values: Any) -> bool:
+    return any(isinstance(value, float) and math.isnan(value) for value in values)
+
+
+def _nan_note(*values: Any) -> str:
+    return " (not a number)" if _is_nan(*values) else ""
+
+
 def compare(op: str, observed: Any, expected: Any) -> bool:
     """``observed <op> expected``; a type mismatch that Python cannot order is False, never an exception."""
     fn = OPS.get(op)
     if fn is None:
         raise ValueError(f"unknown comparison {op!r}")
+    if _is_nan(observed, expected):
+        return False  # NaN is not equal to itself, so "!=" would pass a broken value
     try:
         return bool(fn(observed, expected))
     except TypeError:
@@ -87,7 +98,7 @@ def check_memory(check: Mapping[str, Any], first: Any, second: Any = None) -> Ch
     if isinstance(first, str) != isinstance(expected, str) and op not in ("==", "!="):
         return CheckResult(False, first, f"{op} {expected!r}", f"cannot order {type(first).__name__} against {type(expected).__name__}")
     ok_ = compare(op, first, expected)
-    return CheckResult(ok_, first, f"{op} {expected!r}", "" if ok_ else f"observed {first!r}, expected {op} {expected!r}")
+    return CheckResult(ok_, first, f"{op} {expected!r}", "" if ok_ else f"observed {first!r}, expected {op} {expected!r}{_nan_note(first, expected)}")
 
 
 def check_samples(check: Mapping[str, Any], samples: Any) -> CheckResult:
@@ -103,12 +114,12 @@ def check_samples(check: Mapping[str, Any], samples: Any) -> CheckResult:
     if len(seen) < (2 if pair else 1):
         return CheckResult(False, seen, expected, f"no sample inside the hold ({len(seen)} of {2 if pair else 1} needed hold {symbol})")
     if pair:
-        ok_ = (seen[0] == seen[-1]) is (op == "same")
         observed: Any = [seen[0], seen[-1]]
+        ok_ = not _is_nan(*observed) and (seen[0] == seen[-1]) is (op == "same")
     else:
         value, observed = check.get("value"), seen[-1]
         ok_ = isinstance(observed, str) is isinstance(value, str) and compare(op, observed, value)
-    return CheckResult(ok_, observed, expected, "" if ok_ else f"observed {observed!r}, expected {expected}")
+    return CheckResult(ok_, observed, expected, "" if ok_ else f"observed {observed!r}, expected {expected}{_nan_note(*(seen[0], seen[-1]) if pair else (observed, check.get('value')))}")
 
 
 def check_probe(check: Mapping[str, Any], data: Mapping[str, Any]) -> CheckResult:
@@ -122,7 +133,7 @@ def check_probe(check: Mapping[str, Any], data: Mapping[str, Any]) -> CheckResul
             return CheckResult(False, None, path, f"field {path!r} is not in the probe result")
     op, expected = str(check.get("op", "")), check.get("value")
     ok_ = compare(op, node, expected)
-    return CheckResult(ok_, node, f"{op} {expected!r}", "" if ok_ else f"{path} = {node!r}, expected {op} {expected!r}")
+    return CheckResult(ok_, node, f"{op} {expected!r}", "" if ok_ else f"{path} = {node!r}, expected {op} {expected!r}{_nan_note(node, expected)}")
 
 
 # ---- build ids -----------------------------------------------------------------------------------
