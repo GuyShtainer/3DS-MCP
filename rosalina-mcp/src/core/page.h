@@ -91,12 +91,26 @@ size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *ou
 
 #ifdef MCP_AUTO_UPDATE
 /* AU1b: the trial and auto-update lines. Same rules as the other line functions (padded to PAGE_COLS, 0 when cap is too small).
- * page_line_trial: one line for the trial state (a TrialState value). secs_left is the seconds left of the timer (TRIAL_SECS_NONE =
+ * page_line_trial: one line for the trial: the note if there is one, else the state. secs is the seconds left of the timer (TRIAL_SECS_NONE =
  * no timer); reason is a TRIAL_RES_* code for ROLLBACK_OWED and ROLLED_BACK and a TRIAL_STUCK_* code for STUCK, else ignored.
- * page_line_trial_keys: row 0 and 1 of the keys while a trial record exists; X is named only when back_ok.
+ * page_line_trial_keys: row 0 and 1 of the keys while a trial record exists; A is named only when keep_ok, X only when back_ok.
  * page_line_auto: row 0 "Auto update:  on|off", row 1 the key for the other value and the way out. */
-size_t page_line_trial(unsigned state, unsigned reason, uint32_t secs_left, char *out, size_t cap);
-size_t page_line_trial_keys(int back_ok, int row, char *out, size_t cap);
+#define PAGE_NOTE_RESTART 1u /* the old module's file is back, the restart did not happen */
+#define PAGE_NOTE_CARD 2u    /* the last keep or go back changed nothing */
+typedef struct {
+    uint8_t open;    /* a record exists: trial mode */
+    uint8_t state;   /* TrialState */
+    uint8_t reason;
+    uint8_t keep_ok; /* A may keep */
+    uint8_t back_ok; /* X may go back */
+    uint8_t note;    /* PAGE_NOTE_*, 0 = none */
+    uint16_t secs;
+} PageTrial;
+/* AU3c: what the page shows of a trial, from the 18 STATUS bytes, the record's verdict (a TrialVerdict) and whether a record exists.
+ * back_ok says only that the state allows it; the caller clears it when no good copy of the old build is on the card. */
+void page_trial_view(const uint8_t st[TRIAL_STATUS_LEN], unsigned verdict, int open, PageTrial *o);
+size_t page_line_trial(const PageTrial *t, char *out, size_t cap);
+size_t page_line_trial_keys(int keep_ok, int back_ok, int row, char *out, size_t cap);
 size_t page_line_auto(int on, int row, char *out, size_t cap);
 #endif
 
@@ -165,7 +179,8 @@ typedef struct {
     uint8_t phys;          /* the key was pressed on the console itself: 0 no (the default, so a caller that forgets it is refused), 1 yes, 2 the register cannot be read */
     uint8_t input_free;    /* 1 = the link has no input armed (so with phys 2 a real hand is the only source left); 0 = armed, or not set: with phys 2 the press is refused */
     uint8_t trial;         /* a trial record exists: trial mode */
-    uint8_t trial_back_ok; /* .bak holds the record's old build: X may go back */
+    uint8_t trial_keep_ok; /* A may keep; 0 = not now, or not set: A does nothing */
+    uint8_t trial_back_ok; /* a good copy of the record's old build is on the card: X may go back */
     uint8_t auto_view;     /* the auto-update view is open */
     uint8_t auto_on;       /* McpIni.auto_update now */
     uint8_t preset_no_widen; /* 1 = !page_preset_widens(ini) now (this preset only narrows); 0 = it widens, or not set: it needs a real press */
@@ -179,7 +194,7 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed);
 /* With MCP_AUTO_UPDATE: page_key first finds the act, then, for an act that needs a real press (PA_UPDATE_USE, PA_TRIAL_KEEP,
  * PA_TRIAL_BACK, PA_NEWCODE, PA_ENABLE, PA_RESET, PA_PRESET unless preset_no_widen, PA_AUTO_SET when it turns auto on), returns PA_NOT_PHYSICAL
  * unless phys is 1 (or 2 with input_free 1). It looks only at the final act, so nothing falls through to another one. In trial mode
- * (in->trial, after the radio states): A keep, X go back (trial_back_ok), B back, nothing else. L opens the auto view where SELECT
+ * (in->trial, after the radio states): A keep (trial_keep_ok), X go back (trial_back_ok), B back, nothing else. L opens the auto view where SELECT
  * works (not inert, in the folder list, damaged, update or trial mode); in it A = PA_AUTO_SET, B or L = PA_AUTO, nothing else. */
 /* The one rule for A and its legend (B1): RESET on a damaged file, else OFF while the link runs (checked before enabled, so A never
  * starts over a live link), else START when enabled, else ON. page_key maps it: RESET, DISABLE, START, ENABLE. An update ready

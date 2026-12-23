@@ -464,21 +464,51 @@ size_t page_line_keys(int a_mode, int row, char *out, size_t cap)
     } else if (row == 1) {
         w_s(&w, "Y: forget the Mac  SELECT: change what is allowed");
     } else if (row == 2) {
+#ifdef MCP_AUTO_UPDATE
+        w_s(&w, a_mode == PAGE_A_ON || a_mode == PAGE_A_OFF || a_mode == PAGE_A_START ? "R: folder list     L: auto update     B: back"
+                                                                                      : "R: folder list     B: back");
+#else
         w_s(&w, "R: folder list     B: back");
+#endif
     }
     return finish(&w);
 }
 
 #ifdef MCP_AUTO_UPDATE
-/* AU1b: the trial line. state is a TrialState; reason a TRIAL_RES_* code (ROLLBACK_OWED, ROLLED_BACK) or a TRIAL_STUCK_* code (STUCK). */
-size_t page_line_trial(unsigned state, unsigned reason, uint32_t secs_left, char *out, size_t cap)
+void page_trial_view(const uint8_t st[TRIAL_STATUS_LEN], unsigned verdict, int open, PageTrial *o)
 {
+    unsigned s = st[0];
+    memset(o, 0, sizeof *o);
+    o->state = (uint8_t)s;
+    o->secs = (uint16_t)(st[4] | (st[5] << 8));
+    o->reason = s == TRIAL_ROLLED_BACK             ? st[1]
+                : s == TRIAL_STUCK                 ? st[3]
+                : verdict == TRIAL_VERDICT_TIMER   ? (uint8_t)TRIAL_RES_RB_TIMER
+                : verdict == TRIAL_VERDICT_PAGE    ? (uint8_t)TRIAL_RES_RB_PAGE
+                                                   : (uint8_t)TRIAL_RES_RB_BOOTS;
+    if (s == TRIAL_ROLLED_BACK && (st[16] & 16u) != 0u) { /* bit 4: a restart is owed */
+        o->note = PAGE_NOTE_RESTART;
+    }
+    o->open = open != 0;
+    o->back_ok = open && (s == TRIAL_PENDING || s == TRIAL_STUCK || s == TRIAL_ROLLBACK_OWED || s == TRIAL_ESCAPED);
+    o->keep_ok = o->back_ok; /* the same four: APPLIED has not started yet, ROLLED_BACK has nothing left to keep */
+}
+
+/* AU1b: the trial line. */
+size_t page_line_trial(const PageTrial *t, char *out, size_t cap)
+{
+    unsigned state = t->state;
+    unsigned reason = t->reason;
     static const char *const why[8] = {"", "", "timer", "boots", "page", "", "", ""};
     static const char *const stuck[8] = {"", "count not saved", "card step failed", "read-back failed", "no good copy", "boot ceiling",
                                          "duplicate file", "record damaged"};
     W w;
     if (!begin(&w, out, cap)) {
         return 0;
+    }
+    if (t->note != 0u) {
+        w_s(&w, t->note == PAGE_NOTE_RESTART ? "The old module is back. Restart to finish." : "Card error, nothing was changed.");
+        return finish(&w);
     }
     switch (state) {
     case TRIAL_APPLIED:
@@ -489,9 +519,9 @@ size_t page_line_trial(unsigned state, unsigned reason, uint32_t secs_left, char
         break;
     case TRIAL_PENDING:
         w_s(&w, "Trial: testing the new module");
-        if (secs_left != TRIAL_SECS_NONE) {
+        if (t->secs != TRIAL_SECS_NONE) {
             w_s(&w, ", ");
-            w_u(&w, secs_left);
+            w_u(&w, t->secs);
             w_s(&w, " s left");
         }
         break;
@@ -520,14 +550,14 @@ size_t page_line_trial(unsigned state, unsigned reason, uint32_t secs_left, char
     return finish(&w);
 }
 
-size_t page_line_trial_keys(int back_ok, int row, char *out, size_t cap)
+size_t page_line_trial_keys(int keep_ok, int back_ok, int row, char *out, size_t cap)
 {
     W w;
     if (!begin(&w, out, cap)) {
         return 0;
     }
     if (row == 0) {
-        w_s(&w, "A: keep the new module");
+        w_s(&w, keep_ok ? "A: keep the new module" : "");
     } else if (row == 1) {
         w_s(&w, back_ok ? "X: go back to the old one   B: back" : "B: back");
     }
@@ -703,7 +733,7 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
         switch (m) {
 #ifdef MCP_AUTO_UPDATE
         case PAGE_A_TRIAL:
-            return PA_TRIAL_KEEP;
+            return in->trial_keep_ok ? PA_TRIAL_KEEP : PA_NONE;
 #endif
 #ifdef MCP_RADIO
         case PAGE_A_RADIO:
