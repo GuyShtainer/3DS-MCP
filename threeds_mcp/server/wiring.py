@@ -86,6 +86,7 @@ from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
 from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run import ClockStore, RecordError, RunStore
+from threeds_mcp.link.armctl import release_link_armed_bits
 from threeds_mcp.link.client import ResultKind, default_link_target
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link.streamhub import StreamHub
@@ -229,6 +230,31 @@ class Wiring:
         reason = f"folder copy {job.job_id}: the server stopped while {what}; the card may hold a half change"
         self.job_latch(reason)
         return reason
+
+    def shutdown_disarm(self, budget_s: float = 10.0) -> str | None:
+        """Server exit with nobody at the window: stop what the link armed (never what a person switched on) on this console,
+        within ``budget_s`` seconds. Returns what it did (or why it could not), None when there was nothing to do. An unproven
+        ``DISARM`` latches; a FAILED or REFUSED one is logged only. Blocking: call it in a worker thread."""
+        runner = self.runner
+        if runner is None:
+            return None
+        lk = runner.open_link()
+        if lk is None:
+            return None
+        try:
+            lk.set_limit(lk.clock.now() + budget_s)  # the connect and both STATUS reads end with the budget too
+            problem, stopped = release_link_armed_bits(lk, budget_s, arm_carried=runner.arm_carried)
+        finally:
+            lk.close()
+        if problem is None:
+            return f"what the link armed was stopped (DISARM bits {stopped})" if stopped else None
+        text = f"{problem.code}: {problem.message}"
+        if problem.kind is ResultKind.UNKNOWN:
+            reason = f"exit: DISARM could not be proven: {text}"
+            self.job_latch(reason)
+            return reason
+        LOG.warning("console %s: exit DISARM %s: %s", self.console_id, problem.kind.name, text)
+        return f"exit DISARM not done: {text}"
 
     def in_flight(self) -> int:
         """The gate's count of console calls; raises ``LookupError`` before ``bind_gate`` (RunStore: PASS refused)."""
