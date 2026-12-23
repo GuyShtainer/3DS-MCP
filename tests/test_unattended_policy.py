@@ -7,7 +7,8 @@ run time so no address-shaped text is in the file.
 import ast
 import stat
 import subprocess
-from datetime import date, timedelta
+import sys
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -327,3 +328,79 @@ def test_run_an_incomplete_entry_is_unreadable():
     line = f"? ({address(1)}) at (incomplete) on en7 ifscope [ethernet]\n"
     error = refused(pol.read_gateway_mac, address(23), run=fake_run(line, []))
     assert error.code == "gateway_unreadable" and "is a VPN on?" in str(error)
+
+
+# --- quiet hours, the text shown, the import
+def test_hours_wrap_midnight():
+    """Red when the end minute counts."""
+    policy = parse()
+    seen = [pol.in_quiet_hours(policy, datetime(2027, 1, 15, hour, minute))
+            for hour, minute in ((22, 59), (23, 0), (7, 59), (8, 0))]
+    assert seen == [False, True, True, False]
+
+
+PRIVATE = (TITLE_ID, "fake-app", "3ds/fake-app", "fake-project", "/tmp/", "/Library", address(23), mac())
+
+
+CODES = {"absent", "unreadable", "symlink", "not_root_owned", "writable", "folder_writable", "missing_key", "unknown_key",
+         "bad_value", "disabled", "expired", "term_too_long", "recover_not_signed", "proof_missing", "not_private",
+         "not_home_network", "gateway_unreadable"}
+
+
+def test_text_nothing_private_is_said(monkeypatch):
+    """Red when a value is printed."""
+    bad_texts = [
+        edit('projects = ["/tmp/fake-project"]', 'projects = ["fake-project"]'),
+        edit(TITLE_ID, TITLE_ID + "00"),
+        edit('"sdmc:/3ds/fake-app"', '"sdmc:/3ds/fake-app/.."'),
+        edit('"service cfg:s"', '"nand fake-app"'),
+        edit('consoles = "every-paired"', f'consoles = ["{address(23)}"]'),
+        edit('gateway_hash = ""', f'gateway_hash = "{mac()}"'),
+        edit('"W-H1" =', '"fake-app" ='),
+        edit('title_ids = ["000400000F3DE7E0"]\n', ""),
+        edit('scan_ok =', '"fake-app" = 1\nscan_ok ='),
+        edit("enabled = true", '"fake-app" = 1\nenabled = true'),
+        edit("enabled = true", "enabled = false"),
+        with_wireless(WIRELESS_ROWS[:1]),
+        f"{address(23)} is not TOML",
+    ]
+    errors = [refused(parse, text) for text in bad_texts]
+    long_term = edit("expires = 2027-03-01", "expires = 2028-03-01")
+    errors += [refused(parse, today=date(2027, 4, 1)), refused(pol.check_draft, long_term, today=TODAY)]
+
+    class Broken(FakeFs):
+        def lstat(self, path):
+            raise FileNotFoundError(str(path))
+
+    class Unread(FakeFs):
+        def read_bytes(self, path):
+            raise OSError(str(path))
+
+    errors += [refused(pol.load_installed, today=TODAY, fs=fs) for fs in (Broken(""), Unread(""))]
+    errors += [refused(pol.load_installed, today=TODAY, fs=FakeFs(installed_text(), changes))
+               for changes, _ in UNSAFE.values()]
+    errors += [refused(pol.check_console_host, "fake-app"), refused(pol.gateway_hash, SALT, address(23)),
+               refused(pol.check_gateway, pol.parse_policy(installed_text(), today=TODAY), mac("02")),
+               refused(pol.record_gateway, installed_text(), mac(), SALT)]
+    monkeypatch.setattr(pol, "RECOVER_ALLOWED", False)
+    errors.append(refused(parse))
+    monkeypatch.undo()
+    assert {error.code for error in errors} == CODES
+    said = [str(error) for error in errors] + pol.describe(parse())
+    for line in said:
+        for value in PRIVATE:
+            assert value.lower() not in line.lower(), line
+    assert all(error.__cause__ is None and (error.__context__ is None or error.__suppress_context__) for error in errors)
+    assert "Consoles: every paired console" in said and "Apps: 1 app" in said and "Wi-Fi off: no" in said
+    assert "Scan finds allowed: 2 (service cfg:s, service ptm:sysm)" in said
+
+
+def test_import_is_light():
+    """Red when the module imports ``threeds_mcp.consoles``."""
+    code = ("import sys, threeds_mcp.unattended.policy\n"
+            "heavy = [n for n in sys.modules if n.split('.')[0] == 'mcp'"
+            " or n.startswith(('threeds_mcp.server', 'threeds_mcp.consoles'))]\n"
+            "print(heavy)")
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], check=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, encoding="utf-8", timeout=60)
+    assert done.stdout.strip() == "[]"

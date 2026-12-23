@@ -466,3 +466,46 @@ def record_gateway(text: str, mac: str, salt_hex: str) -> str:
         if count != 1:
             raise PolicyError("missing_key", f"network.{key}: the draft needs exactly one empty line for it")
     return text
+
+
+# ------------------------------------------------------------------------------------------------ hours and summary
+def in_quiet_hours(policy: Policy, now: datetime) -> bool:
+    """True from ``start`` up to, not including, ``end``; the span may cross midnight. ``now`` is local time."""
+    start, end, clock = policy.quiet_hours.start, policy.quiet_hours.end, now.time()
+    if start < end:
+        return start <= clock < end
+    return clock >= start or clock < end
+
+
+_SWITCH_NAMES = {"input": "input", "screens": "screens", "files_own": "own files", "install_own": "own installs",
+                 "sound": "sound", "stereo": "stereo", "debugger_own": "debugger", "wireless_off": "Wi-Fi off",
+                 "room_mic": "room microphone", "stimuli": "stimuli"}
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")
+
+
+def _yes(value: bool) -> str:
+    return "yes" if value else "no"
+
+
+def describe(policy: Policy) -> list[str]:
+    """Plain lines saying what the policy allows: counts and switches, never a name, title id, folder or address."""
+    consoles = "every paired console" if policy.consoles == EVERY_PAIRED else _count(len(policy.consoles), "listed console")
+    finds = sorted({find for title in policy.titles.values() for find in title.scan_ok})
+    found = f" ({', '.join(finds)})" if finds else ""
+    hours = f"{policy.quiet_hours.start:%H:%M} to {policy.quiet_hours.end:%H:%M}"
+    return [
+        f"Runs until the end of {policy.expires}",
+        f"Consoles: {consoles}",
+        f"Projects: {len(policy.projects)}",
+        f"Apps: {_count(len(policy.titles), 'app')}",
+        f"Scan finds allowed: {len(finds)}{found}",
+        *(f"{_SWITCH_NAMES[key]}: {_yes(policy.tools[key])}" for key in _TOOL_KEYS),
+        f"Quiet hours: {hours}",
+        f"Latch: {policy.latch.mode}, at most {policy.latch.max_recoveries_per_day} recoveries a day",
+        f"Restart with an app open: {_yes(policy.latch.reboot_open_app)}",
+        f"Phone command: {_yes(bool(policy.notify_command))}",
+        f"Proof rows: {len(policy.proofs.rows)}, for {_count(len(policy.proofs.consoles), 'console')}",
+    ]
