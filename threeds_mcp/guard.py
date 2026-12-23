@@ -56,7 +56,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from threeds_mcp import __version__
 from threeds_mcp.config import ONE_CONSOLE_ID
@@ -72,6 +72,9 @@ from threeds_mcp.script import (
     total_ms,
     validate_script,
 )
+
+if TYPE_CHECKING:  # type names only: the guard imports nothing from unattended/ at run time
+    from threeds_mcp.unattended.rules import KeeperRules, Peer
 
 TICK_S = 1 / 60
 TAIL_INTERVAL_S = 0.25
@@ -130,6 +133,7 @@ class _Play:
     anchor_mono: float = 0.0
     finished: threading.Event = field(default_factory=threading.Event)
     console_id: str = ONE_CONSOLE_ID
+    owner: int | None = None  # keeper mode: the token of the client that asked for it
 
 
 @dataclass(frozen=True)
@@ -220,6 +224,7 @@ class Client:
     code: str
     secret: str = field(default="", repr=False, compare=False)  # the hello reply's token: never shown or logged
     hello_at: float = field(default=0.0, repr=False, compare=False)  # engine clock at the hello: the chooser shows its age
+    peer: Peer | None = field(default=None, repr=False, compare=False)  # keeper mode: who the rules admitted
 
     def label(self) -> str:
         """Return ``name pid P, code C`` for the window and the prompts."""
@@ -262,9 +267,15 @@ class GuardEngine:
         sleep: Callable[[float], None] = time.sleep,
         console_id: str = ONE_CONSOLE_ID,
         shared: GuardEngine | None = None,
+        rules: KeeperRules | None = None,
     ) -> None:
         """One engine serves one console. The first engine of a guard owns the lease, the binding and the confirms; each engine
-        added with ``add_console`` shares them (one critical section, one lock) and has its own play, tail, sender, counters and latch."""
+        added with ``add_console`` shares them (one critical section, one lock) and has its own play, tail, sender, counters and latch.
+
+        With ``rules`` (the keeper, no person) there is no binding and no lease: every hello'd client the rules admit may play."""
+        if rules is not None and phase0:
+            raise ValueError("phase0 has no rules")
+        self.rules = rules  # read from the root only
         self.console_id = console_id
         self._shared = shared
         self.members: dict[str, GuardEngine] = {console_id: self}
@@ -481,7 +492,7 @@ class GuardEngine:
             return self._latched, self._latch_reason
 
     # -- binding -----------------------------------------------------------------
-    def register_hello(self, pid: int, name: str, code: str) -> Client:
+    def register_hello(self, pid: int, name: str, code: str, peer: Peer | None = None) -> Client:
         """Record a hello'd client (its pid was already checked against the peer pid).
 
         The returned client carries a fresh random ``secret``: the server sends it back to the
@@ -489,7 +500,7 @@ class GuardEngine:
         """
         with self._lock:
             client = Client(self._next_token, pid, clean_text(name, MAX_NAME), clean_text(code, MAX_CODE),
-                            secrets.token_hex(16), self._clock())  # fmt: skip
+                            secrets.token_hex(16), self._clock(), peer)  # fmt: skip
             self._next_token += 1
             self._hello[client.token] = client
             self._enforcing = True
@@ -515,6 +526,11 @@ class GuardEngine:
                     self._finish_confirm(request, False, "client gone")
             if self._bound is not None and self._bound.token == client.token:
                 self._unbind("disconnected")
+            if self.root.rules is not None:  # its own plays only: another client's go on
+                for engine in self.all_engines():
+                    play = engine._play
+                    if play is not None and play.owner == client.token:
+                        self.abort_play(play, "client disconnected")
 
     def is_connected(self, client: Client) -> bool:
         """True while ``client``'s hello connection is still open (the same hello)."""
@@ -531,6 +547,7 @@ class GuardEngine:
 
         Binding a different client than the current one drops the lease first (P6).
         """
+        self._need_a_person()
         with self._lock:
             if self._hello.get(client.token) is not client:
                 return False
@@ -547,6 +564,7 @@ class GuardEngine:
         Nothing is granted when the client vanished while the user typed (P7). Raises
         ValueError for bad minutes, before anything changes.
         """
+        self._need_a_person()
         with self._lock:
             self._check_minutes(minutes)
             if client is not None and not self.bind(client):
@@ -614,6 +632,62 @@ class GuardEngine:
         """True once a hello was seen (only meaningful in ``phase0`` mode)."""
         return self._enforcing
 
+    # -- keeper mode: rules instead of a person -----------------------------------
+    def _need_a_person(self) -> None:
+        if self.root.rules is not None:
+            raise RuntimeError("unattended: there is no person to bind or grant")
+
+    def _admitted(self, pid: int | None, secret: object) -> Client | None:
+        """The living hello'd client with this pid AND this per-hello token (caller holds the lock). A dead one is dropped,
+        alone."""
+        if not isinstance(secret, str):
+            return None
+        for client in list(self._hello.values()):
+            if client.pid != pid or not secrets.compare_digest(secret.encode("utf-8"), client.secret.encode("utf-8")):
+                continue
+            if self._pid_alive(client.pid):
+                return client
+            self.drop_client(client)
+            return None
+        return None
+
+    def _refuse_unattended(self, op: str, pid: int | None, why: str = "unattended: no admitted client") -> str:
+        with self._lock:
+            self.refusals += 1
+            self._note(f"REFUSED {op} from pid {pid}: {why}")
+            return why
+
+    def _play_unattended(self, pid: int | None, secret: object, steps: object, console_id: str | None,
+                         digest: object) -> tuple[_Play | None, str]:  # fmt: skip
+        """``play_for`` of the keeper, on the root. The rules read files, so they run WITHOUT the lock (the 60 Hz tick needs it);
+        the client is looked up again in the critical section that starts the script."""
+        assert self.rules is not None
+        with self._lock:
+            engine = self.member(console_id)
+            if engine is None:
+                return None, "this guard does not serve that console" if console_id else "the play names no console"
+            client = self._admitted(pid, secret)
+            if client is None:
+                return None, self._refuse_unattended("play", pid)
+        refusal = self.rules.admit(client.peer, client.name) or self.rules.judge(engine.console_id, engine.host, play=True)
+        if refusal:
+            return None, self._refuse_unattended("play", pid, refusal)
+        try:
+            script = validate_script(steps)  # type: ignore[arg-type]
+        except ScriptError as exc:
+            return None, f"invalid script: {exc}"
+        refusal = self.rules.check_script(engine.console_id, script)
+        if refusal:
+            return None, self._refuse_unattended("play", pid, refusal)
+        with self._lock:
+            if self._hello.get(client.token) is not client:
+                return None, self._refuse_unattended("play", pid)
+            if len(self.members) > 1 or digest is not None:
+                if not digests_equal(digest, engine.digest_of()):
+                    engine._note(f"REFUSED play on {engine.console_id}: host digest differs (GUARD_HOST_MISMATCH)")
+                    return None, f"GUARD_HOST_MISMATCH: the host of {engine.console_id} differs between the server and the guard"
+            return engine.start_play(script, owner=client.token)
+
     def check_play_caller(self, pid: int | None, secret: object = None) -> str:
         if self._shared is not None:
             return self._shared.check_play_caller(pid, secret)
@@ -631,8 +705,13 @@ class GuardEngine:
             return self._refuse("play", pid)
 
     def check_confirm_caller(self, pid: int | None, secret: object = None) -> str:
-        """Return "" when the caller is the bound client with its token, else the refusal text."""
+        """Return "" when the caller is the bound client with its token, else the refusal text.
+
+        In keeper mode: any admitted client with its token.
+        """
         with self._lock:
+            if self.root.rules is not None:
+                return "" if self._admitted(pid, secret) else self._refuse_unattended("confirm", pid)
             return "" if self._authorized(pid, secret) else self._refuse("confirm", pid)
 
     # -- confirm -----------------------------------------------------------------
@@ -647,6 +726,13 @@ class GuardEngine:
             self.load_latch()
             if self._closed:
                 return None
+            if self.root.rules is not None:  # nobody can say yes: a finished no, never queued
+                client = self._admitted(client_pid, secret)
+                if client is None:
+                    return None
+                request = ConfirmRequest(client, clean_text(tool, MAX_NAME), clean_text(question, MAX_QUESTION), 0.0)
+                self._finish_confirm(request, False, "unattended")
+                return request
             if not self.is_bound_pid(client_pid) or self._bound is None:
                 return None
             if secret is not None and not self._authorized(client_pid, secret):
@@ -706,6 +792,7 @@ class GuardEngine:
 
     def grant(self, minutes: int) -> None:
         """Grant a lease of ``minutes`` (1-120). Only the TTY layer calls this."""
+        self._need_a_person()
         self._check_minutes(minutes)
         with self._lock:
             self._lease_until = self._clock() + minutes * 60
@@ -732,11 +819,12 @@ class GuardEngine:
             self._lease_until = None
 
     # -- playing -----------------------------------------------------------------
-    def start_play(self, steps: object) -> tuple[_Play | None, str]:
+    def start_play(self, steps: object, owner: int | None = None) -> tuple[_Play | None, str]:
         """Validate and start a script; return ``(play, "")`` or ``(None, error)``.
 
         Refused whole when the script is invalid, there is no lease, or one is playing.
-        A new play cuts the neutral tail short. The lease is checked here, once.
+        A new play cuts the neutral tail short. The lease is checked here, once. In keeper mode there is no lease: ``owner``, the
+        token of an admitted client, is required instead.
         """
         try:
             script = validate_script(steps)  # type: ignore[arg-type]
@@ -748,7 +836,10 @@ class GuardEngine:
             self.load_latch()  # a pending record written while we run latches now (P1)
             if self._latched:
                 return None, f"latched: {self._latch_reason}"
-            if self.lease_remaining() is None:
+            if self.root.rules is not None:
+                if owner is None:
+                    return None, "unattended: no admitted client"
+            elif self.lease_remaining() is None:
                 return None, "no lease"
             if self._play is not None:
                 return None, "busy: a script is already playing"
@@ -757,7 +848,7 @@ class GuardEngine:
             for index, step in enumerate(script):
                 starts[len(packets)] = index
                 packets.extend([step.packet()] * ticks_for(step.ms))
-            play = _Play(script, packets, starts, console_id=self.console_id)
+            play = _Play(script, packets, starts, console_id=self.console_id, owner=owner)
             self._play = play
             self._tail_left = 0  # cut the tail short
             self._note(f"play: {len(script)} steps, {total_ms(script)} ms")
@@ -772,6 +863,8 @@ class GuardEngine:
         REFUSED ``GUARD_HOST_MISMATCH`` when it differs, nothing is sent (B1). Returns ``(play, "")`` or ``(None, refusal_or_error)``.
         """
         root = self.root
+        if root.rules is not None:
+            return root._play_unattended(pid, secret, steps, console_id, digest)
         with root._lock:
             engine = root.member(console_id)
             if engine is None:
@@ -954,7 +1047,14 @@ class GuardEngine:
 
         Protocol 3 (R2-N4): no host anywhere. ``ids`` holds each console's host digest (for the server's check, B1), latch, play and
         send errors; the top-level latch fields read latched when ANY console is, so an older reader fails closed.
+
+        In keeper mode it adds ``mode``, ``policy`` and, per console, ``refused`` and ``park``; ``bound`` is then true for a pid with
+        an open, admitted hello. The rules are asked before the lock is taken: they read files.
         """
+        rules = self.root.rules
+        if rules is not None:
+            judged = {engine.console_id: rules.console_status(engine.console_id, engine.host) for engine in self.all_engines()}
+            policy = rules.policy_status()
         with self._lock:
             engines = self.all_engines()
             ids: dict[str, dict[str, Any]] = {}
@@ -970,7 +1070,7 @@ class GuardEngine:
                 }
             lease = self.lease_remaining()
             latched = [engine for engine in engines if engine._latched]
-            return {
+            reply = {
                 "ok": True,
                 "protocol": PROTOCOL,
                 "features": list(FEATURES),
@@ -986,6 +1086,13 @@ class GuardEngine:
                 "last_actions": [f"{engine.console_id}: {a}" if len(engines) > 1 else a
                                  for engine in engines for a in engine.actions][-10:],
             }
+            if rules is not None:
+                hello = self.root._hello.values()
+                reply["mode"], reply["policy"] = "unattended", policy
+                reply["bound"] = any(client.pid == peer for client in hello) and self._pid_alive(peer)
+                for console_id, entry in ids.items():
+                    entry.update(judged.get(console_id, {}))
+            return reply
 
 
 ANSWER_KEYS = ("y", "Y", "\r", "\n")
@@ -1494,9 +1601,12 @@ class GuardServer:
     """Unix-socket front for the engine: JSON lines; ops status, play, abort, hello, confirm, latch."""
 
     def __init__(self, engine: GuardEngine, path: Path,
-                 peer_pid_of: Callable[[socket.socket], int | None] = peer_pid) -> None:  # fmt: skip
+                 peer_pid_of: Callable[[socket.socket], int | None] = peer_pid,
+                 peer_of: Callable[[socket.socket], Peer | None] | None = None) -> None:  # fmt: skip
+        """``peer_of`` is asked in keeper mode only; without it a keeper admits nobody."""
         self.engine = engine
         self._peer_pid_of = peer_pid_of
+        self._peer_of = peer_of
         self._clients: dict[socket.socket, Client] = {}
         self._conns: set[socket.socket] = set()  # every open connection, hello'd or not (closed by ``close``)
         self._conns_lock = threading.Lock()
@@ -1680,7 +1790,17 @@ class GuardServer:
             self.engine.actions.append(f"REFUSED hello: {problem}")
             return self._reply(conn, {"ok": False, "error": problem})
         assert peer is not None and isinstance(name, str) and isinstance(code, str)
-        client = self.engine.register_hello(peer, name, code)
+        rules, admitted = self.engine.root.rules, None
+        if rules is not None:
+            if self._peer_of is None:
+                refusal = "wrong_user: the program cannot be identified"
+            else:
+                admitted = self._peer_of(conn)
+                refusal = rules.admit(admitted, name)
+            if refusal:
+                self.engine.actions.append(f"REFUSED hello: {refusal}")
+                return self._reply(conn, {"ok": False, "error": refusal})
+        client = self.engine.register_hello(peer, name, code, admitted)
         self._clients[conn] = client
         mismatched = self._digest_mismatches(request.get("digests"))
         for ident in mismatched:  # the window says which id disagrees; the digest itself never leaves the socket
@@ -1748,7 +1868,8 @@ class GuardServer:
         except ScriptError as exc:
             return self._reply(conn, {"ok": False, "error": f"invalid script: {exc}"})
         if self._client_gone(conn):  # e.g. it timed out while we were stopped (Ctrl-Z)
-            self.engine.abort("client gone before play", ident if isinstance(ident, str) else None)  # neutral, no input
+            if self.engine.root.rules is None:  # a keeper's other clients go on; drop_client stops this one's own plays
+                self.engine.abort("client gone before play", ident if isinstance(ident, str) else None)  # neutral, no input
             return False
         if ident is not None and not isinstance(ident, str):
             return self._reply(conn, {"ok": False, "error": "play: id must be a string"})
