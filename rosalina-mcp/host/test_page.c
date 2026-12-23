@@ -566,7 +566,7 @@ static void trial_and_auto_keys(void)
         memset(&li, 0, sizeof li);
         li.link = PG_INI_DAMAGED;
         n = page_line_link(&li, line, sizeof line);
-        line_is(line, n, "settings file damaged", "F1 damaged file with an open trial: the link line names no key");
+        line_is(line, n, "Link:       settings file damaged", "F1 damaged file with an open trial: the link line names no key");
         n = page_line_trial_keys(1, 1, 0, line, sizeof line);
         line_is(line, n, "A: keep the new module", "F1 damaged file with an open trial: A is named only as keep");
     }
