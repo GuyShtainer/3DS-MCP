@@ -653,12 +653,14 @@ static void test_g18(void)
 }
 
 /* G31: a finished rollback whose restart was not taken is asked for ten times in the first 5 minutes, and never with the link READY */
+static int g_refuse_rec; /* rollback_run: the card refuses the record file */
 static void rollback_run(uint8_t boots, int ready, unsigned *resets, int *owed, unsigned *state)
 {
     world();
     g_real = 1;
     g_up_at = 0; /* services never up: sys_ok 0, so the rollback does not restart by itself */
     card(TRIAL_PENDING, boots);
+    plat_trial_refuse_writes(g_refuse_rec);
     guarded(do_init, "g31 init");
     guarded(do_work, "g31 work");
     if (ready) g_mcp_state = MCP_FROZEN_LINK_READY;
@@ -683,6 +685,14 @@ static void test_g31(void)
     expect(state == TRIAL_ROLLED_BACK && owed == 1 && g_mcp_trial.boots >= TRIAL_CEILING && resets == 0u, "G31 boots 2: at the ceiling, no ask");
     rollback_run(1, 1, &resets, &owed, &state);
     expect(state == TRIAL_ROLLED_BACK && owed == 1 && resets == 0u, "G31 the link READY: every time is used up and skipped, no ask");
+    /* F2: the card refuses the record, so the rollback is uncounted: boots stays below the ceiling and the loop does ask */
+    g_refuse_rec = 1;
+    rollback_run(1, 0, &resets, &owed, &state);
+    expect(state == TRIAL_ROLLED_BACK && owed == 1 && g_mcp_trial.boots == 1 && resets == 10u, "G31 uncounted rollback: ROLLED_BACK, the asks run");
+    expect(g_reset_at[0] - g_loop_t0 >= 30000u && g_reset_at[0] - g_loop_t0 <= 30500u, "G31 uncounted rollback: the first ask at 30 s");
+    rollback_run(1, 1, &resets, &owed, &state);
+    expect(state == TRIAL_ROLLED_BACK && owed == 1 && resets == 0u, "G31 uncounted rollback, the link READY: no ask");
+    g_refuse_rec = 0;
 }
 
 int main(void)
