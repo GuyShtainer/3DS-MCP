@@ -420,6 +420,12 @@ class Policy:
         ]  # fmt: skip
         return covering or list(self._manifests())
 
+    def host_manifests(self) -> list[Manifest]:
+        """The accepted manifests of kind ``hbldr_host``: the titles the loader runs a ``.3dsx`` in."""
+        from threeds_mcp.gdb.hostfence import is_host  # noqa: PLC0415 - gdb/ imports files/, so not at module level
+
+        return [m for m in self._manifests() if is_host(m)]
+
     def save_owners(self, canon: str) -> list[Manifest]:
         """Manifests whose save files ``canon`` may be: every manifest whose ``saves`` covers it (whatever its
         suffix), plus, for a ``.sav``, the ``sav_owners``. Empty = not a save file, no running-app check."""

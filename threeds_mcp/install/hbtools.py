@@ -141,6 +141,26 @@ def kit_name(build_id: str) -> str:
     return f"mcp-{''.join(c for c in build_id.lower() if c.isalnum())[:8] or 'app'}.3dsx"
 
 
+PID_LOOKS = 3  # reads of the process list after a send, until a process that was not there before shows up
+PID_LOOK_PAUSE_S = 1.0
+PID_LOOK_BUDGET_S = 10.0  # one read before the send, PID_LOOKS after it
+NOT_SEEN_NOTE = ("; its process could not be told apart in the process list, so a later save change is not refused for it: "
+                 "close the app before you change its saves")
+
+
+async def _new_processes(saves: Any, before: frozenset[Any]) -> frozenset[Any]:
+    """The processes listed now that were not listed before the send; empty when none shows up or the list cannot be read."""
+    for look in range(PID_LOOKS):
+        if look:
+            await anyio.sleep(PID_LOOK_PAUSE_S)
+        now = await saves.processes_or_none()
+        if now is None:
+            break
+        if now - before:
+            return now - before
+    return frozenset()
+
+
 def run_budget(args: dict[str, Any]) -> ToolBudget:
     """Three shots and a press for the screen check, the transfer at a floor rate, the app's output wait and the kit tidy's caps."""
     try:
@@ -149,7 +169,13 @@ def run_budget(args: dict[str, Any]) -> ToolBudget:
         size = 0
     extra = STDIO_EXTRA_S if args.get("stdio") else 0.0
     rearm = extra_budget_s(size) if args.get("route", "hbldr") == "hbldr" else 0.0  # N8: a bulk put is followed by two re-arms
-    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0 + TIDY_TOTAL_S + rearm)
+    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0 + PID_LOOK_BUDGET_S + TIDY_TOTAL_S + rearm)
+
+
+def apps_of(console: Console, path: Path, base: Path) -> list[str]:
+    """The names of every manifest whose repo folder holds ``path``."""
+    target = path.resolve()
+    return [name for name in console.manifests.names() if (repo := repo_of_app(console, name, base)) is not None and repo in target.parents]
 
 
 def repo_of(console: Console, path: Path, base: Path) -> Path | None:
@@ -315,10 +341,11 @@ class _Tidy:
 def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of: Callable[[], str | None] | None = None,
                    log: scan.ApprovalLog | None = None, config_base: Callable[[], Path] = config_dir,
                    port: int = tl.NETLOADER_PORT, stdio_port: int = tl.NETLOADER_PORT, git: Callable[..., Any] | None = None, runner: Any = None, link_files: Any = None,
-                   ops_of: Callable[[Any], Any] = FsOps, hbldr: HbldrRoute | None = None) -> list[ToolSpec]:
+                   ops_of: Callable[[Any], Any] = FsOps, hbldr: HbldrRoute | None = None, saves: Any = None) -> list[ToolSpec]:
     """``probe`` and ``host_of`` are given by the wiring (tests give fakes). Without a host, every send is REFUSED. ``runner`` (a
     ``LinkRunner``) and ``link_files`` (a ``LinkFiles``) switch the kit tidy on; without them nothing is ever deleted. ``hbldr`` (K4b) switches route "hbldr" on;
-    without it that route is REFUSED ``not_built`` before anything is read."""
+    without it that route is REFUSED ``not_built`` before anything is read. ``saves`` (the ``SdFiles``) is told which process
+    a sent app runs in, so that its saves are left alone while it runs; without it nothing is told."""
     menu = probe or ScreenMenuProbe(console)
     tidy = _Tidy(console, runner, link_files, ops_of) if runner is not None and link_files is not None else None
     approvals = log if log is not None else GrantLog()
@@ -382,6 +409,8 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         except OSError as exc:
             ledger_note = f"the kit ledger could not be written ({exc.__class__.__name__}); nothing on the console is tidied"
 
+        before = await saves.processes_or_none() if saves is not None else None
+
         def send() -> tl.SendResult:
             return tl.send_file(host, sent_name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append,
                                 on_file_start=lambda: session.mark_effect_pending(FILE_PENDING))  # a plain attribute write: safe from the worker
@@ -404,9 +433,18 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
                 ledger.mark_ok(sent_name)
             except OSError as exc:
                 ledger_note = f"the kit ledger could not be marked ({exc.__class__.__name__})"
+        guard_note = ""
+        new: frozenset[Any] = frozenset()
+        if saves is not None:  # which process holds the app now: the save check counts it as running while it is listed
+            if before is not None:
+                new = await _new_processes(saves, before)
+            saves.note_started([app] if app is not None else apps_of(console, path, config_base()), new)
+            guard_note = "" if new else NOT_SEEN_NOTE
         data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
                                 "hits": [h.text() for h in vetted.hits],
                                 "sd_path": f"sdmc:/3ds/{sent_name}", "sha256": hashlib.sha256(vetted.data).hexdigest()}
+        if new:
+            data["pids"] = sorted(p.pid for p in new)
         if ledger_note:
             data["ledger"] = ledger_note
         if stdio:
@@ -415,7 +453,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             report = await tidy.run(session, ledger, sent_name)  # after the OK send, never before: a tidy failure changes nothing above
             if report:
                 data["tidy"] = report
-        return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started", **data)
+        return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started{guard_note}", **data)
 
     if hbldr is not None and n3ds_3dsx_run.__doc__:  # the "not wired" words stay only where the route is not built
         n3ds_3dsx_run.__doc__ = n3ds_3dsx_run.__doc__.replace(" " + NOT_WIRED_TEXT, " (the default)")

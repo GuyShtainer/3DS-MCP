@@ -72,6 +72,9 @@ class World:
             assert ops.write(name, b"old").kind.name == "OK", name
         ops.link.close()
 
+    def manifests(self, *apps: Manifest) -> None:
+        self.sd.policy._manifests = lambda: list(apps)  # noqa: SLF001 - what the registry holds from now on
+
     def card(self, path: str) -> bool:
         ops = self.t.ops()
         try:
@@ -258,7 +261,7 @@ async def test_the_stock_put_covers_optional_saves_and_backup(tmp_path):
     try:
         sd = build_sdfiles(base, stub)
         for path in ("sdmc:/3ds-mcp/demo/extra.bin", "sdmc:/3ds-mcp/demo/bak/a.bin"):
-            with pytest.raises(Refused, match=r"save-file put refused: demo \(demo\) is running$"):
+            with pytest.raises(Refused, match=r"save-file put refused: demo \(demo\) is running; close the app, then do this again$"):
                 await sd.put(path, b"x")
         assert stub.log == []
     finally:
@@ -321,3 +324,81 @@ async def test_the_stock_rm_asks_the_running_app_check(isolated_env, tmp_path, l
         assert await sd.rm(path) is True and path not in stub.files
     finally:
         stub.close()
+
+
+# ---- M2: an app run as .3dsx is listed under the loader's host, or under no name of its own -----------------------------------
+HOST = Manifest("host", "0004000000123400", "3dsx_app", kind="hbldr_host")
+OTHER_SAVE = "/3ds/other/state.bin"
+OTHER = Manifest("other", "0004000000ABCD00", "other", saves=(f"sdmc:{OTHER_SAVE}",))
+
+
+@pytest.mark.parametrize("name", ["put", "rm", "rename_from", "tree_put"])
+async def test_a_listed_hbldr_host_stops_every_save_change(world, name):
+    w = world(listed=False)
+    w.manifests(DEMO, HOST)
+    w.gdb.process_list.append(ProcessInfo(50, "3dsx_app"))
+    tool, args = CHANGES[name]
+    before = len(w.t.links)
+    text = await w.call(tool, **args)
+    assert text.startswith("REFUSED") and "a .3dsx may be running in host (3dsx_app)" in text and "close it" in text, text
+    assert len(w.t.links) == before and w.t.jobs.get(None) is None
+    w.gdb.process_list.pop()
+    assert (await w.call(tool, **args)).startswith("OK")
+
+
+async def test_a_3dsx_this_server_started_counts_as_running_while_its_process_is_listed(world):
+    w = world(listed=False)
+    w.manifests(DEMO, OTHER)
+    ops = w.t.ops()
+    ops.mkdir("/3ds/other")
+    ops.link.close()
+    started = ProcessInfo(60, "takeover")
+    w.gdb.process_list.append(started)
+    w.sd.note_started(["demo"], [started])
+    text = await w.call("n3ds_put", local="@source", path=SAVE)
+    assert text.startswith("REFUSED") and "demo was started as a .3dsx" in text and "close the app" in text, text
+    assert (await w.call("n3ds_put", local="@source", path=OTHER_SAVE)).startswith("OK")
+
+
+@pytest.mark.parametrize("now", [[], [ProcessInfo(60, "other_nm")]], ids=["gone", "another_name"])
+async def test_a_started_3dsx_is_forgotten_once_its_process_is_not_listed_as_it_was(world, now):
+    w = world(listed=False)
+    w.sd.note_started(["demo"], [ProcessInfo(60, "takeover")])
+    w.gdb.process_list = [ProcessInfo(11, "menu"), *now]
+    assert (await w.call("n3ds_put", local="@source", path=SAVE)).startswith("OK")
+    w.gdb.process_list.append(ProcessInfo(60, "takeover"))  # a later process with those numbers is not the app
+    assert (await w.call("n3ds_put", local="@source", path=SAVE)).startswith("OK")
+
+
+async def test_an_unreadable_list_keeps_a_started_3dsx(world):
+    w = world(listed=False)
+    w.sd.note_started(["demo"], [ProcessInfo(60, "takeover")])
+    readable = w.gdb.processes
+
+    async def broken():
+        raise OSError("gdb link down")
+
+    w.gdb.processes = broken
+    assert "cannot tell what is running" in await w.call("n3ds_put", local="@source", path=SAVE)
+    w.gdb.processes = readable
+    w.gdb.process_list.append(ProcessInfo(60, "takeover"))
+    assert "started as a .3dsx" in await w.call("n3ds_put", local="@source", path=SAVE)
+
+
+def test_the_wiring_hands_the_3dsx_tool_the_real_check(isolated_env, monkeypatch):
+    seen: list[dict] = []
+    real = wiring.build_hb_tools
+
+    def build(*args, **kw):
+        seen.append(kw)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(wiring, "build_hb_tools", build)
+    (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+
+    async def neutral() -> int:
+        raise AssertionError("no test here sends neutral")
+
+    wiring.build_wiring(neutral=neutral)
+    assert seen and type(seen[0]["saves"]).__name__ == "SdFiles"
