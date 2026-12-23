@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * LF-1: APP_LAUNCH and APP_CLOSE. See cmd_app.h. */
+#include "small.h"
 #include "cmd_app.h"
 
 #ifdef MCP_LAUNCH
@@ -397,45 +398,56 @@ static int exec_launch(CmdCtx *c, CmdPend *p, const CmdApp *r)
 
 static int exec_close(CmdCtx *c, CmdPend *p, const CmdApp *r)
 {
-    int32_t ns = 0, pm = 0;
-    uint16_t gone = 0u;
-    uint8_t out[APP_CLOSE_REPLY];
     unsigned err;
     uint32_t detail = 0u;
-    int rc;
-    uint64_t tid = r->tid;
-    err = refusal(c, p, tid, 0, 0, &detail);
+    err = refusal(c, p, r->tid, 0, 0, &detail);
     if (err != 0u) {
         cmd_pend_err(p, err, detail);
         return 0;
     }
-    rc = wline(c, p->type, p->op_id, JSTEP_BEGIN, tid, 0u);
-    if (rc != JOURNAL_OK) {
-        cmd_pend_err(p, (rc == JOURNAL_E_DUP) ? MCP_E_BAD_OP_ID : MCP_E_JOURNAL, (uint32_t)(-rc));
+#ifdef MCP_APP_CLOSE
+    /* MCP_APP_CLOSE (a debug build only, never a release): the old close, restored from before LF-CLOSE B1. On the console
+     * (row R3c) it ended the app but HOME kept its card, and the app froze when it was opened again: the switch is off by default. */
+    {
+        int32_t ns = 0, pm = 0;
+        uint16_t gone = 0u;
+        uint8_t out[APP_CLOSE_REPLY];
+        int rc;
+        uint64_t tid = r->tid;
+        rc = wline(c, p->type, p->op_id, JSTEP_BEGIN, tid, 0u);
+        if (rc != JOURNAL_OK) {
+            cmd_pend_err(p, (rc == JOURNAL_E_DUP) ? MCP_E_BAD_OP_ID : MCP_E_JOURNAL, (uint32_t)(-rc));
+            return 0;
+        }
+        if (wline(c, p->type, p->op_id, JSTEP_TERMINATE, tid, 0u) != JOURNAL_OK) {
+            return fail(c, p, tid, MCP_E_JOURNAL, 0u);
+        }
+        rc = plat_app_close(tid, &ns, &pm, &gone);
+        if (rc == PLAT_E_BUSY) {
+            return fail(c, p, tid, MCP_E_BUSY, APP_BUSY_PORT);
+        }
+        if (rc == PLAT_E_IO) {
+            return fail(c, p, tid, MCP_E_IO, APP_IO_ORDERED); /* ordered, not gone in time */
+        }
+        if (rc != PLAT_OK) {
+            return fail(c, p, tid, MCP_E_NS, ns_detail(rc, ns));
+        }
+        c->app.caught_live = 0u; /* the process and its context are gone */
+        wr_u32(out, (uint32_t)ns);
+        wr_u32(out + 4, (uint32_t)pm);
+        out[8] = (uint8_t)gone;
+        out[9] = (uint8_t)(gone >> 8);
+        (void)cmd_title_poll(c, 1);
+        wdone(c, p->type, p->op_id, tid, 0u);
+        cmd_pend_ok(p, out, APP_CLOSE_REPLY);
         return 0;
     }
-    if (wline(c, p->type, p->op_id, JSTEP_TERMINATE, tid, 0u) != JOURNAL_OK) {
-        return fail(c, p, tid, MCP_E_JOURNAL, 0u);
-    }
-    rc = plat_app_close(tid, &ns, &pm, &gone);
-    if (rc == PLAT_E_BUSY) {
-        return fail(c, p, tid, MCP_E_BUSY, APP_BUSY_PORT);
-    }
-    if (rc == PLAT_E_IO) {
-        return fail(c, p, tid, MCP_E_IO, APP_IO_ORDERED); /* ordered, not gone in time */
-    }
-    if (rc != PLAT_OK) {
-        return fail(c, p, tid, MCP_E_NS, ns_detail(rc, ns));
-    }
-    c->app.caught_live = 0u; /* the process and its context are gone */
-    wr_u32(out, (uint32_t)ns);
-    wr_u32(out + 4, (uint32_t)pm);
-    out[8] = (uint8_t)gone;
-    out[9] = (uint8_t)(gone >> 8);
-    (void)cmd_title_poll(c, 1);
-    wdone(c, p->type, p->op_id, tid, 0u);
-    cmd_pend_ok(p, out, APP_CLOSE_REPLY);
+#else
+    /* LF-CLOSE: a close sent from here leaves HOME's card stale and the app freezes on reopen; the close is always
+     * refused, before `begin`: no journal line, no platform call, and a caught context is left as it is. */
+    cmd_pend_err(p, MCP_E_POLICY, APP_REFUSE_HOME);
     return 0;
+#endif
 }
 
 int cmd_exec_app(CmdCtx *c, CmdPend *p)

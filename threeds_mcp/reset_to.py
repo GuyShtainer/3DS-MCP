@@ -343,7 +343,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         part is OK; else the worst kind of the parts. Once any part has run, a refused part makes the call FAILED as reset_part_failed
         naming it; REFUSED comes back only when no part ran. REFUSED catch_live while a catch run is live (end it first, or set reboot_first: the
         running catch is then ended, checked, before any part), REFUSED catch_stopped while its app is stopped, and REFUSED
-        app_running when the profile's app runs and reboot_first is false: kill it first, or set reboot_first. With reboot_first and
+        app_running when the profile's app runs and reboot_first is false: close it from HOME first (press HOME, tap Close, confirm; n3ds_kill sends no close), or set reboot_first. With reboot_first and
         the app running the reboot is forced, which ends the app without saving: its unsaved state is lost. ``app`` (a recipe passes its app's name) must
         be the profile's app, else REFUSED bad_argument before any packet."""
         try:
@@ -369,7 +369,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
                 return failed(Reason.RESET_PART_FAILED, f"the catch ended, then the running check was refused ({exc.text}); no reset part ran")
             return refused(exc.reason, exc.text)
         if running and not prof.reboot_first:
-            return refused(Reason.APP_RUNNING, f"{prof.app} is running, and the install and the sd copy must not replace files it holds open; kill it first, or set reboot_first")
+            return refused(Reason.APP_RUNNING, f"{prof.app} is running, and the install and the sd copy must not replace files it holds open; close it from HOME first, or set reboot_first")
         rows: list[dict[str, Any]] = []
         results: list[tuple[str, ToolResult]] = []
         stop_note = ""

@@ -8,7 +8,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import make_rig
-from tests.fakes.files import FakeLister, FakeVFileStub, build_sdfiles, open_run
+from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from tests.server_helpers import CALIBRATED, Harness
 from threeds_mcp.config import state_dir
 from threeds_mcp.files import build_file_tools
@@ -28,8 +28,7 @@ class Setup:
         self.stub = FakeVFileStub({LOG: b"build-id: X\n"})
         self.rig = make_rig(loaded(where, CALIBRATED))
         self.folder = open_run(self.rig, where / "runs" / "r1")
-        self.lister = FakeLister({"/3ds-mcp": ["testapp"]})
-        self.sd = build_sdfiles(self.rig, self.stub, lister=self.lister)
+        self.sd = build_sdfiles(self.rig, self.stub)
         self.specs = build_file_tools(self.rig.console, self.sd)
         registry, gate = assemble(self.rig.console, identity=ServerIdentity(4711, "test", "KQZT"),
                                   extra_specs=self.specs, directory=where)  # fmt: skip
@@ -129,8 +128,6 @@ async def test_rm_only_removes_what_put_created(s):
     assert "sdmc:/3ds-mcp/mine.bin" not in s.stub.files and LOG in s.stub.files
 
 
-async def test_ls_needs_ftpd_to_be_the_running_app(s):
-    assert (await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")).startswith("REFUSED")
-    s.rig.gdb.process_list = [ProcessInfo(9, "ftpd")]
+async def test_ls_with_no_link_and_no_ftpd_is_refused_and_says_to_open_ftpd(s):
     text = await s.h.text("n3ds_ls", path="sdmc:/3ds-mcp")
-    assert text.startswith("OK") and "testapp" in text
+    assert text.startswith("REFUSED") and "or open ftpd on the console" in text and s.stub.log == []

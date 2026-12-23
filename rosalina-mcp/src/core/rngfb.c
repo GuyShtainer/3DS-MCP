@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The random fallback's mixing, see rngfb.h.
  */
+#include "small.h"
 #include "rngfb.h"
 
 #include <string.h>

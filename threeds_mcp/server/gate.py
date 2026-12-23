@@ -38,6 +38,7 @@ import anyio.from_thread
 import anyio.lowlevel
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
@@ -172,6 +173,7 @@ class CallInfo:
     parent_call_id: str = ""  # a recipe step's call: the ``n3ds_recipe_next`` call it ran inside (Phase 4)
     tag: StepTag | None = None  # a recipe step's call: which step (the transcript line carries it)
     record_failed: bool = False  # the transcript line of this call could not be written (``_record`` latched)
+    by_client: bool = False  # the client called this tool itself (its fence token says so); False for a step, a recipe, a runner (CLOSE-SWITCH part B)
 
     @classmethod
     def new(cls, console: Console, tool_use_id: str | None = None) -> CallInfo:
@@ -182,6 +184,18 @@ class CallInfo:
         """Add one play's send times, re-based on this call's anchor."""
         shift = (outcome.anchor_mono - self.anchor_mono) * 1000.0 if outcome.anchor_mono else 0.0
         self.sent_ms.extend(round(shift + ms, 1) for ms in outcome.sent_ms)
+
+
+def module_update_latch(directory: Path) -> str | None:
+    """The latch an open module update stands for, or None. It reads the console's update ledger and changes nothing; no file is
+    "no open update". A run that died between the apply and its end leaves only this row (``kill -9``, a restart left owed), and
+    the console may be in the middle of a trial. It is not part of ``latchfiles.read_latch``: ``--apply`` reads that and must still
+    be able to settle the row."""
+    try:
+        opened = LedgerStore(directory).read().open
+    except LedgerError as exc:
+        return str(exc)
+    return None if opened is None else "a module update is open; run `3ds-mcp rosalina update --settle`"
 
 
 class GateSession:
@@ -290,6 +304,12 @@ class GateSession:
         (``played`` itself stays sticky). The next play clears it."""
         self.settled, self.settled_reason = True, reason
 
+    async def fresh_neutral(self) -> bool:
+        """Ask the guard for one abort: it answers by sending neutral at once and starting its neutral tail again, also when
+        nothing plays. True only when it acknowledged within ``ABORT_ACK_S``. It latches nothing and sends no direct neutral:
+        the caller decides what a False means (``n3ds_hold`` raises UNKNOWN)."""
+        return await self._gate._abort_shielded()  # noqa: SLF001 - the gate's own shielded abort
+
     def _note_worst(self, cls: ResultClass, reason: Reason | None) -> None:
         if self.worst_child is None or _SEVERITY[cls] > _SEVERITY[self.worst_child]:
             self.worst_child, self.worst_reason = cls, reason
@@ -370,6 +390,10 @@ class GateSession:
             await self._gate.check_gdb(self)
             self._gdb_checked = True
 
+    def debugger_was_released(self) -> None:
+        """The link stopped the debugger in this call: the next :meth:`require_gdb` asks the gate again."""
+        self._gdb_checked = False
+
     async def recheck(self, lease_required_s: float | None = None) -> GuardStatus:
         """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget."""
         required = self.budget.lease_required_s if lease_required_s is None else lease_required_s
@@ -384,7 +408,7 @@ class GateSession:
             if await guard.hello(pid=ident.pid, name=ident.name, code=ident.code):
                 status = await guard.status()
             if not status.reachable or not status.bound:
-                raise Refused(Reason.GUARD_NOT_BOUND, f"answer the bind prompt in the guard (code {ident.code})")
+                raise Refused(Reason.GUARD_NOT_BOUND, f"press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
         if status.lease_s is None or status.lease_s <= 0:
             raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
@@ -402,6 +426,10 @@ class GateSession:
         if latch is not None:
             self.latch_seen = latch
             raise Refused(Reason.LATCH_SET, "clear it with c in the guard window")
+        update = module_update_latch(self._gate.directory)
+        if update is not None:
+            self.latch_seen = update
+            raise Refused(Reason.LATCH_SET, "nothing is pressed until the update is settled on this Mac; c in the guard does not clear it")
         need = 3 if getattr(self._gate.console.guard, "needs_protocol_3", False) else GUARD_PROTOCOL  # protocol 2 serves one console, n1 (B1)
         if status.protocol < need:
             raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {need}")
@@ -482,6 +510,7 @@ class FenceToken:
     tool: str
     tool_use_id: str | None
     taken: int = 0
+    by_client: bool = False  # set True only by ``Dispatcher.call(by_client=True)``; ``for_step`` tokens are always False
 
     def take(self, tool: str, tool_use_id: str | None) -> bool:
         """True when this token is for ``tool`` and ``tool_use_id``. A fan-out (one gate per console) takes it once each."""
@@ -655,8 +684,8 @@ class Gate:
         self._note_run_latch(reason)
 
     def peek_latch(self) -> str | None:
-        """The on-disk latch reason (no network); used to name the latch on early refusals."""
-        return read_latch(self.directory)
+        """The on-disk latch reason (no network), an open module update included; used to name the latch on early refusals."""
+        return read_latch(self.directory) or module_update_latch(self.directory)
 
     # ---- the entry points ---------------------------------------------------------------
     async def fence_check(self, spec: ToolSpec, tool_use_id: str | None) -> FenceToken | ToolResult:
@@ -858,6 +887,7 @@ class Gate:
         if fence_token is not None:
             if not fence_token.take(spec.name, tool_use_id):  # one call, one fan-out; a token for another call or a used-up one is nothing
                 return self._finish(refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call"))
+            call.by_client = fence_token.by_client
         elif self.token_only:  # R2-N2: under a dispatcher a SAFETY or CONSOLE call without its token never reaches the fence
             return self._finish(refused(Reason.FENCE_NO_RECORD, "no fence token from the dispatcher"))
         else:

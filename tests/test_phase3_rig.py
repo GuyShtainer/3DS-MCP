@@ -1,5 +1,5 @@
 """Phase 3 review B1 and m6: the sitting script's REAL rig (``tools/phase3_rig.real_rig_factory``) built through the server's
-own wiring and run against the loopback fakes of the console (the socket-level vFile and GDB stubs, the FTP stub and the
+own wiring and run against the loopback fakes of the console (the socket-level vFile and GDB stubs, the FTP model and the
 real-time probe app of the stdio end-to-end rig). Not only ``FakeProbeFiles``: the real ``SdFiles`` (rule 7, ``put_new``,
 the vFile client), the real ``GdbClient`` and ``MemoryTransport`` and the real ``ProbeService`` with a ``RecordingTransport``.
 
@@ -30,7 +30,7 @@ from tests.fakes.e2e import MAILBOX_ADDR
 from tests.fakes.e2e_probe import FOLDER as PROBE_FOLDER
 from tests.fakes.e2e_probe import E2EProbeApp
 from tests.fakes.files import SHOT_DIR, FakeVFileStub
-from tests.fakes.ftpd import FakeFtpd
+from tests.fakes.ftpd_model import ModelFtpd
 from threeds_mcp.appprobe.transport_files import Effect
 from threeds_mcp.config import state_dir
 from threeds_mcp.files.vfile import VFileClient
@@ -65,7 +65,7 @@ class Console:
     def __init__(self) -> None:
         self.vfile = FakeVFileStub({BOOT: boot_txt(), EDGES: b"1,1,A,down\n"})
         self.vfile.dirs |= {"sdmc:/3ds-mcp/probe", PROBE_FOLDER, "sdmc:/3ds-mcp/fsmatrix"}
-        self.ftpd = FakeFtpd({"/luma/screenshots": ["shota_top.bmp", "shota_bot.bmp"]})
+        self.ftpd = ModelFtpd({"/luma/screenshots/shota_top.bmp": b"x", "/luma/screenshots/shota_bot.bmp": b"x"})
         self.probe = E2EProbeApp(self.vfile.files)
         self.stub = TickingStub()
         self.stub.memory[MAILBOX_ADDR] = mailbox_memory()
@@ -190,7 +190,7 @@ async def test_the_screenshot_folder_is_listed_over_ftpd_and_a_shot_taken_by_han
 
 
 async def test_the_listing_needs_ftpd_and_says_so(built: Console) -> None:
-    built.stub.processes[:] = [p for p in built.stub.processes if p.name != "ftpd"]
+    built.ftpd.close()                                                           # ftpd is not running: the port is closed
     with pytest.raises(rows.RigError, match="ftpd"):
         await in_thread(built.rig.shot_names, 0)
 

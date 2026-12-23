@@ -81,8 +81,10 @@ async def _stub(session: GateSession, action: str, gid: str | None = None, trans
       as "echo 200 64", "hold 30") and `roles` (console id to host or join, exactly one host). Optional `b_s` (2 to 15, default 5), `gap_s`
       (20 to 120, default 60), `launch` (false: no run file and no launch), `loss_pct`. Returns the times and the deadline for `release`.
     release (uds only): per member in id order, a boot-count check, then NET_RELEASE with a reply bound of `b_s`. After the deadline it is
-      REFUSED group_late and closes the waiting apps. No reply within the bound is UNKNOWN and latches that member.
+      REFUSED group_late, and the waiting apps may still run (press HOME, tap Close, confirm, on each console). No reply within the bound is UNKNOWN and latches that member.
     verdict: reads each member's evidence file and gives PASS, FAIL or UNPROVEN with a reason per member; refused while a member is away.
+    A stopped sequence asks each started app to close, but only a person closes it: afterwards the test app may still run on each console:
+      press HOME, tap Close, confirm.
     Every action takes every member's gate at once, all or none (busy: REFUSED naming the member, nothing sent)."""
     return refused(Reason.INTERNAL, "n3ds_group runs through the slot dispatcher only")
 

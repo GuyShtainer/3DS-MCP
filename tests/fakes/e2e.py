@@ -8,7 +8,7 @@ What runs in the test process:
 * ``LiveGuard`` (tests.test_guard_server): the real guard engine, socket and 60 Hz ticker, aimed at the watcher;
 * ``TickingStub``: the socket-level fake of Luma's GDB stub; ``g_frame`` advances on every read (the app runs);
 * ``FakeVFileStub``: Luma's vFile port with ``boot.txt`` and ``edges.csv``;
-* ``FakeFtpd``: the ftpd homebrew FTP server (mtheall/ftpd), for ``n3ds_ls``.
+* ``ModelFtpd``: the loopback model of the ftpd homebrew FTP server (mtheall/ftpd), for ``n3ds_ls`` over FTP.
 
 The server process gets the ports through the loopback-only test hooks (``THREEDS_MCP_*_PORT``) and shares the
 test's temp state dir. Every console call is preceded by a PreToolUse hook run (``fence.hook.run``) that writes
@@ -37,7 +37,7 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 from tests.fakes.e2e_probe import FOLDER as PROBE_FOLDER
 from tests.fakes.e2e_probe import E2EProbeApp
 from tests.fakes.files import FakeVFileStub
-from tests.fakes.ftpd import FakeFtpd
+from tests.fakes.ftpd_model import ModelFtpd
 from tests.fakes.gdb import CLEARED, FakeRspStub, StubProcess
 from tests.fakes.manifests import boot_text, make_elf
 from tests.link import scripted as scripted_link
@@ -287,7 +287,7 @@ class E2E:
     ir: IrWatcher
     stub: TickingStub
     vfile: FakeVFileStub
-    ftpd: FakeFtpd
+    ftpd: ModelFtpd
     errlog: Path
     probe: Any = None  # the probe app's thread (tests/fakes/e2e_probe.py)
     link: LaunchLinkConsole | None = None  # the launch-capable link console, when asked for
@@ -387,7 +387,7 @@ async def e2e_server(*, bind: bool = True, launch_link: bool = False) -> AsyncIt
     from tests.test_guard_server import LiveGuard  # late: a test module
 
     vfile = FakeVFileStub({BOOT: boot_txt(), EDGES: b"1,1,A,down\n"})
-    ftpd = FakeFtpd({"/3ds-mcp/testapp": ["boot.txt", "edges.csv"]})
+    ftpd = ModelFtpd({"/3ds-mcp/testapp/boot.txt": boot_txt(), "/3ds-mcp/testapp/edges.csv": b"1,1,A,down\n"})
     vfile.dirs |= {"sdmc:/3ds-mcp/probe", PROBE_FOLDER}
     probe = E2EProbeApp(vfile.files)
     probe.start()

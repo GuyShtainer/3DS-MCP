@@ -275,6 +275,7 @@ class GdbClient:
         self._luma: LumaInfo | None = None
         self._attached: Attached | None = None
         self._owned: set[str] = set()
+        self._close_ordered: set[str] = set()  # normalised names of apps this server told the module to close (the order went out, or may have)
         self.host_fence = HostFence()  # K4b: inert until the wiring gives it the run id (every host door stays shut)
         self._catch: CatchSession | None = None  # the last (or live) catch session; ``_live_catch`` says whether it still holds the target
         self._spawn: Callable[..., object] | None = None  # late-bound: the task group does not exist when the wiring is built (N4)
@@ -573,10 +574,11 @@ class GdbClient:
             )
         expected = boot.build_id.encode()
         if not self._in_regions(manifest, address, len(expected) + 1):
-            raise Refused(Reason.BAD_ARGUMENT, f"the build-id address {address:#x} is outside the regions manifest {manifest.name} declares")
+            raise Refused(Reason.BAD_ARGUMENT, f"the address of {manifest.build_id_symbol} in the boot file is outside the regions manifest {manifest.name} declares")
         return address, expected
 
-    def _address(self, manifest: Manifest, boot: BootBlock | None, where: str | int, length: int) -> int:
+    def _address(self, manifest: Manifest, boot: BootBlock | None, where: str | int, length: int, label: str | None = None) -> int:
+        """The address to read. ``label`` names the symbol when ``where`` is a computed int, so a refusal names the symbol, not a value."""
         if not manifest.regions:
             raise Refused(Reason.BAD_ARGUMENT, f"manifest {manifest.name} declares no memory regions: reads are refused")
         if isinstance(where, int):
@@ -587,7 +589,10 @@ class GdbClient:
             if boot is None or where not in boot.addresses:
                 raise Refused(Reason.BAD_ARGUMENT, f"unknown symbol {where!r} (not in the last boot.txt block)")
             address = boot.addresses[where]
+            label = where
         if not self._in_regions(manifest, address, length):
+            if label is not None:
+                raise Refused(Reason.BAD_ARGUMENT, f"the address of {label} in the boot file is outside the regions manifest {manifest.name} declares")
             raise Refused(Reason.BAD_ARGUMENT, f"{address:#x} + {length} is outside the regions manifest {manifest.name} declares")
         return address
 
@@ -645,7 +650,7 @@ class GdbClient:
             chunk = min(length - len(out), MAX_READ_BYTES)
             build = self._build_check(manifest, boot)
             budget = self._halt_budget(chunk, build_read=build is not None)
-            address = self._address(manifest, boot, boot.addresses[symbol] + offset + len(out), chunk)
+            address = self._address(manifest, boot, boot.addresses[symbol] + offset + len(out), chunk, label=symbol)
             out += await self._read_checked(manifest, address, chunk, build, budget)
         return out
 
@@ -804,7 +809,7 @@ class GdbClient:
                 data = await self._mem(conn, address, length, halt, budget)
                 stamps["after"] = self._clock.wall()
             except RspReplyError as exc:
-                problem = GdbError(f"memory read of {proc.name} at {address:#x} failed: {exc}")
+                problem = GdbError(f"memory read of {proc.name} failed: {exc}")
             except BuildMismatch as exc:
                 problem = exc
             if problem is None and leave_running:
@@ -885,10 +890,12 @@ class GdbClient:
         await self._drop()
         sig = stop_signal(reply)
         try:
-            saved = f"saved to {self._save_stop_reply(name, reply)}"
+            path = self._save_stop_reply(name, reply)
+            where = "in the run folder" if self._run.current() is not None else "in the state folder's gdb-stop-replies"
+            saved = f"saved to {path.name} {where}"
         except OSError as exc:
             saved = f"could not be saved ({type(exc).__name__})"
-        return Unknown(Reason.TARGET_CRASHED, f"{name} stopped (signal {sig}) while attached; stop reply {reply.decode(errors='replace')!r} {saved}")
+        return Unknown(Reason.TARGET_CRASHED, f"{name} stopped (signal {sig}) while attached; stop reply {saved}")
 
     def _save_stop_reply(self, name: str, reply: bytes) -> Path:
         info = self._run.current()
@@ -941,7 +948,7 @@ class GdbClient:
 
     async def _kill(self, manifest: Manifest, host: bool = False) -> bool:
         if self._is_application(manifest) and not host:
-            raise Refused(Reason.FLAG_OFF, f"{manifest.process_name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with k or vKill")
+            raise Refused(Reason.FLAG_OFF, f"{manifest.process_name} is an application: closes are refused: close it from HOME (flag {LINK_LAUNCH_FLAG}); never k or vKill")
         self._require_flag("gdb_attach")
         self._require_flag("gdb_kill")
         name = manifest.process_name
@@ -1012,7 +1019,7 @@ class GdbClient:
         host_ok = self._host_may_kill(manifest)  # K4b: this run's own host is the one application a vKill may end
         if (self._is_application(manifest) and not host_ok and session.mode != "next_app") or (session.mode == "next_app" and close_app is not None):  # never vKill an application (LF-6a): detach, then APP_CLOSE
             if close_app is None:
-                raise Refused(Reason.FLAG_OFF, f"{name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with vKill")
+                raise Refused(Reason.FLAG_OFF, f"{name} is an application: closes are refused: close it from HOME (flag {LINK_LAUNCH_FLAG}); never vKill")
             if session.state == "stopped" and session.mode != "next_app":
                 raise Refused(Reason.CATCH_STOPPED, f"{name} is stopped under a vAttach session: vKill is never sent to an application; hold the power button")
             async with self._lock:
@@ -1104,6 +1111,7 @@ class GdbClient:
                     self.host_fence.own(normalise(name))  # killable in this run only
                 else:
                     self._owned.add(normalise(name))
+                    self._close_ordered.discard(normalise(name))  # a new launch: an old close order says nothing about this process
                 if not catch:
                     await self._detach(conn, halt, timeout)
                 return reply  # a caught launch returns the open stream and the entry stop instead of detaching (S2)
@@ -1174,6 +1182,7 @@ class GdbClient:
                 await self._unknown_if_listed(name)  # m4: FAILED, but the app is on the list: the outcome is not known
                 raise
             self._owned.add(normalise(name))
+            self._close_ordered.discard(normalise(name))  # a new launch (not an attach): the old close order is over
             if catch and not started.caught:  # the link client turns a caught mismatch into UNKNOWN; never "running, catch off" (LF-6a)
                 raise Unknown(Reason.INTERNAL, f"APP_LAUNCH asked for a catch and did not report {name} caught: the app may sit stopped at its entry")
             if not catch:
@@ -1252,6 +1261,70 @@ class GdbClient:
                 self._owned.discard(normalise(name))
                 return True
             return False
+
+    def _confirm_checks(self, target: str, refusal: str) -> Manifest:
+        """What ``confirm_closed`` and ``close_by_hand`` check before they look at the process list; returns the manifest. Sends nothing."""
+        self._require_link_launch()
+        manifest = self.resolve_target(target)
+        name = manifest.process_name
+        if normalise(name) not in self._owned:
+            raise Refused(Reason.BAD_ARGUMENT, f"{name} was not attached or launched by this server")
+        session = self._live_catch()
+        if session is not None:
+            if normalise(session.name) != normalise(name):
+                raise Refused(Reason.CATCH_LIVE, f"a catch run holds {session.name}: {name} cannot be closed until that ends")
+            raise Refused(Reason.CLOSE_FROM_HOME, "end the catch (n3ds_catch_end), then " + refusal)
+        return manifest
+
+    async def close_by_hand(self, target: str, refusal: str, close: Callable[[], Awaitable[None]]) -> str:
+        """CLOSE-SWITCH part B: a direct ``n3ds_kill`` with the close switched on. The same checks as ``confirm_closed``, then under one lock: one
+        process list; ``target`` gone: ``"already"`` (nothing is sent), or ``"closed"`` when an earlier close order of ours for it is on record
+        (``close_was_ordered``: it may have ended after that call gave up, and then HOME's card is stale). Listed: drop the debugger connection, ``close()`` (the order), list again:
+        gone is ``"closed"``, still listed is ``"listed"``. The proof is that second list, never the module's answer. A first list that cannot
+        be read propagates (nothing was sent); a second one that cannot be read is ``Unknown`` (the order was sent)."""
+        manifest = self._confirm_checks(target, refusal)
+        name = manifest.process_name
+        async with self._lock:
+            _, before = await self._list()
+            if self._unique(before, name) is None:
+                self._owned.discard(normalise(name))
+                return "closed" if normalise(name) in self._close_ordered else "already"
+            self._event("process_changing", manifest.name)
+            await self._drop()
+            try:
+                await close()
+            except Refused:
+                raise  # the module refused: nothing was closed, so no order is on record
+            except BaseException:  # Failed, Unknown, a cancel or a deadline: the order went out and its end is not known
+                self._close_ordered.add(normalise(name))
+                raise
+            self._close_ordered.add(normalise(name))
+            try:
+                _, after = await self._list()
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"APP_CLOSE of {name} was accepted but the process list could not be read: {exc}") from exc
+            if self._unique(after, name) is None:
+                self._owned.discard(normalise(name))
+                return "closed"
+            return "listed"
+
+    def close_was_ordered(self, target: str) -> bool:
+        """True when this server sent (or may have sent) a close order for ``target`` since its last launch: if the app is gone now, it
+        was not closed from HOME, and HOME's card is stale. Sends nothing."""
+        return normalise(self.resolve_target(target).process_name) in self._close_ordered
+
+    async def confirm_closed(self, target: str, refusal: str) -> bool:
+        """LF-CLOSE (LAUNCH-FIX-PLAN 5): ``n3ds_kill`` of an application whose closes are refused. Sends nothing. True when one fresh
+        process list no longer shows ``target`` (the human closed it from HOME: it leaves ``_owned``); else ``Refused(close_from_home)``
+        with ``refusal``. A list that cannot be read propagates unchanged (nothing was sent, so nothing latches)."""
+        manifest = self._confirm_checks(target, refusal)
+        name = manifest.process_name
+        async with self._lock:
+            _, after = await self._list()
+        if self._unique(after, name) is None:
+            self._owned.discard(normalise(name))
+            return True
+        raise Refused(Reason.CLOSE_FROM_HOME, refusal)
 
     def attach_precheck(self, name: str) -> Manifest:
         """Everything about an attach decidable without a packet (``n3ds_catch_attach`` runs it before the start action): the flag,

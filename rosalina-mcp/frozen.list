@@ -1,0 +1,43 @@
+# The frozen set (AUTO-UPDATE-PLAN.md 4.2, AU0). Read by tools/frozen_key.py; paths are relative to rosalina-mcp/src.
+#   early  <path> [pending]   the early-boot file (rollback runs here before the link starts); compiled, calls checked
+#   source <path> [pending]   a compiled frozen file; 'pending' = AU3 has not written it yet (the key records it MISSING)
+#   header <path> [pending]   the one dedicated frozen header (the only project header a frozen file may include, besides
+#                             each frozen .c's own pair header: sha256.h, autostart.h exist today)
+#   handoff <name>            a function the early file may call after the trial check ends
+#   allow <name-or-pattern>   a libctru/Luma function (fnmatch pattern) the early file may call
+#   waive include|cold <path> a known violation (the offending header / the .c file) accepted until AU3; a waive that
+#                             waives nothing is itself an error, so it cannot outlive its fix
+# AU3b2: mcp_early.c is joined to the build; no line is pending any more (build.sh check_early_lock refuses an auto set if one is).
+# AU3a: only mcp_early.c is still pending; the start gate moved out of autostart.c into bootgate.c (no ini.h, not cold).
+early  glue/mcp_early.c
+source glue/mcp_trial.c
+source core/trial.c
+source core/sha256.c
+source core/bootgate.c
+header glue/mcp_frozen.h
+
+handoff Mcp_StartWork
+handoff Mcp_InertNotice
+allow svc*
+allow LightLock_*
+allow InputRedirection_McpLockInit
+allow srv*
+allow FSUSER_*
+allow FSFILE_*
+allow FSDIR_*
+allow R_*
+allow memcpy
+allow memcmp
+allow memset
+allow strlen
+allow fsMakePath
+allow APT_HardwareResetAsync
+allow PMDBG_GetCurrentAppInfo
+allow MyThread_Create
+allow OpenProcessByName
+allow preTerminationRequested
+allow MAKERESULT
+allow CTR_ALIGN
+allow isServiceUsable
+allow __atomic_*
+allow gdbServer

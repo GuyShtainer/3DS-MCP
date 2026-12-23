@@ -7,7 +7,7 @@ import string
 
 import pytest
 
-from threeds_mcp.files.paths import MAX_PATH_CHARS, MAX_SEGMENT_CHARS, PathError, canonical, is_under, key, parent
+from threeds_mcp.files.paths import MAX_PATH_CHARS, MAX_SEGMENT_CHARS, PathError, canonical, is_image_path, is_under, key, parent, strip_put_suffix
 
 SEGMENT_ALPHABET = string.ascii_letters + string.digits + "_-+,;=[]@!#$%&'()^{}`"
 RNG_SEED = 20261020
@@ -131,3 +131,17 @@ def test_is_under_respects_segment_boundaries():
 def test_parent():
     assert parent("sdmc:/a/b") == "sdmc:/a"
     assert parent("sdmc:/a") == "sdmc:/"
+
+
+def test_t22_the_extra_names_of_an_ftp_put_stay_images():
+    assert is_image_path("sdmc:/r.gba.mcp-ftp-old")
+    assert is_image_path("sdmc:/r.gba.mcp-ftp-1a2b3c")
+    assert is_image_path("sdmc:/r.gba.mcp-ftp-old.mcp-ftp-old")
+    assert not is_image_path("sdmc:/notes.txt.mcp-ftp-old")
+
+
+def test_strip_put_suffix_takes_only_the_two_forms():
+    assert strip_put_suffix("sdmc:/a.3dsx.mcp-ftp-old/") == "sdmc:/a.3dsx"
+    assert strip_put_suffix("sdmc:/a.mcp-ftp-1A2B3C") == "sdmc:/a"
+    assert strip_put_suffix("sdmc:/a.mcp-ftp-12345") == "sdmc:/a.mcp-ftp-12345"
+    assert strip_put_suffix("sdmc:/a.mcp-ftp-zzzzzz") == "sdmc:/a.mcp-ftp-zzzzzz"

@@ -31,7 +31,7 @@ class FakeClock:
 def type_keys(handler, keys: str) -> None:
     """Type keys at a KeyHandler as a user who saw each prompt for over 300 ms before pressing Enter."""
     for key in keys:
-        if key in "\r\n" and handler.prompting:
+        if (key in "\r\n" or (key.isdigit() and handler.mode == "choose")) and handler.prompting:
             ask = handler.asked()
             if ask is not None:
                 ask.drawn_at = handler._clock() - 1.0  # drawn a second ago

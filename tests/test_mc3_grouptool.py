@@ -11,7 +11,7 @@ import pytest
 
 from threeds_mcp.run import group as g
 from threeds_mcp.run.grouptool import Busy, GroupTool, ReleaseOutcome
-from threeds_mcp.server.results import Reason, ResultClass, failed, ok, refused, unknown
+from threeds_mcp.server.results import APP_MAY_STILL_RUN_TEXT, Reason, ResultClass, failed, ok, refused, unknown
 
 GID = "g-20261214-120000-ab12"
 SCRIPT = ["echo 10 64"]
@@ -159,6 +159,7 @@ def test_release_after_the_deadline_is_group_late_and_closes_the_waiting_apps():
     clock.t += 91
     got = call(tool, "release")
     assert got.cls is ResultClass.REFUSED and got.reason is Reason.GROUP_LATE
+    assert APP_MAY_STILL_RUN_TEXT in got.text  # D: a close is never claimed
     assert not [w for _, w in log if w.startswith("release:")] and sorted(acts(log, "close")) == ["n1", "n2"]
     assert call(tool, "verdict").data["verdict"] == "UNPROVEN"
 
@@ -236,6 +237,7 @@ def test_over_p_closes_the_apps_and_marks_late_put(monkeypatch):
     tool._bound = lambda s: Over(None, s)  # noqa: SLF001
     got = call(tool, "prepare", **PREP)
     assert got.cls is ResultClass.FAILED and got.reason is Reason.DEADLINE and "late put" in got.text
+    assert APP_MAY_STILL_RUN_TEXT in got.text
     assert call(tool, "verdict").data["reasons"][0] == "late put"
 
 
@@ -288,6 +290,7 @@ def test_verdict_pass_closes_the_apps_after_reading_and_needs_the_run_to_have_en
     fakes["n2"].files[f"peer-{GID}.jsonl"] = evidence("join", sent=10, recv=10, lost=0)
     got = call(tool, "verdict")
     assert got.cls is ResultClass.OK and got.data["verdict"] == "PASS"
+    assert "close the test app from HOME on each console before the next launch" in got.text  # LF-CLOSE: a close from here is refused
     assert log.index(("n1", f"read:peer-{GID}.jsonl")) < log.index(("n1", "close"))
 
 
@@ -314,6 +317,7 @@ def test_m3_4_an_oserror_from_a_put_runs_the_stop_sequence_and_is_failed_unprove
     got = call(tool, "prepare", **PREP)
     assert got.cls is ResultClass.FAILED and "UNPROVEN" in got.text
     assert acts(log, "close") == ["n1"] and "PermissionError" in got.text
+    assert APP_MAY_STILL_RUN_TEXT in got.text
     assert call(tool, "release").cls is ResultClass.REFUSED  # the sequence is UNPROVEN: nothing is released
 
 
@@ -355,6 +359,7 @@ def test_m3_2_a_late_put_that_latched_the_member_is_unknown_with_the_latch(monke
     tool._bound = lambda s: Over(None, s)  # noqa: SLF001
     got = call(tool, "prepare", **PREP)
     assert got.cls is ResultClass.UNKNOWN and got.latch == "put cancelled, effect pending"
+    assert APP_MAY_STILL_RUN_TEXT in got.text
     assert call(tool, "verdict").data["reasons"][0] == "late put"
 
 
@@ -374,3 +379,11 @@ def test_m3_3_a_boot_change_or_a_failed_release_closes_that_members_own_waiting_
     call(tool, "prepare", **PREP)
     got = call(tool, "release")
     assert got.cls is ResultClass.FAILED and sorted(acts(log, "close")) == ["n1", "n2"]
+
+
+def test_the_shared_hand_sentence_is_in_the_tool_text_and_names_home():
+    from threeds_mcp.server.groupslots import group_spec  # noqa: PLC0415
+
+    flat = " ".join(group_spec().description.split())
+    assert "may still run on each console: press HOME, tap Close, confirm" in flat
+    assert APP_MAY_STILL_RUN_TEXT == "the test app may still run on each console: press HOME, tap Close, confirm"

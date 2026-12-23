@@ -322,6 +322,33 @@ static void fuzz(void)
     expect(whole > 0u && damaged_n > 0u, "fuzz reached both outcomes");
 }
 
+#ifdef MCP_AUTO_UPDATE
+/* C9: the auto_update key reads 1, 0, missing, damaged file as 1, 0, 0, 0; format then load gives it back; 2 is damaged */
+static void auto_update_key(void)
+{
+    McpIni c, d, back;
+    char buf[INI_MAX_FILE];
+    size_t n = 0;
+    ini_defaults(&d);
+    expect(d.auto_update == 0, "C9 the default auto_update is 0");
+    expect(load("auto_update = 1\nend = 1\n", &c) == INI_WHOLE && c.auto_update == 1, "C9 auto_update = 1 is read");
+    expect(load("auto_update = 0\nend = 1\n", &c) == INI_WHOLE && c.auto_update == 0, "C9 auto_update = 0 is read");
+    expect(load("end = 1\n", &c) == INI_WHOLE && c.auto_update == 0, "C9 a missing key reads 0");
+    expect(load("auto_update = 1\nenabled = 1\ngarbage line\n", &c) == INI_DAMAGED && c.auto_update == 0, "C9 a damaged file reads 0 even with the key present");
+    expect(ini_load(NULL, 0, 0, &c) == INI_MISSING && c.auto_update == 0, "C9 a missing file reads 0");
+    expect(load("auto_update = 2\nend = 1\n", &c) == INI_DAMAGED && c.auto_update == 0 && is_deny(&c), "C9 auto_update = 2 is damaged");
+    expect(load("auto_update = 1\nauto_update = 1\nend = 1\n", &c) == INI_DAMAGED, "C9 a duplicate auto_update is damaged");
+    expect(load("auto_update = yes\nend = 1\n", &c) == INI_DAMAGED, "C9 a word is damaged");
+    ini_defaults(&c);
+    c.auto_update = 1;
+    expect(ini_format(&c, buf, sizeof buf, &n) == 0 && ini_load((const uint8_t *)buf, n, 1, &back) == INI_WHOLE && back.auto_update == 1, "C9 format then load gives auto_update 1 back");
+    c.auto_update = 0;
+    expect(ini_format(&c, buf, sizeof buf, &n) == 0 && ini_load((const uint8_t *)buf, n, 1, &back) == INI_WHOLE && back.auto_update == 0, "C9 format then load gives auto_update 0 back");
+    c.auto_update = 2;
+    expect(ini_format(&c, buf, sizeof buf, &n) == -1, "C9 the writer refuses auto_update 2");
+}
+#endif
+
 int main(void)
 {
     outcomes();
@@ -329,6 +356,9 @@ int main(void)
     tolerated();
     sixteen_ids();
     round_trip();
+#ifdef MCP_AUTO_UPDATE
+    auto_update_key();
+#endif
     fuzz();
     if (g_failed != 0) {
         printf("FAIL: %d of %d checks\n", g_failed, g_checks);

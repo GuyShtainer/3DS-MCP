@@ -21,6 +21,31 @@ def fakeconsole(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return target
 
 
+@pytest.fixture(scope="session")
+def fakeconsole_close(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """CLOSE-SWITCH part B: the same fake console built with ``-DMCP_APP_CLOSE`` (the module's debug build), so a close can be served."""
+    if shutil.which("make") is None or not any(shutil.which(cc) for cc in ("cc", "clang", "gcc")):
+        pytest.skip("no C compiler (cc, clang or gcc) or make on this machine: the fake console cannot be built")
+    build = tmp_path_factory.mktemp("fakeconsole_m4_close")
+    target = build / "fakeconsole_close"
+    done = subprocess.run(["make", "-C", str(HOST_DIR), f"BUILD={build}", str(target)], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return target
+
+
+@pytest.fixture(scope="session")
+def fakeconsole_au(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """AU4d: the fake console with the trial switch on (``MCP_AUTO_UPDATE``, no ``MCP_LAUNCH``): the console's auto set. It runs the
+    module's own trial code, a build number of its own (``--build N``) and the trial options of the AU2b brief."""
+    if shutil.which("make") is None or not any(shutil.which(cc) for cc in ("cc", "clang", "gcc")):
+        pytest.skip("no C compiler (cc, clang or gcc) or make on this machine: the fake console cannot be built")
+    build = tmp_path_factory.mktemp("fakeconsole_m4_au")
+    target = build / "fakeconsole_au"
+    done = subprocess.run(["make", "-C", str(HOST_DIR), f"BUILD={build}", str(target)], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return target
+
+
 class Fake:
     """One fakeconsole child on a free loopback port. It serves ONE connection at a time (so a test using it holds one role at
     a time); the fault switches are the options."""
@@ -46,6 +71,21 @@ def fake(fakeconsole):
 
     def make(*options: str, key_hex: str = KEY_HEX) -> Fake:
         item = Fake(fakeconsole, *options, key_hex=key_hex)
+        started.append(item)
+        return item
+
+    yield make
+    for item in started:
+        item.stop()
+
+
+@pytest.fixture
+def fake_au(fakeconsole_au):
+    """Like ``fake``, for the trial binary. A later option wins over the ``--idle-s 30`` of ``Fake``."""
+    started: list[Fake] = []
+
+    def make(*options: str, key_hex: str = KEY_HEX) -> Fake:
+        item = Fake(fakeconsole_au, *options, key_hex=key_hex)
         started.append(item)
         return item
 

@@ -22,7 +22,7 @@ import anyio
 from threeds_mcp import config
 from threeds_mcp.gdb.client import GDB_PORT, _tcp_connect
 from threeds_mcp.gdb.rsp import RspError, RspStream, parse_cfw_version
-from threeds_mcp.rosalina import cxi, install
+from threeds_mcp.rosalina import cxi, install, trialcard
 
 PINS_FILE = install.PROJECT_ROOT / "rosalina-mcp" / "pins.env"
 RSP_TIMEOUT_S = 5.0
@@ -130,19 +130,38 @@ def _card_set(folder: Path, digest: str | None) -> str | None:
     return None
 
 
+def _open_trial_report(target: install.Target, found: trialcard.Found, out: TextIO) -> bool:
+    """The card with an update record: what the files hold, the record's state, then the one safe move. Always False."""
+    shas, unreadable = trialcard.card_shas(target)
+    out.write("card:\n")
+    for key, path in (("cxi", install.MODULE), ("bak", install.MODULE_BAK), ("new", install.MODULE_NEW), ("bad", install.MODULE_BAD)):
+        name = path.rsplit("/", 1)[-1]
+        text = "could not be read" if key in unreadable else "absent" if shas[key] is None else f"sha256 {shas[key]}"
+        out.write(f"  {name}: {text}\n")
+    out.write(trialcard.describe(found) + "\n")
+    out.write("a module update on this card is not finished: " + trialcard.advice(found, shas, unreadable) + "\n")
+    return False
+
+
 def card_report(target: install.Target, out: TextIO, build_dir: Path | None = None, set_name: str | None = None) -> bool:
     """Print the three names and compare `rosalina.cxi` with the build's MANIFEST.json (or, with `set_name`, with that
     set's own manifest). Also says which set the card holds; that line never changes the result.
 
     Returns False (and says so) when a swap was cut or the module on the card is not the manifest's build. A manifest
     that cannot be read is said, not failed."""
+    found = trialcard.read_record(target)
+    if found.kind != "none":
+        return _open_trial_report(target, found, out)
     states = install.three_names(target)
     out.write("card:\n" + "\n".join(install.format_names(states)) + "\n")
+    if found.note:
+        out.write(found.note + "\n")
     ok = True
     if install.swap_was_cut(states):
         out.write("a swap was cut; run the install again\n")
         ok = False
-    module = next(state for state in states if state.name == install.MODULE_NAME)
+    by_name = {state.name: state for state in states}
+    module = by_name[install.MODULE_NAME]
     folder = build_dir or install.DEFAULT_BUILD_DIR
     label = "MANIFEST.json"
     try:
@@ -166,6 +185,12 @@ def card_report(target: install.Target, out: TextIO, build_dir: Path | None = No
         else:
             out.write(f"manifest: rosalina.cxi on the card DIFFERS from {what} (another build, a drill file, or a bad card write)\n")
             ok = False
+    if module.size is None and by_name[f"{install.MODULE_NAME}.new"].size is not None and by_name[f"{install.MODULE_NAME}.bad"].size is not None:
+        new_set = _card_set(folder, by_name[f"{install.MODULE_NAME}.new"].sha256)
+        out.write("no rosalina.cxi, but rosalina.cxi.new and rosalina.cxi.bad are there: rename rosalina.cxi.new to rosalina.cxi "
+                  "if `check` names its set, else copy both files to the Mac first\n")
+        out.write(f"rosalina.cxi.new is set {new_set}\n" if new_set else "rosalina.cxi.new matches no manifest\n")
+        ok = False
     held = _card_set(folder, module.sha256)
     out.write(f"the card holds set {held}\n" if held else "the card's module matches no manifest\n")
     if set_name is not None and held and held != set_name:

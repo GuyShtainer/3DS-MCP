@@ -54,7 +54,7 @@ def _timed_fault(world: World) -> None:
 
 async def _timing_shrink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Explore finds the break at B, then the real ``_shrink_finding`` shrinks it. Returns the minimal log and what was replayed."""
-    world = World()
+    world = World(close_works=True)
     _timed_fault(world)
     seen: dict[str, Any] = {"world": world}
     monkeypatch.setattr(etools, "GAPS", None)  # no compress phase: it replays the same actions with other gaps on purpose
@@ -157,7 +157,7 @@ async def test_n1_an_old_checkpoint_without_input_ms_freezes_from_the_current_me
 # ------------------------------------------------------------------------------------------------------------------ N2
 async def test_n2_a_recorded_hang_is_not_overwritten_by_the_tail_shot(isolated_env: Any, tmp_path: Path) -> None:
     """The hang is recorded by the tail's hang check; the app is at HOME (``left``) so a shot after it would end the run as "left"."""
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     chord = Action("chord", {"buttons": ["ZL", "ZR", "B"], "hold_ms": 100}, 400)  # the chord that hangs the fake app
     log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (Sent(chord, 500, "OK"),), ())
@@ -222,7 +222,7 @@ def test_n4_rows_with_no_pc_give_no_name() -> None:
 
 async def test_n4_a_hang_whose_threads_cannot_be_read_latches(isolated_env: Any, tmp_path: Path) -> None:
     """Rows with no pc at all are unclear: UNKNOWN (latched), not a quiet "suspected_hang"."""
-    world = World()
+    world = World(close_works=True)
     seen: dict[str, Any] = {}
     chord = Action("chord", {"buttons": ["ZL", "ZR", "B"], "hold_ms": 100}, 400)
     log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (Sent(chord, 500, "OK"),), ())

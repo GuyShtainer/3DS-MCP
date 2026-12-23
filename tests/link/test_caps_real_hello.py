@@ -3,6 +3,7 @@ never a made-up CAPS_ALL, so a bit the core forgets to set shows up here as a to
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link._shared import KEY
 from tests.link.test_routing import SCALE, anyio_backend  # noqa: F401 - fixture
 from threeds_mcp.link import client as link
@@ -16,7 +17,7 @@ FILE_TOOLS = ("n3ds_get_file", "n3ds_put_file", "n3ds_ls", "n3ds_put_tree", "n3d
 
 
 def _table(port: int) -> RouteTable:
-    table = RouteTable(lambda: detect("127.0.0.1", port, KEY, clock=link.Clock(SCALE), io_timeout=10.0), lambda: 0.0)
+    table = RouteTable(lambda: detect("127.0.0.1", port, KEY, clock=WaitClock(SCALE), io_timeout=10.0), lambda: 0.0)
     table.refresh()
     return table
 

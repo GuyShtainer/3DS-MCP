@@ -11,8 +11,8 @@ from tests.link._shared import KEY
 from tests.link.scripted import ScriptedConsole
 from tests.link.test_shot import expected_picture
 from threeds_mcp.link import frames, jpegdec
-from threeds_mcp.link.client import LinkTarget, ResultKind
-from threeds_mcp.link.stream import StreamSession, parse_record
+from threeds_mcp.link.client import Clock, LinkTarget, ResultKind
+from threeds_mcp.link.stream import STALE_S, StreamSession, decode_stop_detail, parse_record
 
 
 def session(fake, **kw) -> StreamSession:
@@ -26,6 +26,15 @@ def wait_until(check, seconds=8.0):
             return True
         time.sleep(0.02)
     return False
+
+
+class HandClock(Clock):
+    """Moves only when the test says so; socket waits stay real."""
+
+    t = 100.0
+
+    def now(self) -> float:
+        return self.t
 
 
 def test_start_gives_a_real_frame_that_decodes_to_the_fakes_picture(fake):
@@ -81,15 +90,36 @@ def test_a_still_picture_gives_same_records_and_stays_fresh(fake):
 
 
 def test_stale_frame_when_nothing_arrives_within_the_limit(fake):
-    fk = fake("--stream", "--stream-stall-after", "1", "--stream-stall-for", "3500")
+    fk = fake("--stream", "--stream-stall-after", "1", "--stream-stall-for", "1000")  # far under the console's 3 s no-frame stop
+    clock = HandClock()
+    s = session(fk, silence_s=1e6, clock=clock)
+    try:
+        s.start()
+        assert wait_until(lambda: s.screen().kind is ResultKind.OK, 30.0)
+
+        def aged(seconds: float) -> str:
+            clock.t += seconds
+            return s.screen().code
+
+        assert aged(STALE_S - 0.1) == "ok"  # inside the limit
+        assert wait_until(lambda: aged(STALE_S + 0.1) == "stale_frame", 30.0)  # again when a frame was still under way
+        assert wait_until(lambda: s.screen().kind is ResultKind.OK, 30.0)  # the peer reads again: fresh frames
+    finally:
+        s.stop()
+
+
+def test_a_stall_over_three_seconds_closes_the_link_because_the_note_cannot_go_out(fake):
+    """The console's 3 s no-frame stop on a peer that reads nothing: the reason is REFUSED, and a socket that takes no byte cannot take
+    the stopped record either, so the console closes the link at once (never a 60 s send spin, never a quiet stale picture). The fake
+    therefore gives ``lost``, not a record; a record with a reason is proven by the console's host tests (test_stream.c)."""
+    fk = fake("--stream", "--stream-stall-after", "1", "--stream-stall-for", "4500")
     s = session(fk, silence_s=20.0)
     try:
         s.start()
         assert s.screen().kind is ResultKind.OK
-        time.sleep(2.4)
-        stale = s.screen()
-        assert (stale.kind, stale.code) == (ResultKind.FAILED, "stale_frame"), stale
-        assert wait_until(lambda: s.screen().kind is ResultKind.OK, 8.0)  # the peer reads again: fresh frames
+        assert wait_until(lambda: s.state in ("stopped", "lost"), 10.0), s.state
+        assert s.state == "lost" and "console closed" in s.screen().message, (s.state, s.screen())
+        assert s.screen().code == "stream_lost"
     finally:
         s.stop()
 
@@ -143,6 +173,15 @@ def test_stopped_record_parses_with_its_code_and_detail():
     flags = frames.STREAM_F_STOPPED | (6 << frames.STREAM_RUNG_SHIFT)
     record = parse_record(frame_of(struct.pack("<HI", frames.ErrorCode.TOO_BIG, 0), flags), 1.0, 1, True)
     assert (record.kind, record.code, record.detail, record.rung) == ("stopped", frames.ErrorCode.TOO_BIG, 0, 6)
+
+
+def test_stopped_detail_decodes_to_reason_and_counts():
+    detail = (2 << 24) | (7 << 16) | (200 << 8) | 3
+    assert decode_stop_detail(detail) == {"raw": detail, "reason": 2, "reason_text": "refused", "stale": 7, "refused": 200, "replaced": 3}
+    assert [decode_stop_detail(r << 24)["reason_text"] for r in (0, 1, 3, 4, 5, 9)] == ["none", "stale", "replaced", "silent", "errors", "unknown"]
+    flags = frames.STREAM_F_STOPPED | (6 << frames.STREAM_RUNG_SHIFT)
+    record = parse_record(frame_of(struct.pack("<HI", frames.ErrorCode.IO, (4 << 24)), flags), 1.0, 1, True)
+    assert record.detail == 4 << 24 and record.stop_info["reason_text"] == "silent"
 
 
 @pytest.mark.parametrize(
@@ -206,6 +245,7 @@ def test_stopped_by_the_console_after_a_self_stop():
         result = s.screen()
         assert (result.kind, result.code) == (ResultKind.FAILED, "stream_stopped")
         assert "TOO_BIG" in result.message
+        assert "silent" not in result.message  # detail 0 names no reason
         assert s.records()[-1].kind == "stopped"
         s.stop()
     finally:

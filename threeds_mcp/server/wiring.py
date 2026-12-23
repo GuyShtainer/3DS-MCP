@@ -44,6 +44,7 @@ from threeds_mcp.config import (
     config_dir,
     loopback_port,
     profiles_dir,
+    read_app_close,
     resolve_host,
     state_dir,
 )
@@ -55,7 +56,7 @@ from threeds_mcp.link import lannet
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
-from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
+from threeds_mcp.files.ftpls import FTPD_PORT
 from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
@@ -66,10 +67,14 @@ from threeds_mcp.gdb.tools import catch_end_budget_s, end_catch_forced
 from threeds_mcp.gdb.breaks import WatchBook, build_break_tools
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.gdb.debugview import DebugSource
+from threeds_mcp.gdb.comeback import build_comeback_tools
 from threeds_mcp.gdb.inspect import build_inspect_tools
+from threeds_mcp.gdb.waitvalue import build_wait_value_tool
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
+from threeds_mcp.input.holds import build_hold_tools, link_picture
 from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.server.ftprun import FtpRunner
 from threeds_mcp.gdb.hostfence import HostFence, is_host
 from threeds_mcp.install.hbldr_route import HbldrRoute, HostRunState
 from threeds_mcp.install.hbput import LinkHbFiles
@@ -107,7 +112,7 @@ from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.releaserecord import build_release_watch
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
 from threeds_mcp.server.linkwatch import LinkWatch
-from threeds_mcp.server.routing import RouteTable
+from threeds_mcp.server.routing import FtpLook, RouteTable
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
 
@@ -361,10 +366,11 @@ def build_wiring(
     wiring.arm_link = ArmLink(runner)
     files = SdFiles(
         host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
-        connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
+        connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")),
         record_reader=run_record_reader(run),
     )  # fmt: skip
-    link_files = LinkFiles(runner, files.policy)  # the Mac's first wall and read list; grants widen the link wall only
+    link_files = LinkFiles(runner, files.policy, save_check=files.check_saves)  # the Mac's first wall and read list; grants widen the link wall only
+    ftp = _ftp_runner(host, console_id, routes, luma_version)  # FTP-F2a: this console's FTP road and its look at port 5000
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
     # read only after a ``hello``) and ``note_processes`` (every osdata read prunes hush entries of pids that are gone).
@@ -395,11 +401,14 @@ def build_wiring(
     async def play(session: Any, steps: list[dict[str, Any]]) -> Any:
         return await sequence.fn(session, steps=steps)  # n3ds_catch_attach's start action: the same script n3ds_sequence plays
 
-    link_hooks = build_link_hooks(runner)
+    app_close, app_close_note = read_app_close()  # CLOSE-SWITCH part B: once, at start; off unless console.toml says app_close = true
+    link_hooks = build_link_hooks(runner, app_close=app_close)
     arming = LaunchArming(client, link_hooks)  # R1.11: built once; every launcher and every DISARM goes through it
     wiring.arming, wiring.runner = arming, runner
     wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
     wiring.extras.append(lambda: _catch_status(client, arming))
+    if app_close or app_close_note:
+        wiring.extras.append(lambda: {"app_close": {"on": app_close, "note": app_close_note}})
     effects = EffectLedger()  # R15: the one ledger of this server; a dead server's open effects are read before any tool is served
     effects.recover_at_start()
     wiring.effects = effects
@@ -410,19 +419,22 @@ def build_wiring(
     hbldr = _hbldr_route(kit_client, client, manifests, arming, run_id_of, link_files, wiring)  # K4b: None (route not_built) without the kit client
     wiring.specs = [
         *inputs,
+        *build_hold_tools(client, console.calibration, hush_check=service.check_hush, shot=link_picture),  # AT1b, AT2
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
                         radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens, lambda: _shot_noise(console))),
+        *build_comeback_tools(client, console.calibration, arming, link_hooks, shot=link_picture),
         *build_inspect_tools(client, debug, console.calibration),
+        *build_wait_value_tool(client, console.calibration, hush_check=service.check_hush),  # AT3
         *build_break_tools(client, debug, console.calibration, WatchBook(), effects),  # N8: one book per wiring (one client, so one per console)
         *probe_specs,
-        *build_file_tools(console, files, link_files=link_files),
-        *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
+        *build_file_tools(console, files, link_files=link_files, ftp=ftp),
+        *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols, ftp=ftp),
         *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched, on_unknown=wiring.job_latch),
         *build_grant_tools(runner, grant_view),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
-        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr),
+        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr, saves=files),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15
@@ -685,6 +697,30 @@ def _console_host() -> str | None:
         return read_console_config().host
     except ConfigError:
         return None
+
+
+def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Callable[[], str]) -> FtpRunner:
+    """The FTP road of one console (FTP-PLAN 3.4, 3.1, 4.7): host, the FTP port (``THREEDS_MCP_FTP_PORT`` on a loopback host), the look's
+    memory, and the two words the table of 3.1 needs: whether this Mac holds a link key for the console, and how many consoles are
+    configured. The login is read by the client from the console's settings (``login="config"``)."""
+    from threeds_mcp import consoles  # noqa: PLC0415
+    from threeds_mcp.config import ENV_FTP_PORT, loopback_port, read_rosalina_key  # noqa: PLC0415
+    from threeds_mcp.install.push import push_open  # noqa: PLC0415
+
+    port = loopback_port(ENV_FTP_PORT, host, FTPD_PORT)
+
+    def holds_key() -> bool:
+        try:
+            return read_rosalina_key(console_id) is not None
+        except (OSError, ConfigError, ValueError):
+            return False  # an unreadable key file is "no key" here, as in ``_detector``
+
+    def answers() -> object:  # what the look's silent listener waits for: the link's or the debugger's answer changing
+        found = routes.detection
+        return (None if found is None else (found.route, found.code), bool(luma_version()))
+
+    look = FtpLook(time.monotonic, answers=answers, pushing=lambda: push_open(host, port))
+    return FtpRunner(host, port, look, routes, holds_key=holds_key, consoles=lambda: len(consoles.configured_ids()), console_id=console_id)
 
 
 def _detector(host: str | None, console_id: str = ONE_CONSOLE_ID) -> Callable[[], Any] | None:

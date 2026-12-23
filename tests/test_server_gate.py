@@ -1,13 +1,20 @@
 """The gate (PLAN 3.1): order, B1, protocol/lease/latch refusals, unreachable/lost, cancel, deadlines."""
 
+import io
 import os
 
 import anyio
 import pytest
 
+from tests.rosalina.update_console import Sim
 from tests.server_helpers import build, console_specs
+from threeds_mcp.config import state_dir
+from threeds_mcp.rosalina.ledger import LEDGER_FILE, BuildRow, LedgerStore
+from threeds_mcp.rosalina.updatecmds import run_settle
+from threeds_mcp.server.results import ok
+from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.deadlines import LEASE_MARGIN_S, ToolBudget, input_budget
-from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE
+from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, read_latch
 from threeds_mcp.server.machinelock import MachineLock
 
 pytestmark = pytest.mark.anyio
@@ -399,3 +406,82 @@ async def test_tested_luma_flag_accepts_only_its_listed_versions(isolated_env):
     assert "REFUSED luma_version" in await h.text("n3ds_t_read")
     h.rig.gdb.check_result = LumaCheck(True, "v13.4", True)
     assert (await h.text("n3ds_t_read")).startswith("OK")
+
+
+# ---------------------------------------------------------------- AT1b.1: a fresh neutral
+def _fresh_neutral_harness():
+    async def n3ds_t_fresh(session) -> object:
+        """A test tool: ask the gate session for one fresh neutral and report the answer."""
+        acknowledged = await session.fresh_neutral()
+        return ok("acknowledged" if acknowledged else "not acknowledged")
+
+    return build(specs=[ToolSpec("n3ds_t_fresh", n3ds_t_fresh, Kind.CONSOLE, "test fresh neutral", ToolBudget.of(4.0))])
+
+
+async def test_a_fresh_neutral_is_one_acknowledged_abort_and_latches_nothing(isolated_env):
+    h = _fresh_neutral_harness()
+    result = await h.call("n3ds_t_fresh")
+    assert result.content[0].text == "OK: acknowledged"
+    assert h.rig.guard.aborts == 1 and h.rig.guard.plays == []
+    assert h.rig.guard.latch_calls == [] and h.gate.peek_latch() is None
+
+
+async def test_a_fresh_neutral_the_guard_does_not_acknowledge_is_false_and_the_caller_decides(isolated_env):
+    h = _fresh_neutral_harness()
+
+    async def silent_abort() -> bool:
+        h.rig.guard.aborts += 1
+        return False
+
+    h.rig.guard.abort = silent_abort
+    result = await h.call("n3ds_t_fresh")
+    assert result.content[0].text == "OK: not acknowledged"
+    assert h.rig.guard.aborts == 1 and h.rig.neutral_calls == []  # the helper sends no direct neutral either
+    assert h.rig.guard.latch_calls == [] and h.gate.peek_latch() is None
+
+
+# AU4FIX2 M5: an update record left open on this Mac counts as a latch, until `rosalina update --settle` closes it
+def open_module_update(boot: int = 5) -> LedgerStore:
+    store = LedgerStore(state_dir())
+    old = BuildRow(266, "ab" * 32, "7e" * 32, "auto-pack", 1.0)
+    new = BuildRow(267, "cd" * 32, "7e" * 32, "auto-pack", 1.0)
+    store.open_update(new=new, old=old, old_sha4="abababab", now=10.0, step="apply", sitting=False, boot_count=boot, result_file=None)
+    return store
+
+
+async def test_an_open_module_update_refuses_a_press_until_settle_closed_it(isolated_env):
+    h = build()
+    store = open_module_update()
+    result = await h.call("n3ds_t_press")
+    text = result.content[0].text
+    assert result.is_error and "REFUSED latch_set" in text and "a module update is open" in text and "update --settle" in text
+    assert h.rig.guard.plays == [] and "module update is open" in h.gate.peek_latch()
+    assert read_latch(h.gate.directory) is None  # not a latch record: `--apply` and `--settle` still run
+    sim = Sim(running=bytes.fromhex("abababab"), build=266)
+    h.gate.lock.release()  # what n3ds_release does: the command line needs the console's lock
+    try:
+        run_settle(io.StringIO(), io.StringIO(), target=sim.target())
+    finally:
+        sim.stop()
+    assert store.read().open is None and h.gate.peek_latch() is None
+    assert not (await h.call("n3ds_t_press")).is_error and len(h.rig.guard.plays) == 1
+
+
+async def test_an_unreadable_module_update_record_refuses_a_press(isolated_env):
+    h = build()
+    (h.gate.directory / LEDGER_FILE).write_text("{", encoding="utf-8")
+    result = await h.call("n3ds_t_press")
+    assert result.is_error and "REFUSED latch_set" in result.content[0].text and "cannot be read" in result.content[0].text
+    assert h.rig.guard.plays == [] and "cannot be read" in h.gate.peek_latch()
+
+
+async def test_a_module_update_opened_between_two_plays_stops_the_second(isolated_env):
+    h = build()
+
+    async def open_after_first_play(_guard, number):
+        if number == 1:
+            open_module_update()
+
+    h.rig.guard.on_play = open_after_first_play
+    result = await h.call("n3ds_t_macro")
+    assert result.is_error and "a module update is open" in result.content[0].text and len(h.rig.guard.plays) == 1

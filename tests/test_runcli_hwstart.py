@@ -22,6 +22,7 @@ from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.manifests.accept import AcceptanceStore
 from threeds_mcp.manifests.registry import ManifestRegistry, default_recipes_dir
 from threeds_mcp.recipes.loader import RecipeLoader
+from threeds_mcp.rosalina.ledger import LEDGER_FILE, BuildRow, LedgerStore
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.runcli.fence import RecipeRunnerFence
 from threeds_mcp.runcli.select import select
@@ -312,3 +313,26 @@ async def test_a_dead_servers_effects_survive_and_the_line_has_a_count_only(worl
     assert json.loads(path.read_text())["server_pid"] == os.getpid()
     line = next(s for s in world.said if "effect" in s)
     assert "1" in line and "SECRETTITLE" not in line
+
+
+def open_module_update(directory, kind):
+    """A module update left open in ``directory`` (``open``), or an update record that cannot be read (``unreadable``)."""
+    store = LedgerStore(directory)
+    if kind == "open":
+        row = BuildRow(267, "cd" * 32, "ef" * 32, "auto-pack", 1.0)
+        store.open_update(new=row, old=row, old_sha4="abababab", now=10.0, step="apply", sitting=False, boot_count=5, result_file=None)
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / LEDGER_FILE).write_text("{ not json", encoding="utf-8")
+    return directory / LEDGER_FILE
+
+
+# an open or unreadable module update record locks the hardware start, as it locks the server's tools
+@pytest.mark.parametrize("kind", ["open", "unreadable"])
+async def test_an_open_module_update_is_refused_before_any_hello_and_nothing_is_cleared(world, kind):
+    record = open_module_update(state_dir(), kind)
+    before = record.read_bytes()
+    got = await refusal(world)
+    assert (got.code, got.cause) == (3, "latch") and "--settle" in got.text and str(state_dir()) not in got.text
+    assert world.guard.ops == ["guard:status"] and world.log.count("detector") == 0 and world.guard.hellos == []
+    assert record.read_bytes() == before

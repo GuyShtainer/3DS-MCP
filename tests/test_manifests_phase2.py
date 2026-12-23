@@ -47,7 +47,7 @@ def test_all_new_fields_parse() -> None:
 
 def test_widening_fields_gain_exactly_the_four_named() -> None:
     assert {"save_size", "kill_safe", "backup", "transient", "optional_saves", "save_copy_kib"} <= set(WIDENING_FIELDS)
-    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind", "app_folder"}  # `probe` is in the snapshot only when the manifest has one
+    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind", "app_folder", "max_hold_ms"}  # `probe` is in the snapshot only when the manifest has one
 
 
 @pytest.mark.parametrize(
@@ -586,3 +586,8 @@ def test_the_probe_lines_of_the_testapp_recipe_parse() -> None:
     kinds = {s.name: s.type for s in m.symbols}
     assert kinds["g_frame"] == "u32" and kinds["g_ms"] == "u32" and kinds["mcpprobe_mailbox"] == "bytes"
     assert kinds["g_shot"] == "bytes" and kinds["g_loss"] == "bytes" and kinds["g_build_id"] == "char[64]"
+
+
+def test_the_testapp_recipe_carries_the_hold_key() -> None:
+    """AT1a: n3ds_hold needs ``max_hold_ms`` in the manifest, accepted once in the guard window."""
+    assert parse_manifest("testapp", _testapp_toml(), may_claim_test_app=True).max_hold_ms == 9800

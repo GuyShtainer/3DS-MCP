@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 from threeds_mcp.files.paths import (
     OWN_DIR,
@@ -44,6 +45,7 @@ KNOWN_FOLDERS = tuple(key(p) for p in (
     "sdmc:/luma", "sdmc:/Nintendo 3DS", OWN_DIR, SHOT_DIR, f"{OWN_DIR}/probe", f"{OWN_DIR}/testapp", f"{OWN_DIR}/fsmatrix",
     KIT_INBOX, KIT_STATE,
 ))  # fmt: skip
+KEY_FOLDER = "sdmc:/luma/mcp"  # Rosalina's pairing key, its temporary, config.ini and grants.txt: no read, size, stat or list, whatever a list says (KF1)
 PROBE_ROOT = "sdmc:/3ds-mcp/probe"  # the probe folders: the generic tools may only STAT here (PLAN 3.7); appprobe uses put_new/get_probe_answer
 PROTECTED_LOG_NAMES = ("boot.txt", "edges.csv", "frames.csv")  # evidence the app writes, never writable anywhere
 LOG_REFUSAL = "refused: this file is a log the app writes (evidence, e.g. boot.txt decides readable addresses); logs are never written or removed"
@@ -149,9 +151,35 @@ def wall_allows(op: str, path: str, grants: Sequence[str] = (), path2: str | Non
     raise ValueError(f"unknown op {op!r}")
 
 
+@dataclass(frozen=True)
+class GrantNeed:
+    """A folder whose grant could have let a change through: ``folder`` is what a grant would name; ``top_level`` is true when it
+    is a new top-level folder (``mkdir`` below ``/``) and not the parent of ``path``."""
+
+    folder: str
+    top_level: bool
+
+
+def grant_need(op: str, path: str, grants: Sequence[str] = ()) -> GrantNeed | None:
+    """None, or the folder whose grant would open ``path`` for ``op`` when ``grants`` do not: the one test of "a grant could have
+    opened it", shared by ``LinkFiles.wall`` (which then says to ask the user) and the FTP fence (which cannot read the grants)."""
+    parent_dir = path.rsplit("/", 1)[0] or "/"
+    if op == "mkdir" and parent_dir == "/" and wall_allows("grant", path):
+        return GrantNeed(path, True)
+    if parent_dir != "/" and wall_allows("mkdir", path, [parent_dir]) and not wall_allows("mkdir", path, grants):
+        return GrantNeed(parent_dir, False)
+    return None
+
+
 def in_probe_tree(canon: str) -> bool:
     """True for ``sdmc:/3ds-mcp/probe`` and everything below it (case-insensitive)."""
     return is_under(key(canon), key(PROBE_ROOT))
+
+
+def in_key_folder(canon: str) -> bool:
+    """True for ``sdmc:/luma/mcp`` and everything below it (case-insensitive). The pairing key lives there, so no reader of the
+    Mac's Policy (read, size, stat, list) says yes, even when the user's ``read_paths`` names ``sdmc:/luma``."""
+    return is_under(key(canon), key(KEY_FOLDER))
 
 
 def in_kit_tree(canon: str) -> bool:
@@ -159,6 +187,42 @@ def in_kit_tree(canon: str) -> bool:
     there: the kit client alone writes ``req-<n>.txt`` and reads ``res-<n>.txt``, the journal and a copy's own files (K10-0 B1, N8)."""
     path_key = key(canon)
     return is_under(path_key, key(KIT_INBOX)) or is_under(path_key, key(KIT_STATE))
+
+
+LIST_NEVER = tuple(key(p) for p in ("sdmc:/luma", "sdmc:/Nintendo 3DS"))  # trees `ls` never lists; the probe and kit trees too
+LUMA_DUMPS = "sdmc:/luma/dumps"
+LIST_NEVER_SEGMENTS = ("saves", "extdata")  # a folder of this name at any depth is never listed (when segments=True)
+
+
+SAVE_ENDINGS = (".sav", ".srm", ".dsv")  # a name that ends so is a save (any letter case)
+_SAV_DOT = re.compile(r"\.sav\.[^/]+$", re.IGNORECASE)  # ``.sav.bak``, ``.sav.1``: a copy of a save
+
+
+def is_save_name(path: str) -> bool:
+    """True for a path that is a save by its name alone: it ends in ``.sav``, ``.srm``, ``.dsv`` or ``.sav.<anything>``, or has a
+    segment ``saves`` or ``extdata`` (any letter case). Both write roads use this one rule."""
+    if path.lower().endswith(SAVE_ENDINGS) or _SAV_DOT.search(path):
+        return True
+    return any(part.casefold() in LIST_NEVER_SEGMENTS for part in path.split("/"))
+
+
+def list_never(path_key: str, *, segments: bool) -> bool:
+    """True when ``ls`` must never list ``path_key`` (a canonical case-folded key), whatever any scope says: Luma's tree, the
+    ``Nintendo 3DS`` tree, the probe tree, the kit trees and, when ``segments``, any ``saves`` / ``extdata`` folder."""
+    if any(is_under(path_key, zone) for zone in LIST_NEVER):
+        return True
+    if in_probe_tree(path_key) or in_kit_tree(path_key):
+        return True
+    return segments and any(part in LIST_NEVER_SEGMENTS for part in path_key[len(SCHEME):].split("/"))
+
+
+@dataclass(frozen=True)
+class ListSettings:
+    """What ``ls`` may list beyond the readable trees: scope ``read`` / ``roots`` / ``all`` and the roots of ``roots``."""
+
+    scope: str
+    roots: tuple[str, ...]
+    note: str = ""
 
 
 def never_write(canon: str) -> bool:
@@ -191,9 +255,12 @@ class Policy:
         read_paths: Callable[[], Sequence[str]],
         own_stems: Callable[[], Iterable[str]],
         created: Callable[[str], bool] = lambda canon: False,
+        *,
+        list_settings: Callable[[], ListSettings] | None = None,
     ) -> None:
         self._manifests, self._read_paths, self._own_stems = manifests, read_paths, own_stems
         self._created = created  # True for a file this server made in this run
+        self._list_settings = list_settings or (lambda: ListSettings("read", ()))
         self.ignored: list[str] = []
 
     def _keys(self, entries: Iterable[str], where: str) -> list[str]:
@@ -214,6 +281,10 @@ class Policy:
             for name in fields:
                 out += self._keys(getattr(manifest, name), f"manifest {manifest.name} {name}")
         return out
+
+    def save_prefixes(self) -> list[str]:
+        """Case-folded keys of every manifest ``saves``, ``optional_saves`` and ``backup`` path (the FTP road never changes them)."""
+        return self._manifest_keys(("saves", "optional_saves", "backup"))
 
     def read_prefixes(self) -> list[str]:
         """Case-folded prefixes ``get`` may read under (own screenshots excluded: they are exact names)."""
@@ -259,7 +330,7 @@ class Policy:
 
     def can_read(self, canon: str) -> bool:
         """True when ``get`` may read ``canon``. A game image or install file is never readable (read time check)."""
-        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon) or in_key_folder(canon):
             return False  # the probe tree is closed to get (a failed open there would leak a Rosalina archive handle)
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or self.is_own_shot(canon)
@@ -268,7 +339,7 @@ class Policy:
         """True when ``exists`` may stat ``canon``: readable paths, any name in the screenshot directory (the macro
         looks for names it has not created yet), and a manifest's ``transient`` paths (existence only: see
         ``can_size``). A reply reveals existence only. Never a game image or install file."""
-        if is_image_path(canon):
+        if is_image_path(canon) or in_key_folder(canon):
             return False
         path_key = key(canon)
         if in_probe_tree(canon) or in_kit_tree(canon):
@@ -308,10 +379,49 @@ class Policy:
     def can_list(self, canon: str) -> bool:
         """True when ``ls`` may list directory ``canon``: a readable tree, or the screenshot directory itself
         (never a path named like a game image or install file)."""
-        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon) or in_key_folder(canon):
+            return False
+        return self._can_list_own(canon) or self.can_list_roots(canon)
+
+    def _can_list_own(self, canon: str) -> bool:
+        """The own-list half of ``can_list``: the screenshot directory or the user's own read list (manifests, ``read_paths``,
+        ``/3ds-mcp``, ``/3ds``), never a never-list path."""
+        path_key = key(canon)
+        if is_under(path_key, key(SHOT_DIR)):
+            return True
+        own = is_under(path_key, key("sdmc:/3ds")) or is_under(path_key, key(OWN_DIR))
+        if is_under(path_key, key(LUMA_DUMPS)):  # crash dumps: the one part of Luma's tree the user's own list still opens (plan C1, 4.1)
+            return any(is_under(path_key, p) for p in self.read_prefixes())
+        return any(is_under(path_key, p) for p in self.read_prefixes()) and not list_never(path_key, segments=not own)
+
+    def can_list_roots(self, canon: str) -> bool:
+        """True when the list scope (``roots`` or ``all``) lets ``ls`` list ``canon``; the never-list set and game images
+        always win. A root that is the card root or a never-list path is ignored with a note (only ``all`` lists the root)."""
+        settings = self._list_settings()
+        if settings.note and settings.note not in self.ignored:
+            self.ignored.append(settings.note)
+            LOG.warning("ignoring %s", settings.note)
+        if is_image_path(canon):
             return False
         path_key = key(canon)
-        return any(is_under(path_key, p) for p in self.read_prefixes()) or is_under(path_key, key(SHOT_DIR))
+        if list_never(path_key, segments=True):
+            return False
+        if settings.scope == "all":
+            return True
+        if settings.scope != "roots":
+            return False
+        card_root = key(SCHEME)
+        roots = [r for r in self._keys(settings.roots, "list_roots") if r.rstrip("/") != card_root.rstrip("/") and not list_never(r, segments=True)]
+        for entry in settings.roots:
+            try:
+                root_key = key(canonical(entry, allow_trailing_slash=True))
+            except PathError:
+                continue
+            if root_key not in roots:
+                note = f"list_roots: {entry!r}: the card root or a never-list path is not a list root"
+                if note not in self.ignored:
+                    self.ignored.append(note)
+        return any(is_under(path_key, r) for r in roots)
 
     def sav_owners(self, canon: str) -> list[Manifest]:
         """Manifests that may own a ``.sav`` path: those covering it; all of them when none does."""
@@ -321,6 +431,12 @@ class Policy:
             if any(is_under(path_key, p) for p in self._keys((*m.saves, *m.writable, *m.logs), f"manifest {m.name}"))
         ]  # fmt: skip
         return covering or list(self._manifests())
+
+    def host_manifests(self) -> list[Manifest]:
+        """The accepted manifests of kind ``hbldr_host``: the titles the loader runs a ``.3dsx`` in."""
+        from threeds_mcp.gdb.hostfence import is_host  # noqa: PLC0415 - gdb/ imports files/, so not at module level
+
+        return [m for m in self._manifests() if is_host(m)]
 
     def save_owners(self, canon: str) -> list[Manifest]:
         """Manifests whose save files ``canon`` may be: every manifest whose ``saves`` covers it (whatever its
@@ -334,11 +450,26 @@ class Policy:
             owners += [m for m in self.sav_owners(canon) if all(m.name != o.name for o in owners)]
         return owners
 
+    def change_owners(self, canon: str) -> list[Manifest]:
+        """Manifests whose saves a change of ``canon`` may touch: every manifest with a ``saves``, ``optional_saves``
+        or ``backup`` path that covers ``canon`` OR lies below it (so a folder that holds a save counts), plus, for a
+        save by its name (``is_save_name``), the ``sav_owners``. Empty = no running-app check. Not covered: a loose save
+        that no manifest names, inside a folder that is deleted or renamed."""
+        path_key = key(canon)
+        owners = [
+            m for m in self._manifests()
+            if any(is_under(path_key, p) or is_under(p, path_key)
+                   for p in self._keys((*m.saves, *m.optional_saves, *m.backup), f"manifest {m.name} saves"))
+        ]  # fmt: skip
+        if is_save_name(path_key):
+            owners += [m for m in self.sav_owners(canon) if all(m.name != o.name for o in owners)]
+        return owners
+
     @staticmethod
     def allowed_text() -> str:
         """A one-line statement of the rule, for refusals."""
         return (
             "allowed: manifest logs/saves/writable paths, sdmc:/3ds-mcp/, this run's own screenshots, "
-            "and the read_paths in console.toml (writes: below a manifest writable directory or sdmc:/3ds-mcp/ only, "
+            "the read_paths in console.toml, and the folders list_scope opens (set list_scope in console.toml) (writes: below a manifest writable directory or sdmc:/3ds-mcp/ only, "
             "never sdmc:/luma/, sdmc:/Nintendo 3DS/, card-root files or any boot.firm/boot.3dsx)"
         )

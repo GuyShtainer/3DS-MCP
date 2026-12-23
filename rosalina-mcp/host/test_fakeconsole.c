@@ -123,6 +123,9 @@ static int send_frame(PxSock s, MacSide *m, uint8_t type, uint16_t flags, const 
 
 static uint8_t g_fb[1u << 16];
 
+static unsigned g_hello_build; /* the HELLO_R of the last handshake: build (offset 1) and capability bits (offset 11) */
+static uint32_t g_hello_caps;
+
 static int handshake_role(PxSock s, MacSide *m, int *paired, uint8_t role)
 {
     RFrame f;
@@ -137,6 +140,8 @@ static int handshake_role(PxSock s, MacSide *m, int *paired, uint8_t role)
         return -1;
     }
     *paired = (rd_u16(f.p + 9) & MCP_SF_PAIRED) != 0u;
+    g_hello_build = rd_u16(f.p + 1);
+    g_hello_caps = rd_u32(f.p + 11);
     auth[0] = role;
     memcpy(auth + 1, TM_NM, 16u);
     (void)hmac_init(&c, k, 32u);
@@ -656,9 +661,461 @@ static void test_fs_drop(const char *bin)
     (void)PCLOSE(p);
 }
 
+/* ---- AU2b: the update trial on the second binary (fakeconsole_au). Each scenario starts the fake with a fast clock
+ * (--fake-clock 20: 5 ms of waiting is 100 ms of the console's time; the console's 60 s idle limit and 5 s auth limit run on that clock, so a wait is kept alive with PINGs), stages a module image over the real
+ * socket, applies it (0x52), reboots (0x19), reconnects and reads the console back. The trial machinery is the real
+ * src/core/trial.c; the fake only models the boot, the build number of a hash and the timer. ---- */
+#define AU_IMG 0xE00u /* a module-sized image: above UPD_TINY (0xC00), a multiple of UPD_MEDIA */
+#define AU_STATUS_LEN 154u
+#define AU_T_APPLY 0x52u
+#define AU_T_COMMIT 0x53u
+
+static const char *g_au_bin;
+static unsigned g_au_k = 4u; /* --fake-clock of the next au_open: 4 for the scenarios that do not wait, 20 for the ones that wait out a timer */
+
+typedef struct {
+    FILE *p;
+    unsigned port;
+    PxSock c; /* control */
+    PxSock b; /* bulk */
+    MacSide mc;
+    MacSide mb;
+    uint8_t img[AU_IMG];
+    uint8_t sha[32];
+} AuLink;
+
+static const uint8_t AU_KEY[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+
+static int au_exit_code(int st)
+{
+#ifdef _WIN32
+    return st;
+#else
+    return (st >= 0 && (st & 0x7F) == 0) ? ((st >> 8) & 0xFF) : 1000;
+#endif
+}
+
+static void au_mkimg(AuLink *a)
+{
+    size_t k;
+    Sha256Ctx c;
+    for (k = 0; k < AU_IMG; k++) {
+        a->img[k] = (uint8_t)(k * 7u + 3u);
+    }
+    memcpy(a->img + 0x100, "NCCH", 4u);
+    wr_u32(a->img + 0x104, AU_IMG / 0x200u);
+    memset(a->img + 0x200, 0, 8u);
+    memcpy(a->img + 0x200, "rosalina", 8u);
+    sha256_init(&c);
+    (void)sha256_update(&c, a->img, AU_IMG);
+    (void)sha256_final(&c, a->sha);
+}
+
+/* One request, one answer; progress frames (0x73) are skipped. Returns the frame type, or -1 when the link is gone. */
+static int au_xchg(PxSock s, MacSide *m, uint8_t type, uint16_t flags, const uint8_t *pl, size_t n, RFrame *f)
+{
+    static uint8_t rb[PROTO_MAX_FRAME];
+    if (send_frame(s, m, type, flags, pl, n) != 0) {
+        return -1;
+    }
+    for (;;) {
+        if (recv_frame(s, m, rb, sizeof rb, f) != 0) {
+            return -1;
+        }
+        if (f->h.type != PT_PROGRESS) {
+            return (int)f->h.type;
+        }
+    }
+}
+
+/* The error code of a PT_ERR answer, 0 for OK, -1 for a lost link. */
+static int au_code(PxSock s, MacSide *m, uint8_t type, const uint8_t *pl, size_t n)
+{
+    RFrame f;
+    int t = au_xchg(s, m, type, 0, pl, n, &f);
+    if (t == PT_OK) {
+        return 0;
+    }
+    return (t == PT_ERR) ? (int)rd_u16(f.p) : -1;
+}
+
+static int au_open(AuLink *a, const char *opts)
+{
+    char o[300];
+    memset(a, 0, sizeof *a);
+    a->c = PX_NOSOCK;
+    a->b = PX_NOSOCK;
+    au_mkimg(a);
+    snprintf(o, sizeof o, "--max-conns 20 --fake-clock %u --idle-s 3 %s", g_au_k, opts);
+    a->p = start(g_au_bin, o, &a->port);
+    return a->p != NULL ? 0 : -1;
+}
+
+/* (Re)connect control and bulk. The build and capability bits of the control HELLO stay in g_hello_*. */
+static int au_connect_once(AuLink *a)
+{
+    int paired = 0;
+    if (a->c != PX_NOSOCK) {
+        px_close(a->c);
+    }
+    if (a->b != PX_NOSOCK) {
+        px_close(a->b);
+    }
+    a->c = px_connect(a->port);
+    mac_init(&a->mc);
+    if (a->c == PX_NOSOCK || handshake_role(a->c, &a->mc, &paired, 1u) != 0) {
+        return -1;
+    }
+    a->b = px_connect(a->port);
+    mac_init(&a->mb);
+    return (a->b != PX_NOSOCK && handshake_role(a->b, &a->mb, &paired, 2u) == 0) ? 0 : -1;
+}
+
+/* The Mac side retries a connect (the console's 5 s auth limit runs on the fast fake clock, so a slow PC can lose one try). The count of tries is printed when it was more than one. */
+static int au_connect(AuLink *a)
+{
+    int t;
+    for (t = 1; t <= 4; t++) {
+        if (au_connect_once(a) == 0) {
+            if (t > 1) {
+                printf("info au_connect: succeeded on try %d\n", t);
+            }
+            return 0;
+        }
+        plat_sleep_ms(200u);
+    }
+    return -1;
+}
+
+static void au_close(AuLink *a, const char *what)
+{
+    if (a->c != PX_NOSOCK) {
+        px_close(a->c);
+    }
+    if (a->b != PX_NOSOCK) {
+        px_close(a->b);
+    }
+    a->c = PX_NOSOCK;
+    a->b = PX_NOSOCK;
+    if (g_failed != 0) {
+        dump_child(a->p);
+    }
+    {
+        int st = PCLOSE(a->p);
+        expect(au_exit_code(st) == 0, what);
+    }
+    a->p = NULL;
+}
+
+/* STATUS into out (154 bytes); returns the length, 0 when the link is gone. */
+static size_t au_status(AuLink *a, uint8_t *out, size_t cap)
+{
+    RFrame f;
+    if (au_xchg(a->c, &a->mc, PT_STATUS, 0, NULL, 0, &f) != PT_OK || f.h.len > cap) {
+        return 0;
+    }
+    memcpy(out, f.p, f.h.len);
+    return f.h.len;
+}
+
+/* The staging of the image over the bulk link: SELF_UPDATE begin, one DATA frame, FS_WRITE_END. 0 when all three answered OK. */
+static int au_stage(AuLink *a, unsigned build)
+{
+    uint8_t pl[60];
+    RFrame f;
+    memset(pl, 0x4D, 16u);
+    wr_u32(pl, 7u);
+    wr_u32(pl + 4, 0u);
+    wr_u32(pl + 8, ++g_opn);
+    wr_u32(pl + 12, 0xC0DE0000u + g_opn);
+    wr_u64(pl + 16, AU_IMG);
+    memcpy(pl + 24, a->sha, 32u);
+    wr_u32(pl + 56, build);
+    if (au_xchg(a->b, &a->mb, CMD_T_SELF_UPDATE, 0, pl, sizeof pl, &f) != PT_OK || f.h.len != 40u) {
+        return -1;
+    }
+    if (send_frame(a->b, &a->mb, PT_DATA, 0, a->img, AU_IMG) != 0) {
+        return -2;
+    }
+    return au_xchg(a->b, &a->mb, CMD_T_FS_WRITE_END, 0, NULL, 0u, &f) == PT_OK ? 0 : -3;
+}
+
+static int au_apply(AuLink *a)
+{
+    uint8_t pl[12];
+    memcpy(pl, a->sha, 4u);
+    memcpy(pl + 4, AU_KEY, 8u);
+    return au_code(a->b, &a->mb, AU_T_APPLY, pl, sizeof pl);
+}
+
+static int au_commit(AuLink *a)
+{
+    return au_code(a->b, &a->mb, AU_T_COMMIT, a->sha, 4u);
+}
+
+/* The REBOOT (control, force) and the wait for the old link to close: the fake brings the console back with its next boot. */
+static int au_reboot(AuLink *a)
+{
+    uint8_t pl[17];
+    uint8_t d[16];
+    int r;
+    memset(pl, 0x5A, 16u);
+    wr_u32(pl, 7u);
+    wr_u32(pl + 4, 0u);
+    wr_u32(pl + 8, ++g_opn);
+    pl[16] = 1;
+    r = au_code(a->c, &a->mc, CMD_T_REBOOT, pl, sizeof pl);
+    if (px_wait_readable(a->c, 10000u) == 1) {
+        (void)px_sock_recv(a->c, d, sizeof d);
+    }
+    return r;
+}
+
+/* Keep the control link alive with a PING every 400 ms of real time, `loops` times (20 console seconds per loop at --fake-clock 20).
+ * Returns 0 when the link stayed up all the time, or the number of loops done (>= 1) when it was closed, -1 when it was closed at once. */
+static int au_quiet(AuLink *a, unsigned loops)
+{
+    RFrame f;
+    unsigned k;
+    for (k = 0; k < loops; k++) {
+        if (au_xchg(a->c, &a->mc, PT_PING, 0, NULL, 0, &f) != PT_OK) {
+            return (int)k + 1;
+        }
+        plat_sleep_ms(400u);
+    }
+    return 0;
+}
+
+static int au_stage_apply_reboot(AuLink *a, unsigned build)
+{
+    return (au_connect(a) == 0 && au_stage(a, build) == 0 && au_apply(a) == 0 && au_reboot(a) == 0) ? 0 : -1;
+}
+
+#define ST_STATE 136
+#define ST_RESULT 137
+#define ST_BOOTS 138
+#define ST_STUCK 139
+
+/* The scenario most tests share: a fresh fake, build 5 on the card, build 6 staged, applied, rebooted, reconnected. */
+static int au_pending(AuLink *a, const char *opts)
+{
+    int r[6];
+    r[0] = au_open(a, opts);
+    r[1] = (r[0] == 0) ? au_connect(a) : -9;
+    r[2] = (r[1] == 0) ? au_stage(a, 6u) : -9;
+    r[3] = (r[2] == 0) ? au_apply(a) : -9;
+    r[4] = (r[3] == 0) ? au_reboot(a) : -9;
+    r[5] = (r[4] == 0) ? au_connect(a) : -9;
+    if (r[5] != 0) {
+        printf("info au_pending: open %d connect %d stage %d apply %d reboot %d reconnect %d\n", r[0], r[1], r[2], r[3], r[4], r[5]);
+        if (a->c != PX_NOSOCK) {
+            px_close(a->c);
+            a->c = PX_NOSOCK;
+        }
+        if (a->b != PX_NOSOCK) {
+            px_close(a->b);
+            a->b = PX_NOSOCK;
+        }
+        dump_child(a->p);
+        printf("info au_pending: the fake ended with %d\n", au_exit_code(PCLOSE(a->p)));
+        a->p = NULL;
+    }
+    return r[5] == 0 ? 0 : -1;
+}
+
+static void test_trials(const char *bin, const char *au)
+{
+    AuLink a;
+    uint8_t st[256];
+    uint8_t first[4];
+    size_t n;
+    ShotOut so;
+    g_au_bin = au;
+
+    /* B1: the happy path. */
+    expect(au_open(&a, "--build 5") == 0, "B1: start fakeconsole_au");
+    expect(au_connect(&a) == 0 && g_hello_build == 5u, "B1: HELLO says build 5 before the update");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 0 && st[153] == 0xFF, "B1: STATUS is 154 bytes, no trial");
+    memcpy(first, st + 148, 4u);
+    expect(au_stage(&a, 6u) == 0, "B1: stage build 6");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[113] == 1 && memcmp(st + 114, a.sha, 4u) == 0, "B1: the stage is offered");
+    expect(au_apply(&a) == 0, "B1: 0x52 answers OK");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 1, "B1: state 1 (applied) before the reboot");
+    expect(au_reboot(&a) == 0, "B1: REBOOT");
+    expect(au_connect(&a) == 0 && g_hello_build == 6u, "B1: HELLO says build 6 after the reboot");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 2 && st[ST_BOOTS] == 1 && memcmp(st + 148, a.sha, 4u) == 0 &&
+               memcmp(st + 148, first, 4u) != 0,
+           "B1: pending, one boot, running sha4 is the image (not the first module)");
+    expect(au_commit(&a) == 0, "B1: 0x53 answers OK");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 0 && st[ST_RESULT] == 1 && memcmp(st + 148, a.sha, 4u) == 0,
+           "B1: committed: state 0, result 1, still the new module");
+    au_close(&a, "B1: the program ends with exit 0");
+
+    g_au_k = 50u;
+    /* B2: no commit. The shot is refused, the link drops by itself at the deadline, the old module is back. */
+    expect(au_pending(&a, "--build 5 --trial-health-fail") == 0, "B2: pending");
+    so = shoot(a.c, &a.mc, 3, SHOT_END_HASH);
+    expect(so.err == MCP_E_BAD_FB, "B2: --trial-health-fail: the SHOT is refused");
+    {
+        int w2 = au_quiet(&a, 100u);
+        printf("info B2: link closed after %d loops\n", w2);
+        /* 400 ms of real time per loop at --fake-clock 50 is about 6.7 s of the console's time (measured here: the deadline falls at 27 loops); B6 and B7 count their loops by it. */
+        expect(w2 >= 20 && w2 <= 40, "B2: the link drops by itself at the 180 s deadline (loop count about 27, measured)");
+    }
+    expect(au_connect(&a) == 0 && g_hello_build == 5u, "B2: HELLO says build 5 again");
+    n = au_status(&a, st, sizeof st);
+    printf("info B2: build %u len %u state %u result %u boots %u\n", g_hello_build, (unsigned)n, st[ST_STATE], st[ST_RESULT], st[ST_BOOTS]);
+    expect(n == AU_STATUS_LEN && st[ST_RESULT] == 2 && memcmp(st + 148, first, 4u) == 0 && st[ST_STATE] != 2,
+           "B2: result 2 (rolled back by the timer), running sha4 is the first module");
+    au_close(&a, "B2: exit 0");
+
+    g_au_k = 4u;
+    /* B3: silence. The new module never comes up: the fake ends with exit 0 and nothing listens. */
+    expect(au_open(&a, "--build 5 --trial-silence") == 0 && au_stage_apply_reboot(&a, 6u) == 0, "B3: start, stage, apply, reboot");
+    {
+        PxSock s3;
+        int st3;
+        plat_sleep_ms(500u); /* the old link is closed; the fake leaves its loop and its listener goes with it */
+        s3 = px_connect(a.port);
+        expect(s3 == PX_NOSOCK, "B3: a connect after the reboot is refused (the new module never came up)");
+        if (s3 != PX_NOSOCK) {
+            px_close(s3);
+        }
+        st3 = PCLOSE(a.p);
+        a.p = NULL;
+        expect(au_exit_code(st3) == 0, "B3: the program ended with exit 0");
+    }
+
+    /* B4: the apply reply is lost. */
+    expect(au_open(&a, "--build 5 --drop-apply-reply applied") == 0 && au_connect(&a) == 0 && au_stage(&a, 6u) == 0, "B4a: staged");
+    expect(au_apply(&a) == -1, "B4a: the link drops instead of the reply");
+    expect(au_connect(&a) == 0, "B4a: reconnect");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 1, "B4a: applied, reply lost: state 1");
+    au_close(&a, "B4a: exit 0");
+    expect(au_open(&a, "--build 5 --drop-apply-reply lost") == 0 && au_connect(&a) == 0 && au_stage(&a, 6u) == 0, "B4b: staged");
+    expect(au_apply(&a) == -1, "B4b: the link drops");
+    expect(au_connect(&a) == 0, "B4b: reconnect");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 0 && st[113] == 1, "B4b: request lost: state 0, the stage is still offered");
+    au_close(&a, "B4b: exit 0");
+
+    g_au_k = 4u;
+    /* B5: the commit reply is lost. */
+    expect(au_pending(&a, "--build 5 --drop-commit-reply applied") == 0, "B5a: pending");
+    expect(au_commit(&a) == -1, "B5a: the link drops instead of the reply");
+    expect(au_connect(&a) == 0, "B5a: reconnect");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 0 && st[ST_RESULT] == 1, "B5a: committed, reply lost: state 0, result 1");
+    au_close(&a, "B5a: exit 0");
+    expect(au_pending(&a, "--build 5 --drop-commit-reply lost") == 0, "B5b: pending");
+    expect(au_commit(&a) == -1, "B5b: the link drops");
+    expect(au_connect(&a) == 0, "B5b: reconnect");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 2, "B5b: request lost: still pending (state 2)");
+    au_close(&a, "B5b: exit 0");
+
+    g_au_k = 50u;
+    /* B6: stuck, no good copy. The link answers and the console never reboots by itself. */
+    expect(au_open(&a, "--build 5 --trial-stuck") == 0 && au_connect(&a) == 0, "B6: start");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 5 && st[ST_STUCK] == 4, "B6: state 5 (stuck), reason 4 (no good copy)");
+    {
+        uint32_t boot0 = rd_u32(st + 26);
+        expect(au_quiet(&a, 65u) == 0, "B6: about 430 s of the console's clock pass (65 loops, B2's rate) and the link stays up");
+        n = au_status(&a, st, sizeof st);
+        expect(n == AU_STATUS_LEN && st[ST_STATE] == 5 && rd_u32(st + 26) == boot0, "B6: still stuck, same boot count, link answers");
+    }
+    au_close(&a, "B6: exit 0");
+
+    g_au_k = 50u;
+    /* B7: an application runs at the deadline: the console owes the rollback and does not reboot under it. */
+    expect(au_pending(&a, "--build 5 --trial-health-fail --app-in-trial 00040000000AAA01") == 0, "B7: pending");
+    {
+        int k7;
+        n = 0;
+        for (k7 = 0; k7 < 40 && !(n == AU_STATUS_LEN && st[ST_STATE] == 3); k7++) { /* up to the deadline (27 loops) */
+            if (au_quiet(&a, 1u) != 0) {
+                break;
+            }
+            n = au_status(&a, st, sizeof st);
+        }
+        expect(n == AU_STATUS_LEN && st[ST_STATE] == 3, "B7: the deadline passes with a title running: state 3 (rollback owed)");
+        expect(au_quiet(&a, 10u) == 0, "B7: 10 more loops (about 67 s) past the deadline: the link is still up");
+    }
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 3, "B7: state 3 (rollback owed), no reboot");
+    au_close(&a, "B7: exit 0");
+
+    g_au_k = 4u;
+    /* B8: the plain binary refuses the trial options. */
+    {
+        char cmd[400];
+        char line[256];
+        int said = 0;
+        FILE *q;
+        int stq;
+        char inner[360];
+        size_t ci;
+        snprintf(inner, sizeof inner, "\"%s\" --port 0 --once --idle-s 2 --key-hex %s --build 5 2>&1", bin, KEY_HEX);
+#ifdef _WIN32
+        for (ci = 0; inner[ci] != '\0' && inner[ci] != ' '; ci++) {
+            if (inner[ci] == '/') {
+                inner[ci] = '\\';
+            }
+        }
+        snprintf(cmd, sizeof cmd, "\"%s\"", inner);
+#else
+        (void)ci;
+        snprintf(cmd, sizeof cmd, "%s", inner);
+#endif
+        q = POPEN(cmd, "r");
+        expect(q != NULL, "B8: start");
+        if (q != NULL) {
+            while (fgets(line, sizeof line, q) != NULL) {
+                if (strstr(line, "need the build with MCP_AUTO_UPDATE") != NULL) {
+                    said = 1;
+                }
+            }
+            stq = PCLOSE(q);
+            expect(said && au_exit_code(stq) == 2, "B8: fakeconsole --build 5: refused with a message, exit 2");
+        }
+        {
+            size_t len;
+            int i110, i111;
+            arm_status(bin, "", &len, &i110, &i111);
+            expect(len == CMD_STATUS_LEN && len != AU_STATUS_LEN, "B8: the plain binary's STATUS length is as before (not 154)");
+        }
+    }
+
+    g_au_k = 4u;
+    /* B9: the binary matches the console's auto-update set (no launch layer): caps, STATUS tail, and 0x52 with a title running. */
+    expect(au_open(&a, "--running-title 00040000000AAA01") == 0 && au_connect(&a) == 0, "B9: start with a title running");
+    expect((g_hello_caps & (1u << 15)) == 0u && (g_hello_caps & (1u << 16)) != 0u, "B9: capability bit 15 clear, bit 16 set");
+    n = au_status(&a, st, sizeof st);
+    {
+        unsigned k, ff = 1;
+        for (k = 94; k <= 101; k++) {
+            ff &= (n > k && st[k] == 0xFF);
+        }
+        expect(n == AU_STATUS_LEN && ff, "B9: STATUS bytes 94 to 101 are all 0xFF");
+    }
+    expect(au_stage(&a, 6u) == 0, "B9: stage");
+    expect(au_apply(&a) == MCP_E_RUNNING_TITLE, "B9: 0x52 with a title running answers RUNNING_TITLE");
+    n = au_status(&a, st, sizeof st);
+    expect(n == AU_STATUS_LEN && st[ST_STATE] == 0, "B9: the state stays 0");
+    au_close(&a, "B9: exit 0");
+}
+
 int main(int argc, char **argv)
 {
     const char *bin = (argc > 1) ? argv[1] : "build/fakeconsole";
+    const char *au_bin = (argc > 2) ? argv[2] : "build/fakeconsole_au";
     unsigned port = 0;
     FILE *p;
     PxSock s;
@@ -710,6 +1167,7 @@ int main(int argc, char **argv)
     test_arm_switches(bin);
     test_many_connections(bin);
     test_fs_drop(bin);
+    test_trials(bin, au_bin);
 #ifdef MCP_RADIO
     test_radio_switches(bin);
 #endif

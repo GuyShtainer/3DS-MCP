@@ -6,8 +6,11 @@
 # The run folder is kept in <state>/runs/slf2-current, so every row of one sitting lands together.  The console's address
 # comes from the probe's own config path (console.toml); nothing console-specific is in this file.
 #   sh probe/scripts/slf2.sh PRE start   preflight before the sitting (HOME in front, no app); PRE 8b: before row 8b (test app in front)
+#   SLF2_CLOSE_BUILD=<n> sh probe/scripts/slf2.sh CREF   sitting row C1 (the module's refusal of APP_CLOSE): <n> is the build number of
+#   the LAUNCH build the console runs now (it changes with every build, so the caller gives it; there is no constant here).
+#   Only the launch build has the launch frames: the release build has no launch and answers UNSUPPORTED, so the row would fail there.
 #   PRE shows the guard bind as information only; the row's own probe still needs `b` + `y` in the guard window.
-# Overrides: PY (python), SLF2_ELF (the test app's ELF), SLF2_RUN (the run folder), THREEDS_MCP_STATE_DIR.
+# Overrides: PY (python), SLF2_ELF (the ELF of the installed test app; needed by R2, R2b, R4, R5, R6, R8, R9, R10, no default), SLF2_RUN (the run folder), THREEDS_MCP_STATE_DIR.
 set -eu
 
 dry=0
@@ -19,7 +22,7 @@ fi
 row=$1
 try=${2:-}
 case "$row" in
-    R0|R1|R2|R2b|R3a|R3b|R3c|R3route|R4|R5|R6|R7|R8|R9|R10|T0|T1|T2|T3|T4|DBGFAIL|PRE) ;;
+    R0|R1|R2|R2b|R3a|R3b|R3c|R3route|R4|R5|R6|R7|R8|R9|R10|T0|T1|T2|T3|T4|DBGFAIL|CREF|PRE) ;;
     *) echo "slf2.sh: unknown row '$row'" >&2; exit 2 ;;
 esac
 if [ "$row" = "PRE" ]; then
@@ -55,7 +58,16 @@ if [ "$row" = "PRE" ]; then
     cd "$ROOT"
     exec "$PY" -m probe.scripts.slf2_pre "$try"
 fi
-ELF=${SLF2_ELF:-"$ROOT/../sit-combo1/.lane-saved/combo1/b0/0MCPTEST.elf"}
+# No default symbol file: a wrong default gives the address of another app, which is worse than none.
+ELF=${SLF2_ELF:-}
+case "$row" in
+    R2|R2b|R4|R5|R6|R8|R9|R10)
+        if [ -z "$ELF" ]; then
+            echo "slf2.sh: $row needs SLF2_ELF=<the ELF of the test app that is installed on the console>" >&2
+            exit 2
+        fi
+        ;;
+esac
 STATE=${THREEDS_MCP_STATE_DIR:-"$HOME/.local/state/3ds-mcp"}
 
 if [ -n "${SLF2_RUN:-}" ]; then
@@ -98,6 +110,12 @@ case "$row" in
         fi
         ;;
 esac
+if [ "$row" = "CREF" ]; then
+    case "${SLF2_CLOSE_BUILD:-}" in
+        ""|*[!0-9]*) echo "slf2.sh: CREF needs SLF2_CLOSE_BUILD=<n>, the build number of the launch build the console runs (digits only)" >&2; exit 2 ;;
+    esac
+    set -- "$@" --close-refuse-build "$SLF2_CLOSE_BUILD"
+fi
 [ -z "$try" ] || set -- "$@" --try "$try"
 
 if [ "$dry" -eq 1 ]; then

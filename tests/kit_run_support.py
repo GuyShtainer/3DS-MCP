@@ -12,6 +12,7 @@ from threeds_mcp.kit.client import KitClient
 from threeds_mcp.kit.tools import RunDeps, build_kit_tools
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.server.facade import Manifest
+from threeds_mcp.server.results import Reason, Refused
 
 LISTED = "0004000000ABCDEF"  # a made-up id, a `fake` line of tools/r14_fake_ids.txt
 OWNED = "0004000000ABCD00"  # likewise: the owned one
@@ -59,6 +60,7 @@ class Arm:
         self.rig, self.title_launches, self.catches = rig, [], []
         self.kills: list[str] = []
         self.killable = True
+        self.close_refused = False  # LF-CLOSE: the real arming's kill raises this while the title is still listed
 
     async def launch(self, session: Any, manifest: Manifest, *, catch: bool = False) -> Any:
         if manifest.name == KIT.name:
@@ -74,6 +76,8 @@ class Arm:
 
     async def kill(self, session: Any, manifest: Manifest) -> bool:
         self.kills.append(manifest.name)
+        if self.close_refused:
+            raise Refused(Reason.CLOSE_FROM_HOME, "close it from HOME")
         return self.killable
 
 

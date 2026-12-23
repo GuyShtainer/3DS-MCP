@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link.scripted import ScriptedConsole, status_payload
 from tests.rosalina.test_cxi import CAP, make_file
 from tests.rosalina.test_install import module, pinned_cap, write_build  # noqa: F401 - pinned_cap is an autouse fixture
@@ -32,7 +33,7 @@ class Staging:
     """The console's side of SELF_UPDATE: it keeps what it was sent, then runs the read-back checks of the console core."""
 
     def __init__(self, *, drop_at_data=False, lose_end_reply=False, op_state=None, corrupt=False, running=0, after="match",
-                 err_code=None):
+                 err_code=None, err_detail=0):
         self.size = self.sha = self.build = None
         self.begin_len = 0
         self.data = bytearray()
@@ -40,6 +41,7 @@ class Staging:
         self.drop_at_data, self.lose_end_reply, self.op_state, self.corrupt = drop_at_data, lose_end_reply, op_state, corrupt
         self.staged: bytes | None = None
         self.deleted = False
+        self.err_detail = err_detail
         self.running, self.after, self.err_code = running, after, err_code  # after: match | none | other | fail
         self.status_calls = 0
 
@@ -59,7 +61,7 @@ class Staging:
         def begin(c, f):
             self.types.append(f.type)
             if self.err_code is not None:
-                c.err(self.err_code, 0)
+                c.err(self.err_code, self.err_detail)
                 return
             self.size = int.from_bytes(f.payload[16:24], "little")
             self.sha = f.payload[24:56]
@@ -101,7 +103,7 @@ def run(console, build_dir, key=KEY):
     out, err = io.StringIO(), io.StringIO()
     target = link.LinkTarget("127.0.0.1", key, console.port) if key else None
     code = run_update(out, err, target=target, build_dir=build_dir,
-                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0))
     return code, out.getvalue(), err.getvalue()
 
 
@@ -186,6 +188,28 @@ def test_low_memory_gets_the_close_the_menu_hint_and_other_failures_do_not(tmp_p
     assert code == 1 and "shut the Rosalina menu" not in err
 
 
+def test_a_trial_in_progress_refuses_the_stage_and_nothing_is_deleted(tmp_path, stage):
+    """AU4a a7: ERR TRIAL at SELF_UPDATE: the console kept its module and any earlier stage, so no text may say "deleted"."""
+    model, console = stage(err_code=frames.ErrorCode.TRIAL, err_detail=1)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "still being tried on the console" in err and "nothing was replaced" in err, (out, err)
+    assert "A keeps this module, X goes back" in err and "deleted" not in err and "UNKNOWN" not in err
+    assert not (tmp_path / "st" / PENDING_LATCH_FILE).exists()  # FAILED never latches
+
+
+def test_a_busy_console_says_try_again_and_an_earlier_stage_is_unchanged(tmp_path, stage):
+    model, console = stage(err_code=frames.ErrorCode.BUSY)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "busy with another job" in err and "staged earlier is unchanged" in err and "try again" in err, (out, err)
+    assert "deleted" not in err
+
+
+def test_any_other_console_error_does_not_claim_the_stage_was_deleted(tmp_path, stage):
+    model, console = stage(err_code=frames.ErrorCode.NO_SPACE)
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 1 and "did not stage it (no_space)" in err and "deleted" not in err, (out, err)
+
+
 def test_the_number_sent_is_the_manifests_and_zero_without_one(tmp_path, stage):
     model, console = stage()
     code, out, err = run(console, write_build(tmp_path / "a", staged_build(), build_number=4242))
@@ -234,6 +258,7 @@ def test_a_connection_that_drops_mid_stage_is_failed_and_the_file_is_gone(tmp_pa
     assert code == 1 and "staged:" not in out, (out, err)
     assert model.staged is None and model.deleted and frames.T_FS_WRITE_END not in model.types
     assert "did not stage it" in err and "UNKNOWN" not in err
+    assert "staged file is deleted" in err  # a cut upload: the console removed the half file
 
 
 def test_a_lost_end_reply_that_the_console_cannot_vouch_for_latches(tmp_path, stage, isolated_env):
@@ -294,3 +319,75 @@ def test_check_reports_a_swap_cut_between_the_renames_and_only_then(tmp_path, st
     assert ("a swap was cut; run the install again" in text) is cut and ok is (not cut)
     if cut:
         assert ok is False and "rosalina.cxi: absent" in text and "rosalina.cxi.new:" in text and "rosalina.cxi.bak:" in text
+
+
+# ---- SITFIX M3: a set latch or a console held elsewhere stops the plain staging before anything is sent ------------------------
+@pytest.mark.parametrize("kind", ["pending", "guard", "unreadable"])
+def test_a_set_latch_stops_the_staging_with_no_connection_and_leaves_the_latch_as_it_was(tmp_path, stage, isolated_env, kind):
+    from tests.rosalina.test_consolehold import lock_is_free, plant
+    from threeds_mcp.config import state_dir
+
+    model, console = stage()
+    path = plant(state_dir(), kind)
+    before = path.read_bytes()
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 2 and "locked after an unclear answer" in err and "Nothing was sent." in err, (out, err)
+    assert "rosalina update --settle" in err and "works while it is locked" in err
+    assert console.connections == [] and path.read_bytes() == before and "staged:" not in out
+    assert sorted(p.name for p in state_dir().glob("latch*.json")) == [path.name] and lock_is_free(state_dir())
+
+
+def test_a_console_held_elsewhere_stops_the_staging_and_the_holder_keeps_it(tmp_path, stage, isolated_env):
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.machinelock import MachineLock
+
+    model, console = stage()
+    other = MachineLock(state_dir())
+    assert other.acquire() is None
+    try:
+        code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+        assert code == 2 and "another session holds the console" in err and console.connections == [], (out, err)
+        assert other.held and MachineLock(state_dir()).acquire() is not None
+    finally:
+        other.release()
+
+
+@pytest.mark.parametrize("mode", ["staged", "unknown", "ctrl_c"])
+def test_the_lock_is_free_after_a_normal_an_unknown_and_an_interrupted_run(tmp_path, stage, isolated_env, mode):
+    from tests.rosalina.test_consolehold import lock_is_free
+    from threeds_mcp.config import state_dir
+
+    if mode == "ctrl_c":
+        class Cut:
+            def __enter__(self):
+                raise KeyboardInterrupt
+
+            def __exit__(self, *a):
+                return False
+
+        model, console = stage()
+        code = run_update(io.StringIO(), io.StringIO(), target=link.LinkTarget("127.0.0.1", KEY, console.port),
+                          build_dir=write_build(tmp_path / "b", staged_build()), link_factory=lambda t: Cut())
+        assert code == 1
+    else:
+        kw = {"lose_end_reply": True, "op_state": frames.OpState.STARTED} if mode == "unknown" else {}
+        model, console = stage(**kw)
+        code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+        assert code == (1 if mode == "unknown" else 0), (out, err)
+    assert lock_is_free(state_dir())
+
+
+def test_a_lock_the_caller_holds_is_passed_in_and_the_staging_goes_through(tmp_path, stage, isolated_env):
+    """The joined update run holds the console lock when it calls the staging code: that lock is passed in, never taken twice."""
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.machinelock import MachineLock
+
+    model, console = stage()
+    mine = MachineLock(state_dir())
+    assert mine.acquire() is None
+    out, err = io.StringIO(), io.StringIO()
+    code = run_update(out, err, target=link.LinkTarget("127.0.0.1", KEY, console.port), build_dir=write_build(tmp_path / "b", staged_build()),
+                      link_factory=lambda t: link.Link(t, clock=WaitClock(200.0), io_timeout=5.0), held_lock=mine)
+    assert code == 0, err.getvalue()
+    assert mine.held and model.staged is not None  # still the caller's
+    mine.release()

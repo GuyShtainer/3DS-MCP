@@ -98,6 +98,45 @@ IMAGE_EXTENSIONS = (
 )  # fmt: skip
 
 
+# The extra names of a put over FTP (FTP-PLAN 4.3): the temporary ``X.mcp-ftp-<6 hex digits>`` and ``X.mcp-ftp-old``.
+_PUT_SUFFIX = re.compile(r"\.mcp-ftp-(?:old|[0-9a-f]{6})$", re.IGNORECASE)
+
+
+def strip_put_suffix(canon: str) -> str:
+    """Remove a trailing ``.mcp-ftp-old`` or ``.mcp-ftp-<6 hex digits>`` (again, until none is left); a trailing ``/`` is ignored.
+
+    A leftover of an FTP put (``r.gba.mcp-ftp-old``) must stay as closed as the image it was made from.
+    """
+    name = canon.rstrip("/")
+    while (stripped := _PUT_SUFFIX.sub("", name)) != name:
+        name = stripped
+    return name
+
+
 def is_image_path(canon: str) -> bool:
-    """True when the path (a trailing ``/`` ignored) ends in a game-image or package extension, case-insensitively."""
-    return canon.rstrip("/").casefold().endswith(IMAGE_EXTENSIONS)
+    """True when the path (a trailing ``/`` ignored) ends in a game-image or package extension, case-insensitively.
+
+    The extra names of an FTP put (see :func:`strip_put_suffix`) are looked through.
+    """
+    return strip_put_suffix(canon).casefold().endswith(IMAGE_EXTENSIONS)
+
+
+# What a name from the card may hold: no ANSI sequence and no unprintable character (a zero-width space, a bell, an escape).
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+TITLE_NAME = re.compile(r"[0-9A-Fa-f]{16}(\.[^/]*)?")  # a title id as a folder or file name, with or without an extension
+TITLE_MASK = "[a title id]"
+
+
+def strip_unprintable(text: str) -> str:
+    """``text`` without ANSI escape sequences and without unprintable characters (what a name on the card may not carry to the user)."""
+    return "".join(char for char in _ANSI.sub("", text) if char.isprintable())
+
+
+def title_mask(raw_name: str) -> str | None:
+    """The mask text (``[a title id]``) for a raw entry name that is a title id, else None. The one judge of that rule.
+
+    The name is judged after :func:`strip_unprintable` and after :func:`strip_put_suffix`, so a title id with a zero-width space
+    at its end, or the leftover of a put (``<id>.cia.mcp-ftp-old``), is masked like the plain name.
+    """
+    judged = strip_put_suffix(strip_unprintable(raw_name))
+    return TITLE_MASK if TITLE_NAME.fullmatch(judged) else None

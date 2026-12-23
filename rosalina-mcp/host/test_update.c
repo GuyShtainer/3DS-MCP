@@ -8,8 +8,10 @@
 #include <string.h>
 
 #include "../src/core/cmd_fs.h"
+#include "../src/core/fsseq.h"
 #include "plat_am.h"
 #include "plat_mem.h"
+#include "plat_trial.h"
 #include "testmac.h"
 
 #define RUN(t) (printf("  %s\n", #t), fflush(stdout), t())
@@ -260,6 +262,318 @@ static int content_is(const char *path, const void *want, size_t n)
     size_t len = 0;
     return plat_mem_get(path, b, sizeof b, &len) && len == n && memcmp(b, want, n) == 0;
 }
+
+
+/* ---- AU2a: UPDATE_APPLY 0x52 / UPDATE_COMMIT 0x53 on the command layer --------------------------------------------- */
+
+static Trial g_t;
+static const uint8_t k_key[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 }; /* the host build's frozen key (host/Makefile) */
+
+static void sha_old_module(uint8_t out[32])
+{
+    sha_of((const uint8_t *)"OLDMODULE", 9u, out);
+}
+
+/* world + module + a verified stage + a trial handle that knows what runs: the running module is "OLDMODULE". */
+static void au_world(int stage_it)
+{
+    uint8_t own[32];
+    FsSeqReport rep;
+    world(1);
+    (void)fsseq_recover(&g_j, 1u, &rep); /* a link start: clears what an earlier test left in the recovery's "line left open" flag */
+    open_basic();
+    put_module();
+    plat_mem_mkdirs("/3ds-mcp/link");
+    mkimg(IMG, 77u);
+    if (stage_it) {
+        expect(stage(IMG, g_sha) == 0u, "AU setup: the stage is OK");
+    }
+    plat_trial_reset();
+    trial_init(&g_t);
+    sha_old_module(own);
+    memcpy(g_t.self_sha, own, 32u);
+    g_t.self_ok = 1;
+    cmd_fs_set_trial(&g_c, &g_t, 1);
+}
+
+static unsigned au_apply(const uint8_t sha4[4], const uint8_t key[8])
+{
+    uint8_t pl[12];
+    memcpy(pl, sha4, 4u);
+    memcpy(pl + 4, key, 8u);
+    return rc_of(go(BLK, CMD_T_UPDATE_APPLY, 0, pl, sizeof pl));
+}
+
+#ifndef UPD_NOKEY
+static unsigned au_commit(const uint8_t sha4[4])
+{
+    return rc_of(go(BLK, CMD_T_UPDATE_COMMIT, 0, sha4, 4u));
+}
+#endif
+
+/* What a refusal leaves: the card as it was and the stage still offered. */
+static int au_card_same(size_t nodes)
+{
+    return plat_mem_node_count() == nodes && content_is(UPD_CXI, "OLDMODULE", 9u) && plat_mem_exists(UPD_NEW) &&
+           !plat_mem_exists(UPD_CXI ".bak") && !plat_mem_exists("/3ds-mcp/link/update-trial") && plat_trial_reboots() == 0;
+}
+
+static unsigned err_detail(void)
+{
+    return (g_f[0].h.type == PT_ERR && g_f[0].h.len >= 6u) ? rd_u32(g_f[0].p + 2) : 0xFFFFu;
+}
+
+#define AU_REFUSE(what, call, code, detail) \
+    do { \
+        unsigned rc_ = (call); \
+        int ok_ = rc_ == (code) && (((detail) == 0xFFFFu) || err_detail() == (detail)); \
+        expect(ok_ && au_card_same(n0) && offered(), what); \
+        if (!(ok_ && au_card_same(n0) && offered())) { \
+            printf("     rc %u detail %u (want %u), card same %d, offered %d, reboots %d, nodes %zu/%zu\n", rc_, err_detail(), (unsigned)(code), au_card_same(n0), offered(), plat_trial_reboots(), plat_mem_node_count(), n0); \
+        } \
+    } while (0)
+
+#ifndef UPD_NOKEY
+static void test_au_apply_refusals(void)
+{
+    size_t n0;
+    uint8_t bad4[4] = { 0, 0, 0, 0 };
+    uint8_t key_bad[8];
+    memcpy(key_bad, k_key, 8u);
+    key_bad[7] ^= 1u;
+    au_world(1);
+    n0 = plat_mem_node_count();
+    g_fs.allow_write = 0;
+    AU_REFUSE("C19: writes off: PERM_OFF, detail 1", au_apply(g_sha, k_key), MCP_E_PERM_OFF, 1u);
+    g_fs.allow_write = 1;
+    cmd_fs_set_trial_auto(&g_c, 0);
+    AU_REFUSE("C19: auto update off: PERM_OFF, detail 2", au_apply(g_sha, k_key), MCP_E_PERM_OFF, 2u);
+    cmd_fs_set_trial_auto(&g_c, 1);
+    g_t.trial_open = 1;
+    AU_REFUSE("C19: a record exists: TRIAL, detail 1", au_apply(g_sha, k_key), MCP_E_TRIAL, 1u);
+    g_t.trial_open = 0;
+    AU_REFUSE("C19: the sha of another file: HASH_MISMATCH", au_apply(bad4, k_key), MCP_E_HASH_MISMATCH, 0xFFFFu);
+    AU_REFUSE("C19: another key: TRIAL, detail 5", au_apply(g_sha, key_bad), MCP_E_TRIAL, 5u);
+    memcpy(g_t.self_sha, g_sha, 32u);
+    AU_REFUSE("C19: the staged file is the running module: TRIAL, detail 4", au_apply(g_sha, k_key), MCP_E_TRIAL, 4u);
+    sha_old_module(g_t.self_sha);
+    g_fs.upd_swap_open = 1;
+    AU_REFUSE("C19: a swap line is left open: BUSY", au_apply(g_sha, k_key), MCP_E_BUSY, 0xFFFFu);
+    g_fs.upd_swap_open = 0;
+    px.running_title = 0x00040000000AAA01ull;
+    AU_REFUSE("C19: an app runs: RUNNING_TITLE, detail 1", au_apply(g_sha, k_key), MCP_E_RUNNING_TITLE, 1u);
+    px.running_title = 0u;
+    px.running_title_fail = 1;
+    AU_REFUSE("C19: the running title unreadable: RUNNING_TITLE, detail 2", au_apply(g_sha, k_key), MCP_E_RUNNING_TITLE, 2u);
+    px.running_title_fail = 0;
+    {
+        uint8_t pl[12] = { 0 };
+        expect(rc_of(go(BLK, CMD_T_UPDATE_APPLY, 0, pl, 4u)) == MCP_E_BAD_FRAME, "C19: a short 0x52 payload: BAD_FRAME");
+        expect(rc_of(go(BLK, CMD_T_UPDATE_COMMIT, 0, pl, 3u)) == MCP_E_BAD_FRAME, "C19: a short 0x53 payload: BAD_FRAME");
+        expect(rc_of(go(CTL, CMD_T_UPDATE_APPLY, 0, pl, 12u)) == MCP_E_UNSUPPORTED, "C19: 0x52 on the control session: UNSUPPORTED (bulk only)");
+    }
+    au_world(0);
+    n0 = plat_mem_node_count();
+    expect(au_apply(g_sha, k_key) == MCP_E_NOT_FOUND && plat_mem_node_count() == n0 && content_is(UPD_CXI, "OLDMODULE", 9u) &&
+           !plat_mem_exists(UPD_CXI ".bak") && plat_trial_reboots() == 0, "C19: nothing staged: NOT_FOUND, the card as it was");
+}
+
+/* F6: 0x100 in the detail means "stuck because of this apply", not "a duplicate was refused earlier": the same card fault gives the
+ * same detail with and without an earlier refused duplicate */
+static unsigned au_faulted(long n, int dup_first, unsigned *detail)
+{
+    unsigned rc;
+    au_world(1);
+    if (dup_first) {
+        plat_mem_put(UPD_CXI ".bak", "OLDMODULE", 9u);
+        rc = au_apply(g_sha, k_key);
+        expect(rc == MCP_E_TRIAL && err_detail() == 4u, "F6 setup: a .bak equal to the module: TRIAL, detail 4");
+        (void)plat_fs_delete(UPD_CXI ".bak");
+    }
+    plat_mem_fail_once(plat_mem_calls() + n);
+    rc = au_apply(g_sha, k_key);
+    plat_mem_fail_once(-1);
+    *detail = err_detail();
+    return rc;
+}
+
+static void test_au_duplicate_then_failed_apply(void)
+{
+    int undone = 0;
+    for (long n = 0; n < 80; n++) {
+        unsigned d0, d1;
+        unsigned r0 = au_faulted(n, 0, &d0);
+        unsigned r1 = au_faulted(n, 1, &d1);
+        undone += r0 == MCP_E_IO && (d0 & 0x100u) == 0u;
+        expect(r0 == r1 && (r0 != MCP_E_IO || d0 == d1), "F6: an earlier refused duplicate changes neither the answer nor the detail");
+    }
+    expect(undone > 0, "F6: some fault ends in an undone apply");
+}
+
+static void test_au_apply_ok_and_commit(void)
+{
+    uint8_t tail4[4];
+    static Trial t2;
+    uint8_t new_sha[32];
+    uint8_t b113, s4[4];
+    au_world(1);
+    expect(au_commit(g_sha) == MCP_E_TRIAL && err_detail() == 2u, "C19: 0x53 with no trial: TRIAL, detail 2");
+    expect(au_apply(g_sha, k_key) == 0u && g_f[0].h.len == 0u, "C19: apply OK with an empty OK frame");
+    expect(content_is(UPD_CXI, g_img, IMG) && content_is(UPD_CXI ".bak", "OLDMODULE", 9u) && !plat_mem_exists(UPD_NEW) &&
+           plat_mem_exists("/3ds-mcp/link/update-trial"), "C19: apply OK: the new module is in place, the old one is .bak, the record is written");
+    expect(!offered() && status_bytes(&b113, s4) && b113 == 0u, "C19: apply OK clears the stage (STATUS 113 = 0)");
+    expect(au_apply(g_sha, k_key) == MCP_E_TRIAL && err_detail() == 1u, "C19: a second apply: a record exists, TRIAL detail 1");
+    expect(au_commit(g_sha) == MCP_E_TRIAL && err_detail() == 2u, "C19: 0x53 before the new module has booted: NO_TRIAL (detail 2)");
+    /* the next boot: the new module runs and is PENDING */
+    trial_init(&t2);
+    memcpy(new_sha, g_sha, 32u);
+    (void)trial_early_check(&t2, new_sha, 1, 0, 1, 1000u);
+    cmd_fs_set_trial(&g_c, &t2, 1);
+    memcpy(tail4, g_sha, 4u);
+    tail4[0] ^= 1u;
+    expect(au_commit(tail4) == MCP_E_HASH_MISMATCH, "C19: 0x53 with another sha: HASH_MISMATCH");
+    expect(au_commit(g_sha) == 0u && !plat_mem_exists("/3ds-mcp/link/update-trial"), "C19: 0x53 with the running module's sha: OK, the record is gone");
+    expect(au_commit(g_sha) == MCP_E_TRIAL && err_detail() == 2u, "C19: a second 0x53: NO_TRIAL");
+    g_fs.allow_write = 0;
+    expect(au_commit(g_sha) == MCP_E_PERM_OFF && err_detail() == 1u, "C19: 0x53 with writes off: PERM_OFF, detail 1");
+    g_fs.allow_write = 1;
+}
+
+/* C31 hook: a STATUS asked while the apply holds the trial lock over a whole-file hash. */
+static int g_mid_ok;
+static long g_mid_takes;
+static long g_mid_after;
+static uint8_t g_mid_state;
+static void mid_status(void *arg)
+{
+    int n;
+    (void)arg;
+    g_mid_takes = plat_trial_lock_takes();
+    /* inside the worker: no work() here (it would re-enter the worker); STATUS is answered on the network side */
+    expect(mac_feed(&g_m[CTL], g_s[CTL].conn, PT_STATUS, 0, NULL, 0u) == 0, "C31: feed STATUS");
+    n = collect(CTL);
+    g_mid_after = plat_trial_lock_takes();
+    g_mid_ok = (n == 1 && g_f[0].h.type == PT_OK && g_f[0].h.len == CMD_STATUS_LEN);
+    if (g_mid_ok) {
+        g_mid_state = g_f[0].p[136];
+    }
+}
+
+static void test_au_status_wiring(void)
+{
+    uint8_t b113, s4[4];
+    au_world(1);
+    expect(go(CTL, PT_STATUS, 0, NULL, 0u) == 1 && g_f[0].h.len == 154u, "C11: STATUS is 154 bytes with the trial");
+    expect(g_f[0].p[136] == 0u && g_f[0].p[137] == 0u && g_f[0].p[153] == 0xFFu, "C11: no trial yet: state 0, result 0, byte 153 0xFF");
+    expect((g_f[0].p[152] & 1u) == 1u, "C11: the auto flag rides in byte 152");
+    cmd_fs_set_trial_auto(&g_c, 0);
+    cmd_fs_set_trial_flags(&g_c, 1, 1);
+    expect(go(CTL, PT_STATUS, 0, NULL, 0u) == 1 && g_f[0].p[152] == (0u | 4u | 8u), "C11: auto off, marker and bad flags: 152 = 12");
+    cmd_fs_set_trial_auto(&g_c, 1);
+    cmd_fs_set_trial_flags(&g_c, 0, 0);
+    /* C31: the status of the apply in progress is answered, and it takes no trial lock of its own */
+    plat_trial_on_hash(1, mid_status, NULL);
+    expect(au_apply(g_sha, k_key) == 0u, "C31: the apply that the hook interrupts still ends OK");
+    expect(g_mid_ok, "C31: a STATUS asked in the middle of a whole-file hash is answered");
+    expect(g_mid_state == (uint8_t)TRIAL_APPLYING, "C31: the answer says APPLYING (7)");
+    expect(g_mid_takes >= 1 && g_mid_takes == g_mid_after, "C31: the STATUS took no trial lock (the counter did not move while it was answered)");
+    expect(go(CTL, PT_STATUS, 0, NULL, 0u) == 1 && g_f[0].p[136] == (uint8_t)TRIAL_APPLIED, "C11: after the apply: state 1 (APPLIED)");
+    expect(status_bytes(&b113, s4) && b113 == 0u, "C11: after the apply STATUS 113 is 0 (no stage)");
+    /* a handle that was never given: the 18 bytes are 0xFF and the caps bit is clear */
+    world(1);
+    open_basic();
+    expect(go(CTL, PT_STATUS, 0, NULL, 0u) == 1 && g_f[0].h.len == 154u && g_f[0].p[136] == 0xFFu && g_f[0].p[153] == 0xFFu,
+           "C11: no handle: 136..153 are 0xFF");
+}
+
+#endif
+
+/* C16 / C22 on the page's A and the link-start cleanup: a stage that equals the running module is never swapped, and a record keeps .new. */
+static void test_au_use_twin_and_stale(void)
+{
+    uint8_t s0[4];
+    uint32_t b0 = 0;
+    size_t n0;
+    au_world(0);
+    plat_mem_put(UPD_CXI, g_img, IMG); /* the running module is the very file that gets staged */
+    expect(stage(IMG, g_sha) == 0u && offered(), "C16: a stage equal to the running module is accepted as a stage");
+    (void)cmd_update_info(&g_c, &b0, s0);
+    n0 = plat_mem_node_count();
+    cmd_update_use(&g_c, s0);
+    expect(content_is(UPD_CXI, g_img, IMG) && plat_mem_exists(UPD_NEW) && !plat_mem_exists(UPD_CXI ".bak") && plat_mem_node_count() == n0 &&
+           offered(), "C16: A on a stage equal to the running module: no swap, nothing deleted, the stage stays offered");
+    /* a .bak that is a copy of the module: the swap would delete the only other copy */
+    au_world(1);
+    plat_mem_put(UPD_CXI ".bak", "OLDMODULE", 9u); /* .bak equal to the module "OLDMODULE" */
+    n0 = plat_mem_node_count();
+    (void)cmd_update_info(&g_c, &b0, s0);
+    cmd_update_use(&g_c, s0);
+    expect(content_is(UPD_CXI, "OLDMODULE", 9u) && plat_mem_exists(UPD_NEW) && plat_mem_node_count() == n0 && offered(),
+           "C16: A with a .bak equal to the running module: no swap, nothing deleted");
+    /* link-start cleanup: a .new equal to the module is kept; a record keeps even a different one; else it is deleted */
+    au_world(1);
+    plat_mem_put(UPD_CXI, g_img, IMG);
+    cmd_update_stale();
+    expect(plat_mem_exists(UPD_NEW), "C16: link start: a .new equal to the running module is kept");
+    plat_mem_put(UPD_CXI, "OLDMODULE", 9u);
+    g_t.trial_open = 1;
+    fsseq_set_trial(&g_t);
+    cmd_update_stale();
+    expect(plat_mem_exists(UPD_NEW), "C22: link start: with a record a .new is kept");
+    g_t.trial_open = 0;
+    cmd_update_stale();
+    expect(!plat_mem_exists(UPD_NEW), "C22: control: without a record and not a twin the stale .new is deleted");
+    fsseq_set_trial(NULL);
+}
+
+static void test_au_self_update_refusals(void)
+{
+    size_t n0;
+    uint32_t b0 = 0;
+    uint8_t s0[4];
+    au_world(1);
+    n0 = plat_mem_node_count();
+    (void)cmd_update_info(&g_c, &b0, s0);
+    mkimg(IMG, 90u);
+    /* C15: a record exists */
+    g_t.trial_open = 1;
+    expect(upd_begin(BLK, IMG, g_sha) == MCP_E_TRIAL && err_detail() == 1u, "C15: a new stage while a record exists: TRIAL, detail 1");
+    {
+        uint32_t b = 0;
+        uint8_t s[4];
+        expect(cmd_update_info(&g_c, &b, s) && b == b0 && memcmp(s, s0, 4u) == 0 && plat_mem_node_count() == n0 &&
+               content_is(UPD_CXI, "OLDMODULE", 9u), "C15: the old stage is untouched (build, sha, card)");
+        cmd_update_use(&g_c, s0);
+        expect(plat_mem_exists(UPD_NEW) && content_is(UPD_CXI, "OLDMODULE", 9u) && offered(), "C15: the page's A does nothing while a record exists");
+    }
+    g_t.trial_open = 0;
+    /* a swap line left open by the recovery */
+    g_fs.upd_swap_open = 1;
+    expect(upd_begin(BLK, IMG, g_sha) == MCP_E_BUSY && offered() && plat_mem_node_count() == n0, "C15: an open swap line: BUSY, the stage stays");
+    g_fs.upd_swap_open = 0;
+    /* the apply is running */
+    g_fs.upd_applying = 1;
+    expect(upd_begin(BLK, IMG, g_sha) == MCP_E_BUSY && offered() && plat_mem_node_count() == n0, "C15: while the apply runs: BUSY, the stage stays");
+    g_fs.upd_applying = 0;
+    /* discard stays allowed while a record exists */
+    g_t.trial_open = 1;
+    cmd_update_discard(&g_c, s0);
+    expect(!offered() && !plat_mem_exists(UPD_NEW), "C15: discard (X) is still allowed while a record exists");
+    g_t.trial_open = 0;
+}
+
+#ifdef UPD_NOKEY
+/* C19: a build with no key (key 0) refuses every apply, whatever bytes come, and touches nothing */
+static void test_au_apply_key_zero(void)
+{
+    uint8_t zero[8] = { 0 };
+    size_t n0;
+    au_world(1);
+    n0 = plat_mem_node_count();
+    AU_REFUSE("C19: own key 0: the key of the request is refused (TRIAL, detail 5)", au_apply(g_sha, k_key), MCP_E_TRIAL, 5u);
+    AU_REFUSE("C19: own key 0: even an all-zero request key is refused", au_apply(g_sha, zero), MCP_E_TRIAL, 5u);
+}
+#endif
 
 /* ---- the tests ----------------------------------------------------------------------------------------------------- */
 
@@ -516,7 +830,7 @@ static void test_swap_io_error_blocks_new_stage(void)
 {
     long n;
     int hits = 0;
-    for (n = 0; n < 60; n++) {
+    for (n = 0; n < 200; n++) {
         world(1);
         open_basic();
         put_module();
@@ -655,6 +969,16 @@ int main(void)
     RUN(test_perm_off_and_roles);
     RUN(test_attach_at_link_start);
     RUN(test_per_job_arena);
+    RUN(test_au_self_update_refusals);
+    RUN(test_au_use_twin_and_stale);
+#ifdef UPD_NOKEY
+    RUN(test_au_apply_key_zero);
+#else
+    RUN(test_au_apply_refusals);
+    RUN(test_au_duplicate_then_failed_apply);
+    RUN(test_au_apply_ok_and_commit);
+    RUN(test_au_status_wiring);
+#endif
     printf("%lu checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

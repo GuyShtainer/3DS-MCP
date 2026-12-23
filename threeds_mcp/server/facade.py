@@ -393,6 +393,7 @@ class Manifest:
     repo: str = ""  # K4a: the project's repo folder for the C10 scan ("" = none; relative: to the config folder)
     break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (never a data symbol)
     kind: str = ""  # K4b: "hbldr_host" for the title the loader runs a .3dsx in; "" for an app
+    max_hold_ms: int = 0  # AT1a: the longest n3ds_hold may hold in this app (the user accepted it); 0 = no hold
 
 
 class ManifestsFacade(Protocol):

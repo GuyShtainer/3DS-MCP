@@ -14,7 +14,6 @@ from pathlib import Path
 
 from tests.fakes import luma_rules as luma
 from tests.fakes.luma_loop import LumaSocketThread
-from threeds_mcp.files.ftpls import Listing
 from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files.service import SdFiles
 from threeds_mcp.files.vfile import checksum, escape, frame, unescape
@@ -351,19 +350,6 @@ class FakeVFileStub:
         return b"F%x" % fd
 
 
-class FakeLister:
-    """An ``FtpLister`` over a dict of directory -> names; records the paths asked for."""
-
-    def __init__(self, listing: dict[str, list[str]] | None = None) -> None:
-        self.listing = listing or {}
-        self.asked: list[str] = []
-
-    def list_dir(self, path: str) -> list[str]:
-        self.asked.append(path)
-        raw = self.listing.get(path, [])
-        return raw if isinstance(raw, Listing) else list(raw)  # a Listing keeps its truncated/seen marks
-
-
 # ======================= wiring helpers for lane F's tests =======================
 def open_run(rig: object, folder: Path) -> Path:
     """Point the rig's fake run at a real directory (back-ups and saved gets need one)."""
@@ -373,11 +359,11 @@ def open_run(rig: object, folder: Path) -> Path:
 
 
 def build_sdfiles(rig: object, stub: FakeVFileStub, *, read_paths: tuple[str, ...] = (),
-                  lister: FakeLister | None = None, record_reader=None, **extra) -> SdFiles:  # fmt: skip
+                  record_reader=None, **extra) -> SdFiles:  # fmt: skip
     """A real ``SdFiles`` over the rig's fakes, talking to ``stub`` with no reconnect pause."""
     kwargs = dict(extra)
     kwargs["record_reader"] = record_reader if record_reader is not None else run_record_reader(rig.run)  # type: ignore[attr-defined]
     return SdFiles(
         "127.0.0.1", manifests=rig.manifests, run=rig.run, gdb=rig.gdb, calibration=rig.console.calibration,  # type: ignore[attr-defined]
-        connect=stub.connect, read_paths=lambda: read_paths, lister=lister or FakeLister(), pause_s=0.0, **kwargs,
+        connect=stub.connect, read_paths=lambda: read_paths, pause_s=0.0, **kwargs,
     )  # fmt: skip

@@ -21,7 +21,7 @@ from typing import Any, Protocol
 import anyio
 
 from threeds_mcp.run import group as g
-from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
+from threeds_mcp.server.results import APP_MAY_STILL_RUN_TEXT, Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 
 LOG = logging.getLogger("threeds_mcp.server")
 STOP_SHIELD_S = 30.0  # the stop sequence of a cancelled prepare may run this long under its shield
@@ -187,7 +187,7 @@ class GroupTool:
             session.unproven = f"{current.console_id if current else '?'}: {type(exc).__name__} while starting"
             await self._stop_sequence(ops, session, put_done, why=session.unproven)
             self.sessions[gid] = session
-            return failed(Reason.INTERNAL, f"{session.unproven}; the apps already started are closed and the group is UNPROVEN", unproven=True)
+            return failed(Reason.INTERNAL, f"{session.unproven}; {APP_MAY_STILL_RUN_TEXT}; the group is UNPROVEN", unproven=True)
         except BaseException:  # a cancel or the call's bound: close what was sent (shielded, bounded), then let it go on
             with anyio.CancelScope(shield=True), anyio.move_on_after(STOP_SHIELD_S):
                 await self._stop_sequence(ops, session, put_done, why="the call was cancelled")
@@ -229,10 +229,10 @@ class GroupTool:
         except TimeoutError:
             session.unproven, session.late_put = "late put", True
             if (latch := await member.latch_reason()) is not None:  # m3-2: the cut put latched this member; the reply says so
-                return unknown(Reason.DEADLINE, f"{cid} used more than {times.p_s} s and is latched ({latch}); the apps are closed and the group "
+                return unknown(Reason.DEADLINE, f"{cid} used more than {times.p_s} s and is latched ({latch}); {APP_MAY_STILL_RUN_TEXT}; the group "
                                                 "is UNPROVEN (late put)", latch=latch, unproven=True)  # fmt: skip
-            return failed(Reason.DEADLINE, f"{cid} used more than {times.p_s} s for its put, launch, detach and keep awake; the apps are closed "
-                                           "and nothing was released: the group is UNPROVEN (late put)", unproven=True)  # fmt: skip
+            return failed(Reason.DEADLINE, f"{cid} used more than {times.p_s} s for its put, launch, detach and keep awake; {APP_MAY_STILL_RUN_TEXT}; "
+                                           "nothing was released: the group is UNPROVEN (late put)", unproven=True)  # fmt: skip
         return None
 
     async def _member_stop(self, member: MemberOps, session: GroupSession, step: str, got: ToolResult,
@@ -245,7 +245,8 @@ class GroupTool:
         return ToolResult(cls, got.reason, f"{member.console_id}: {step} {got.cls.value}: {got.text}; the group is UNPROVEN", got.data, got.latch)
 
     async def _stop_sequence(self, ops: Sequence[MemberOps], session: GroupSession, put_done: Sequence[MemberOps], *, why: str) -> None:
-        """Close the apps already started; delete the run file from every member that got a put but no launch (ruling Q2)."""
+        """Try to close the apps already started (a close only reads the process list: a person closes them from HOME, so the replies say
+        ``APP_MAY_STILL_RUN_TEXT``); delete the run file from every member that got a put but no launch (ruling Q2)."""
         for member in ops:
             if member.console_id in session.started:
                 with contextlib.suppress(Exception):
@@ -269,13 +270,13 @@ class GroupTool:
         if deadline is not None and g.is_late_release(self._now(), session.times):
             await self._stop_sequence(ops, session, [], why="late release call")
             session.late_put = True
-            return refused(Reason.GROUP_LATE, "the release came after its deadline: nothing was released, the waiting apps are closed, the "
+            return refused(Reason.GROUP_LATE, "the release came after its deadline: nothing was released, " + APP_MAY_STILL_RUN_TEXT + "; the "
                                               "group is UNPROVEN (late release call)")  # fmt: skip
         lines: dict[str, str] = {}
         for index, member in enumerate(ops):
             stop = await self._release_one(member, session, lines)
             if stop is not None:
-                # m3-3: a member whose release was refused or failed was not released either: its waiting app is closed too (not NO_REPLY: it may be away)
+                # m3-3: a member whose release was refused or failed was not released either: its waiting app is asked to close too, and may still run (not NO_REPLY: it may be away)
                 rest = ops[index:] if stop.cls in (ResultClass.REFUSED, ResultClass.FAILED) else ops[index + 1 :]
                 await self._stop_sequence(rest, session, [], why=session.unproven)
                 return stop
@@ -346,7 +347,7 @@ class GroupTool:
         if session.unproven and verdict is not g.GroupResult.UNPROVEN:  # a stopped sequence is never a PASS or a FAIL of the test
             verdict, reasons = g.GroupResult.UNPROVEN, [session.unproven, *reasons]
         session.verdict_done = True
-        return ok(f"group verdict {verdict.value}", gid=gid, verdict=verdict.value, reasons=reasons, consoles=dict(result.per_member))
+        return ok(f"group verdict {verdict.value}; close the test app from HOME on each console before the next launch", gid=gid, verdict=verdict.value, reasons=reasons, consoles=dict(result.per_member))
 
 
 def _check_roles(ids: Sequence[str], roles: Mapping[str, str]) -> None:

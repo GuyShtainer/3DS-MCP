@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Path policy of the console (PLAN 6.3, 6.3a). See policy.h for the rules. */
+#include "small.h"
 #include "policy.h"
 
 #include <string.h>

@@ -82,7 +82,7 @@ class LaunchArming:
         """The status line about a debugger the link left on, or None."""
         if not self.left_on:
             return None
-        return "debugger left on by the link: n3ds_catch_end or n3ds_kill sends the DISARM"
+        return "debugger left on by the link: n3ds_catch_end sends the DISARM"
 
     # -- the arm -----------------------------------------------------------------------------------------------------------
     async def _armed_call(self, session: GateSession, name: str, call: Callable[[], Awaitable[ProcessInfo]], *, arm: bool = True) -> ProcessInfo:
@@ -144,8 +144,9 @@ class LaunchArming:
         return await self._armed_call(session, manifest.name, lambda: self._client.launch(app, catch=catch))
 
     def close_hook(self, session: GateSession, manifest: Manifest) -> Callable[[], Awaitable[None]]:
-        """APP_CLOSE of ``manifest`` as a no-argument coroutine (the catch session and ``GdbClient.kill_app`` call it). Its OK means the
-        module's gone-poll proved the app gone; Refused, Failed or Unknown propagate."""
+        """The close hook of ``manifest`` as a no-argument coroutine (the catch session and ``GdbClient.kill_app`` call it). With the real
+        hooks it raises REFUSED close_from_home and sends nothing (LF-CLOSE); a hook that does close returns when the app is proven gone;
+        Refused, Failed or Unknown propagate."""
         hooks = self._hooks
         assert hooks is not None and hooks.close_app is not None  # noqa: S101 - callers check link_route first
         close_app, title = hooks.close_app, manifest.title_id.upper()
@@ -155,9 +156,41 @@ class LaunchArming:
 
         return close
 
+    @property
+    def close_refusal(self) -> str:
+        """LF-CLOSE: the text every close is refused with (its hooks' field); "" with no hooks or when closes are sent."""
+        return self._hooks.close_refusal if self._hooks is not None else ""
+
     async def kill(self, session: GateSession, manifest: Manifest) -> bool:
-        """LF-4: close an application through APP_CLOSE (``n3ds_kill`` on the link route). True when the process list proves it gone."""
+        """LF-CLOSE: ``n3ds_kill`` on the link route sends nothing when closes are refused (``close_refusal``): it returns True only when a
+        fresh process list shows the app gone (the human closed it from HOME), else raises REFUSED ``close_from_home``. With no refusal
+        set (a fake hook) it is LF-4's close through APP_CLOSE, True when the process list proves it gone."""
+        if self.close_refusal:
+            return await self._client.confirm_closed(manifest.process_name, self.close_refusal)
         return await self._client.kill_app(manifest.process_name, self.close_hook(session, manifest))
+
+    @property
+    def hand_close_on(self) -> bool:
+        """CLOSE-SWITCH part B: True when the hooks carry ``hand_close`` (``app_close = true`` in console.toml)."""
+        return self._hooks is not None and self._hooks.hand_close is not None
+
+    async def close_by_hand(self, session: GateSession, manifest: Manifest) -> str:
+        """CLOSE-SWITCH part B: ``"already"``, ``"closed"`` or ``"listed"`` (see ``GdbClient.close_by_hand``). From the moment the order was
+        accepted the call carries the effect mark, so a deadline, a cancel or an error before the fresh process list ends UNKNOWN and latches;
+        the mark is cleared only after that list was read (not in a ``finally``)."""
+        from threeds_mcp.server.results import Reason  # noqa: PLC0415 - gdb/ imports server/results lazily here only
+
+        hooks = self._hooks
+        assert hooks is not None and hooks.hand_close is not None  # noqa: S101 - callers check hand_close_on first
+        hand_close, title = hooks.hand_close, manifest.title_id.upper()
+
+        async def close() -> None:
+            await hand_close(session, title)
+            session.mark_effect_pending("APP_CLOSE was accepted; that the app is gone is not proven yet", Reason.LINK_UNSETTLED)
+
+        how = await self._client.close_by_hand(manifest.process_name, self.close_refusal, close)
+        session.clear_effect_pending()
+        return how
 
     async def attach(self, session: GateSession, manifest: Manifest, before: frozenset[int]) -> ProcessInfo:
         """Arm if needed, then ``GdbClient.attach`` (R1.9): the debugger the attach needs is the link's."""

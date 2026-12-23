@@ -8,13 +8,14 @@
 *   modified version, marked as different from the original in the menu title.
 */
 
-/* LF-2 (LAUNCH-FIX-PLAN 4.3, 4.4): the console side of APP_LAUNCH and APP_CLOSE, the plat_app_* calls of plat.h. Only the worker
+/* LF-2 (LAUNCH-FIX-PLAN 4.3, 4.4): the console side of APP_LAUNCH (APP_CLOSE is only refused, in cmd_app.c, since LF-CLOSE: without MCP_APP_CLOSE no call here closes an app), the plat_app_* calls of plat.h. Only the worker
  * (mcp_work) calls them, and none of them holds plat_lock: the wait runs for seconds and the NS call is a service round trip
  * (the lock is not recursive, and mcp_net takes it for every frame). The debugger's next-application context is touched only
  * under GDB_LockAllContexts, as the menu does (menus/debugger.c, DebuggerMenu_DebugNextApplicationByForce). */
 
 #ifdef MCP_LAUNCH
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "MyThread.h"
@@ -27,7 +28,9 @@
 #define APP_PORT (GDB_PORT_BASE + 3)
 #define NS_PORT_FULL 0xD0401834u /* srv: the service's port has no free session (src/core/sense_probe.h) */
 #define WAIT_STEP_NS 10000000ll  /* 10 ms */
+#ifdef MCP_APP_CLOSE
 #define CLOSE_POLL_MS 5000u
+#endif
 #define DISARM_WAIT_NS 2000000000ll /* plan section 12: 2 s, then BUSY */
 
 extern GDBServer gdbServer;               /* menus/debugger.c */
@@ -346,6 +349,8 @@ int plat_app_taken(void)
     return taken;
 }
 
+#ifdef MCP_APP_CLOSE
+/* A debug build only (never a release): the old close, back behind its switch. On the console it ended the app and HOME kept its card (R3c). */
 /* LF-7a (plan 1.4, review M1/M2): APT OrderToCloseApplication, the order HOME gives (no kill: Guy's ruling Q2). APT:S, else APT:A,
  * header 0x00210000 (Azahar apt_s.cpp: command 0x0021, no parameter; its reply is the result word). No APT lock is taken, as
  * APT_HardwareResetAsync does (mcp_plat.c). Without HOME in front the order is refused and nothing is touched. */
@@ -408,5 +413,6 @@ int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
     *gone_ms = (uint16_t)CLOSE_POLL_MS;
     return PLAT_E_IO;
 }
+#endif /* MCP_APP_CLOSE */
 
 #endif /* MCP_LAUNCH */

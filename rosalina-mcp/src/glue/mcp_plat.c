@@ -13,6 +13,7 @@
  * PLAT_E_NOSYS in this build). Threading: every SD call comes from mcp_work only (PLAN 2.3: mcp_net never touches the
  * SD), so the file table and the directory cache need no lock. The key's RAM copy is read by mcp_net under the lock. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "mcp_glue.h"
@@ -22,6 +23,9 @@
 #include "utils.h"
 #include "pmdbgext.h"
 #include "session.h"
+#ifdef MCP_AUTO_UPDATE
+#include "mcp_frozen.h"
+#endif
 
 #define SD_FILES 8u
 #define DIR_PATH_MAX (PLAT_PATH_MAX + 1u)
@@ -31,7 +35,11 @@
 #define SECS_1900_TO_2000 3155673600ull
 #define LIST_SKIP_CAP 0x100000u
 
+#ifdef MCP_AUTO_UPDATE
+#define g_lock g_mcp_plat_lock /* AU3b2: the lock is made in the frozen mcp_early.c */
+#else
 static LightLock g_lock;
+#endif
 static Handle g_file[SD_FILES]; /* 0 = free; the PlatFile is the index */
 static bool g_file_used[SD_FILES];
 
@@ -48,11 +56,13 @@ static struct {
 static u8 g_key[32];
 static int g_key_state = PLAT_E_NOENT; /* PLAT_OK, PLAT_E_NOENT, or PLAT_E_IO */
 
+#ifndef MCP_AUTO_UPDATE
 void McpPlat_Init(void)
 {
     LightLock_Init(&g_lock);
     McpMem_Init();
 }
+#endif
 
 void plat_lock(void)
 {

@@ -22,6 +22,7 @@ int plat_mem_get(const char *path, uint8_t *buf, size_t cap, size_t *len);
 int plat_mem_exists(const char *path);
 size_t plat_mem_node_count(void); /* files and folders, for "nothing changed" checks */
 
+void plat_mem_set_stop(int on); /* what fsseq_stop_now answers (m2) */
 void plat_mem_fail_after(long n); /* calls number n+1, n+2, ... fail (sticky). n < 0 disarms */
 void plat_mem_fail_once(long n);  /* only call number n+1 fails */
 void plat_mem_tear_next_write(long k); /* the next plat_fs_write longer than k bytes keeps k bytes on the card (durable), then fails */

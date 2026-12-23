@@ -15,6 +15,7 @@
  * delivered cmd_fs_delivered (mcp_net) turns the transfer OPEN and the bytes flow (cmd_fs_data / cmd_fs_pull on the net side, cmd_fs_pump on
  * the worker's side). If the OK never reaches the Mac the transfer is dropped as if the connection had ended.
  */
+#include "small.h"
 #include "cmd_fs.h"
 #include "cmd_title.h"
 
@@ -207,6 +208,9 @@ static int bad_frame(Session *s, const ProtoHeader *h)
 int cmd_fs_is_type(uint8_t type)
 {
     return (type >= CMD_T_GRANT_ADD && type <= CMD_T_GRANT_LIST) || (type >= CMD_T_FS_LIST && type <= CMD_T_FS_FREE) ||
+#ifdef MCP_AUTO_UPDATE
+           type == CMD_T_UPDATE_APPLY || type == CMD_T_UPDATE_COMMIT ||
+#endif
            type == CMD_T_ABORT || type == CMD_T_SELF_UPDATE;
 }
 
@@ -243,6 +247,12 @@ const char *cmd_fs_name(uint8_t type)
         return "ABORT";
     case CMD_T_SELF_UPDATE:
         return "SELF_UPDATE";
+#ifdef MCP_AUTO_UPDATE
+    case CMD_T_UPDATE_APPLY:
+        return "UPDATE_APPLY";
+    case CMD_T_UPDATE_COMMIT:
+        return "UPDATE_COMMIT";
+#endif
     default:
         return "UNKNOWN";
     }
@@ -619,6 +629,9 @@ static int transfer_busy(CmdFs *fs, uint32_t serial, uint8_t type)
             busy = (type != CMD_T_FS_WRITE_END && type != CMD_T_ABORT);
         } else {
             busy = (type == CMD_T_FS_WRITE_BEGIN || type == CMD_T_SELF_UPDATE || type == CMD_T_FS_READ || type == CMD_T_FS_HASH);
+#ifdef MCP_AUTO_UPDATE
+            busy = busy || type == CMD_T_UPDATE_APPLY || type == CMD_T_UPDATE_COMMIT; /* AU2a: both are busy while any transfer is open */
+#endif
         }
     }
     plat_unlock();
@@ -797,6 +810,10 @@ static int dispatch_write_begin(Session *s, const ProtoHeader *h, const uint8_t 
     return queue_req(s, h, pl, 1, JOB_WRITE, XK_WRITE);
 }
 
+#ifdef MCP_AUTO_UPDATE
+static int trial_busy_now(CmdFs *fs);
+#endif
+
 /* M6d: SELF_UPDATE = op id, u64 size, SHA-256, u32 build number (S3; shown only; no path: the staged file is always UPD_NEW). It runs as an FS_WRITE_BEGIN of that file with
  * FsReq.selfup set: the same part file, the same hash of what was written, the same DATA and FS_WRITE_END. A size no module can have
  * (the loader's floor, not a whole media unit, over SIZE_CAP) is refused before a byte is taken. */
@@ -807,6 +824,19 @@ static int dispatch_self_update(Session *s, const ProtoHeader *h, const uint8_t 
     if (h->len != 16u + 8u + 32u + 4u) {
         return bad_frame(s, h);
     }
+#ifdef MCP_AUTO_UPDATE
+    if (s->cmd->trial != NULL) { /* AU2a / plan 4.9: no new stage while a record exists (the module files are the trial's) */
+        if (trial_busy_now(fs)) {
+            return refuse(s, MCP_E_BUSY, 0u);
+        }
+        if (trial_is_open(s->cmd->trial)) {
+            return refuse(s, MCP_E_TRIAL, MCP_TRIAL_D_TRIAL_OPEN);
+        }
+        if (fsseq_swap_left_open()) { /* a swap line left open: the next link start would swap in whatever .new holds */
+            return refuse(s, MCP_E_BUSY, 0u);
+        }
+    }
+#endif
     if (fs->upd_swap_open || claim_req(fs) != 0) { /* S1: an open `swap` line must meet recovery before a new .new exists */
         return refuse(s, MCP_E_BUSY, 0u);
     }
@@ -823,6 +853,37 @@ static int dispatch_self_update(Session *s, const ProtoHeader *h, const uint8_t 
     w.type = CMD_T_FS_WRITE_BEGIN;
     return queue_req(s, &w, pl, 1, JOB_STAGED, XK_WRITE);
 }
+
+#ifdef MCP_AUTO_UPDATE
+/* AU2a: UPDATE_APPLY = u32 sha4 (the first 4 bytes of the staged SHA-256) + 8 key bytes; UPDATE_COMMIT = u32 sha4. No op id and no journal line (the trial's own
+ * record is the log). Every check runs at execution, on the worker (exec_update_apply); dispatch only frames the request. The 12 or 4 bytes ride in FsReq.sha. */
+static int dispatch_update(Session *s, const ProtoHeader *h, const uint8_t *pl)
+{
+    CmdFs *fs = s->cmd->fs;
+    size_t want = (h->type == CMD_T_UPDATE_APPLY) ? 12u : 4u;
+    if (s->cmd->trial == NULL) {
+        return refuse(s, MCP_E_UNSUPPORTED, h->type); /* no handle (cmd_fs_set_trial never called) */
+    }
+    if (h->len != want) {
+        return bad_frame(s, h);
+    }
+    if (claim_req(fs) != 0) {
+        return refuse(s, MCP_E_BUSY, 0u);
+    }
+    memcpy(fs->req.sha, pl, want);
+    return queue_req(s, h, pl, 0, JOB_OTHER, XK_NONE);
+}
+
+/* The network thread asks before it touches the Trial: while trial_apply (or the page's keep or go-back) holds the trial lock over file work, it must not wait there. */
+static int trial_busy_now(CmdFs *fs)
+{
+    int b;
+    plat_lock();
+    b = fs->upd_applying;
+    plat_unlock();
+    return b;
+}
+#endif
 
 /* DELETE, MKDIR (one path) and RENAME (two). */
 static int dispatch_change(Session *s, const ProtoHeader *h, const uint8_t *pl)
@@ -950,6 +1011,11 @@ int cmd_fs_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return dispatch_write_begin(s, h, payload);
     case CMD_T_SELF_UPDATE:
         return dispatch_self_update(s, h, payload);
+#ifdef MCP_AUTO_UPDATE
+    case CMD_T_UPDATE_APPLY:
+    case CMD_T_UPDATE_COMMIT:
+        return dispatch_update(s, h, payload);
+#endif
     case CMD_T_FS_WRITE_END:
         return dispatch_write_end(s, h);
     case CMD_T_FS_DELETE:
@@ -1581,6 +1647,12 @@ static int exec_write_begin_in(CmdCtx *c, CmdPend *p)
         return 0;
     }
     code = r->selfup ? 0u : state_refusal(fs, PK_WRITE, r->a, &det); /* M6d: the staged file is the fork's own: no allow_write, no list */
+#ifdef MCP_AUTO_UPDATE
+    if (code == 0u && r->selfup && c->trial != NULL && trial_is_open(c->trial)) { /* AU2a: before the old stage is cleared */
+        code = MCP_E_TRIAL;
+        det = MCP_TRIAL_D_TRIAL_OPEN;
+    }
+#endif
     if (code != 0u) {
         cmd_pend_err(p, code, det);
         return 0;
@@ -2228,6 +2300,238 @@ static int exec_delete(CmdCtx *c, CmdPend *p)
     return 0;
 }
 
+#ifdef MCP_AUTO_UPDATE
+/* ---- AU2a: UPDATE_APPLY and UPDATE_COMMIT (AUTO-UPDATE-PLAN 4.5, 4.10) --------------------------------------------------------- */
+
+/* build.sh passes the frozen key of the build (MCP_FROZEN_KEY_A = key bytes 0-3, _B = bytes 4-7, first byte highest). A build without it has key 0 and refuses every apply. */
+#ifndef MCP_FROZEN_KEY_A
+#define MCP_FROZEN_KEY_A 0x0u
+#endif
+#ifndef MCP_FROZEN_KEY_B
+#define MCP_FROZEN_KEY_B 0x0u
+#endif
+
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int key_matches(const uint8_t *key8)
+{
+    return (MCP_FROZEN_KEY_A | MCP_FROZEN_KEY_B) != 0u && be32(key8) == (uint32_t)MCP_FROZEN_KEY_A && be32(key8 + 4) == (uint32_t)MCP_FROZEN_KEY_B;
+}
+
+/* A bulk job runs, is queued or is on its way out, ahead of this entry (the test of cmd_app.c, which is not in every build). */
+static int upd_bulk_busy(CmdCtx *c, const CmdPend *self)
+{
+    unsigned i;
+    int busy;
+    plat_lock();
+    busy = (c->link.bulk_running != 0 || c->job.active != 0 || c->fs->x.state != XS_IDLE);
+    for (i = 0u; i < CMD_PEND_MAX; i++) {
+        const CmdPend *q = &c->pend[i];
+        if (q->state != PEND_FREE && q->kind >= JOB_WRITE && q->kind <= JOB_RECOVERY && (int32_t)(q->order - self->order) < 0) {
+            busy = 1;
+        }
+    }
+    plat_unlock();
+    return busy;
+}
+
+/* 0, or the code of the first refusal of the two settings; writes allowed (detail 1) and auto update on (detail 2). */
+static unsigned upd_settings(CmdCtx *c, uint32_t *det)
+{
+    int w, a;
+    plat_lock();
+    w = c->fs->allow_write;
+    a = c->trial_auto;
+    plat_unlock();
+    *det = w ? 2u : 1u;
+    return (w && a) ? 0u : MCP_E_PERM_OFF;
+}
+
+static int exec_update_apply(CmdCtx *c, CmdPend *p)
+{
+    CmdFs *fs = c->fs;
+    FsReq *r = req_of(fs, p);
+    Trial *t = c->trial;
+    uint8_t sha[32];
+    uint8_t st[TRIAL_STATUS_LEN];
+    uint32_t build;
+    uint32_t det = 0u;
+    unsigned code;
+    uint64_t run = 0u;
+    int ready;
+    int rc;
+    TrialReply tr;
+    if (r == NULL || t == NULL) {
+        cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_UNSUPPORTED, 0u);
+        return 0;
+    }
+    code = upd_settings(c, &det);
+    if (code != 0u) {
+        cmd_pend_err(p, code, det);
+        return 0;
+    }
+    if (trial_is_open(t)) {
+        cmd_pend_err(p, MCP_E_TRIAL, MCP_TRIAL_D_TRIAL_OPEN);
+        return 0;
+    }
+    plat_lock();
+    ready = fs->upd_ready;
+    build = fs->upd_build;
+    memcpy(sha, fs->upd_sha, 32u);
+    plat_unlock();
+    if (!ready) {
+        cmd_pend_err(p, MCP_E_NOT_FOUND, 0u);
+        return 0;
+    }
+    if (memcmp(sha, r->sha, 4u) != 0) {
+        cmd_pend_err(p, MCP_E_HASH_MISMATCH, 0u);
+        return 0;
+    }
+    if (t->self_ok && memcmp(sha, t->self_sha, 32u) == 0) { /* self_sha is written once, by the early check, before the work loop runs */
+        cmd_pend_err(p, MCP_E_TRIAL, MCP_TRIAL_D_DUPLICATE);
+        return 0;
+    }
+    if (!key_matches(r->sha + 4)) {
+        cmd_pend_err(p, MCP_E_TRIAL, MCP_TRIAL_D_KEY_MISMATCH);
+        return 0;
+    }
+    if (fs->upd_swap_open || fsseq_swap_left_open() || upd_bulk_busy(c, p)) {
+        cmd_pend_err(p, MCP_E_BUSY, 0u);
+        return 0;
+    }
+    rc = plat_running_title(&run);
+    if (rc != PLAT_OK || run != 0u) { /* never guess what runs */
+        cmd_pend_err(p, MCP_E_RUNNING_TITLE, (rc != PLAT_OK) ? 2u : 1u);
+        return 0;
+    }
+    plat_lock();
+    fs->upd_applying = 1;
+    plat_unlock();
+    tr = trial_apply(t, sha, build, MCP_BUILD_NUMBER); /* without plat_lock: it holds the trial lock over whole-file hashes */
+    plat_lock();
+    fs->upd_applying = 0;
+    plat_unlock();
+    switch (tr) {
+    case TRIAL_R_OK:
+        plat_lock();
+        fs->upd_ready = 0; /* the staged file is the running module's place now */
+        plat_unlock();
+        cmd_pend_ok(p, NULL, 0u);
+        break;
+    case TRIAL_R_DUPLICATE:
+        cmd_pend_err(p, MCP_E_TRIAL, MCP_TRIAL_D_DUPLICATE); /* the state in memory stays STUCK with no record: not an error */
+        break;
+    case TRIAL_R_KEY_MISMATCH:
+        cmd_pend_err(p, MCP_E_TRIAL, MCP_TRIAL_D_KEY_MISMATCH);
+        break;
+    default: /* TRIAL_R_IO: detail = the failed step, plus 0x100 when the trial is now STUCK */
+        trial_status_fill(t, plat_now_ms(), 0, 0, 0, st);
+        det = (uint32_t)t->fail_step | ((st[0] == (uint8_t)TRIAL_STUCK && st[3] != (uint8_t)TRIAL_STUCK_DUPLICATE) ? 0x100u : 0u);
+        plat_lock();
+        fs->upd_ready = 0;
+        plat_unlock();
+        cmd_pend_err(p, MCP_E_IO, det);
+        break;
+    }
+    return 0;
+}
+
+static int exec_update_commit(CmdCtx *c, CmdPend *p)
+{
+    CmdFs *fs = c->fs;
+    FsReq *r = req_of(fs, p);
+    uint32_t det = 0u;
+    unsigned code;
+    if (r == NULL || c->trial == NULL) {
+        cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_UNSUPPORTED, 0u);
+        return 0;
+    }
+    code = upd_settings(c, &det);
+    if (code != 0u) {
+        cmd_pend_err(p, code, det);
+        return 0;
+    }
+    switch (trial_commit(c->trial, r->sha)) {
+    case TRIAL_R_OK:
+        cmd_pend_ok(p, NULL, 0u);
+        break;
+    case TRIAL_R_NO_TRIAL:
+        cmd_pend_err(p, MCP_E_TRIAL, MCP_TRIAL_D_NO_TRIAL);
+        break;
+    case TRIAL_R_TRIAL_ENDED:
+        cmd_pend_err(p, MCP_E_TRIAL, MCP_TRIAL_D_TRIAL_ENDED);
+        break;
+    case TRIAL_R_SHA_MISMATCH:
+        cmd_pend_err(p, MCP_E_HASH_MISMATCH, 0u);
+        break;
+    default:
+        cmd_pend_err(p, MCP_E_IO, 0u);
+        break;
+    }
+    return 0;
+}
+
+void cmd_fs_set_trial(CmdCtx *c, Trial *t, int auto_on)
+{
+    if (c == NULL) {
+        return;
+    }
+    plat_lock();
+    c->trial = t;
+    c->trial_auto = auto_on ? 1u : 0u;
+    if (t != NULL) {
+        c->caps_extra |= CMD_CAP_TRIAL;
+    } else {
+        c->caps_extra &= ~CMD_CAP_TRIAL;
+    }
+    plat_unlock();
+}
+
+void cmd_fs_set_trial_auto(CmdCtx *c, int auto_on)
+{
+    if (c == NULL) {
+        return;
+    }
+    plat_lock();
+    c->trial_auto = auto_on ? 1u : 0u;
+    plat_unlock();
+}
+
+void cmd_fs_set_trial_flags(CmdCtx *c, int marker_present, int bad_present)
+{
+    if (c == NULL) {
+        return;
+    }
+    plat_lock();
+    c->trial_marker = marker_present ? 1u : 0u;
+    c->trial_bad = bad_present ? 1u : 0u;
+    plat_unlock();
+}
+
+int cmd_fs_update_applying(const CmdCtx *c)
+{
+    int b = 0;
+    if (c != NULL && c->fs != NULL) {
+        plat_lock();
+        b = c->fs->upd_applying;
+        plat_unlock();
+    }
+    return b;
+}
+
+void cmd_fs_set_trial_busy(CmdCtx *c, int on)
+{
+    if (c != NULL && c->fs != NULL) {
+        plat_lock();
+        c->fs->upd_applying = on ? 1 : 0;
+        plat_unlock();
+    }
+}
+#endif /* MCP_AUTO_UPDATE */
+
 static int exec_mkdir(CmdCtx *c, CmdPend *p)
 {
     CmdFs *fs = c->fs;
@@ -2449,6 +2753,12 @@ int cmd_exec_fs(CmdCtx *c, CmdPend *p)
         return exec_mkdir(c, p);
     case CMD_T_FS_RENAME:
         return exec_rename(c, p);
+#ifdef MCP_AUTO_UPDATE
+    case CMD_T_UPDATE_APPLY:
+        return exec_update_apply(c, p);
+    case CMD_T_UPDATE_COMMIT:
+        return exec_update_commit(c, p);
+#endif
     case CMD_T_FS_HASH:
         return exec_hash(c, p);
     case CMD_T_FS_FREE:
@@ -2567,6 +2877,24 @@ void cmd_update_discard(CmdCtx *c, const uint8_t sha4[4])
     }
 }
 
+#ifdef MCP_AUTO_UPDATE
+/* AU2a: 1 when the file at `path` is the live module byte for byte, or the card hid the answer (then it is kept, never deleted). */
+static int upd_is_twin(const char *path)
+{
+    return fsseq_is_twin(UPD_CXI, path);
+}
+
+static int upd_twin_refuses_new(void)
+{
+    return upd_is_twin(UPD_NEW);
+}
+
+static int upd_twin_refuses(void)
+{
+    return upd_is_twin(UPD_NEW) || upd_is_twin(UPD_CXI ".bak");
+}
+#endif
+
 /* A: the file is read back once more (a card that changed it since staging, or a card swapped, is caught here), then PLAN 6.2a's swap.
  * The `begin` line comes first; a swap that could not even start writes `cancel`. The staged flag stays until the swap is done, so a
  * press that failed before changing anything can be repeated. */
@@ -2591,6 +2919,16 @@ void cmd_update_use(CmdCtx *c, const uint8_t sha4[4])
     if (!ready) {
         return;
     }
+#ifdef MCP_AUTO_UPDATE
+    if (c->trial != NULL && trial_is_open(c->trial)) {
+        return; /* AU2a: a record exists: the stage is left as it is (upd_verify could discard it) and no swap runs */
+    }
+#endif
+#ifdef MCP_AUTO_UPDATE
+    if (upd_twin_refuses()) {
+        return; /* AU2a: the stage, or .bak, is a copy of the running module: no swap; the stage stays offered */
+    }
+#endif
     if (upd_verify(fs, UPD_NEW, size, sha) != 0u) {
         cmd_update_discard(c, sha4); /* it no longer passes: never swapped, and gone */
         return;
@@ -2627,6 +2965,11 @@ void cmd_update_stale(void)
 {
     PlatStat st;
     if (plat_fs_stat(UPD_CXI, &st) == PLAT_OK && !st.is_dir) {
+#ifdef MCP_AUTO_UPDATE
+        if (fsseq_trial_record() || upd_twin_refuses_new()) {
+            return; /* AU2a: a record exists, or .new is a copy of the live module (or unreadable): keep it */
+        }
+#endif
         (void)plat_fs_delete(UPD_NEW);
     }
 }

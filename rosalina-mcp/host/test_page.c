@@ -102,7 +102,7 @@ static void page_words(void)
     check_word(PG_INERT, 0, 0, 0, 0, "does not match this Luma");
     check_word(PG_RELEASED, 0, 12, 0, 0, "released for 12 min");
     check_word(PG_SETTLING, 0, 0, 0, 0, "finishing an interrupted write");
-    check_word(PG_INI_DAMAGED, 0, 0, 0, 0, "settings file damaged; A = reset");
+    check_word(PG_INI_DAMAGED, 0, 0, 0, 0, "settings file damaged");
     check_word(PG_LOW_MEMORY, 0, 0, 0, 0, "not enough memory, link off");
     memset(&in, 0, sizeof in);
     in.link = PG_READY;
@@ -194,6 +194,10 @@ static void page_lines(void)
     n = page_line_keys(PAGE_A_OFF, 1, b, sizeof b);
     line_is(b, n, "Y: forget the Mac  SELECT: change what is allowed", "keys row 1");
     n = page_line_keys(PAGE_A_OFF, 2, b, sizeof b);
+#ifdef MCP_AUTO_UPDATE
+    line_is(b, n, "R: folder list     L: auto update     B: back", "keys row 2 names L where L works");
+    n = page_line_keys(PAGE_A_RESET, 2, b, sizeof b);
+#endif
     line_is(b, n, "R: folder list     B: back", "keys row 2");
 }
 
@@ -262,6 +266,9 @@ static PageAct key(PageLink l, int en, int run, int upd, int fold, uint32_t k)
     in.link_running = run;
     in.update_ready = upd;
     in.folder_view = fold;
+#ifdef MCP_AUTO_UPDATE
+    in.phys = 1; /* these rows are about which act a key gives; the real-press rule has its own tests (C10, C17) */
+#endif
     return page_key(&in, k);
 }
 
@@ -283,7 +290,7 @@ static void page_keys(void)
     expect(key(PG_READY, 1, 1, 0, 0, PAGE_K_R) == PA_FOLDERS, "R");
     expect(key(PG_READY, 1, 1, 0, 0, PAGE_K_B) == PA_BACK, "B");
     expect(key(PG_READY, 1, 1, 0, 0, 0u) == PA_NONE, "no key");
-    expect(key(PG_READY, 1, 1, 0, 0, 0x8u | 0x200u | 0x1000u) == PA_NONE, "unbound keys");
+    expect(key(PG_READY, 1, 1, 0, 0, 0x8u | 0x1000u) == PA_NONE, "unbound keys");
     expect(key(PG_READY, 1, 1, 0, 0, PAGE_K_A | PAGE_K_B) == PA_DISABLE, "A wins over B");
     expect(key(PG_READY, 1, 1, 0, 1, PAGE_K_A) == PA_NONE, "folder list: A nothing");
     expect(key(PG_READY, 1, 1, 0, 1, PAGE_K_B) == PA_FOLDERS && key(PG_READY, 1, 1, 0, 1, PAGE_K_R) == PA_FOLDERS, "folder list: B and R leave it");
@@ -307,12 +314,14 @@ static void page_a_exhaustive(void)
                     PageKeyIn in;
                     PageAct a, want;
                     int m;
+                    memset(&in, 0, sizeof in);
                     in.link = (PageLink)l;
                     in.enabled = en;
                     in.link_running = run;
                     in.update_ready = upd;
-                    in.folder_view = 0;
-                    in.radio_settle = 0;
+#ifdef MCP_AUTO_UPDATE
+                    in.phys = 1;
+#endif
                     m = page_a_mode(&in);
                     a = page_key(&in, PAGE_K_A);
                     if (l == PG_INERT) {
@@ -436,6 +445,9 @@ static void page_radio(void)
     k.link = PG_RADIO_OFF;
     k.link_running = 1;
     k.enabled = 1;
+#ifdef MCP_AUTO_UPDATE
+    k.phys = 1; /* the key meanings, not the real-press rule (C10) */
+#endif
     expect(page_a_mode(&k) == PAGE_A_RADIO && page_key(&k, PAGE_K_A) == PA_RADIO_ON, "C9: A in PG_RADIO_OFF turns the radio on");
     k.update_ready = 1;
     expect(page_key(&k, PAGE_K_A) == PA_RADIO_ON, "C9: A wins over an update ready");
@@ -452,6 +464,9 @@ static void page_radio(void)
     memset(&k, 0, sizeof k);
     k.link = PG_RADIO_OFF;
     k.update_ready = 1;
+#ifdef MCP_AUTO_UPDATE
+    k.phys = 1;
+#endif
     expect(page_a_mode(&k) == PAGE_A_RADIO, "merge: radio off with an update ready: the mode is the radio's");
     expect(page_key(&k, PAGE_K_A) == PA_RADIO_ON, "merge: A turns the radio on, not the update");
     expect(page_key(&k, PAGE_K_X) == PA_NEWCODE && page_key(&k, PAGE_K_SELECT) == PA_PRESET, "merge: X and SELECT keep their meaning");
@@ -460,6 +475,373 @@ static void page_radio(void)
     k.radio_settle = 0;
     k.link = PG_RADIO_RETRY;
     expect(page_key(&k, PAGE_K_A) == PA_RADIO_ON, "merge: the retry state with an update ready: A turns the radio on");
+}
+#endif
+
+#ifdef MCP_AUTO_UPDATE
+/* ---- AU1b: the real-press rule, trial mode, the auto view, the trial and auto lines ---- */
+static PageAct keyx(const PageKeyIn *base, uint32_t k, unsigned phys, unsigned armed)
+{
+    PageKeyIn in = *base;
+    in.phys = (uint8_t)phys;
+    in.input_free = (uint8_t)(armed == 0u);
+    return page_key(&in, k);
+}
+
+static int needs_press(PageAct a, const PageKeyIn *in)
+{
+    return a == PA_UPDATE_USE || a == PA_TRIAL_KEEP || a == PA_TRIAL_BACK || a == PA_NEWCODE || a == PA_ENABLE || a == PA_RESET ||
+           (a == PA_PRESET && !in->preset_no_widen) || (a == PA_AUTO_SET && !in->auto_on);
+}
+
+/* C10: the decision of a real press on one fixed mode for each act that needs one: phys no / yes / unreadable with and without input armed */
+static void real_press_table(void)
+{
+    PageKeyIn b;
+    memset(&b, 0, sizeof b);
+    b.link = PG_READY; /* A turns the link off: narrowing, needs nothing */
+    b.link_running = 1;
+    b.enabled = 1;
+    expect(keyx(&b, PAGE_K_A, 0, 0) == PA_DISABLE && keyx(&b, PAGE_K_A, 1, 0) == PA_DISABLE && keyx(&b, PAGE_K_A, 2, 1) == PA_DISABLE, "C10 A turning the link off is narrowing: no press needed, whatever phys says");
+    memset(&b, 0, sizeof b);
+    b.link = PG_OFF; /* A enables */
+    expect(keyx(&b, PAGE_K_A, 0, 0) == PA_NOT_PHYSICAL, "C10 enable, phys no: refused");
+    expect(keyx(&b, PAGE_K_A, 1, 0) == PA_ENABLE, "C10 enable, phys yes: accepted");
+    expect(keyx(&b, PAGE_K_A, 1, 1) == PA_ENABLE, "C10 enable, phys yes with input armed: accepted");
+    expect(keyx(&b, PAGE_K_A, 2, 0) == PA_ENABLE, "C10 enable, register unreadable and no input armed: accepted");
+    expect(keyx(&b, PAGE_K_A, 2, 1) == PA_NOT_PHYSICAL, "C10 enable, register unreadable with input armed: refused");
+    expect(keyx(&b, PAGE_K_A, 3, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_A, 255, 0) == PA_NOT_PHYSICAL, "C10 a phys value nobody defined is refused");
+    expect(page_key(&b, PAGE_K_A) == PA_NOT_PHYSICAL, "C10 a caller that leaves phys at 0 is refused");
+    expect(keyx(&b, PAGE_K_X, 0, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_X, 1, 0) == PA_NEWCODE, "C10 a new pairing code needs a press");
+    expect(keyx(&b, PAGE_K_Y, 0, 0) == PA_FORGET, "C10 forget is narrowing: no press needed");
+    expect(keyx(&b, PAGE_K_B, 0, 0) == PA_BACK && keyx(&b, PAGE_K_R, 0, 0) == PA_FOLDERS, "C10 back and the folder list need none");
+    b.preset_no_widen = 0;
+    expect(keyx(&b, PAGE_K_SELECT, 0, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_SELECT, 1, 0) == PA_PRESET, "C10 a widening preset needs a press");
+    b.preset_no_widen = 1;
+    expect(keyx(&b, PAGE_K_SELECT, 0, 0) == PA_PRESET, "C10 a preset that does not widen needs none");
+    memset(&b, 0, sizeof b);
+    b.link = PG_INI_DAMAGED;
+    expect(keyx(&b, PAGE_K_A, 0, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_A, 1, 0) == PA_RESET, "C10 reset of a damaged file needs a press");
+    memset(&b, 0, sizeof b);
+    b.link = PG_READY;
+    b.update_ready = 1;
+    expect(keyx(&b, PAGE_K_A, 0, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_A, 1, 0) == PA_UPDATE_USE, "C10 use update needs a press");
+    expect(keyx(&b, PAGE_K_X, 0, 0) == PA_UPDATE_DISCARD, "C10 discard is narrowing: no press needed");
+    memset(&b, 0, sizeof b);
+    b.link = PG_READY;
+    b.auto_view = 1;
+    expect(keyx(&b, PAGE_K_A, 0, 0) == PA_NOT_PHYSICAL && keyx(&b, PAGE_K_A, 1, 0) == PA_AUTO_SET, "C10 auto off to on needs a press");
+    b.auto_on = 1;
+    expect(keyx(&b, PAGE_K_A, 0, 0) == PA_AUTO_SET, "C10 auto on to off is narrowing: no press needed");
+}
+
+/* trial mode and the auto view: which act each key gives (with phys yes) */
+static void trial_and_auto_keys(void)
+{
+    PageKeyIn t;
+    PageKeyIn a;
+    memset(&t, 0, sizeof t);
+    t.link = PG_READY;
+    t.link_running = 1;
+    t.enabled = 1;
+    t.trial = 1;
+    t.trial_back_ok = 1;
+    expect(keyx(&t, PAGE_K_A, 1, 0) == PA_NONE && keyx(&t, PAGE_K_A, 0, 0) == PA_NONE, "trial: A does nothing until keep is allowed (APPLIED, ROLLED_BACK, or not set)");
+    t.trial_keep_ok = 1;
+    expect(keyx(&t, PAGE_K_A, 0, 0) == PA_NOT_PHYSICAL && keyx(&t, PAGE_K_X, 0, 0) == PA_NOT_PHYSICAL, "trial: keep and go back from the Mac are refused");
+    expect(page_a_mode(&t) == PAGE_A_TRIAL, "trial: the A mode is trial");
+    expect(keyx(&t, PAGE_K_A, 1, 0) == PA_TRIAL_KEEP, "trial: A keeps the new module");
+    expect(keyx(&t, PAGE_K_X, 1, 0) == PA_TRIAL_BACK, "trial: X goes back when the old build is there");
+    t.trial_back_ok = 0;
+    expect(keyx(&t, PAGE_K_X, 1, 0) == PA_NONE, "trial: X does nothing when it is not");
+    expect(keyx(&t, PAGE_K_B, 0, 0) == PA_BACK, "trial: B leaves");
+    expect(keyx(&t, PAGE_K_Y, 1, 0) == PA_NONE && keyx(&t, PAGE_K_SELECT, 1, 0) == PA_NONE && keyx(&t, PAGE_K_R, 1, 0) == PA_NONE && keyx(&t, PAGE_K_L, 1, 0) == PA_NONE, "trial: Y, SELECT, R and L act on nothing");
+    t.update_ready = 1;
+    t.link = PG_INI_DAMAGED;
+    expect(page_a_mode(&t) == PAGE_A_TRIAL && keyx(&t, PAGE_K_A, 1, 0) == PA_TRIAL_KEEP, "trial comes before update and damaged");
+    {
+        char line[PAGE_COLS + 1u];
+        PageLinkIn li;
+        size_t n;
+        memset(&li, 0, sizeof li);
+        li.link = PG_INI_DAMAGED;
+        n = page_line_link(&li, line, sizeof line);
+        line_is(line, n, "Link:       settings file damaged", "F1 damaged file with an open trial: the link line names no key");
+        n = page_line_trial_keys(1, 1, 0, line, sizeof line);
+        line_is(line, n, "A: keep the new module", "F1 damaged file with an open trial: A is named only as keep");
+    }
+    t.link = PG_RADIO_OFF;
+#ifdef MCP_RADIO
+    expect(page_a_mode(&t) == PAGE_A_RADIO, "the radio states come before trial");
+#endif
+    memset(&a, 0, sizeof a);
+    a.link = PG_READY;
+    a.link_running = 1;
+    a.enabled = 1;
+    expect(keyx(&a, PAGE_K_L, 0, 0) == PA_AUTO, "L opens the auto view");
+    a.link = PG_INI_DAMAGED;
+    expect(keyx(&a, PAGE_K_L, 1, 0) == PA_NONE, "L does nothing on a damaged file");
+    a.link = PG_INERT;
+    expect(keyx(&a, PAGE_K_L, 1, 0) == PA_NONE, "L does nothing when inert");
+    a.link = PG_READY;
+    a.update_ready = 1;
+    expect(keyx(&a, PAGE_K_L, 1, 0) == PA_NONE, "L does nothing while an update is ready");
+    a.update_ready = 0;
+    a.folder_view = 1;
+    expect(keyx(&a, PAGE_K_L, 1, 0) == PA_NONE, "L does nothing in the folder list");
+    a.folder_view = 0;
+    a.auto_view = 1;
+    expect(keyx(&a, PAGE_K_A, 1, 0) == PA_AUTO_SET, "auto view: A sets");
+    expect(keyx(&a, PAGE_K_B, 1, 0) == PA_AUTO && keyx(&a, PAGE_K_L, 1, 0) == PA_AUTO, "auto view: B and L leave");
+    expect(keyx(&a, PAGE_K_X, 1, 0) == PA_NONE && keyx(&a, PAGE_K_Y, 1, 0) == PA_NONE && keyx(&a, PAGE_K_SELECT, 1, 0) == PA_NONE && keyx(&a, PAGE_K_R, 1, 0) == PA_NONE,
+           "auto view: nothing else acts");
+}
+
+/* C17: every key in every mode with phys no gives PA_NOT_PHYSICAL or the very act phys yes gives, never a third; PA_NOT_PHYSICAL only for an act
+ * that needs a press, and such an act is never given without one. Unreadable with no input armed equals yes; with input armed equals no. */
+static void page_a_physical_exhaustive(void)
+{
+    static const uint32_t keys[7] = {PAGE_K_A, PAGE_K_X, PAGE_K_Y, PAGE_K_SELECT, PAGE_K_R, PAGE_K_L, PAGE_K_B};
+    unsigned l, bits, ki;
+    unsigned long seen_np = 0;
+    for (l = 0; l < (unsigned)PG_LINK_KINDS; l++) {
+        for (bits = 0; bits < 1024u; bits++) {
+            PageKeyIn in;
+            memset(&in, 0, sizeof in);
+            in.link = (PageLink)l;
+            in.enabled = (int)(bits & 1u);
+            in.link_running = (int)((bits >> 1) & 1u);
+            in.update_ready = (int)((bits >> 2) & 1u);
+            in.folder_view = (int)((bits >> 3) & 1u);
+            in.trial = (uint8_t)((bits >> 4) & 1u);
+            in.trial_back_ok = (uint8_t)((bits >> 5) & 1u);
+            in.trial_keep_ok = (uint8_t)((bits >> 9) & 1u);
+            in.auto_view = (uint8_t)((bits >> 6) & 1u);
+            in.auto_on = (uint8_t)((bits >> 7) & 1u);
+            in.preset_no_widen = (uint8_t)((bits >> 8) & 1u);
+            for (ki = 0; ki < 7u; ki++) {
+                PageAct no = keyx(&in, keys[ki], 0, 0);
+                PageAct yes = keyx(&in, keys[ki], 1, 0);
+                PageAct unr0 = keyx(&in, keys[ki], 2, 0);
+                PageAct unr1 = keyx(&in, keys[ki], 2, 1);
+                int ok = yes != PA_NOT_PHYSICAL && unr0 == yes && (no == yes || no == PA_NOT_PHYSICAL) &&
+                         (needs_press(yes, &in) ? (no == PA_NOT_PHYSICAL && unr1 == PA_NOT_PHYSICAL) : (no == yes && unr1 == yes));
+                seen_np += (no == PA_NOT_PHYSICAL);
+                if (!ok) {
+                    printf("  C17 link %u bits %u key %u: no %d yes %d unreadable %d / armed %d\n", l, bits, ki, (int)no, (int)yes, (int)unr0, (int)unr1);
+                    g_failed++;
+                    g_checks++;
+                    return;
+                }
+            }
+        }
+    }
+    expect(seen_np > 1000u, "C17 the sweep reached PA_NOT_PHYSICAL in many modes");
+    expect(1, "C17 every key in every mode: not a real press gives PA_NOT_PHYSICAL or the same act as a real one, never a third");
+}
+
+/* C32 (AU1c F7): an input nobody set asks for a real press. All the new inputs left at 0 (phys 0, or phys 2 with input_free unset): no act that
+ * widens or approves comes out, in any link state, with any of the older inputs, for any key. */
+static void unset_inputs_refuse(void)
+{
+    static const uint32_t keys[7] = {PAGE_K_A, PAGE_K_X, PAGE_K_Y, PAGE_K_SELECT, PAGE_K_R, PAGE_K_L, PAGE_K_B};
+    unsigned l, bits, ki, ph;
+    int ok = 1;
+    int saw_preset = 0;
+    for (l = 0; l < (unsigned)PG_LINK_KINDS && ok; l++) {
+        for (bits = 0; bits < 64u && ok; bits++) {
+            for (ph = 0; ph < 3u && ok; ph += 2u) { /* phys 0, and phys 2 with input_free left at 0 */
+                PageKeyIn in;
+                memset(&in, 0, sizeof in);
+                in.link = (PageLink)l;
+                in.enabled = (int)(bits & 1u);
+                in.link_running = (int)((bits >> 1) & 1u);
+                in.update_ready = (int)((bits >> 2) & 1u);
+                in.folder_view = (int)((bits >> 3) & 1u);
+                in.trial = (uint8_t)((bits >> 4) & 1u);
+                in.trial_back_ok = (uint8_t)((bits >> 5) & 1u);
+                in.phys = (uint8_t)ph;
+                for (ki = 0; ki < 7u; ki++) {
+                    PageAct a = page_key(&in, keys[ki]);
+                    saw_preset |= (a == PA_NOT_PHYSICAL && keys[ki] == PAGE_K_SELECT);
+                    if (a == PA_UPDATE_USE || a == PA_TRIAL_KEEP || a == PA_TRIAL_BACK || a == PA_NEWCODE || a == PA_ENABLE || a == PA_RESET || a == PA_PRESET) {
+                        printf("  C32 link %u bits %u phys %u key %u gave act %d\n", l, bits, ph, ki, (int)a);
+                        ok = 0;
+                    }
+                }
+            }
+        }
+    }
+    expect(ok, "C32 inputs left at 0 never give an act that widens or approves, with phys 0 or phys 2 and no input_free");
+    expect(saw_preset, "C32 SELECT with preset_no_widen unset is refused as not physical (the preset widens until the glue says it does not)");
+    {
+        PageKeyIn in;
+        memset(&in, 0, sizeof in);
+        in.link = PG_OFF;
+        in.phys = 2;
+        expect(page_key(&in, PAGE_K_A) == PA_NOT_PHYSICAL, "C32 phys 2 with input_free unset: enable refused");
+        in.input_free = 1;
+        expect(page_key(&in, PAGE_K_A) == PA_ENABLE, "C32 phys 2 with input_free 1: enable accepted");
+        in.phys = 0;
+        in.link = PG_READY;
+        in.auto_view = 1;
+        expect(page_key(&in, PAGE_K_A) == PA_NOT_PHYSICAL, "C32 auto_on unset in the auto view: turning it on is refused");
+    }
+}
+
+static void page_preset_widening(void)
+{
+    McpIni c, d;
+    unsigned i;
+    int w;
+    ini_defaults(&c); /* preset 0 -> 1: delete own -> any widens */
+    expect(page_preset_widens(&c) == 1, "widens: delete own to any");
+    c.allow_delete = INI_DELETE_ANY; /* 1 -> 2: any -> off narrows */
+    expect(page_preset_widens(&c) == 0, "widens: delete any to off narrows");
+    c.allow_delete = INI_DELETE_OFF; /* 2 -> 3: files and install go off */
+    expect(page_preset_widens(&c) == 0, "widens: files, install to read only narrows");
+    c.allow_write = 0;
+    c.allow_install = 0; /* 3 -> 0 widens everything */
+    expect(page_preset_widens(&c) == 1, "widens: read only to the first preset widens");
+    c.allow_write = 1;
+    c.allow_install = 0; /* a custom ini goes to preset 0 */
+    c.allow_delete = INI_DELETE_ANY;
+    expect(page_preset_widens(&c) == 1, "widens: custom (install off) goes to preset 0 which turns install on");
+    expect(page_preset_widens(NULL) == 1, "widens: NULL counts as widening");
+    for (i = 0; i < 8u; i++) { /* the verdict equals a field-by-field comparison over every combination */
+        ini_defaults(&c);
+        c.allow_write = (uint8_t)(i & 1u);
+        c.allow_install = (uint8_t)((i >> 1) & 1u);
+        c.allow_delete = (uint8_t)((i >> 2) & 1u ? INI_DELETE_ANY : INI_DELETE_OFF);
+        d = c;
+        page_preset_next(&d);
+        w = d.allow_write > c.allow_write || d.allow_install > c.allow_install || (c.allow_delete == INI_DELETE_OFF && d.allow_delete != INI_DELETE_OFF) ||
+            (c.allow_delete == INI_DELETE_OWN && d.allow_delete == INI_DELETE_ANY);
+        expect(page_preset_widens(&c) == w, "widens agrees with the fields");
+    }
+}
+
+/* one STATUS reply's 18 bytes -> the page's view (AU3c, G25) */
+static PageTrial view(unsigned state, unsigned result, unsigned stuck, unsigned flags, unsigned verdict, int open)
+{
+    uint8_t st[TRIAL_STATUS_LEN];
+    PageTrial v;
+    memset(st, 0, sizeof st);
+    st[0] = (uint8_t)state;
+    st[1] = (uint8_t)result;
+    st[2] = 2u;
+    st[3] = (uint8_t)stuck;
+    st[4] = 0x8Eu;
+    st[5] = 0x01u;
+    st[16] = (uint8_t)flags;
+    memset(&v, 0xFF, sizeof v);
+    page_trial_view(st, verdict, open, &v);
+    return v;
+}
+
+/* what the page says and offers in every state of a trial; the numbers of an earlier trial never show */
+static void trial_views(void)
+{
+    char b[PAGE_COLS + 1u];
+    PageTrial v;
+    size_t n;
+    v = view(TRIAL_NONE, TRIAL_RES_RB_TIMER, 0, 0, 0, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "", "G25 none: the result of an earlier trial does not show");
+    expect(!v.open && !v.keep_ok && !v.back_ok && v.note == 0u, "G25 none: nothing offered");
+    v = view(TRIAL_APPLIED, TRIAL_RES_RB_TIMER, TRIAL_STUCK_DUPLICATE, 0, 0, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: new module in place, restart next", "G25 applied: no reason of an earlier trial");
+    expect(v.open && !v.keep_ok && !v.back_ok, "G25 applied: trial mode, neither key");
+    v = view(TRIAL_PENDING, 0, 0, 0, 0, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: testing the new module, 398 s left", "G25 pending: the seconds, low byte first");
+    expect(v.keep_ok && v.back_ok, "G25 pending: both keys");
+    v = view(TRIAL_ROLLBACK_OWED, 0, 0, 0, TRIAL_VERDICT_TIMER, 1);
+    expect(v.reason == TRIAL_RES_RB_TIMER && v.keep_ok && v.back_ok, "G25 owed by the timer");
+    v = view(TRIAL_ROLLBACK_OWED, 0, 0, 0, TRIAL_VERDICT_PAGE, 1);
+    expect(v.reason == TRIAL_RES_RB_PAGE, "G25 owed by the page");
+    v = view(TRIAL_ROLLBACK_OWED, 0, 0, 0, TRIAL_VERDICT_NONE, 1);
+    expect(v.reason == TRIAL_RES_RB_BOOTS, "G25 owed with no verdict: too many starts");
+    v = view(TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 0, 16u, TRIAL_VERDICT_TIMER, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "The old module is back. Restart to finish.", "G25 rolled back, restart owed: says so");
+    expect(v.open && !v.keep_ok && !v.back_ok, "G25 rolled back: neither key");
+    v = view(TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 0, 15u, TRIAL_VERDICT_TIMER, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: went back to the old module (page)", "G25 rolled back: the result, not the verdict; the other flag bits say nothing");
+    v = view(TRIAL_STUCK, TRIAL_RES_RB_TIMER, TRIAL_STUCK_DUPLICATE, 0, 0, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "", "G25 a refused duplicate has no record: nothing is said");
+    expect(!v.open && !v.keep_ok && !v.back_ok && v.state == TRIAL_NONE, "G25 a refused duplicate has no record: neither key, normal page");
+    v = view(TRIAL_STUCK, 0, TRIAL_STUCK_RECORD_DAMAGED, 0, 0, 0);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: stuck, record damaged", "G25 a damaged record stays visible without an open trial");
+    v = view(TRIAL_STUCK, 0, TRIAL_STUCK_DUPLICATE, 0, 0, 1);
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "Trial: stuck, duplicate file", "G25 stuck: the stuck code, not the result");
+    expect(v.open && v.keep_ok && v.back_ok, "G25 a duplicate found by a rollback has a record: both keys");
+    v = view(TRIAL_ESCAPED, 0, 0, 2u, 0, 1);
+    expect(v.keep_ok && v.back_ok && v.note == 0u, "G25 escaped: both keys");
+    v.note = PAGE_NOTE_CARD;
+    n = page_line_trial(&v, b, sizeof b);
+    line_is(b, n, "That was not done.", "G25 the card note stands in for the state");
+}
+
+static size_t tline(unsigned state, unsigned reason, uint32_t secs, char *out, size_t cap)
+{
+    PageTrial v;
+    memset(&v, 0, sizeof v);
+    v.state = (uint8_t)state;
+    v.reason = (uint8_t)reason;
+    v.secs = (uint16_t)secs;
+    return page_line_trial(&v, out, cap);
+}
+
+/* B4: the trial and auto lines. */
+static void trial_and_auto_lines(void)
+{
+    char b[96];
+    size_t n;
+    n = tline(TRIAL_PENDING, 0, 142u, b, sizeof b);
+    line_is(b, n, "Trial: testing the new module, 142 s left", "trial line: pending with seconds left");
+    n = tline(TRIAL_PENDING, 0, TRIAL_SECS_NONE, b, sizeof b);
+    line_is(b, n, "Trial: testing the new module", "trial line: pending without a timer");
+    n = tline(TRIAL_ROLLED_BACK, TRIAL_RES_RB_TIMER, 0, b, sizeof b);
+    line_is(b, n, "Trial: went back to the old module (timer)", "trial line: rolled back by the timer");
+    n = tline(TRIAL_ROLLBACK_OWED, TRIAL_RES_RB_BOOTS, 0, b, sizeof b);
+    line_is(b, n, "Trial: going back to the old module (boots)", "trial line: rollback owed after boots");
+    n = tline(TRIAL_ROLLED_BACK, TRIAL_RES_RB_PAGE, 0, b, sizeof b);
+    line_is(b, n, "Trial: went back to the old module (page)", "trial line: rolled back from the page");
+    n = tline(TRIAL_STUCK, TRIAL_STUCK_NO_GOOD_COPY, 0, b, sizeof b);
+    line_is(b, n, "Trial: stuck, no good copy", "trial line: stuck with its reason");
+    n = tline(TRIAL_STUCK, TRIAL_STUCK_NONE, 0, b, sizeof b);
+    line_is(b, n, "Trial: stuck", "trial line: stuck, no reason");
+    n = tline(TRIAL_ESCAPED, 0, 0, b, sizeof b);
+    line_is(b, n, "Trial: paused, L+Y was held at start", "trial line: escaped");
+    n = tline(TRIAL_APPLIED, 0, 0, b, sizeof b);
+    line_is(b, n, "Trial: new module in place, restart next", "trial line: applied");
+    n = tline(TRIAL_NONE, 0, 0, b, sizeof b);
+    line_is(b, n, "", "trial line: no trial is blank");
+    expect(tline(TRIAL_PENDING, 0, 1u, b, 8u) == 0u, "trial line: a buffer too small gives nothing");
+    n = tline(TRIAL_STUCK, 99u, 0, b, sizeof b);
+    line_is(b, n, "Trial: stuck", "trial line: an unknown reason is not printed");
+    n = page_line_trial_keys(1, 1, 0, b, sizeof b);
+    line_is(b, n, "A: keep the new module", "trial keys: row 0");
+    n = page_line_trial_keys(1, 1, 1, b, sizeof b);
+    line_is(b, n, "X: go back to the old one   B: back", "trial keys: row 1 with go back");
+    n = page_line_trial_keys(1, 0, 1, b, sizeof b);
+    line_is(b, n, "B: back", "trial keys: row 1 without go back");
+    n = page_line_trial_keys(0, 0, 0, b, sizeof b);
+    line_is(b, n, "", "trial keys: row 0 without keep is blank");
+    n = page_line_auto(0, 0, b, sizeof b);
+    line_is(b, n, "Auto update:  off", "auto line: off");
+    n = page_line_auto(1, 0, b, sizeof b);
+    line_is(b, n, "Auto update:  on", "auto line: on");
+    n = page_line_auto(0, 1, b, sizeof b);
+    line_is(b, n, "A: turn it on   B or L: back", "auto line: keys when off");
+    n = page_line_auto(1, 1, b, sizeof b);
+    line_is(b, n, "A: turn it off   B or L: back", "auto line: keys when on");
 }
 #endif
 
@@ -474,6 +856,15 @@ int main(void)
     page_keys();
     page_update_lines();
     page_a_exhaustive();
+#ifdef MCP_AUTO_UPDATE
+    real_press_table();
+    trial_and_auto_keys();
+    page_a_physical_exhaustive();
+    unset_inputs_refuse();
+    page_preset_widening();
+    trial_and_auto_lines();
+    trial_views();
+#endif
 #ifdef MCP_RADIO
     page_radio();
 #endif

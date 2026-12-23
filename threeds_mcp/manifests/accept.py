@@ -90,6 +90,10 @@ def question_for(model: ManifestModel, old: dict[str, Any] | None) -> str:
         + " It lets the assistant use these:"
     )
     lines = []
+    if "max_hold_ms" in fields and model.max_hold_ms:
+        lines.append(
+            f"HOLDS KEYS: the assistant may HOLD buttons, the circle pad and the touch screen in this app for up to {model.max_hold_ms / 1000:.1f} seconds"
+        )
     if _reads_outside(model, fields):
         lines.append(f"READS OUTSIDE /3ds: {_show(model.app_folder + "/")} (this app's own folder; the saves listed there become readable)")
     for key in fields:

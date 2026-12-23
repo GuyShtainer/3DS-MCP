@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Touch navigation core, see touchnav.h and ROSALINA-TOUCH-PLAN rev 1 section 3.
  */
+#include "small.h"
 #include "touchnav.h"
 
 #include <string.h>

@@ -17,7 +17,11 @@ typedef struct GDBContext {
     u32 pid;
     Handle debug;
 } GDBContext;
+typedef struct {
+    bool running; /* Luma's sock_server: the debugger is on */
+} sock_server;
 typedef struct GDBServer {
+    sock_server super;
     s32 referenceCount;
     GDBContext ctxs[MAX_DEBUG];
 } GDBServer;

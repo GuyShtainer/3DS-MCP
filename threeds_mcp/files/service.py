@@ -23,7 +23,7 @@ import logging
 import re
 import socket
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,10 +33,10 @@ import anyio.to_thread
 
 from threeds_mcp.config import ConfigError, read_console_config
 from threeds_mcp.files.asklog import AskEntry
-from threeds_mcp.files.ftpls import FTP_ERRORS, FTPD_PROCESS, FtpLister, FtplibLister, Listing, clean_names
+from threeds_mcp.files.local import BULK_HINT
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
-from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, Policy, in_probe_tree, shot_paths, valid_stem
+from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, ListSettings, Policy, in_probe_tree, shot_paths, valid_stem
 from threeds_mcp.files.records import OwnRecords, RecordReader
 from threeds_mcp.files.vfile import (
     ERRNO_ENOENT,
@@ -62,6 +62,7 @@ from threeds_mcp.server.facade import (
     FileInfo,
     GdbFacade,
     ManifestsFacade,
+    ProcessInfo,
     RunFacade,
 )
 from threeds_mcp.server.results import Reason, Refused, Unknown
@@ -201,8 +202,16 @@ class _PutState:
 def _default_read_paths() -> Sequence[str]:
     try:
         return read_console_config().read_paths
-    except ConfigError:
+    except (ConfigError, OSError, UnicodeDecodeError):
         return ()
+
+
+def _default_list_settings() -> ListSettings:
+    try:
+        config = read_console_config()
+    except (ConfigError, OSError, UnicodeDecodeError):
+        return ListSettings("read", ())
+    return ListSettings(config.list_scope, config.list_roots, config.list_note)
 
 
 class SdFiles:
@@ -219,18 +228,19 @@ class SdFiles:
         record_reader: RecordReader,
         connect: Callable[[str, int, float], socket.socket] | None = None,
         read_paths: Callable[[], Sequence[str]] = _default_read_paths,
-        lister: FtpLister | None = None,
+        list_settings: Callable[[], ListSettings] = _default_list_settings,
         mono: Callable[[], float] = time.monotonic,
         pause_s: float = RECONNECT_PAUSE_S,
     ) -> None:
         self._host, self._run, self._gdb, self._cal = host, run, gdb, calibration
         self._connect, self._mono, self._pause_s = connect, mono, pause_s
-        self._lister = lister or FtplibLister(host)
         self.records = OwnRecords(run, record_reader)
         self.policy = Policy(
             lambda: self._manifests(manifests), read_paths, self.records.stems, lambda canon: self.records.spelling(canon) is not None,
+            list_settings=list_settings,
         )
         self._lock = anyio.Lock()
+        self._started: dict[str, set[ProcessInfo]] = {}  # manifest name -> the processes of a ``.3dsx`` this server started
         self._client_cache: VFileClient | None = None
         self.last_put = PutDetail(created=False)
         self.last_size_tail_unverified = True
@@ -344,10 +354,10 @@ class SdFiles:
         return FilesFailed(f"delete_probe_own: {type(exc).__name__}: {exc}; the unlink may have been sent, so the delete may have landed (the record stays)",
                            Reason.DEADLINE if isinstance(exc, TimeoutError) else Reason.INTERNAL)
 
-    async def _running_names(self, what: str) -> list[str]:
-        """The names of the console's running processes; a process list that cannot be read is a REFUSED."""
+    async def _running(self, what: str) -> list[ProcessInfo]:
+        """The console's running processes; a process list that cannot be read is a REFUSED."""
         try:
-            return [p.name for p in await self._gdb.processes()]
+            return list(await self._gdb.processes())
         except (OSError, RuntimeError, NotImplementedError, TimeoutError) as exc:
             LOG.warning("%s: process list unavailable: %s", what, exc)
             raise Refused(Reason.BAD_ARGUMENT, f"{what} refused: cannot tell what is running (the console's process list cannot be read)") from exc
@@ -426,7 +436,7 @@ class SdFiles:
         return Refused(
             Reason.BAD_ARGUMENT,
             f"{canon} is larger than the transfer cap of {meter.cap} bytes "
-            f"(30 s x {self._cal.param('vfile_throughput_bps'):g} B/s); bulk files go over ftpd",
+            f"(30 s x {self._cal.param('vfile_throughput_bps'):g} B/s){BULK_HINT}",
         )
 
     def _get_sync(self, canon: str) -> bytes:
@@ -557,14 +567,14 @@ class SdFiles:
             if not self.policy.can_write(canon):
                 raise self._deny(canon, "put")
             self._shape(canon, "put")
-            await self._check_saves(canon)
+            await self.check_saves(canon)
             cap = self.cap_bytes
             if 2 * len(data) > cap:
                 raise Refused(
                     Reason.BAD_ARGUMENT,
                     f"{len(data)} bytes is too big for one transfer: a put moves its bytes twice (write and read-back) "
                     f"and the cap is {cap} bytes (30 s x {self._cal.param('vfile_throughput_bps'):g} B/s), "
-                    f"so the largest put is {cap // 2} bytes; bulk files go over ftpd",
+                    f"so the largest put is {cap // 2} bytes{BULK_HINT}",
                 )
             info = self._run.current()
             folder = info.folder if info else None
@@ -591,21 +601,63 @@ class SdFiles:
                 "created": state.created, "tail_unverified": state.tail_unverified, "backup_tail": state.backup_tail,
             })  # fmt: skip
 
-    async def _check_saves(self, canon: str) -> None:
-        """A save file is never written while its app runs; an app whose state we cannot read counts as running.
+    async def processes_or_none(self) -> frozenset[ProcessInfo] | None:
+        """The running processes, or None when the list cannot be read. Nothing is switched on for it."""
+        try:
+            return frozenset(await self._gdb.processes())
+        except (OSError, RuntimeError, NotImplementedError, TimeoutError, Refused) as exc:
+            LOG.warning("process list unavailable: %s", exc)
+            return None
 
-        A save file is a ``.sav`` or anything under a manifest's ``saves`` path. Process names are at most 8
-        characters, so the manifest name is cut to 8 and compared (case-folded) with each running name cut the same way.
+    def note_started(self, apps: Sequence[str], processes: Iterable[ProcessInfo]) -> None:
+        """A ``.3dsx`` of the manifests ``apps`` was started by this server and runs in ``processes``: each app counts as running
+        while one of them is listed (``check_saves``). Kept in memory only: a restarted server has forgotten it."""
+        seen = set(processes)
+        for app in apps if seen else ():
+            self._started.setdefault(app, set()).update(seen)
+
+    async def check_saves(self, canons: str | Sequence[str], what: str = "save-file put", session: Any = None, *,
+                          off_fix: str = "switch the debugger on") -> bool:
+        """Refuse ``what`` while an app that owns one of ``canons`` (``sdmc:`` paths, see ``Policy.change_owners``) runs;
+        an app whose state we cannot read counts as running. No owner: returns False at once, nothing
+        is asked or sent. True: the running apps were read.
+
+        With a ``session`` (the link road, which does not ask for the debugger itself) ``require_gdb`` comes first, since
+        the process list needs it; its ``Refused`` gets ``off_fix`` added, and a ``Failed`` or ``Unknown`` of an ARM
+        passes unchanged. The check looks once, before the change: an app that starts in that moment is not seen.
+
+        A listed ``hbldr_host`` title refuses every change that has an owner, and so does a ``.3dsx`` this server started
+        (``note_started``). NOT seen: a ``.3dsx`` started by hand, or by another server, with no ``hbldr_host`` manifest accepted.
+
+        Process names are at most 8 characters, so the manifest name is cut to 8 and compared (case-folded) with each
+        running name cut the same way.
         """
-        owners = self.policy.save_owners(canon)
+        paths = [canons] if isinstance(canons, str) else canons
+        owners = {m.name: m for canon in paths for m in self.policy.change_owners(canon)}
         if not owners:
-            return
-        running = {name.casefold()[:OSDATA_NAME_CHARS] for name in await self._running_names("save-file put")}
-        for manifest in owners:
+            return False
+        if session is not None:
+            try:
+                await session.require_gdb()
+            except Refused as exc:
+                raise Refused(exc.reason, f"{exc.text}; the running apps cannot be listed, so a save is not touched; {off_fix}") from exc
+        listed = await self._running(what)
+        # a started ``.3dsx`` is over once its process is gone or its pid is listed under another name; only a list that was read says so
+        self._started = {app: still for app, seen in self._started.items() if (still := seen.intersection(listed))}
+        running = {p.name.casefold()[:OSDATA_NAME_CHARS] for p in listed}
+        way_out = "close the app, then do this again"
+        for host in self.policy.host_manifests():
+            if host.process_name.casefold()[:OSDATA_NAME_CHARS] in running:
+                raise Refused(Reason.BAD_ARGUMENT, f"{what} refused: a .3dsx may be running in {host.name} ({host.process_name}); "
+                                                   "its app cannot be told apart; close it, then do this again")
+        for manifest in owners.values():
             if manifest.process_name.casefold()[:OSDATA_NAME_CHARS] in running:
-                raise Refused(
-                    Reason.BAD_ARGUMENT, f"save-file put refused: {manifest.name} ({manifest.process_name}) is running"
-                )
+                raise Refused(Reason.BAD_ARGUMENT, f"{what} refused: {manifest.name} ({manifest.process_name}) is running; {way_out}")
+            if manifest.name in self._started:
+                pids = ", ".join(str(p.pid) for p in sorted(self._started[manifest.name], key=lambda p: p.pid))
+                raise Refused(Reason.BAD_ARGUMENT, f"{what} refused: {manifest.name} was started as a .3dsx by this server and its "
+                                                   f"process (pid {pids}) still runs; {way_out}")
+        return True
 
     @staticmethod
     def _backup_dir(folder: str | None) -> Path:
@@ -1000,6 +1052,7 @@ class SdFiles:
             raise Refused(Reason.BAD_ARGUMENT, f"rm refused: {canon} was not created by this server in this run{why}")
         if not self.policy.can_write(canon):
             raise Refused(Reason.PATH_POLICY, f"rm refused: {canon} is not a path this server may write")
+        await self.check_saves(canon, "save-file rm")
         gone = await self._thread(self._unlink_sync, canon)
         self.records.file_removed(canon)
         return gone
@@ -1033,22 +1086,3 @@ class SdFiles:
     def _delete_shot_sync(self, paths: list[str]) -> None:
         for canon in paths:
             self._unlink_sync(canon)
-
-    # ---- ls ----------------------------------------------------------------------------------
-    async def ls(self, path: str) -> Listing:
-        """List a directory over ftpd; refused unless ftpd is the running app.
-
-        Names are cleaned; ``.truncated`` and ``.seen`` on the result say whether the entry cap cut the listing.
-        """
-        canon = self._canon(path, directory=True)
-        if not self.policy.can_list(canon):
-            raise self._deny(canon, "ls")
-        running = {name.casefold() for name in await self._running_names("ls")}
-        if FTPD_PROCESS not in running:
-            raise Refused(Reason.BAD_ARGUMENT, "ls needs ftpd to be the running app (vFile has no listing); start ftpd")
-        remote = "/" + canon[len("sdmc:/"):]
-        try:
-            raw = await anyio.to_thread.run_sync(self._lister.list_dir, remote)
-        except (OSError, *FTP_ERRORS) as exc:
-            raise FilesFailed(f"ftpd listing failed: {type(exc).__name__}: {exc}") from exc
-        return clean_names(raw, truncated=getattr(raw, "truncated", False), seen=getattr(raw, "seen", None))

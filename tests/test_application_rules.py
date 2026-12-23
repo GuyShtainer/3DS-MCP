@@ -74,7 +74,7 @@ async def test_k_of_an_application_is_refused_before_any_packet(isolated_env, tm
         rig.g.client._owned.add("0mcptest")
         with pytest.raises(Refused) as err:
             await rig.g.client.kill("testapp")
-        assert err.value.reason is Reason.FLAG_OFF and "APP_CLOSE" in str(err.value)
+        assert err.value.reason is Reason.FLAG_OFF and "closes are refused" in str(err.value) and "close it from HOME" in str(err.value)
         assert rig.g.stub.sent("vAttach") == [] and rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("k") == []
 
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The CIA header check, see cia.h. Written from the file format (3dbrew "CIA"), nothing copied.
  */
+#include "small.h"
 #include "cia.h"
 
 #include <string.h>

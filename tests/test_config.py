@@ -151,3 +151,40 @@ def test_recipe_dirs_round_trip_type_check_and_dumps():
     path.write_text('host = "127.0.0.1"\nrecipe_dirs = "x"\n', encoding="utf-8")
     with pytest.raises(config.ConfigError):
         config.read_console_config(path)
+
+
+# ---- CLOSE-SWITCH part B: the ``app_close`` key (off unless ``true``; never raises; no path and no value in a note) ----
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        (None, (False, "")),
+        ('host = "127.0.0.1"\n', (False, "")),
+        ("app_close = true\n", (True, "")),
+        ("app_close = false\n", (False, "")),
+        ("app_close = 1\n", (False, config.APP_CLOSE_NOT_BOOL_NOTE)),
+        ('app_close = "yes"\n', (False, config.APP_CLOSE_NOT_BOOL_NOTE)),
+        ("app_close = [\n", (False, config.APP_CLOSE_UNREADABLE_NOTE)),
+    ],
+)
+def test_read_app_close_gives_the_value_or_off_with_a_note(isolated_env, text, want):
+    if text is not None:
+        _seed(text)
+    assert config.read_app_close() == want
+    assert str(isolated_env) not in want[1] and "yes" not in want[1]  # the note names neither the path nor the value
+
+
+def test_read_app_close_of_an_unreadable_file_is_off_with_a_note(isolated_env):
+    path = _seed("app_close = true\n")
+    path.write_bytes(b"app_close = \xff\xfe\n")  # not UTF-8: the file cannot be read as text
+    assert config.read_app_close() == (False, config.APP_CLOSE_UNREADABLE_NOTE)
+
+
+def test_setup_host_keeps_an_app_close_line_and_no_writer_manages_the_key():
+    from threeds_mcp.cli import main
+
+    path = _seed('host = "127.0.0.1"\napp_close = true\n')
+    assert main(["setup", "--host", "127.0.0.2"]) == 0
+    text = path.read_text(encoding="utf-8")
+    assert "app_close = true\n" in text and 'host = "127.0.0.2"' in text
+    assert config.read_app_close() == (True, "")
+    assert "app_close" not in config.MANAGED_KEYS and not hasattr(config.ConsoleConfig("127.0.0.1"), "app_close")

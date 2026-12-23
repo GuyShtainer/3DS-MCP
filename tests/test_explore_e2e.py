@@ -132,10 +132,10 @@ class Stack:
         return [dict(e) for e in getattr(run, "entries", [])]
 
 
-def build_stack(triggers: dict[str, str] | None = None) -> Stack:
+def build_stack(triggers: dict[str, str] | None = None, by_hand: bool = False) -> Stack:
     """Build the server around a fresh fake world, in the test's isolated state folder."""
     state = state_dir()
-    world = tec.World(triggers)
+    world = tec.World(triggers, close_works=not by_hand)  # by_hand: the real link route, where n3ds_kill is REFUSED close_from_home
     tec.WORLD.append(world)
     write_console_config(ConsoleConfig("192.0.2.7"))
     calibration = loaded(state, calibration_toml(flags=FLAGS))
@@ -156,7 +156,9 @@ def build_stack(triggers: dict[str, str] | None = None) -> Stack:
     def console_backend(session: Any, manifest: Any, store: Any, cfg: Any) -> ConsoleBackend:
         cfg = dataclasses.replace(cfg, clock=world.clock, sleep=world.sleep)  # a ten-minute explore takes no time
         specs = {spec.name: spec for spec in registry.active()}
-        return ConsoleBackend(gate, session, specs, tec.FakeCatch(world), manifest, store, cfg)
+        backend = ConsoleBackend(gate, session, specs, tec.FakeCatch(world), manifest, store, cfg)
+        backend.cold_start_by_hand = by_hand
+        return backend
 
     async def not_running(session: Any, manifest: Any) -> bool:
         return False
@@ -173,8 +175,8 @@ def make_stack(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     monkeypatch.setenv("THREEDS_MCP_TOOLS", "all")
     built: list[Stack] = []
 
-    def make(triggers: dict[str, str] | None = None) -> Stack:
-        built.append(build_stack(triggers))
+    def make(triggers: dict[str, str] | None = None, by_hand: bool = False) -> Stack:
+        built.append(build_stack(triggers, by_hand))
         return built[-1]
 
     yield make
@@ -296,3 +298,27 @@ async def test_fault_on_console_reply_carries_stopped_exits(make_stack: Callable
     row = data["findings"][0]
     assert row["kind"] == "fault" and row["shrink"]["stopped_by"] == "fault_on_console" and row["shrink"]["replays"] == 0
     assert stack.world.app.inputs_after_stop == 0 and "n3ds_kill" not in stack.world.names()  # input stopped at once; never closed or reset
+
+
+# ------------------------------------------------------------------------------------------------------------------------ a cold start by hand
+async def test_console_hang_on_the_link_route_keeps_the_finding_and_skips_the_shrink(make_stack: Callable[..., Stack]) -> None:
+    """The real link route: n3ds_kill is REFUSED close_from_home, so no shrink test or paced replay can start; the run keeps its finding."""
+    stack = make_stack(by_hand=True)
+    text, data = await stack.call("n3ds_explore", **HANG_ARGS)
+    assert text.startswith("OK") and "n3ds_explore_emu" in text and "only a person closes it" in text, text
+    row = data["findings"][0]
+    assert row["kind"] == "hang" and row["shrink"]["stopped_by"] == "cold_start_by_hand" and row["shrink"]["replays"] == 0
+    assert row["shrink"]["paced"].startswith("not_run") and "recipe" not in row and "n3ds_explore_emu" in row["shrink"]["detail"]
+    assert not {"n3ds_kill", "n3ds_launch"} & set(stack.world.names()[1:])  # only the first launch; nothing to close or restart
+
+
+async def test_console_fault_on_the_link_route_names_the_exits_and_the_emulator(make_stack: Callable[..., Stack]) -> None:
+    stack = make_stack(by_hand=True)
+    text, data = await stack.call("n3ds_explore", **FAULT_ARGS)
+    assert text.startswith("OK") and STOPPED_EXITS in text and "n3ds_explore_emu" in text, text
+    assert data["findings"][0]["shrink"]["stopped_by"] == "cold_start_by_hand" and "n3ds_kill" not in stack.world.names()
+
+
+def test_the_explore_tool_text_says_the_shrink_needs_a_hand_before_the_first_input(make_stack: Callable[..., Stack]) -> None:
+    text = next(s.description for s in make_stack().registry.active() if s.name == "n3ds_explore")
+    assert "cold start" in text and "n3ds_explore_emu" in text and "skipped" in text

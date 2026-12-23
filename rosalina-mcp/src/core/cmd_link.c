@@ -2,6 +2,7 @@
  * ARM, DISARM, QUIET, KEEP_AWAKE and NET_RELEASE (PROTOCOL.md section 4; PLAN 4.2, 4.3, 4.7). Each is one plat.h call plus,
  * where the sleep rule or STATUS needs it, a timer in LinkState. See cmd.h for the payload and reply bytes.
  */
+#include "small.h"
 #include <string.h>
 
 #include "cmd.h"

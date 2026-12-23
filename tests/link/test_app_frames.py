@@ -1,14 +1,14 @@
-"""LF-3 (mcp-337): APP_LAUNCH 0x44 and APP_CLOSE 0x45 on the Mac side: the byte layouts against PROTOCOL.md v3.8 (written by hand,
+"""LF-3 (mcp-337): APP_LAUNCH 0x44 and APP_CLOSE 0x45 on the Mac side: the byte layouts against PROTOCOL.md v3.8 and v3.9 (written by hand,
 not from the C), every console code the real core (``fakeconsole``) can produce, and the PROTOCOL.md 11 settle rows for a
 reply that never arrives (scripted console). Throwaway keys, loopback only."""
 
 from __future__ import annotations
 
 import struct
-import time
 
 import pytest
 
+from tests.link.waitclock import WaitClock, wait_for_reply
 from tests.link._shared import KEY
 from tests.link import scripted as scripted_nc
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
@@ -22,13 +22,13 @@ SYSTEM = 0x0004001000F00001
 SCALE = 200.0
 OP = bytes(range(1, 17))
 FAST = 100
-CATCH_OPTS = ("--app", "--app-home-route", "--launch-setting", "2")  # --app-home-route: HOME is in front, so APP_CLOSE is accepted (LF-7c1 B6)
+CATCH_OPTS = ("--app", "--launch-setting", "2")  # LF-CLOSE: the fake refuses every APP_CLOSE (POLICY 0x4504), as the module does
 
 
 def opts(*extra: str) -> tuple[str, ...]:
     """The fakeconsole options with the launcher on and allow_launch ``any``; the fake refuses a boolean --app-* switch given as the
     LAST argument (a parse quirk found by LF-3), so ``--launch-setting 2`` always closes the list."""
-    return ("--app", "--app-home-route", *extra, "--launch-setting", "2")
+    return ("--app", *extra, "--launch-setting", "2")
 
 
 # ------------------------------------------------------------------------------------------------ byte layouts
@@ -98,14 +98,15 @@ def test_close_reply_decodes_the_10_bytes():
 
 def test_new_types_and_codes_are_the_protocol_values():
     assert (frames.T_APP_LAUNCH, frames.T_APP_CLOSE) == (0x44, 0x45)
+    assert frames.APP_REFUSE_HOME == 0x4504  # PROTOCOL.md v3.9: the POLICY detail of every close
     assert (frames.ErrorCode.NO_CATCH, frames.ErrorCode.NS) == (30, 31)
-    assert frames.error_name(30) == "NO_CATCH" and frames.error_name(31) == "NS" and frames.error_name(32) == "UNKNOWN_32"
+    assert frames.error_name(30) == "NO_CATCH" and frames.error_name(31) == "NS" and frames.error_name(33) == "UNKNOWN_33"
     assert frames.max_len(frames.T_APP_LAUNCH) == frames.MAX_LEN_CMD
 
 
 # ------------------------------------------------------------------------------------------------ over fakeconsole
 def open_link(fake, scale: float = FAST) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=link.Clock(scale), io_timeout=10.0, neutral_step=lambda: 3)
+    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=WaitClock(scale), io_timeout=10.0, neutral_step=lambda: 3)
 
 
 @pytest.fixture
@@ -134,17 +135,23 @@ def test_launch_without_catch_and_wait_mode(lk_for):
     _, lk = lk_for(*CATCH_OPTS)
     result = lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000)
     assert result.kind is ResultKind.OK and result.value.caught is False
-    closed = lk.app_close(TEST_APP)
-    assert closed.kind is ResultKind.OK
-    waited = lk.app_launch(TEST_APP, mode=1, catch=True, wait_ms=3000)  # the fake sees a launch by "someone else" at once
-    assert waited.kind is ResultKind.OK and waited.value.caught is True
+    failed(lk.app_close(TEST_APP), "policy", 0x4504)  # LF-CLOSE: the close meets the refusal; the app still runs
+    again = lk.app_launch(TEST_APP, mode=1, catch=True, wait_ms=3000)  # so a second launch meets the running app
+    failed(again, "running_title", 1)
 
 
-def test_close_is_ok_and_reads_the_reply(lk_for):
-    _, lk = lk_for(*CATCH_OPTS)
-    assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
-    closed = lk.app_close(TEST_APP)
-    assert closed.kind is ResultKind.OK and closed.value.gone_ms == 120 and closed.value.pm_result == 0, closed
+def test_a_close_answered_ok_is_unknown_home_unproven_with_the_reply_kept():
+    """An old build that still closes: a scripted OK reply of 10 bytes. The process ended, HOME's card is unproven (R3C-DIAGNOSIS)."""
+    console = AppConsole(KEY, lambda conn: conn.serve({
+        frames.T_APP_CLOSE: lambda c, _f: c.ok(struct.pack("<IIH", 0, 0, 120)),
+        frames.T_STATUS: lambda c, _f: c.ok(status_payload(boot=5, tail={"running_title": 0})),
+    }))
+    try:
+        closed = close(console)
+    finally:
+        console.stop()
+    assert (closed.kind, closed.code) == (ResultKind.UNKNOWN, "home_unproven") and closed.latches, closed
+    assert closed.value.gone_ms == 120 and closed.value.pm_result == 0 and "HOME" in closed.message, closed
 
 
 def test_a_console_without_capability_bit_15_is_refused_before_anything_is_sent(lk_for):
@@ -213,20 +220,31 @@ def test_every_console_code_of_app_close(lk_for):
     failed(lk.app_close(TEST_APP), "perm_off")
     _, lk = lk_for(*opts("--titles", "--protect", f"{OTHER_APP:016X}"))
     failed(lk.app_close(OTHER_APP), "protected")
-    _, lk = lk_for(*opts("--app-close-stuck"))
-    assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
-    failed(lk.app_close(TEST_APP), "io", 0x4503)
 
 
-def test_close_with_the_app_in_front_is_refused_ns_with_an_apt_code_and_the_app_stays(lk_for):
-    """LF-7c1 B6: as the module, the fake refuses the APT order while the app is in front (no HOME press played); only the HOME route closes."""
-    _, lk = lk_for("--app", "--launch-setting", "2")  # no --app-home-route: the app is in front
+def test_close_of_the_running_app_is_refused_policy_0x4504_and_the_app_stays(lk_for):
+    """LF-CLOSE: the module refuses every close after its usual refusals, before `begin`: nothing runs differently afterwards."""
+    _, lk = lk_for(*CATCH_OPTS)
     assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
-    failed(lk.app_close(TEST_APP), "ns", 0xC8A0CFF0)
-    failed(lk.app_close(TEST_APP), "ns", 0xC8A0CFF0)  # nothing changed: the app still runs and still refuses
-    _, home = lk_for(*CATCH_OPTS)
-    assert home.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
-    assert home.app_close(TEST_APP).kind is ResultKind.OK
+    failed(lk.app_close(TEST_APP), "policy", 0x4504)
+    failed(lk.app_close(TEST_APP), "policy", 0x4504)  # nothing changed: the app still runs and still refuses
+    assert lk.read_only(frames.ROLE_CONTROL, lambda c: c.status_info()).value.running_title == TEST_APP  # STATUS still names the app
+
+
+def test_a_close_of_the_c_module_with_the_switch_on_is_unknown_home_unproven_on_the_host(fakeconsole_close):
+    """CLOSE-SWITCH part B: the C core built with MCP_APP_CLOSE (HOME in front: ``--app-home-route``) accepts the close; the host reads
+    it as UNKNOWN home_unproven, never OK: the module's OK proves nothing about HOME's card, so the caller proves "gone" by a list."""
+    from tests.link.conftest import Fake  # noqa: PLC0415
+
+    started = Fake(fakeconsole_close, *opts("--app-home-route"))
+    lk = open_link(started)
+    try:
+        assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
+        closed = lk.app_close(TEST_APP)
+        assert (closed.kind, closed.code) == (ResultKind.UNKNOWN, "home_unproven") and closed.latches, closed
+    finally:
+        lk.close()
+        started.stop()
 
 
 def test_a_failed_launch_leaves_the_next_one_free_after_the_disarm(lk_for):
@@ -242,7 +260,7 @@ def test_a_reply_lost_after_the_launch_ran_is_done_ok_in_the_real_journal(lk_for
     client = lk.client()
     op_id = lk.new_op_id()
     client._send(frames.T_APP_LAUNCH, frames.encode_app_launch(op_id, TEST_APP, mode=0, catch=True, wait_ms=5000))
-    time.sleep(0.5)  # real time: the fake's worker journals the call on its own thread
+    wait_for_reply(client)
     op = link.Op(op_id, "APP_LAUNCH", frames.T_APP_LAUNCH)
     result = lk.settle(op)
     assert (result.kind, result.proof) == (ResultKind.OK, "op_query:done_ok"), result
@@ -253,7 +271,7 @@ def test_a_failed_launch_is_journalled_done_error_with_its_code(lk_for):
     client = lk.client()
     op_id = lk.new_op_id()
     client._send(frames.T_APP_LAUNCH, frames.encode_app_launch(op_id, TEST_APP, mode=0, catch=True, wait_ms=5000))
-    time.sleep(0.5)
+    wait_for_reply(client)
     result = lk.settle(link.Op(op_id, "APP_LAUNCH", frames.T_APP_LAUNCH))
     assert (result.kind, result.code, result.proof) == (ResultKind.FAILED, "ns", "op_query:done_error"), result
 
@@ -309,7 +327,7 @@ def lossy():
 
 
 def a_link(console, scale: float = SCALE) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(scale), io_timeout=10.0, neutral_step=lambda: 3)
+    return link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(scale), io_timeout=10.0, neutral_step=lambda: 3)
 
 
 NOT_SEEN, STARTED, DONE_OK = int(frames.OpState.NOT_SEEN), int(frames.OpState.STARTED), int(frames.OpState.DONE_OK)
@@ -339,9 +357,10 @@ def test_launch_started_same_boot_is_asked_again_until_wait_plus_10_s_then_unkno
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "started_timeout") and result.latches, result
     assert "13 s" in result.message and len(asked) >= 10, (result.message, len(asked))
     console, asked, _ = lossy([STARTED])
-    began = time.monotonic()
+    clock = WaitClock()
+    began = clock.now()
     launch(console, catch=True, wait_ms=3000)
-    assert 13 <= (time.monotonic() - began) * SCALE < 20  # the clock proves the window is wait_ms + 10 s, not the default 60 s
+    assert 13 <= clock.now() - began < 20  # the clock proves the window is wait_ms + 10 s, not the default 60 s
     console, asked, _ = lossy([STARTED])
     assert "40 s" in launch(console, catch=False, wait_ms=30000).message  # the window follows wait_ms
 
@@ -403,7 +422,7 @@ def test_launch_with_no_reconnect_is_unknown(lossy):
 def test_close_done_ok_needs_the_title_gone_in_status(lossy):
     console, _, sent = lossy([DONE_OK], running=0)
     result = close(console)
-    assert (result.kind, result.proof) == (ResultKind.OK, "op_query:done_ok+status") and sent == [frames.T_APP_CLOSE], result
+    assert (result.kind, result.code) == (ResultKind.UNKNOWN, "home_unproven") and result.latches and sent == [frames.T_APP_CLOSE], result
     console, _, _ = lossy([DONE_OK], running=TEST_APP)
     still = close(console)
     assert (still.kind, still.code) == (ResultKind.FAILED, "still_running"), still
@@ -418,15 +437,16 @@ def test_close_started_is_asked_again_for_15_s_then_unknown(lossy):
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "started_timeout") and result.latches, result
     assert "15 s" in result.message and len(asked) >= 10
     console, asked, _ = lossy([STARTED])
-    began = time.monotonic()
+    clock = WaitClock()
+    began = clock.now()
     close(console)
-    assert 15 <= (time.monotonic() - began) * SCALE < 25  # 15 s, not the default 60 s
+    assert 15 <= clock.now() - began < 25  # 15 s, not the default 60 s
 
 
-def test_close_started_on_a_newer_boot_is_ok_rebooted(lossy):
+def test_close_started_on_a_newer_boot_is_unknown_home_unproven(lossy):
     console, _, _ = lossy([STARTED], boot_later=6)
     result = close(console)
-    assert (result.kind, result.proof) == (ResultKind.OK, "boot_count:newer+status") and "no longer" in result.message, result
+    assert (result.kind, result.code) == (ResultKind.UNKNOWN, "home_unproven") and result.latches and "HOME" in result.message, result
 
 
 def test_close_started_on_a_newer_boot_needs_status_byte_94(lossy):

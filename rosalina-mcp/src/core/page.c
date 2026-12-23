@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The MCP page as pure functions, see page.h.
  */
+#include "small.h"
 #include "page.h"
 
 #include <string.h>
@@ -134,7 +135,7 @@ size_t page_line_link(const PageLinkIn *in, char *out, size_t cap)
         break;
     case PG_LOW_MEMORY: w_s(&w, "not enough memory, link off"); break;
     case PG_START_FAILED: w_s(&w, "paused after a failed start 0x"); w_hex(&w, in->code); break;
-    case PG_INI_DAMAGED: w_s(&w, "settings file damaged; A = reset"); break;
+    case PG_INI_DAMAGED: w_s(&w, "settings file damaged"); break;
     case PG_INERT: w_s(&w, "does not match this Luma"); break;
     case PG_SKIPPED: w_s(&w, "skipped this boot"); break;
     case PG_PAUSED: w_s(&w, "paused after a failed start"); break;
@@ -463,10 +464,123 @@ size_t page_line_keys(int a_mode, int row, char *out, size_t cap)
     } else if (row == 1) {
         w_s(&w, "Y: forget the Mac  SELECT: change what is allowed");
     } else if (row == 2) {
+#ifdef MCP_AUTO_UPDATE
+        w_s(&w, a_mode == PAGE_A_ON || a_mode == PAGE_A_OFF || a_mode == PAGE_A_START ? "R: folder list     L: auto update     B: back"
+                                                                                      : "R: folder list     B: back");
+#else
         w_s(&w, "R: folder list     B: back");
+#endif
     }
     return finish(&w);
 }
+
+#ifdef MCP_AUTO_UPDATE
+void page_trial_view(const uint8_t st[TRIAL_STATUS_LEN], unsigned verdict, int open, PageTrial *o)
+{
+    unsigned s = st[0];
+    memset(o, 0, sizeof *o);
+    o->state = (uint8_t)s;
+    o->secs = (uint16_t)(st[4] | (st[5] << 8));
+    o->reason = s == TRIAL_ROLLED_BACK             ? st[1]
+                : s == TRIAL_STUCK                 ? st[3]
+                : verdict == TRIAL_VERDICT_TIMER   ? (uint8_t)TRIAL_RES_RB_TIMER
+                : verdict == TRIAL_VERDICT_PAGE    ? (uint8_t)TRIAL_RES_RB_PAGE
+                                                   : (uint8_t)TRIAL_RES_RB_BOOTS;
+    if (s == TRIAL_STUCK && !open && st[3] == TRIAL_STUCK_DUPLICATE) { /* a refused apply wrote nothing: no trial to speak of */
+        o->state = TRIAL_NONE;
+    }
+    if (s == TRIAL_ROLLED_BACK && (st[16] & 16u) != 0u) { /* bit 4: a restart is owed */
+        o->note = PAGE_NOTE_RESTART;
+    }
+    o->open = open != 0;
+    o->back_ok = open && (s == TRIAL_PENDING || s == TRIAL_STUCK || s == TRIAL_ROLLBACK_OWED || s == TRIAL_ESCAPED);
+    o->keep_ok = o->back_ok; /* the same four: APPLIED has not started yet, ROLLED_BACK has nothing left to keep */
+}
+
+/* AU1b: the trial line. */
+size_t page_line_trial(const PageTrial *t, char *out, size_t cap)
+{
+    unsigned state = t->state;
+    unsigned reason = t->reason;
+    static const char *const why[8] = {"", "", "timer", "boots", "page", "", "", ""};
+    static const char *const stuck[8] = {"", "count not saved", "card step failed", "read-back failed", "no good copy", "boot ceiling",
+                                         "duplicate file", "record damaged"};
+    W w;
+    if (!begin(&w, out, cap)) {
+        return 0;
+    }
+    if (t->note != 0u) {
+        w_s(&w, t->note == PAGE_NOTE_RESTART ? "The old module is back. Restart to finish." : "That was not done.");
+        return finish(&w);
+    }
+    switch (state) {
+    case TRIAL_APPLIED:
+        w_s(&w, "Trial: new module in place, restart next");
+        break;
+    case TRIAL_APPLYING:
+        w_s(&w, "Trial: the update was cut short");
+        break;
+    case TRIAL_PENDING:
+        w_s(&w, "Trial: testing the new module");
+        if (t->secs != TRIAL_SECS_NONE) {
+            w_s(&w, ", ");
+            w_u(&w, t->secs);
+            w_s(&w, " s left");
+        }
+        break;
+    case TRIAL_ROLLBACK_OWED:
+    case TRIAL_ROLLED_BACK:
+        w_s(&w, state == TRIAL_ROLLED_BACK ? "Trial: went back to the old module" : "Trial: going back to the old module");
+        if (reason < 8u && why[reason][0] != '\0') {
+            w_s(&w, " (");
+            w_s(&w, why[reason]);
+            w_s(&w, ")");
+        }
+        break;
+    case TRIAL_STUCK:
+        w_s(&w, "Trial: stuck");
+        if (reason < 8u && stuck[reason][0] != '\0') {
+            w_s(&w, ", ");
+            w_s(&w, stuck[reason]);
+        }
+        break;
+    case TRIAL_ESCAPED:
+        w_s(&w, "Trial: paused, L+Y was held at start");
+        break;
+    default:
+        break; /* no trial: a blank line */
+    }
+    return finish(&w);
+}
+
+size_t page_line_trial_keys(int keep_ok, int back_ok, int row, char *out, size_t cap)
+{
+    W w;
+    if (!begin(&w, out, cap)) {
+        return 0;
+    }
+    if (row == 0) {
+        w_s(&w, keep_ok ? "A: keep the new module" : "");
+    } else if (row == 1) {
+        w_s(&w, back_ok ? "X: go back to the old one   B: back" : "B: back");
+    }
+    return finish(&w);
+}
+
+size_t page_line_auto(int on, int row, char *out, size_t cap)
+{
+    W w;
+    if (!begin(&w, out, cap)) {
+        return 0;
+    }
+    if (row == 0) {
+        w_s(&w, on ? "Auto update:  on" : "Auto update:  off");
+    } else if (row == 1) {
+        w_s(&w, on ? "A: turn it off   B or L: back" : "A: turn it on   B or L: back");
+    }
+    return finish(&w);
+}
+#endif
 
 /* ---- presets ---- */
 static const char *const PRESET_NAME[PAGE_PRESETS] = {"files, install, delete own", "files, install, delete any",
@@ -511,6 +625,24 @@ void page_preset_next(McpIni *c)
     c->allow_delete = (uint8_t)(n == 0u ? INI_DELETE_OWN : n == 1u ? INI_DELETE_ANY : INI_DELETE_OFF);
 }
 
+#ifdef MCP_AUTO_UPDATE
+static unsigned delete_rank(uint8_t d)
+{
+    return d == INI_DELETE_ANY ? 2u : d == INI_DELETE_OWN ? 1u : 0u;
+}
+
+int page_preset_widens(const McpIni *c)
+{
+    McpIni n;
+    if (c == NULL) {
+        return 1;
+    }
+    n = *c;
+    page_preset_next(&n);
+    return (n.allow_write > c->allow_write) || (n.allow_install > c->allow_install) || delete_rank(n.allow_delete) > delete_rank(c->allow_delete);
+}
+#endif
+
 /* ---- the folder list ---- */
 uint32_t page_folder_count(const GrantList *g)
 {
@@ -552,6 +684,11 @@ int page_a_mode(const PageKeyIn *in)
         return in->radio_settle ? PAGE_A_RADIO_WAIT : PAGE_A_RADIO;
     }
 #endif
+#ifdef MCP_AUTO_UPDATE
+    if (in->trial) {
+        return PAGE_A_TRIAL; /* after the radio states, before an update and a damaged file */
+    }
+#endif
     if (in->update_ready) {
         return PAGE_A_UPDATE;
     }
@@ -564,7 +701,11 @@ int page_a_mode(const PageKeyIn *in)
     return in->enabled ? PAGE_A_START : PAGE_A_ON;
 }
 
+#ifdef MCP_AUTO_UPDATE
+static PageAct key_act(const PageKeyIn *in, uint32_t pressed)
+#else
 PageAct page_key(const PageKeyIn *in, uint32_t pressed)
+#endif
 {
     uint32_t k;
     int m;
@@ -577,10 +718,26 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
     if (in->folder_view) {
         return (pressed & (PAGE_K_B | PAGE_K_R)) ? PA_FOLDERS : PA_NONE; /* the same action closes the list */
     }
+#ifdef MCP_AUTO_UPDATE
+    k = pressed & (PAGE_K_A | PAGE_K_X | PAGE_K_Y | PAGE_K_SELECT | PAGE_K_R | PAGE_K_L | PAGE_K_B);
+#else
     k = pressed & (PAGE_K_A | PAGE_K_X | PAGE_K_Y | PAGE_K_SELECT | PAGE_K_R | PAGE_K_B);
+#endif
     m = page_a_mode(in);
+#ifdef MCP_AUTO_UPDATE
+    if (in->auto_view && (m == PAGE_A_ON || m == PAGE_A_OFF || m == PAGE_A_START) && in->link != PG_INI_DAMAGED) {
+        if (k & PAGE_K_A) {
+            return PA_AUTO_SET;
+        }
+        return (k & (PAGE_K_B | PAGE_K_L)) ? PA_AUTO : PA_NONE;
+    }
+#endif
     if (k & PAGE_K_A) {
         switch (m) {
+#ifdef MCP_AUTO_UPDATE
+        case PAGE_A_TRIAL:
+            return in->trial_keep_ok ? PA_TRIAL_KEEP : PA_NONE;
+#endif
 #ifdef MCP_RADIO
         case PAGE_A_RADIO:
             return PA_RADIO_ON;
@@ -600,11 +757,21 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
         }
     }
     if (k & PAGE_K_X) {
+#ifdef MCP_AUTO_UPDATE
+        if (m == PAGE_A_TRIAL) {
+            return in->trial_back_ok ? PA_TRIAL_BACK : PA_NONE;
+        }
+#endif
         if (m == PAGE_A_UPDATE) {
             return PA_UPDATE_DISCARD;
         }
         return in->link == PG_INI_DAMAGED ? PA_NONE : PA_NEWCODE;
     }
+#ifdef MCP_AUTO_UPDATE
+    if (m == PAGE_A_TRIAL) {
+        return (k & PAGE_K_B) ? PA_BACK : PA_NONE;
+    }
+#endif
     if (m == PAGE_A_UPDATE) {
         return (k & PAGE_K_B) ? PA_BACK : PA_NONE;
     }
@@ -620,5 +787,47 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
     if (k & PAGE_K_R) {
         return PA_FOLDERS;
     }
+#ifdef MCP_AUTO_UPDATE
+    if (k & PAGE_K_L) {
+        return PA_AUTO;
+    }
+#endif
     return (k & PAGE_K_B) ? PA_BACK : PA_NONE;
 }
+
+#ifdef MCP_AUTO_UPDATE
+/* Does this final act need a press on the console itself? Narrowing acts (auto off, discard, off, forget) do not. */
+static int act_needs_press(PageAct a, const PageKeyIn *in)
+{
+    switch (a) {
+    case PA_UPDATE_USE:
+    case PA_TRIAL_KEEP:
+    case PA_TRIAL_BACK:
+    case PA_NEWCODE:
+    case PA_ENABLE:
+    case PA_RESET:
+        return 1;
+    case PA_PRESET:
+        return in->preset_no_widen == 0u; /* unset asks for a press */
+    case PA_AUTO_SET:
+        return in->auto_on == 0u; /* turning it on */
+    default:
+        return 0;
+    }
+}
+
+PageAct page_key(const PageKeyIn *in, uint32_t pressed)
+{
+    PageAct a = key_act(in, pressed);
+    if (in == NULL || !act_needs_press(a, in)) {
+        return a;
+    }
+    if (in->phys == 1u) {
+        return a;
+    }
+    if (in->phys == 2u && in->input_free == 1u) {
+        return a; /* the register cannot be read and no input is armed: a real hand is the only source left */
+    }
+    return PA_NOT_PHYSICAL; /* no, unreadable with input armed, or a value nobody defined */
+}
+#endif

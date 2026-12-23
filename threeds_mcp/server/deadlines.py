@@ -40,6 +40,7 @@ RECIPE_RUN_MAX_CAP_S = 10800.0
 ASK_HUMAN_TIMEOUT_MAX_S = 120.0
 ASK_HUMAN_TIMEOUT_DEFAULT_S = 120.0
 ASK_HUMAN_REPLY_MARGIN_S = 10.0
+CLOSE_ASK_TIMEOUT_S = 60.0  # LF-CLOSE FIX1: the question a refused recipe `close` puts to the person; shorter than ask_human's so a finally close and pull still fit RECIPE_FINALLY_MAX_S
 DROPS_LINK_WAIT_S = 120.0
 DROPS_LINK_TRY_EVERY_S = 5.0
 

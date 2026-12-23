@@ -16,6 +16,7 @@
  * for it a bounded time. Mcp_OnSleepQuery / Mcp_OnSleepDenied (patch P4) answer PTM's sleep query; Mcp_SaveSettingsGate (patch
  * P8) refuses Luma's "Save settings" in inert mode. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "menu.h"
@@ -34,6 +35,23 @@
 #include "cmd_fs.h"
 #include "netctl.h"
 #include "lists.h"
+#include "mcp_swap.h"
+#ifdef MCP_AUTO_UPDATE
+#include "mcp_frozen.h"
+/* AU3a: the frozen header copies the Luma base numbers so frozen code never includes session.h (which changes); the path is
+ * compared by the host test */
+_Static_assert(MCP_FROZEN_LUMA_MAJOR == MCP_LUMA_MAJOR, "frozen Luma major");
+_Static_assert(MCP_FROZEN_LUMA_MINOR == MCP_LUMA_MINOR, "frozen Luma minor");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT0 == MCP_LUMA_COMMIT0, "frozen Luma commit 0");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT1 == MCP_LUMA_COMMIT1, "frozen Luma commit 1");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT2 == MCP_LUMA_COMMIT2, "frozen Luma commit 2");
+_Static_assert(MCP_FROZEN_LUMA_COMMIT3 == MCP_LUMA_COMMIT3, "frozen Luma commit 3");
+/* AU3b2: the four link-state numbers the frozen early file writes */
+_Static_assert(MCP_FROZEN_LINK_OFF == MCP_LINK_OFF, "frozen link state OFF");
+_Static_assert(MCP_FROZEN_LINK_STARTING == MCP_LINK_STARTING, "frozen link state STARTING");
+_Static_assert(MCP_FROZEN_LINK_READY == MCP_LINK_READY, "frozen link state READY");
+_Static_assert(MCP_FROZEN_LINK_INERT == MCP_LINK_INERT, "frozen link state INERT");
+#endif
 
 extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is on */
 
@@ -50,16 +68,26 @@ extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is o
 #define BASE_VERSION (((u32)MCP_LUMA_MAJOR << 24) | ((u32)MCP_LUMA_MINOR << 16)) /* SYSTEM_VERSION(13, 4, 0) */
 #define BASE_COMMIT (((u32)MCP_LUMA_COMMIT0 << 24) | ((u32)MCP_LUMA_COMMIT1 << 16) | ((u32)MCP_LUMA_COMMIT2 << 8) | MCP_LUMA_COMMIT3)
 
+#ifdef MCP_AUTO_UPDATE
+/* AU3b2: the words the frozen early file and mcp_trial.c own; the bodies below stay as they are */
+#define g_work_event g_mcp_work_event
+#define g_work_made g_mcp_work_made
+#define g_stop g_mcp_stop
+#define g_state g_mcp_state
+#define g_code g_mcp_code
+#define g_inert g_mcp_inert
+#else
 static u8 CTR_ALIGN(8) g_work_stack[WORK_STACK];
 static MyThread g_work_thread;
 static Handle g_work_event;
 static bool g_work_made;
 static volatile u32 g_stop;
-static volatile u32 g_start_req;
 static volatile u32 g_state;
 static volatile u32 g_code;
-static volatile u32 g_clients;
 static volatile u32 g_inert;       /* AutoSelf: 0 = fine; set once in Mcp_Init, never cleared */
+#endif
+static volatile u32 g_start_req;
+static volatile u32 g_clients;
 static volatile u32 g_denied;      /* PTMNOTIFID_SLEEP_DENIED notifications seen */
 static McpIni g_ini;               /* mcp_work writes it (under plat_lock); the page reads a copy */
 static GrantList g_grants;         /* the folders read from grants.txt at start-up (read-only here; the file layer owns changes, M6a) */
@@ -217,7 +245,11 @@ static void sleep_act(const SleepOut *out)
 void Mcp_OnSleepQuery(void)
 {
     SleepOut out;
+#ifdef MCP_AUTO_UPDATE
+    if (g_inert != 0u || !g_work_made || !g_mcp_check_done) /* AU3b2: before the trial check nothing of the link runs: the stock reply */
+#else
     if (g_inert != 0u || !g_work_made)
+#endif
     {
         PTMSYSM_ReplyToSleepQuery(miniSocEnabled);
         return;
@@ -248,7 +280,11 @@ void Mcp_OnSleepDenied(void)
 {
     SleepOut out;
     g_denied++;
+#ifdef MCP_AUTO_UPDATE
+    if (g_inert != 0u || !g_work_made || !g_mcp_check_done) /* AU3b2 */
+#else
     if (g_inert != 0u || !g_work_made)
+#endif
         return;
     out = sleep_run(SE_DENIED, 0u);
     sleep_act(&out);
@@ -258,7 +294,11 @@ void Mcp_OnSleepDenied(void)
 void Mcp_OnWake(void)
 {
     SleepOut out;
+#ifdef MCP_AUTO_UPDATE
+    if (g_inert != 0u || !g_work_made || !g_mcp_check_done) /* AU3b2 */
+#else
     if (g_inert != 0u || !g_work_made)
+#endif
         return;
     g_allowed_ms = 0u;
     out = sleep_run(SE_WAKE, 0u);
@@ -288,6 +328,7 @@ u32 McpMain_SleepDeniedCount(void)
     return g_denied;
 }
 
+#ifndef MCP_AUTO_UPDATE /* AU3b2: with it, mcp_early.c holds these (frozen) and McpMain_Boot below is the unfrozen rest */
 /* PLAN 3.4. Any failure to read the answers counts as a mismatch: an unverified Luma is not trusted. */
 static u32 run_selfcheck(void)
 {
@@ -375,6 +416,7 @@ static bool start_delay(int *ly_seen)
     McpBoot_Log("pad_samples", (u32)d.samples, false);
     return true;
 }
+#endif /* MCP_AUTO_UPDATE */
 
 /* Reads /luma/mcp/mcp.ini by the rules of PLAN 8.2 into g_ini and g_cfg. Missing = the shipped defaults; present and unreadable
  * or not strict = damaged (everything off). Returns the outcome. */
@@ -522,6 +564,43 @@ static bool decide_and_mark(int ly_seen)
     return true;
 }
 
+#ifdef MCP_AUTO_UPDATE
+/* AU3b2: the title hand-off of the inert path (frozen.list: handoff). */
+void Mcp_InertNotice(void)
+{
+    McpPage_SetInert(McpMain_InertWord());
+}
+
+/* AU3b2: the unfrozen start of the boot, run by Mcp_StartWork on the work thread after the trial check (AU3-READ ruling 2).
+ * The frozen file did the waiting, the delay and the check; this logs what it saw, then does the escape order as before. */
+bool McpMain_Boot(void)
+{
+    bool kept = false;
+    int krc = 0;
+    McpBoot_MakeFolders();
+    if (marker_exists() || g_mcp_boot.rec_seen != 0u) /* the last start did not finish, or a trial record was on the card: keep its log (ruling 14) */
+    {
+        krc = McpBoot_KeepPrev();
+        kept = true;
+    }
+    McpBoot_Reset();
+    McpBoot_Log("work_start", 0, false);
+    if (kept)
+        McpBoot_Log("kept_prev_log", (u32)krc, true);
+    McpBoot_Log("trial_act", g_mcp_boot.act, false);
+    McpBoot_Log("trial_state", (u32)g_mcp_trial.state, false);
+    McpBoot_Log("trial_thread", g_mcp_boot.thread_ok, false);
+    McpBoot_Log("pad_samples", g_mcp_boot.samples, false);
+    if (g_mcp_boot.sys_ok == 0u)
+    {
+        McpBoot_Log("wait_failed", 0, false);
+        McpMain_SetState(MCP_LINK_OFF, 0);
+        return false;
+    }
+    McpBoot_Log("system_up", 0, false);
+    return decide_and_mark((int)g_mcp_boot.ly);
+}
+#else
 bool McpMain_Boot(void)
 {
     int ly_seen = 0;
@@ -552,6 +631,7 @@ bool McpMain_Boot(void)
     }
     return decide_and_mark(ly_seen);
 }
+#endif /* MCP_AUTO_UPDATE */
 
 /* Before a start the page asked for: read mcp.ini again, and drop a marker left by a failed start (A = try again). When the
  * ini is damaged now, the state says so and the caller does not start. */
@@ -694,6 +774,18 @@ void McpMain_Request(u32 req)
     (void)svcSignalEvent(g_work_event);
 }
 
+#ifdef MCP_AUTO_UPDATE
+bool McpMain_AutoOn(void)
+{
+    return g_ini.auto_update != 0u; /* only mcp_work writes g_ini, and only it calls this: no lock */
+}
+
+bool McpMain_MarkerOn(void)
+{
+    return g_marker_on;
+}
+#endif
+
 /* Writes tmp as /luma/mcp/mcp.ini through the two-file replace; on success it becomes the running copy. 0 = saved. */
 static int save_ini(const McpIni *tmp)
 {
@@ -708,6 +800,9 @@ static int save_ini(const McpIni *tmp)
         g_ini = *tmp;
         plat_unlock();
         auto_cfg(tmp, MCP_FLOOR_DEFAULT, &g_cfg);
+#ifdef MCP_AUTO_UPDATE
+        cmd_fs_set_trial_auto(McpWork_Cmd(), tmp->auto_update); /* AU3c: STATUS shows the bit at once, whoever saved */
+#endif
     }
     return rc;
 }
@@ -752,6 +847,21 @@ void McpMain_ServeRequests(void)
         return;
     if ((r & MCP_REQ_RESET) != 0u)
         req_reset();
+#ifdef MCP_AUTO_UPDATE
+    if ((r & (MCP_REQ_TRIAL_KEEP | MCP_REQ_TRIAL_BACK)) != 0u)
+        McpWork_TrialRequest((r & MCP_REQ_TRIAL_KEEP) != 0u);
+    if ((r & (MCP_REQ_PRESET | MCP_REQ_AUTO)) != 0u && McpMain_State(NULL) != MCP_LINK_INI_DAMAGED)
+    {
+        bool narrow = (r & MCP_REQ_NARROW) != 0u; /* judged again here: an earlier press may have changed the file since the page looked */
+        McpMain_GetIni(&t);
+        if ((r & MCP_REQ_AUTO) != 0u)
+            t.auto_update = (t.auto_update == 0u && !narrow) ? 1u : 0u;
+        if ((r & MCP_REQ_PRESET) != 0u && !(narrow && page_preset_widens(&t)))
+            page_preset_next(&t);
+        if (save_ini(&t) == 0)
+            apply_live();
+    }
+#else
     if ((r & MCP_REQ_PRESET) != 0u && McpMain_State(NULL) != MCP_LINK_INI_DAMAGED)
     {
         McpMain_GetIni(&t);
@@ -759,6 +869,7 @@ void McpMain_ServeRequests(void)
         if (save_ini(&t) == 0)
             apply_live();
     }
+#endif
     if ((r & MCP_REQ_FORGET) != 0u)
         McpBoot_Log("key_forget", (u32)McpPlat_KeyForget(), true);
     if ((r & (MCP_REQ_UPDATE_DISCARD | MCP_REQ_UPDATE_USE)) != 0u)
@@ -769,7 +880,13 @@ void McpMain_ServeRequests(void)
         if ((r & MCP_REQ_UPDATE_DISCARD) != 0u)
             cmd_update_discard(McpWork_Cmd(), sha4); /* M6d: only the page's X sets it; S2: only for the file it showed */
         if ((r & MCP_REQ_UPDATE_USE) != 0u)
-            cmd_update_use(McpWork_Cmd(), sha4);     /* M6d: the swap; the next boot loads the new module */
+        {
+            if (McpMain_SwapBegin()) /* UPD-SWAP: false = the console is going off; the staged file stays for the next start */
+            {
+                cmd_update_use(McpWork_Cmd(), sha4); /* M6d: the swap; the next boot loads the new module */
+                McpMain_SwapEnd();
+            }
+        }
     }
     if ((r & MCP_REQ_DISABLE) != 0u)
     {
@@ -792,17 +909,19 @@ void McpMain_ServeRequests(void)
     }
 }
 
-/* PLAN 4.4: stop the stream, end the bulk job, close sockets, miniSocExit, free any arena. mcp_net does all of that
- * when it sees the stop flag; this waits for it up to two seconds and goes on either way (Luma is ending). */
-void Mcp_OnPreTerm(void)
+void McpSwap_Nap(void)
 {
-    if (g_inert != 0u)
-        return; /* nothing was started */
-    McpArm_DisarmAll(true); /* PLAN 4.4: before the sockets close and miniSocExit; Rosalina's main thread may wait here */
-    g_stop = 1u;
-    if (g_work_event != 0)
-        (void)svcSignalEvent(g_work_event);
-    McpNet_Wake();
-    (void)McpNet_Join(PRETERM_WAIT_NS);
-    (void)McpStream_Join(PRETERM_WAIT_NS); /* N9: mcp_enc sees the stop within 5 ms */
+    svcSleepThread(10000000ll);
 }
+
+bool McpMain_SwapBegin(void)
+{
+    return McpSwap_Begin(&g_stop);
+}
+
+void McpMain_SwapEnd(void)
+{
+    McpSwap_End();
+}
+
+#include "mcp_preterm.inc" /* Mcp_OnPreTerm and, with the switch, gap_wait: in their own file so the host test compiles them alone (AU3b2) */

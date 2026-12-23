@@ -40,8 +40,8 @@ if TYPE_CHECKING:  # link.client reaches screens.image, which this module is imp
     from threeds_mcp.link import client as link
     from threeds_mcp.link.detect import Detection
 
-Requested = Literal["auto", "link", "stock"]
-ROUTES = ("auto", "link", "stock")
+Requested = Literal["auto", "link", "ftp", "stock"]
+ROUTES = ("auto", "link", "ftp", "stock")
 
 _REASON_OF_CODE: dict[str, Reason] = {
     "not_paired": Reason.LINK_NOT_PAIRED, "inert": Reason.LINK_INERT, "bad_key": Reason.LINK_BAD_KEY,
@@ -55,6 +55,12 @@ RETRY_FAST = frozenset({"unreachable", "no_route", "lost", "busy", "local_networ
 RETRY_SLOW = frozenset({"not_paired", "bad_key", "protocol"})
 REDETECT_FAST_S = 10.0
 REDETECT_SLOW_S = 30.0
+# FTP-PLAN 3.1: before FTP is chosen, an "inert" or "refused" detection this old is detected again (the sets above do not change:
+# the tidy watchers read them too).
+FTP_REDETECT_S = 30.0
+FTP_REDETECT_CODES = frozenset({"inert", "refused"})
+# FTP-PLAN 3.4: a refused, unanswered or non-ftpd port 5000 is remembered this long.
+FTP_NO_MEMORY_S = 10.0
 
 # What the plan asks of n3ds_status (PROTOCOL.md 8.1), by group: the STATUS fields each group needs. A group is "not reported
 # yet" until the payload holds every one of its fields whole. "module_headroom" is not a group: the manifest, not STATUS
@@ -82,10 +88,16 @@ def not_reported_yet(status: frames.Status) -> list[str]:
 class RouteDecision:
     """The road one call takes. ``refusal`` is set when the call must end as REFUSED with nothing sent."""
 
-    route: str  # "link" or "stock"
+    route: str  # "link", "stock" or "ftp" (the caller named it; nothing else answers "ftp" here)
     requested: str
     note: str = ""
     refusal: ToolResult | None = None
+
+    @property
+    def try_ftp(self) -> bool:
+        """True when FTP may be the road of this call: it was named, or ``auto`` found the link is not the road (FTP-PLAN 3.1).
+        Whether port 5000 really answers, and whether changes are allowed, is for ``FtpLook`` and ``ftp_standing`` to say."""
+        return self.requested == "ftp" or (self.requested == "auto" and self.route != "link")
 
 
 def check_requested(requested: object) -> str:
@@ -103,7 +115,10 @@ def _refuse_link(detection: Detection, tool: str) -> ToolResult:
 
 
 def decide(requested: str, detection: Detection | None, *, bit: int | None, link_only: bool, tool: str) -> RouteDecision:
-    """The table above. Pure: no I/O, no clock."""
+    """The table above. Pure: no I/O, no clock. ``requested="ftp"`` is answered ``ftp`` for every tool, link-only or not; the look at
+    port 5000 and ``ftp_standing`` are the caller's (FTP-PLAN 3.1, 3.3)."""
+    if requested == "ftp":
+        return RouteDecision("ftp", requested)
     if requested == "stock":
         if link_only:
             return RouteDecision("stock", requested, refusal=refused(Reason.BAD_ARGUMENT, f"{tool} has no stock route"))
@@ -129,6 +144,96 @@ def decide(requested: str, detection: Detection | None, *, bit: int | None, link
     return RouteDecision("link", requested)
 
 
+# What the link said decides what FTP may do (FTP-PLAN 3.1 table). Codes of ``link/detect.py``.
+_FTP_ALLOWED_CODES = frozenset({"unreachable", "no_route", "lost", "local_network_blocked", "inert"})
+_FTP_NOT_PROVEN_CODES = frozenset({"bad_key", "busy", "version", "protocol", "refused"})
+NOT_PROVEN_NOTE = "FTP cannot prove which console this is"
+
+
+@dataclass(frozen=True)
+class FtpStanding:
+    """What FTP may do, by what the link said (FTP-PLAN 3.1 and 4.7). ``look`` False: no look at all (no address, or nothing detected).
+    ``changes`` False: a change is REFUSED ``ftp_not_proven`` and ``why`` says which row. ``read_note`` is carried by a read."""
+
+    look: bool
+    changes: bool
+    why: str = ""
+    read_note: str = ""
+
+
+def ftp_standing(detection: Detection | None, *, holds_key: bool, consoles: int = 1) -> FtpStanding:
+    """The table of FTP-PLAN 3.1, plus the two-consoles rule of 4.7. Pure: no I/O, no clock. ``holds_key``: this Mac holds a link key
+    for the console; ``consoles``: how many consoles are configured. A code that is not listed is treated as not proven."""
+    if detection is None or detection.code == "no_host":
+        return FtpStanding(False, False, "no address to look at" if detection is not None else "the link was not detected yet")
+    if detection.route == "link" or detection.code in _FTP_ALLOWED_CODES:
+        changes, why = True, ""
+    elif detection.code == "not_paired" and not holds_key:
+        changes, why = True, ""
+    elif detection.code == "not_paired":
+        changes, why = False, "this Mac holds a link key for this console but the console says it is not paired: it may be another console"
+    else:
+        changes, why = False, f"the link answered {detection.code or 'unexpectedly'} and not as this console should: FTP cannot prove it is the same one"
+    note = "" if changes else NOT_PROVEN_NOTE
+    if consoles >= 2:
+        changes, why, note = False, "two or more consoles are configured: FTP cannot prove which one it reached", NOT_PROVEN_NOTE
+    return FtpStanding(True, changes, why, note)
+
+
+class FtpLook:
+    """What the last look at port 5000 found (FTP-PLAN 3.4): the memory of the one look at a silent listener and of a "no".
+
+    ``now`` is the clock; ``answers`` returns a value that changes when the link's or the debugger's answer changes (a silent
+    listener is looked at again then); ``pushing`` says an FBI push of this server is open to the console (no look at all)."""
+
+    def __init__(self, now: Callable[[], float], *, answers: Callable[[], object] = lambda: None,
+                 pushing: Callable[[], bool] = lambda: False) -> None:
+        self._now = now
+        self._answers = answers
+        self._pushing = pushing
+        self._no_until = 0.0
+        self._silent = False
+        self._silent_answers: object = None
+        self._found: bool | None = None  # what the last look found: True ftpd, False not, None no look yet
+        self.looks = 0  # counted for tests and status: how many looks were allowed
+
+    def pushing(self) -> bool:
+        """True while this server has an FBI push open to the console."""
+        return self._pushing()
+
+    def may_look(self, forced: bool) -> bool:
+        """True when a look at port 5000 may be made now. Never while a push is open; ``forced`` (``route="ftp"``) looks again
+        otherwise, even at a silent listener or inside the 10 s of a remembered "no"."""
+        if self._pushing():
+            return False
+        if forced:
+            return True
+        if self._now() < self._no_until:
+            return False
+        return not (self._silent and self._answers() == self._silent_answers)
+
+    def record(self, kind: str) -> None:
+        """Remember a look: ``found``, ``unreachable``, ``not_ftpd`` or ``silent`` (the ``Fault`` kinds of the client)."""
+        self.looks += 1
+        self._found = kind == "found"
+        if kind == "found":
+            self._no_until, self._silent = 0.0, False
+        elif kind in ("unreachable", "not_ftpd"):
+            self._no_until = self._now() + FTP_NO_MEMORY_S
+        elif kind == "silent":
+            self._silent, self._silent_answers = True, self._answers()
+
+    @property
+    def found(self) -> bool | None:
+        """True when the last look found ftpd, False when it found nothing like it, None before any look."""
+        return self._found
+
+    @property
+    def silent(self) -> bool:
+        """True when the last look found a listener that stayed silent."""
+        return self._silent
+
+
 class RouteTable:
     """The last detection, and when to detect again. ``detector`` is a blocking call that returns a ``Detection`` (None: no
     detection is possible, as in a server with no console address; every ``auto`` call is then stock)."""
@@ -150,6 +255,16 @@ class RouteTable:
         self._arm_check_due = True  # the next STATUS is the first since a loss (or since the server started): look for a leftover arm
         self.arm_notice: str | None = None  # M5-1 B: words for the user when a service the link started is still on after a loss
         self._notice_unshown = False  # the notice was made and no tool result has carried it yet (S3)
+        self._ftp: tuple[FtpLook, str] | None = None  # the FTP look and the words ``describe`` shows when it found ftpd
+
+    def attach_ftp(self, look: FtpLook, notice: str) -> None:
+        """Let ``describe`` report what ``look`` last found, with ``notice`` (the FTP runner calls this when it is built)."""
+        self._ftp = (look, notice)
+
+    def _describe_ftp(self, data: dict[str, Any]) -> None:
+        """Add the ``ftp`` entry when the last look found ftpd. Reads the memory of that look only: it never connects."""
+        if self._ftp is not None and self._ftp[0].found:
+            data["ftp"] = {"found": True, "notice": self._ftp[1]}
 
     @property
     def detection(self) -> Detection | None:
@@ -222,9 +337,30 @@ class RouteTable:
             return age >= REDETECT_FAST_S
         return found.code in RETRY_SLOW and age >= REDETECT_SLOW_S
 
+    def _ftp_detect_due(self) -> bool:
+        """FTP-PLAN 3.1: before FTP is chosen, nothing detected yet, or an ``inert``/``refused`` answer older than 30 s, is detected
+        again. Pure: reads the cache and the clock."""
+        if self._detector is None:
+            return False
+        found = self._detection
+        if found is None:
+            return True
+        return found.route == "stock" and found.code in FTP_REDETECT_CODES and self._now() - found.at >= FTP_REDETECT_S
+
+    def ftp_change_detect_due(self) -> bool:
+        """FTPFIX m6: a change asked over ``ftp`` goes to whatever answers at the console's address, so a cached "link" answer older than
+        ``FTP_REDETECT_S`` is not trusted. Pure: reads the cache and the clock."""
+        found = self._detection
+        return self._detector is not None and found is not None and found.route == "link" and self._now() - found.at >= FTP_REDETECT_S
+
+    async def redetect_for_ftp_change(self) -> None:
+        """Detect again (in a worker thread) when :meth:`ftp_change_detect_due`; the caller is a forced FTP change about to start."""
+        if self.ftp_change_detect_due():
+            await anyio.to_thread.run_sync(self.refresh)
+
     async def resolve(self, requested: str, *, bit: int | None = None, link_only: bool = False, tool: str) -> RouteDecision:
         """Decide the road for one call that is starting. Detects first when ``redetect_due`` (a loss, or an old cached no)."""
-        if self.redetect_due():
+        if self.redetect_due() or (requested in ("auto", "ftp") and self._ftp_detect_due()):
             await anyio.to_thread.run_sync(self.refresh)
         return decide(requested, self._detection, bit=bit, link_only=link_only, tool=tool)
 
@@ -248,6 +384,7 @@ class RouteTable:
                                 "redetect_due": self.redetect_due(), "lost_why": self._lost_why}  # fmt: skip
         if found is None:
             data["note"] = "the link has not been looked for yet" if self._detector else "no console address: stock only"
+            self._describe_ftp(data)
             return data
         code, note = found.code, found.note
         if code == "no_route" and self._lan_host is not None and self._lan_check is not None and self._lan_check(self._lan_host):
@@ -293,6 +430,7 @@ class RouteTable:
                     data["radio_off_count"] = s.radio_count
             else:
                 data["radio"] = "not on this console"
+        self._describe_ftp(data)
         return data
 
 

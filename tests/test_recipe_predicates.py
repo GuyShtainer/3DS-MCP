@@ -146,3 +146,139 @@ def test_csv_count_errors():
     assert "no complete header" in pred.check_log(CSV_Y, no_header).text
     ragged = pred.log_region(HEADER + b"1,1,Y\n1,1,Y,down\n", "file", None)
     assert pred.check_log(CSV_Y, ragged).ok  # the short row cannot be matched to the header and is ignored
+
+
+# ---- AT5a: the number check (T17) ------------------------------------------------------------------
+FPS_LOG = b"".join(
+    f"t {i} fps {v} slider 40\n".encode() for i, v in enumerate(["5.0", "29.8", "30", "29.6", "30.2", "1.5"])
+)
+
+
+def _num(**spec):
+    spec.setdefault("after", "fps ")
+    spec.setdefault("op", ">=")
+    spec.setdefault("value", 29)
+    return {"number": spec}
+
+
+def _fps(check):
+    return pred.check_log(check, pred.log_region(FPS_LOG, "file", None))
+
+
+def test_t17_all_needs_the_skips_to_drop_the_disturbed_edges():
+    assert not _fps(_num()).ok  # the first and last values are bad
+    bad = _fps(_num())
+    assert bad.observed == 5.0
+    assert _fps(_num(skip_first=1, skip_last=1)).ok
+
+
+def test_t17_any_and_last():
+    assert _fps(_num(which="any", op="<", value=2)).ok  # 1.5 is under 2
+    assert not _fps(_num(which="any", op="<", value=2, skip_last=1)).ok
+    last = _fps(_num(which="last", op="<", value=2))
+    assert last.ok and last.observed == 1.5
+    last = _fps(_num(which="last", skip_last=1))
+    assert last.ok and last.observed == 30.2
+
+
+def test_t17_no_line_nothing_left_and_a_line_without_a_number_are_false():
+    none = _fps(_num(after="zzz "))
+    assert not none.ok and "no line" in none.text
+    left = _fps(_num(skip_first=3, skip_last=3))
+    assert not left.ok and "nothing left" in left.text
+    assert not _fps(_num(skip_first=6)).ok
+    data = FPS_LOG + b"t 7 fps off slider 40\n"
+    res = pred.check_log(_num(skip_first=1, skip_last=0, value=0), pred.log_region(data, "file", None))
+    assert not res.ok and "no number" in res.text
+    skipped = pred.check_log(_num(skip_first=1, skip_last=1, op=">", value=0), pred.log_region(b"fps x\nfps 3\nfps y\n", "file", None))
+    assert skipped.ok  # bad lines inside the skipped ones do not matter
+
+
+def test_t17_the_first_place_of_the_text_counts_and_negatives_read():
+    region = pred.log_region(b"a fps -4.5 fps 99\n", "file", None)
+    res = pred.check_log(_num(op="<", value=0), region)
+    assert res.ok and res.observed == -4.5
+
+
+# ---- AT-FIX1 M3, m5, m15: a number followed by something that makes it another number is no number --------------------
+def _line(text: str, **spec):
+    return pred.check_log(_num(after="state ", **spec), pred.log_region(f"state {text}\n".encode(), "file", None))
+
+
+@pytest.mark.parametrize(
+    "text", ["0x2", "1e5", "29abc", "30,5", "1.2.3", "5-30", "12_3", "7x", "2E3", "40ms"],
+)
+def test_m3_a_figure_with_more_after_it_is_never_read_by_its_front_part(text):
+    res = _line(text, op="==", value=int(text[0]) if text[0] != "4" else 40)
+    assert not res.ok and "not a plain number" in res.text, (text, res)
+    assert not _line(text, op="<=", value=100).ok
+
+
+@pytest.mark.parametrize(("text", "want"), [("0", 0), ("0 ", 0), ("60.", 60), ("60, then", 60), ("-4.5)", -4.5), ("3 ms", 3)])
+def test_m3_a_figure_that_ends_cleanly_still_reads(text, want):
+    res = _line(text, op="==", value=want)
+    assert res.ok and res.observed == want, (text, res)
+
+
+def test_m5_a_figure_of_thousands_of_digits_is_a_false_check_not_an_error():
+    res = _line("9" * 4400, op=">", value=0)
+    assert not res.ok and "not a plain number" in res.text
+
+
+def test_m15_all_looks_at_every_line_not_the_first_only():
+    log = pred.log_region(b"fps 30\nfps 30\nfps 12\nfps 30\n", "file", None)
+    res = pred.check_log(_num(op=">=", value=29), log)
+    assert not res.ok and res.observed == 12
+    assert pred.check_log(_num(op=">=", value=12), log).ok
+
+
+# ---- AT5b.2, T16: the check of a hold on its samples at 500 and 1500 ms ----------------------------------------------
+def _rows(first, second, **second_extra):
+    def row(ms, value):
+        return {"ms": ms, "kind": "read", "during": True, "values": {"g_x": {"type": "u32", "value": value}}}
+
+    return [row(500, first), {**row(1500, second), **second_extra}]
+
+
+@pytest.mark.parametrize("first, second, op, value, want", [
+    (5, 9, "changed", None, True), (5, 9, "same", None, False),
+    (5, 5, "changed", None, False), (5, 5, "same", None, True),
+    (5, 9, ">=", 9, True), (9, 5, ">=", 9, False),
+    ("00ff", "00fe", "changed", None, True),
+])
+def test_t16_a_hold_check_on_two_samples(first, second, op, value, want):
+    check = {"symbol": "g_x", "op": op, **({} if value is None else {"value": value})}
+    assert pred.check_samples(check, _rows(first, second)).ok is want
+
+
+@pytest.mark.parametrize("extra", [{"during": False}, {"error": "no answer"}])
+@pytest.mark.parametrize("op", ["changed", "same"])
+def test_t16_a_sample_outside_the_hold_or_failed_does_not_count(extra, op):
+    got = pred.check_samples({"symbol": "g_x", "op": op}, _rows(5, 9, **extra))
+    assert not got.ok and "no sample inside the hold" in got.text
+
+
+NAN = float("nan")
+
+
+@pytest.mark.parametrize("first, second, op, value", [
+    (NAN, NAN, "changed", None), (1.0, NAN, "changed", None), (NAN, NAN, "same", None), (5.0, NAN, "!=", 0.0), (5.0, 5.0, "!=", NAN),
+])
+def test_a_nan_on_either_side_is_false_and_says_so(first, second, op, value):
+    got = pred.check_samples({"symbol": "g_x", "op": op, **({} if value is None else {"value": value})}, _rows(first, second))
+    assert not got.ok and "not a number" in got.text, got.text
+    assert pred.compare("!=", NAN, 0.0) is False and "not a number" in pred.check_memory({"op": "!=", "value": 0.0}, NAN).text
+
+
+def test_a_hold_check_without_samples_is_false():
+    assert not pred.check_samples({"symbol": "g_x", "op": "==", "value": 0}, []).ok
+
+
+# ---- AT5b.3 (ruling m4): a smallest number of lines ------------------------------------------------------------------
+@pytest.mark.parametrize("count, want", [(7, False), (8, True)])
+def test_min_lines_counts_the_lines_left_after_the_skips(count, want):
+    check = {"number": {"after": "fps ", "op": ">=", "value": 29, "skip_first": 2, "skip_last": 2, "min_lines": 4}}
+    got = pred.check_log(check, pred.log_region(b"fps 30\n" * count, "file", None))
+    assert got.ok is want
+    if not want:
+        assert got.text == "3 line(s) left, 4 needed"

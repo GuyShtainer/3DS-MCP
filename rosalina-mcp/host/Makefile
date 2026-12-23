@@ -23,6 +23,9 @@ BUILD := build$(if $(filter 1,$(SAN)),-san,)
 # M1a-2: policy, journal, replace sequences
 TESTS += test_policy test_journal test_fsseq
 
+# AU1a: the update trial pair (record, boot decision, apply with undo, rollback, timer) over the in-memory card
+TESTS += test_trial test_trial_walk
+
 # M1s-1: shot core and fake console (host/plat_posix.c is the host side of plat.h's screens, time, random, sockets)
 TESTS += test_pixfmt test_session test_shot test_fakeconsole
 
@@ -40,7 +43,7 @@ TESTS += test_stream test_shot_jpeg
 TESTS += test_shot_speed test_shot_speed_rel
 
 # M2-1: the start-up decisions, the ini's values for the link, the boot.log line, the random fallback's mixing
-TESTS += test_autostart test_autostart_old
+TESTS += test_autostart test_autostart_old test_autostart_off
 
 # M2-2: the network reasons and release timer, the MCP page's lines and keys
 TESTS += test_page
@@ -63,11 +66,21 @@ TESTS += test_touchnav test_touchnav_one
 TESTS += test_arm test_arm_off
 
 # LF-1: launching and closing an SD application (the fake launcher is in plat_posix.c) and the build without MCP_LAUNCH
-TESTS += test_app test_app_off test_app_glue
+TESTS += test_app test_app_off test_app_glue test_trial_glue test_early_glue
+# MCP_APP_CLOSE (a debug build only, never a release): the same two test files with the switch on, so the core is tested both ways;
+# the fake console is built with it too (a compile check of its --app-home-route and --app-close-stuck)
+TESTS += test_app_close test_app_glue_close
+
+# UPD-SWAP: the module file swap guard (src/glue/mcp_swap.h)
+TESTS += test_swap
+# AU3b2: Mcp_OnPreTerm and gap_wait (src/glue/mcp_preterm.inc), with the guard and without
+TESTS += test_preterm test_preterm_off
+# AU2a: the build without MCP_AUTO_UPDATE (every console set until AU3) answers 0x52 and 0x53 UNSUPPORTED, clears capability bit 16, keeps STATUS at 136 (120 without the radio)
+TESTS += test_update_off test_update_off_nr test_update_nokey
 
 .PHONY: test clean tsan bench
-test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
-	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || { echo "FAIL $$t: exit $$?"; exit 1; }; done
+test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole $(BUILD)/fakeconsole_close $(BUILD)/fakeconsole_au
+	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole $(BUILD)/fakeconsole_au; else $(BUILD)/$$t; fi || { echo "FAIL $$t: exit $$?"; exit 1; }; done
 	@echo "host tests green"
 
 $(BUILD)/%: %.c | $(BUILD)
@@ -98,11 +111,16 @@ $(BUILD)/test_ini: test_ini.c ../src/core/ini.c ../src/core/numtext.c $(M1A1_H) 
 $(BUILD)/test_page: test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/numtext.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/numtext.c ../src/core/lists.c
 
-$(BUILD)/test_autostart: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
+# AU3a: the delay and the self-check live in bootgate.c with MCP_AUTO_UPDATE and in autostart.c without it, so every target that
+# links autostart.c links bootgate.c too (empty without the switch), and test_autostart runs in both forms
+AUTOSTART_SRC := ../src/core/autostart.c ../src/core/bootgate.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
+$(BUILD)/test_autostart: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_autostart.c $(AUTOSTART_SRC)
+$(BUILD)/test_autostart_off: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -UMCP_AUTO_UPDATE -o $@ test_autostart.c $(AUTOSTART_SRC)
 # the same test with the Old consoles switch on (MULTI-CONSOLE 5.1 item 1): family 0 goes on to the version tests
-$(BUILD)/test_autostart_old: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
+$(BUILD)/test_autostart_old: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c $(AUTOSTART_SRC)
 $(BUILD)/test_sense_probe: test_sense_probe.c ../src/core/sense_probe.c ../src/core/sense_probe.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_sense_probe.c ../src/core/sense_probe.c
 $(BUILD)/test_lists: test_lists.c ../src/core/lists.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
@@ -114,8 +132,14 @@ $(BUILD)/test_policy: test_policy.c ../src/core/policy.c ../src/core/policy.h ..
 $(BUILD)/test_journal: test_journal.c ../src/core/journal.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_journal.c ../src/core/journal.c plat_mem.c
 
-$(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c plat_mem.c
+$(BUILD)/test_fsseq: test_fsseq.c ../src/core/trial.c ../src/core/trial.h plat_trial.c plat_trial.h ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/trial.c plat_trial.c plat_mem.c
+
+$(BUILD)/test_trial: test_trial.c ../src/core/trial.c ../src/core/trial.h ../src/core/sha256.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_trial.c ../src/core/trial.c ../src/core/sha256.c plat_mem.c
+
+$(BUILD)/test_trial_walk: test_trial_walk.c ../src/core/trial.c ../src/core/trial.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_trial_walk.c ../src/core/trial.c
 
 # M1s-1
 M1S1_CORE := ../src/core/numtext.c ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
@@ -124,7 +148,9 @@ M1S1_CORE += ../src/core/cmd_title.c ../src/core/cia.c plat_am.c
 M1S1_CORE += ../src/core/cmd_app.c
 # M5-1: the peer filter of ARM (its body is behind MCP_ARM, the build without it links none of it)
 M1S1_CORE += ../src/core/arm_filter.c
-M1S1_DEPS := $(M1S1_CORE) plat_am.h plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
+# AU2a (A2-1): the update trial (behind MCP_AUTO_UPDATE) and its host card, plat_trial.c: TrialFs_* over plat_mem. test_trial keeps its own definitions
+M1S1_CORE += ../src/core/trial.c plat_trial.c
+M1S1_DEPS := $(M1S1_CORE) plat_trial.h ../src/core/trial.h plat_am.h plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
 ifeq ($(OS),Windows_NT)
 M1S1_LIBS := -lws2_32
 endif
@@ -136,8 +162,10 @@ M1S1_LIBS += -lm
 # S2-1: the lossless coder; the shot core calls it only when built with MCP_LOSSLESS, so every target that links it defines that
 M1S1_CORE += ../src/core/lossless.c
 M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
-CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO -DMCP_LAUNCH
-$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
+CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO -DMCP_LAUNCH -DMCP_AUTO_UPDATE
+# AU2a: the host key of the build (a fixed test value; build.sh passes the real one on the console build)
+CFLAGS += -DMCP_FROZEN_KEY_A=0x11223344u -DMCP_FROZEN_KEY_B=0x55667788u
+$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole fakeconsole_au): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_radio: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_radio_lock: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
@@ -198,17 +226,57 @@ M1S1_CORE_NOAPP := $(filter-out ../src/core/cmd_app.c,$(M1S1_CORE))
 $(BUILD)/test_app_off: CFLAGS += -UMCP_LAUNCH
 $(BUILD)/test_app_off: test_app_off.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app_off.c $(M1S1_CORE_NOAPP) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# AU2a (A2-1): no trial.c, no host card, switch off on every object (the global CFLAGS carry -DMCP_AUTO_UPDATE)
+M1S1_CORE_NOAU := $(filter-out ../src/core/trial.c plat_trial.c,$(M1S1_CORE))
+$(BUILD)/test_update_off: CFLAGS += -UMCP_AUTO_UPDATE
+$(BUILD)/test_update_off: test_update_off.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_update_off.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_update_nokey: CFLAGS += -UMCP_FROZEN_KEY_A -UMCP_FROZEN_KEY_B -DUPD_NOKEY
+$(BUILD)/test_update_nokey: test_update.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_update.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_update_off_nr: CFLAGS += -UMCP_AUTO_UPDATE -UMCP_RADIO
+$(BUILD)/test_update_off_nr: test_update_off.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_update_off.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_app: test_app.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_app_close: CFLAGS += -DMCP_APP_CLOSE
+$(BUILD)/test_app_close: test_app.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_app.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_app_glue_close: CFLAGS += -DMCP_APP_CLOSE
+$(BUILD)/test_app_glue_close: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
+$(BUILD)/fakeconsole_close: CFLAGS += -DMCP_APP_CLOSE -DMCP_JPEG_FORCE32
+$(BUILD)/fakeconsole_close: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # LF-2B: the console glue mcp_app.c compiled on the host against a model of the debugger contexts and PM (glue_stub/)
+# AU3a: the frozen card side of the trial (src/glue/mcp_trial.c) over a model of libctru FS
+$(BUILD)/test_trial_glue: test_trial_glue.c ../src/glue/mcp_trial.c ../src/glue/mcp_frozen.h glue_stub/3ds.h ../src/core/trial.h ../src/core/sha256.c | $(BUILD)
+	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_trial_glue.c ../src/core/sha256.c
+# AU3b: the frozen early file (src/glue/mcp_early.c) over a model of libctru and Luma, with the real trial.c over the in-memory card for G18 and G31
+$(BUILD)/test_early_glue: test_early_glue.c ../src/glue/mcp_early.c ../src/glue/mcp_frozen.h glue_stub/3ds.h glue_stub/MyThread.h glue_stub/menu.h glue_stub/utils.h glue_stub/input_redirection.h glue_stub/gdb/server.h glue_stub/pmdbgext.h ../src/core/trial.c ../src/core/trial.h ../src/core/sha256.c ../src/core/bootgate.c ../src/core/bootgate.h plat_trial.c plat_trial.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_early_glue.c ../src/core/trial.c ../src/core/sha256.c ../src/core/bootgate.c plat_trial.c plat_mem.c
 $(BUILD)/test_app_glue: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
+$(BUILD)/test_swap: test_swap.c ../src/glue/mcp_swap.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_swap.c
+$(BUILD)/test_preterm: test_preterm.c ../src/glue/mcp_preterm.inc ../src/glue/mcp_swap.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_preterm.c
+$(BUILD)/test_preterm_off: test_preterm.c ../src/glue/mcp_preterm.inc ../src/glue/mcp_swap.h | $(BUILD)
+	$(CC) $(CFLAGS) -UMCP_AUTO_UPDATE -o $@ test_preterm.c
 $(BUILD)/test_title: test_title.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_title.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# AU2a: the fake console stays without MCP_AUTO_UPDATE: it is today's release, and the Mac decoder reads STATUS of 120 or 136 bytes (frames.py), test_shot.py expects 136
+$(BUILD)/fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# AU2b: the second fake console, the one that runs trials: the same source with the switch on, the build number a variable (fake_build.h),
+# and no MCP_LAUNCH, as the console's auto set has none (no cmd_app.c, HELLO without capability bit 15, STATUS bytes 94 to 101 all 0xFF)
+$(BUILD)/fakeconsole_au: CFLAGS += -DMCP_AUTO_UPDATE -DMCP_BUILD_NUMBER=g_fake_build -include fake_build.h -DMCP_FROZEN_KEY_A=0x11223344u -DMCP_FROZEN_KEY_B=0x55667788u -UMCP_LAUNCH
+$(BUILD)/fakeconsole_au: fakeconsole.c fake_build.h $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE_NOAPP) plat_posix.c plat_mem.c $(M1S1_LIBS)
 
 # M8a. The vendored sources are compiled inside jpeg.c (it includes jpegenc.inl), so they are dependencies too.
 JPEG_SRC := ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/pixfmt.c ../src/core/pixfmt.h ../src/core/crc32.c ../src/core/crc32.h $(wildcard ../src/vendor/jpegenc/*)

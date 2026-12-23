@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The start-up decisions, see autostart.h.
  */
+#include "small.h"
 #include "autostart.h"
 
 #include <string.h>
 
+#ifndef MCP_AUTO_UPDATE /* with it, bootgate.c holds these bodies (AU3a) */
 void autodelay_init(AutoDelay *d, uint32_t now_ms)
 {
     if (d == NULL) {
@@ -48,6 +50,7 @@ AutoSelf auto_selfcheck(uint32_t version, uint32_t commit, int64_t family, uint3
     }
     return AUTO_SELF_OK;
 }
+#endif /* MCP_AUTO_UPDATE */
 
 AutoWhy auto_decide(const AutoIn *in)
 {

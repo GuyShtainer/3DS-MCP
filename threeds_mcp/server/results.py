@@ -248,6 +248,30 @@ class Reason(str, Enum):
     GUARD_NO_CONSOLE = "guard_no_console"  # REFUSED: the guard does not list this console id; nothing sent
     GUARD_HOST_MISMATCH = "guard_host_mismatch"  # REFUSED: the guard's host digest for this console differs from the server's
     BULK_BUSY = "bulk_busy"  # REFUSED: another bulk job holds bulk.lock
+    CLOSE_FROM_HOME = "close_from_home"  # REFUSED: a close sent from here leaves HOME's card stale; the human closes the app from HOME (LF-CLOSE)
+    MODULE_UPDATE_OFF = "module_update_off"  # REFUSED: the agent may not start a module update (AU4d)
+    # FTP-F2a (FTP-PLAN 4.4): the FTP road of the file tools.
+    FTP_UNREACHABLE = "ftp_unreachable"  # REFUSED: nothing on port 5000 greeted like ftpd; nothing was changed
+    FTP_LOGIN = "ftp_login"  # REFUSED: ftpd did not accept the login (or the login settings are unusable); nothing was changed
+    FTP_LOST = "ftp_lost"  # FAILED: the FTP connection was lost or the time ran out; the effect of a read is none
+    FTP_ERROR = "ftp_error"  # FAILED: ftpd answered with an error (its number is in the data)
+    FTP_UNSETTLED = "ftp_unsettled"  # UNKNOWN (latches): a change over FTP could not be proven either way
+    FTP_NOT_PROVEN = "ftp_not_proven"  # REFUSED: the link or the console set cannot prove FTP is talking to this console; no change sent
+
+
+#: LF-CLOSE (LAUNCH-FIX-PLAN 4.4): the one text of every refusal of a close, and the question a caller asks the person (FIX1 step 1).
+CLOSE_FROM_HOME_TEXT = (
+    "close it from HOME: press HOME, then tap Close and confirm "
+    "(a close sent from here leaves HOME's card stale and the app freezes when reopened)"
+)
+#: CLOSE-SWITCH part B: what a direct ``n3ds_kill`` says after a close that was proven by a fresh process list (the card HOME shows is not proven).
+CLOSED_CARD_TEXT = (
+    "the app's process is gone (fresh process list); HOME's card may be stale: close the card from HOME before opening the app again"
+)
+#: CLOSE-SWITCH part B: the module answered the close with its POLICY refusal, so this module build has the close switched off.
+MODULE_CLOSE_OFF_TEXT = "this module build has the close switched off: " + CLOSE_FROM_HOME_TEXT
+#: LF-CLOSE FIX1 (D): what a reply says when a tool wanted the test app closed and nobody closed it.
+APP_MAY_STILL_RUN_TEXT = "the test app may still run on each console: press HOME, tap Close, confirm"
 
 
 @dataclass(frozen=True)

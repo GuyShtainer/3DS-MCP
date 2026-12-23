@@ -19,9 +19,13 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from threeds_mcp.config import DEFAULT_COMBO
 from threeds_mcp.files.paths import canonical, is_under
 from threeds_mcp.files.paths import key as path_key
+from threeds_mcp.gdb.tools import peek_length
 from threeds_mcp.guard import LEASE_MAX_MINUTES
+from threeds_mcp.input._rules import forbidden_combos, held_set, refuse_combo
+from threeds_mcp.input.samples import held_spans, parse_samples
 from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.schema import (
     GDB_KILL,
@@ -37,11 +41,14 @@ from threeds_mcp.recipes.schema import (
 from threeds_mcp.recipes.steps import (
     ADVANCES,
     FSMATRIX_NAME,
+    HOLD_SAME_OPS,
     LITERAL_MAX,
     STEP_TYPES,
 )
+from threeds_mcp.script import step_from_dict
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_REPLY_MARGIN_S,
+    CLOSE_ASK_TIMEOUT_S,
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_WAIT_S,
     LEASE_MARGIN_S,
@@ -52,6 +59,7 @@ from threeds_mcp.server.deadlines import (
 )
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.groups import TOOL_GROUP, Group
+from threeds_mcp.server.results import Refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.testapp import TEST_APP_TITLE_ID
 
@@ -307,6 +315,12 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
             raise RecipeError("invalid", f"{ctx.where(step)}: wait_global needs a value unless op is changed")
         _wait_checks(ctx, step, ctx.symbols[p["name"]], p.get("op", "eq"), p.get("value", 0))
         return [("n3ds_wait_for_global", args)], 0.0
+    if do == "wait_value":
+        return [("n3ds_wait_value", _wait_value_args(ctx, step))], 0.0
+    if do == "hold":
+        return [("n3ds_hold", _hold_args(ctx, step))], 0.0
+    if do == "home_back":
+        return [("n3ds_home_and_back", {"app": app, **_only(p, "away_s")})], 0.0
     if do == "override":
         return [("n3ds_probe_override", {"app": app, "values": dict(p["values"])})], 0.0
     if do == "override_clear":
@@ -424,6 +438,83 @@ def _wait_checks(ctx: _Context, step: Step, symbol: Any, op: str, value: int) ->
         raise RecipeError("mismatch", f"{ctx.where(step)}: the value does not fit {symbol.name}'s {size} byte(s)")
 
 
+def _wait_value_args(ctx: _Context, step: Step) -> dict[str, Any]:
+    """The arguments of ``n3ds_wait_value``, refused at plan time where the tool would refuse them after the launch: a symbol
+    that is no integer, no ``value`` (unless ``op`` is ``changed``), a value outside the type's own range. ``already_ok`` is
+    the runner's key and is never sent."""
+    p = step.params
+    symbol, op = _symbol(ctx, step, p["name"]), p.get("op", "eq")
+    if symbol.type not in _INT_TYPES:
+        raise RecipeError(
+            "mismatch",
+            f"{ctx.where(step)}: wait_value takes an integer symbol; {symbol.name} is {symbol.type}. Use instead: a hold with "
+            "check op changed or same on the block, or expect_memory, or sleep and then expect_log",
+        )
+    if op != "changed":
+        if "value" not in p:
+            raise RecipeError("invalid", f"{ctx.where(step)}: wait_value needs a value unless op is changed")
+        bits, signed = int(symbol.type[1:]), symbol.type.startswith("i")
+        low, high = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+        if not low <= p["value"] <= high:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the value does not fit {symbol.name}'s {symbol.type} ({low} to {high})")
+    return {"app": ctx.manifest.name, **_only(p, "name", "op", "value", "timeout_s", "poll_ms")}
+
+
+def _plan_combos() -> tuple[frozenset[str], ...]:
+    """The tool's forbidden combos. With no readable console.toml only the default one: the tool itself refuses then."""
+    try:
+        return forbidden_combos()
+    except Refused:
+        return forbidden_combos(lambda: DEFAULT_COMBO)
+
+
+def _readable(ctx: _Context, step: Step, symbol: Any) -> None:
+    """``n3ds_hold``'s own size rule, so a symbol it cannot read is refused before the launch."""
+    try:
+        peek_length(symbol.type or "bytes", symbol.size)
+    except ValueError as exc:
+        raise RecipeError("invalid", f"{ctx.where(step)}: {symbol.name}: {exc}") from None
+
+
+def _hold_args(ctx: _Context, step: Step) -> dict[str, Any]:
+    """The arguments of ``n3ds_hold``. ``check`` is the runner's key and is never sent. The samples are parsed with the
+    tool's own rules; a checked symbol must be read in a sample (in two for ``changed`` and ``same``)."""
+    p = step.params
+    total = sum(item["ms"] for item in p["steps"])
+    limit = int(ctx.manifest.max_hold_ms)
+    if limit and total > limit:
+        raise RecipeError("mismatch", f"{ctx.where(step)}: the steps add up to {total} ms; the manifest's max_hold_ms is {limit}")
+    try:
+        samples = parse_samples(p["samples"], total) if "samples" in p else ()
+    except Refused as exc:
+        raise RecipeError("invalid", f"{ctx.where(step)}: {exc.text}") from None
+    script = [step_from_dict(item) for item in p["steps"]]
+    try:
+        for index, one in enumerate(script):
+            refuse_combo(index, held_set(one), _plan_combos())
+    except Refused as exc:
+        raise RecipeError("invalid", f"{ctx.where(step)}: {exc.text}") from None
+    spans = held_spans(script)
+    if not spans:
+        raise RecipeError("invalid", f"{ctx.where(step)}: nothing is held in these steps")
+    for number, sample in enumerate(samples, start=1):
+        if not any(first <= sample.ms <= last for first, last in spans):
+            held = ", ".join(f"{first}-{last} ms" for first, last in spans)
+            raise RecipeError("invalid", f"{ctx.where(step)}: sample {number} at {sample.ms} ms lies in no held stretch (held: {held})")
+        for name in sample.read:
+            _readable(ctx, step, _symbol(ctx, step, name))
+    check = p.get("check")
+    if check:
+        symbol = _symbol(ctx, step, check["symbol"])
+        need = 2 if check["op"] in HOLD_SAME_OPS else 1
+        have = sum(1 for sample in samples if symbol.name in sample.read)
+        if have < need:
+            raise RecipeError("invalid", f"{ctx.where(step)}: check {check['op']} needs {symbol.name} in at least {need} read sample(s), not {have}")
+        if need == 1:
+            _compatible(ctx, step, symbol, check)
+    return {"app": ctx.manifest.name, **_only(p, "steps", "samples")}
+
+
 def _compatible(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any]) -> None:
     """The check's operator and value fit the symbol's declared type (``n3ds_peek`` decodes with it)."""
     kind, op = symbol.type, check["op"]
@@ -460,8 +551,8 @@ def _guard_question(ctx: _Context, step: Step) -> str:
     """What the step may ask at the guard (PLAN 4.6.2)."""
     if step.do == "context" and (step.params["name"] in ("home", "fbi_main_0") or not ctx.flags("gdb_attach")):
         return f"n3ds_context {step.params['name']} asks you to confirm in the guard window"
-    if step.do == "home":
-        return "n3ds_home asks you to confirm in the guard window (the home context)"
+    if step.do in ("home", "home_back"):
+        return f"{STEP_TYPES[step.do].tools[0]} asks you to confirm in the guard window (the home context)"
     if step.do == "ask_human":
         return "asks you: " + step.params["say"]
     if step.do == "threedsx":
@@ -736,6 +827,9 @@ def _price(step: Step, calls: list[PlannedCall], extra: float) -> float:
     if step.do in ALTERNATIVE_CALLS:
         return max(c.budget_s for c in calls)
     budget = sum(c.budget_s for c in calls) + extra
+    if step.do == "close" and not step.final:  # LF-CLOSE FIX1 A: a refused main close asks the person once (timeout + margin), then runs once more.
+        # A finally close is priced as before: its question is asked only from the time the finally has left (the finally is capped at 300 s).
+        budget += sum(c.budget_s for c in calls) + CLOSE_ASK_TIMEOUT_S + ASK_HUMAN_REPLY_MARGIN_S
     if step.do == "ask_human":
         budget += float(step.params.get("timeout_s", ASK_HUMAN_TIMEOUT_DEFAULT_S)) + ASK_HUMAN_REPLY_MARGIN_S
         if step.params.get("drops_link"):

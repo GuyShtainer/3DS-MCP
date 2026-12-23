@@ -6,7 +6,7 @@ app still in front from R2, InputRedirection on).  Exit 0 all lines pass, 1 a li
 It sends HELLO, AUTH and STATUS over the link and the guard's ``status`` op, nothing else.  It reads the machine lock file without
 taking the lock, and refuses before any frame when another live process holds it (that process's connection would be replaced;
 checked only while the lock is held: an idle MCP server has released it, and its link connection is then replaced, which is
-harmless because the server re-detects).  The latch line reads the guard's latch only, not the server's ``latch-pending`` record.
+harmless because the server re-detects).  The latch line is the guard's own answer; the guard reads both latch records (``latch.json`` and ``latch-pending.json``) again.
 The running title is shown only as "none" or "an app is open", never its id.
 """
 from __future__ import annotations
@@ -48,8 +48,8 @@ FIX_APP = "bring the test app to the front (HOME, touch the app, resume)"
 FIX_STATUS = "STATUS did not carry this field: the image is older than the sheet; ask the Mac"
 FIX_CONFIG = "write the console's address into the Mac's console.toml (the Mac does this)"
 FIX_GUARD = "start the guard window with the Mac's line"
-FIX_BOUND = "in the guard window press `b`, then `y` (after an MCP restart press `h`, then `y`)"
-FIX_LEASE = "in the guard window press `g`, type the minutes, then `y`"
+FIX_BOUND = "in the guard window press `g`, type the minutes, then Enter: that binds and grants (or `b`, then `y`)"
+FIX_LEASE = "in the guard window press `g`, type the minutes, then Enter"
 FIX_LATCH = "in the guard window press `c`, then `y` (only after the Mac says the reason is understood)"
 
 

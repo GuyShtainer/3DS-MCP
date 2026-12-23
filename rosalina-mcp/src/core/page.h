@@ -14,6 +14,9 @@
 #include "ini.h"
 #include "lists.h"
 #include "radio.h"
+#ifdef MCP_AUTO_UPDATE
+#include "trial.h"
+#endif
 
 #define PAGE_COLS 50u /* the 6x10 font on the 320 px bottom screen: about 50 columns (PLAN 8.1) */
 
@@ -79,9 +82,37 @@ size_t page_line_pair(int paired, int row, uint32_t ip, const char *code, int ha
 #define PAGE_A_RADIO 4      /* PG_RADIO_OFF / PG_RADIO_RETRY: A turns the radio on now */
 #define PAGE_A_RADIO_WAIT 5 /* PG_RADIO_OFF while ASSOC / SETTLE: A does nothing */
 #define PAGE_A_UPDATE 6 /* a staged update is waiting: A uses it (page_key: PA_UPDATE_USE) */
+#ifdef MCP_AUTO_UPDATE
+#define PAGE_A_TRIAL 7 /* a trial record exists: A keeps the new module (page_key: PA_TRIAL_KEEP); before the update and damaged modes */
+#endif
 size_t page_line_keys(int a_mode, int row, char *out, size_t cap);
 /* M6d: the rows 0 to 2 that replace the key legend while an update is staged ("Update ready: mcp-N, sha 1a2b3c4d" and the keys). */
 size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *out, size_t cap);
+
+#ifdef MCP_AUTO_UPDATE
+/* AU1b: the trial and auto-update lines. Same rules as the other line functions (padded to PAGE_COLS, 0 when cap is too small).
+ * page_line_trial: one line for the trial: the note if there is one, else the state. secs is the seconds left of the timer (TRIAL_SECS_NONE =
+ * no timer); reason is a TRIAL_RES_* code for ROLLBACK_OWED and ROLLED_BACK and a TRIAL_STUCK_* code for STUCK, else ignored.
+ * page_line_trial_keys: row 0 and 1 of the keys while a trial record exists; A is named only when keep_ok, X only when back_ok.
+ * page_line_auto: row 0 "Auto update:  on|off", row 1 the key for the other value and the way out. */
+#define PAGE_NOTE_RESTART 1u /* the old module's file is back, the restart did not happen */
+#define PAGE_NOTE_CARD 2u    /* the last keep or go back was not done; never shown over a stuck trial */
+typedef struct {
+    uint8_t open;    /* a record exists: trial mode */
+    uint8_t state;   /* TrialState */
+    uint8_t reason;
+    uint8_t keep_ok; /* A may keep */
+    uint8_t back_ok; /* X may go back */
+    uint8_t note;    /* PAGE_NOTE_*, 0 = none */
+    uint16_t secs;
+} PageTrial;
+/* AU3c: what the page shows of a trial, from the 18 STATUS bytes, the record's verdict (a TrialVerdict) and whether a record exists.
+ * back_ok says only that the state allows it; the caller clears it when no good copy of the old build is on the card. */
+void page_trial_view(const uint8_t st[TRIAL_STATUS_LEN], unsigned verdict, int open, PageTrial *o);
+size_t page_line_trial(const PageTrial *t, char *out, size_t cap);
+size_t page_line_trial_keys(int keep_ok, int back_ok, int row, char *out, size_t cap);
+size_t page_line_auto(int on, int row, char *out, size_t cap);
+#endif
 
 /* ---- presets (SELECT) ---- */
 #define PAGE_PRESETS 4u
@@ -90,6 +121,11 @@ int page_preset_of(const McpIni *ini);
 /* The preset after the one the ini has now (a custom ini goes to preset 0); sets allow_write, allow_install, allow_delete. */
 void page_preset_next(McpIni *ini);
 const char *page_preset_name(unsigned preset);
+#ifdef MCP_AUTO_UPDATE
+/* 1 when page_preset_next would give the ini more than it has now (a permission that is off turns on, or delete goes off < own < any
+ * upward); NULL counts as widening. The page asks for a real press only then. */
+int page_preset_widens(const McpIni *ini);
+#endif
 
 /* ---- the folder list (R) ---- */
 /* Lines of the list: the two defaults, then each granted folder. Returns the line count (2 + grants). */
@@ -102,6 +138,9 @@ size_t page_folder_line(const GrantList *g, uint32_t i, char *out, size_t cap);
 #define PAGE_K_B 0x002u
 #define PAGE_K_SELECT 0x004u
 #define PAGE_K_R 0x100u
+#ifdef MCP_AUTO_UPDATE
+#define PAGE_K_L 0x200u
+#endif
 #define PAGE_K_X 0x400u
 #define PAGE_K_Y 0x800u
 
@@ -119,6 +158,14 @@ typedef enum {
     PA_UPDATE_USE,     /* A while an update is ready (PLAN 6.4) */
     PA_UPDATE_DISCARD, /* X while an update is ready */
     PA_RADIO_ON        /* A in PG_RADIO_OFF / PG_RADIO_RETRY: turn the radio on now (the glue sets the plat request bit) */
+#ifdef MCP_AUTO_UPDATE
+    ,
+    PA_AUTO,           /* L: open the auto-update view; B or L in it: close it */
+    PA_AUTO_SET,       /* A in the auto view: flip auto_update (turning it on needs a real press) */
+    PA_TRIAL_KEEP,     /* A while a trial record exists: keep the new module */
+    PA_TRIAL_BACK,     /* X in trial mode, only when trial_back_ok: go back to the old module */
+    PA_NOT_PHYSICAL    /* the key needs a real press and did not get one: draw "Press it on the console itself", do nothing */
+#endif
 } PageAct;
 
 typedef struct {
@@ -128,12 +175,27 @@ typedef struct {
     int update_ready;
     int folder_view;
     uint8_t radio_settle; /* PG_RADIO_OFF in ASSOC or SETTLE: A does nothing */
+#ifdef MCP_AUTO_UPDATE
+    uint8_t phys;          /* the key was pressed on the console itself: 0 no (the default, so a caller that forgets it is refused), 1 yes, 2 the register cannot be read */
+    uint8_t input_free;    /* 1 = the link has no input armed (so with phys 2 a real hand is the only source left); 0 = armed, or not set: with phys 2 the press is refused */
+    uint8_t trial;         /* a trial record exists: trial mode */
+    uint8_t trial_keep_ok; /* A may keep; 0 = not now, or not set: A does nothing */
+    uint8_t trial_back_ok; /* a good copy of the record's old build is on the card: X may go back */
+    uint8_t auto_view;     /* the auto-update view is open */
+    uint8_t auto_on;       /* McpIni.auto_update now */
+    uint8_t preset_no_widen; /* 1 = !page_preset_widens(ini) now (this preset only narrows); 0 = it widens, or not set: it needs a real press */
+#endif
 } PageKeyIn;
 
 /* One key press (one bit; if several are set, A wins, then X, Y, SELECT, R, B). Inert: only B. Folder list: only B and R,
  * both leave it. An update ready: A and X answer it and nothing else but B. A damaged settings file: A resets and nothing
  * else but B acts (a preset on a damaged file would widen it). */
 PageAct page_key(const PageKeyIn *in, uint32_t pressed);
+/* With MCP_AUTO_UPDATE: page_key first finds the act, then, for an act that needs a real press (PA_UPDATE_USE, PA_TRIAL_KEEP,
+ * PA_TRIAL_BACK, PA_NEWCODE, PA_ENABLE, PA_RESET, PA_PRESET unless preset_no_widen, PA_AUTO_SET when it turns auto on), returns PA_NOT_PHYSICAL
+ * unless phys is 1 (or 2 with input_free 1). It looks only at the final act, so nothing falls through to another one. In trial mode
+ * (in->trial, after the radio states): A keep (trial_keep_ok), X go back (trial_back_ok), B back, nothing else. L opens the auto view where SELECT
+ * works (not inert, in the folder list, damaged, update or trial mode); in it A = PA_AUTO_SET, B or L = PA_AUTO, nothing else. */
 /* The one rule for A and its legend (B1): RESET on a damaged file, else OFF while the link runs (checked before enabled, so A never
  * starts over a live link), else START when enabled, else ON. page_key maps it: RESET, DISABLE, START, ENABLE. An update ready
  * takes A first in page_key. */

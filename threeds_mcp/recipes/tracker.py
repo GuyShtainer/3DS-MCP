@@ -56,6 +56,11 @@ class AppTracker:
             if do == "threedsx" and sent_state:
                 self.host_run = True
             return
+        if do == "home_back":  # OK proved the same run is in front again; anything else that was sent may have left it anywhere
+            if sent_state:
+                self.launch_or_input = True
+                self.state = "running" if cls == "OK" else "unknown"
+            return
         if do in INPUT_STEPS:
             if sent_state:
                 self.launch_or_input = True

@@ -176,11 +176,21 @@ async def test_a_slot_that_never_settles_is_unknown_and_latched_without_delaying
     assert got.cls is ResultClass.UNKNOWN and d.slots["n1"].gate.latched and not d.slots["n2"].gate.latched
 
 
-async def test_the_two_consoles_run_at_once_not_one_after_the_other():
-    d = dispatcher(delays={"n1": 0.4, "n2": 0.4})
-    started = time.monotonic()
-    await d.call(spec_of("n3ds_neutral", Kind.SAFETY), {}, None, "u")
-    assert time.monotonic() - started < 0.7
+async def test_the_two_consoles_run_at_once_not_one_after_the_other(monkeypatch):
+    d = dispatcher()
+    inside: list[str] = []
+    both = anyio.Event()
+
+    async def meets_the_other(self, name, kwargs, tool_use_id=None, token=None):  # noqa: ANN001, ANN202
+        inside.append(self.cid)
+        if len(inside) == 2:
+            both.set()
+        await both.wait()  # one after the other: the first never leaves, and its budget ends it
+        return self.result
+
+    monkeypatch.setattr(FakeRegistry, "invoke", meets_the_other)
+    got = await d.call(spec_of("n3ds_neutral", Kind.SAFETY, 20.0), {}, None, "u")
+    assert got.cls is ResultClass.OK and sorted(inside) == ["n1", "n2"]
 
 
 # ------------------------------------------------------------------------------------------------ the token and the link proof
@@ -259,3 +269,13 @@ def test_the_console_context_is_scoped():
     with using_console("n2"):
         assert current_console_id() == "n2"
     assert current_console_id() == "n1"
+
+
+# ------------------------------------------------------------------------------------------------ CLOSE-SWITCH part B: the by_client marker
+async def test_the_marker_is_true_only_for_the_direct_call_and_false_for_every_other_caller():
+    """``Dispatcher.call(by_client=True)`` (the MCP tool function) marks its one token; a runner's plain ``call`` leaves it False."""
+    d = dispatcher(("n1",))
+    await d.call(spec_of("n3ds_kill"), {}, None, "u1", by_client=True)
+    await d.call(spec_of("n3ds_kill"), {}, None, "u2")
+    marks = [token.by_client for _, token, _ in d.slots["n1"].registry.calls]
+    assert marks == [True, False]

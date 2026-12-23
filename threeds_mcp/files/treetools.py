@@ -96,7 +96,8 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         'sha1  relative path' lines (sha1sum format); the copy is refused if the folder does not match it. Returns a job id at once;
         poll n3ds_job_status. Files already on the card with the same SHA-256 are skipped and a part file is continued, so the same
         call made again resumes a copy that paused or was cancelled. The job ends with a read-back proof of every file and writes
-        tree-report.json to the run folder when a run is open (without one, no report or manifest is written). Refused up front for a bad name, low space, a low battery, input or the debugger armed."""
+        tree-report.json to the run folder when a run is open (without one, no report or manifest is written). Refused up front for a bad name, low space, a low battery, input or the debugger armed.
+        A save of an app (every save path in its manifest, kept copies too, a folder that holds one, a `.sav`) is not changed while that app runs."""
         if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
             return held
         if (running := registry.running()) is not None:
@@ -122,6 +123,10 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
             return refused(Reason.BAD_ARGUMENT, f"the folder does not match the hash list: {_shown(mismatch)}")
         if names := bad_names(plan, target, lambda p: link_files.mac_refusal("write", p, None)):
             return refused(Reason.PATH_POLICY, f"names that cannot be copied to {target}: {_shown(names)}")
+        # every file the copy would write, not the folder: a copy beside a save is harmless. The copy refuses a debugger
+        # switched on by hand, so "switch the debugger on" is no way out here.
+        await link_files.check_saves(session, "save-file folder copy", *(f"{target.rstrip('/')}/{f.rel}" for f in plan.files),
+                                     off_fix="copy the save files one by one with n3ds_put")
         manifest = _write_manifest(run_folder(), plan, target)
 
         disarmed: list[int] = []  # the ARM bits the link stopped before the walls spoke: a refusal after that is FAILED (S5)
@@ -171,8 +176,11 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
                       f"{result.to_send} bytes to send", job_id=job.job_id, files=len(plan.files), bytes=plan.total_bytes,  # type: ignore[union-attr]
                       to_send=result.to_send, sd_folder=target, manifest=manifest, route="link")  # type: ignore[union-attr]
 
-        return await runner.run(session, "n3ds_tree_put", f"tree_put {target}", call, decision=decision, render_with=done,
-                                margin_s=FILE_MARGIN_S)
+        result = await runner.run(session, "n3ds_tree_put", f"tree_put {target}", call, decision=decision, render_with=done,
+                                  margin_s=FILE_MARGIN_S)
+        if disarmed and disarmed[0]:
+            session.debugger_was_released()  # a later save check in this session (n3ds_reset_to) must ask for the debugger again
+        return result
 
     async def n3ds_job_status(job_id: str = "") -> ToolResult:
         """Say how a folder copy is going: state (running, done, failed, paused, cancelled or unknown), files done, bytes, rate,

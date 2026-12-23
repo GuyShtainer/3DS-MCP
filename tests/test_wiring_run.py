@@ -17,7 +17,7 @@ import anyio
 import pytest
 
 from tests.fakes.clock import FakeClock
-from tests.fakes.files import FakeLister, FakeVFileStub
+from tests.fakes.files import FakeVFileStub
 from tests.server_helpers import PRESS, Harness, build, console_specs
 from threeds_mcp.config import state_dir
 from threeds_mcp.files.records import run_record_reader
@@ -143,7 +143,7 @@ async def test_a_queued_console_call_counts_as_in_flight(isolated_env):
 # ---------------------------------------------------------------- lane F reads through run.records()
 def sdfiles(rig, store: RunStore, stub: FakeVFileStub) -> SdFiles:
     return SdFiles("127.0.0.1", manifests=rig.manifests, run=store, gdb=rig.gdb, calibration=rig.console.calibration,
-                   connect=stub.connect, read_paths=lambda: (), lister=FakeLister(), pause_s=0.0,
+                   connect=stub.connect, read_paths=lambda: (), pause_s=0.0,
                    record_reader=run_record_reader(store))  # fmt: skip
 
 

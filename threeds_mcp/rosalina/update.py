@@ -9,6 +9,7 @@ see that the page offers the file just sent. Exit code: 0 staged and offered, 1 
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
@@ -19,6 +20,13 @@ from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina import install
 from threeds_mcp.server import latchfiles
+from threeds_mcp.server.consolehold import TerminalClosed, console_hold, signals_held, stop_signals_raise
+from threeds_mcp.server.machinelock import MachineLock
+
+TRIAL_TEXT = ("a module update is still being tried on the console; nothing was replaced. Wait for it to end, or open the MCP "
+              "page: A keeps this module, X goes back.")
+BUSY_TEXT = "the console is busy with another job; an update staged earlier is unchanged; try again."
+
 
 def run_update(
     out: TextIO,
@@ -30,9 +38,12 @@ def run_update(
     link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
     latch_dir: Path | None = None,
     console_id: str | None = None,
+    held_lock: MachineLock | None = None,
 ) -> int:
     """Check the build file on this Mac, send it as SELF_UPDATE and report. ``latch_dir`` and ``console_id`` are the console's own
-    state folder and id (``--console``); None is today's single state folder and ``n1``."""
+    state folder and id (``--console``); None is today's single state folder and ``n1``. The console's machine lock is taken for the
+    whole run and nothing is sent at a set latch or a console held elsewhere (exit 2). A caller that already holds the lock passes it as
+    ``held_lock``: a second lock in the same process would refuse its own caller."""
     if target is None:
         print("3ds-mcp rosalina update: no link key is stored; pair first (`3ds-mcp pair`), or use `rosalina install`.", file=err)
         return 2
@@ -44,14 +55,28 @@ def run_update(
     short = build.sha256[:8]
     number = build.build_number  # from MANIFEST-release.json; the console only shows it (the SHA binds the file)
     label = f"mcp-{number}" if number else "this build"
+    with console_hold(latch_dir or state_dir(), held_lock) as refusal:
+        if refusal is not None:
+            print(f"3ds-mcp rosalina update: {refusal}", file=err)
+            if "locked after" in refusal:
+                print("3ds-mcp rosalina update: `3ds-mcp rosalina update --settle` works while it is locked and tells what the "
+                      "console has.", file=err)
+            return 2
+        with stop_signals_raise():
+            return _stage(out, err, target, build, label, short, number, link_factory, latch_dir, console_id)
+
+
+def _stage(out, err, target, build, label, short, number, link_factory, latch_dir, console_id) -> int:
+    """Send the build and report; the caller holds the console's lock."""
     try:
         with link_factory(target) as lk:
             ops = FsOps(lk)
             _before(err, ops.status())
             settled = ops.self_update(build.data, number)
             after = ops.status() if settled.kind is ResultKind.OK else None
-    except KeyboardInterrupt:  # the human cut the settle short; the request may have gone out, so latch (safe side)
-        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir, console_id)
+    except KeyboardInterrupt as exc:  # the human cut the settle short; the request may have gone out, so latch (safe side)
+        what = "a closed Terminal or a stop signal" if isinstance(exc, TerminalClosed) else "Ctrl-C"
+        return _unknown(err, "interrupted", f"the run was interrupted ({what}) while the answer was awaited.", latch_dir, console_id)
     if settled.kind is ResultKind.OK:
         if not _offered(err, after, build.sha256):
             return 1
@@ -68,11 +93,24 @@ def run_update(
         print(f"3ds-mcp rosalina update: the console had no work arena ({settled.code}): shut the Rosalina menu (no arena is "
               f"taken while it is open) and run again. An update staged earlier is unchanged.", file=err)
         return 1
+    if settled.kind is ResultKind.FAILED and settled.code == "trial":
+        print(f"3ds-mcp rosalina update: {TRIAL_TEXT}", file=err)
+        return 1
+    if settled.kind is ResultKind.FAILED and settled.code == "busy":
+        print(f"3ds-mcp rosalina update: {BUSY_TEXT}", file=err)
+        return 1
     if settled.kind is ResultKind.FAILED:
-        print(f"3ds-mcp rosalina update: the console did not stage it ({settled.code}): {settled.message} The staged "
-              f"file is deleted; the installed module is unchanged.", file=err)
+        # the console deletes the staged file only for a module it refused (bad_module) and for an upload that was cut
+        deleted = " The staged file is deleted; the installed module is unchanged." if _stage_deleted(settled) else ""
+        print(f"3ds-mcp rosalina update: the console did not stage it ({settled.code}): {settled.message}{deleted}", file=err)
         return 1
     return _unknown(err, settled.code, settled.message, latch_dir, console_id)
+
+
+def _stage_deleted(settled) -> bool:
+    """True when the console removed the half or refused file: a ``bad_module`` answer, or an upload that was cut (settled by a
+    question about the op, not by an ERR reply). Any other ERR reply leaves an earlier stage as it was."""
+    return settled.code == "bad_module" or settled.proof != "console_reply"
 
 
 def _before(err: TextIO, settled) -> None:
@@ -102,10 +140,12 @@ def _offered(err: TextIO, settled, sha256: str) -> bool:
 
 def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None, console_id: str | None = None) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
+        with signals_held():
+            latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
-    print(f"3ds-mcp rosalina update: UNKNOWN ({code}): {message} Look at the console's MCP page: it shows \"Update ready\" "
-          f"only for a file that passed its read-back. {latched}", file=err)
+    with contextlib.suppress(OSError):  # a closed Terminal: the latch is already written
+        print(f"3ds-mcp rosalina update: UNKNOWN ({code}): {message} Look at the console's MCP page: it shows \"Update ready\" "
+              f"only for a file that passed its read-back. {latched}", file=err)
     return 1

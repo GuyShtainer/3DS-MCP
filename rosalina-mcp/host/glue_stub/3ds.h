@@ -35,4 +35,46 @@ void svcSleepThread(s64 ns);
 void srvSetBlockingPolicy(bool block);
 Result srvGetServiceHandle(Handle *h, const char *name);
 Result PMAPP_TerminateTitle(u64 titleId, s64 timeout);
+/* AU3a: what src/glue/mcp_trial.c touches (the card, the lock, the tick, the reset) */
+#define R_SUMMARY(r) (((r) >> 21) & 0x3F)
+#define RS_NOTFOUND 4
+typedef enum { PATH_INVALID = 0, PATH_EMPTY = 1, PATH_BINARY = 2, PATH_ASCII = 3 } FS_PathType;
+typedef struct {
+    FS_PathType type;
+    u32 size;
+    const void *data;
+} FS_Path;
+typedef u64 FS_Archive;
+typedef enum { ARCHIVE_SDMC = 9 } FS_ArchiveID;
+#define FS_OPEN_READ 1u
+#define FS_OPEN_WRITE 2u
+#define FS_OPEN_CREATE 4u
+#define FS_WRITE_FLUSH 1u
+FS_Path fsMakePath(FS_PathType type, const void *path);
+Result FSUSER_OpenFileDirectly(Handle *out, FS_ArchiveID archiveId, FS_Path archivePath, FS_Path filePath, u32 openFlags, u32 attributes);
+Result FSUSER_OpenArchive(FS_Archive *archive, FS_ArchiveID id, FS_Path path);
+Result FSUSER_CloseArchive(FS_Archive archive);
+Result FSUSER_RenameFile(FS_Archive srcArchive, FS_Path srcPath, FS_Archive dstArchive, FS_Path dstPath);
+Result FSUSER_DeleteFile(FS_Archive archive, FS_Path path);
+Result FSFILE_Read(Handle handle, u32 *bytesRead, u64 offset, void *buffer, u32 size);
+Result FSFILE_Write(Handle handle, u32 *bytesWritten, u64 offset, const void *buffer, u32 size, u32 flags);
+Result FSFILE_GetSize(Handle handle, u64 *size);
+Result FSFILE_Flush(Handle handle);
+Result FSFILE_Close(Handle handle);
+typedef s32 LightLock;
+void LightLock_Init(LightLock *lock);
+void LightLock_Lock(LightLock *lock);
+void LightLock_Unlock(LightLock *lock);
+u64 svcGetSystemTick(void);
+#define SYSCLOCK_ARM11 268111856ull
+Result APT_HardwareResetAsync(void);
+/* AU3b: what src/glue/mcp_early.c touches (the self-check, the event, the result of the PM call, the thread attribute) */
+#define CTR_ALIGN(m) __attribute__((aligned(m)))
+#define MAKERESULT(level, summary, module, desc) \
+    ((Result)((((u32)(level) & 0x1Fu) << 27) | (((u32)(summary) & 0x3Fu) << 21) | (((u32)(module) & 0xFFu) << 10) | ((u32)(desc) & 0x3FFu)))
+#define RL_TEMPORARY 26
+#define RM_PM 15
+typedef enum { RESET_ONESHOT = 0, RESET_STICKY = 1, RESET_PULSE = 2 } ResetType;
+Result svcCreateEvent(Handle *event, ResetType reset_type);
+Result svcGetSystemInfo(s64 *out, u32 type, s32 param);
 #endif

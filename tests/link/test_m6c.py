@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.fakes.screens import make_screen_rig
 from tests.link._shared import KEY as FAKE_KEY
 from tests.link.scripted import status_payload
@@ -592,7 +593,7 @@ def test_the_registry_runs_one_job_at_a_time_and_finds_the_newest(scanned):
 
 # ---- the streamed upload and the job over the real console core -----------------------------------------------------------------------
 def open_link(fake) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, fake.port), clock=link.Clock(SCALE), io_timeout=10.0)
+    return link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, fake.port), clock=WaitClock(SCALE), io_timeout=10.0)
 
 
 @pytest.fixture
@@ -722,7 +723,7 @@ class Rig:
         self.links: list[link.Link] = []
 
         def factory(t):
-            lk = link.Link(t, clock=link.Clock(5.0), io_timeout=10.0)  # a slow scale: the tool budget is in clock seconds
+            lk = link.Link(t, clock=WaitClock(5.0), io_timeout=10.0)  # a slow scale: the tool budget is in clock seconds
             self.links.append(lk)
             return lk
 
@@ -1375,8 +1376,8 @@ def test_n8_a_server_exit_with_no_job_or_a_job_that_ends_in_time_latches_nothing
     job = new_job(plan, sd, clock)
     t.jobs.start(job)
     assert sd.inside.wait(10)
-    sd.release.set()  # the write answers once cancelled, well inside the wait
-    assert t.wiring.shutdown_jobs(wait_s=5.0) is None
+    threading.Thread(target=lambda: job._stop.wait(10) and sd.release.set(), daemon=True).start()  # the write answers once cancelled
+    assert t.wiring.shutdown_jobs(wait_s=30.0) is None  # it returns as soon as the job has ended
     assert job.state == "cancelled" and not t.rig.guard.pending
 
 

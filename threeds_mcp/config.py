@@ -3,8 +3,12 @@
 Every program reads its locations from ``THREEDS_MCP_CONFIG_DIR``, ``THREEDS_MCP_STATE_DIR``
 and ``THREEDS_MCP_GUARD_SOCK`` when set (defaults ``~/.config/3ds-mcp``,
 ``~/.local/state/3ds-mcp``, ``<state>/guard.sock``). ``console.toml`` holds ``host``,
-``combo``, ``denylist``, ``read_paths``, ``put_sources``, (optional) ``tools`` and (optional) ``recipe_dirs``; it is read with ``tomllib`` and
+``combo``, ``denylist``, ``read_paths``, ``put_sources``, (optional) ``tools`` and (optional) ``recipe_dirs``, (optional) ``list_scope`` and ``list_roots`` (what ``ls`` may list; a bad value falls back to ``"read"``); it is read with ``tomllib`` and
 written by a tiny stdlib-only writer. The combo is data the tool reads, never something it sets.
+
+The top-level key ``app_close = true`` (read once at server start, off when missing) lets a direct ``n3ds_kill`` close an app through a debug module build
+that has the close switched on; no writer sets it and a rewrite keeps the line. The known fault: the app ends but HOME keeps its card, and the app can freeze
+when opened again, so close the card from HOME first.
 """
 
 from __future__ import annotations
@@ -147,6 +151,11 @@ def console_toml_path(console_id: str | None = None) -> Path:
     return console_config_dir(console_id or current_console_id()) / "console.toml"
 
 
+LIST_SCOPES = ("read", "roots", "all")
+DEFAULT_LIST_SCOPE = "roots"
+DEFAULT_LIST_ROOTS = ("sdmc:/3ds", "sdmc:/cias", "sdmc:/3ds-mcp")
+
+
 @dataclass(frozen=True)
 class ConsoleConfig:
     """The contents of ``console.toml``."""
@@ -167,6 +176,13 @@ class ConsoleConfig:
     """Extra folders of recipes (Phase 4), e.g. ``recipe_dirs = ["/srv/app/3ds-mcp/recipes"]``: a user-written list of
     absolute host directories, each holding ``<app>/<name>.toml``. Only the type is checked here; a relative or unsafe
     entry is skipped, with a reason, by ``threeds_mcp.recipes.loader`` (never a crash)."""
+    list_scope: str = DEFAULT_LIST_SCOPE
+    """What ``ls`` may list: ``"read"`` (only readable trees), ``"roots"`` (also ``list_roots``) or ``"all"`` (the whole card).
+    The never-list set always wins. A value that is not one of ``LIST_SCOPES`` gives ``"read"`` and a ``list_note``."""
+    list_roots: tuple[str, ...] = DEFAULT_LIST_ROOTS
+    """The folders ``ls`` may list under scope ``"roots"``, one ``sdmc:/...`` entry each."""
+    list_note: str = ""
+    """Not a file key: names the ``list_*`` key that was malformed and ignored (empty when both were fine)."""
 
 
 def validate_host(host: str) -> str:
@@ -330,8 +346,25 @@ def read_console_config(path: Path | None = None, *, console_id: str | None = No
     recipe_dirs = data.get("recipe_dirs", [])
     if not isinstance(recipe_dirs, list) or not all(isinstance(item, str) for item in recipe_dirs):
         raise ConfigError(f"{target}: recipe_dirs must be a list of strings")
+    list_scope, list_roots, list_note = _list_settings(data)
     return ConsoleConfig(validate_host(host), combo, denylist, tuple(read_paths), tuple(put_sources), _tools_text(data),
-                         tuple(recipe_dirs))
+                         tuple(recipe_dirs), list_scope, list_roots, list_note)
+
+
+def _list_settings(data: dict[str, object]) -> tuple[str, tuple[str, ...], str]:
+    """``(scope, roots, note)`` from the two list keys. Never raises: a typo must not make the host unreadable, so a bad
+    scope or bad roots give scope ``"read"`` (the narrow one) and a note naming the key."""
+    scope = data.get("list_scope", DEFAULT_LIST_SCOPE)
+    roots = data.get("list_roots", list(DEFAULT_LIST_ROOTS))
+    notes = []
+    if not isinstance(scope, str) or scope not in LIST_SCOPES:
+        notes.append(f"list_scope must be one of {', '.join(LIST_SCOPES)}")
+        scope = "read"
+    if not isinstance(roots, list) or not all(isinstance(item, str) for item in roots):
+        notes.append("list_roots must be a list of strings")
+        roots = list(DEFAULT_LIST_ROOTS)
+        scope = "read"
+    return scope, tuple(roots), "; ".join(notes)
 
 
 def _tools_text(data: dict[str, object]) -> str | None:
@@ -368,6 +401,33 @@ def read_tools_key(path: Path | None = None) -> str | None:
     except tomllib.TOMLDecodeError as exc:
         raise ToolsKeyUnreadable(f"{target.name} is not valid TOML") from exc
     return _tools_text(data)
+
+
+APP_CLOSE_NOT_BOOL_NOTE = "app_close is not true or false: the close stays off"
+APP_CLOSE_UNREADABLE_NOTE = "console.toml cannot be read: the close stays off"
+
+
+def read_app_close(path: Path | None = None) -> tuple[bool, str]:
+    """The top-level ``app_close`` key of ``console.toml`` as ``(on, note)``; never raises. No file or no key: ``(False, "")``;
+    ``true`` or ``false``: that value and no note; any other value (``1`` is not ``true``), an unreadable file or bad TOML:
+    ``(False, note)`` with a note that names neither the path nor the value. Off is the answer to every doubt."""
+    target = path or console_toml_path()
+    try:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, ""
+    except (OSError, UnicodeDecodeError):
+        return False, APP_CLOSE_UNREADABLE_NOTE
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False, APP_CLOSE_UNREADABLE_NOTE
+    if "app_close" not in data:
+        return False, ""
+    value = data["app_close"]
+    if isinstance(value, bool):
+        return value, ""
+    return False, APP_CLOSE_NOT_BOOL_NOTE
 
 
 def env_tools() -> str | None:

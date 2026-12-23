@@ -9,6 +9,7 @@ import time
 import anyio
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.fakes.screens import make_screen_rig
 from tests.link.scripted import Conn, ScriptedConsole, status_payload
 from threeds_mcp.config import state_dir
@@ -67,7 +68,7 @@ def closed_port() -> int:
 
 
 def detect_at(port, key=KEY):
-    return detect("127.0.0.1", port, key, clock=link.Clock(SCALE), io_timeout=10.0)
+    return detect("127.0.0.1", port, key, clock=WaitClock(SCALE), io_timeout=10.0)
 
 
 def det(route="link", code="", caps=CAPS_ALL):
@@ -178,8 +179,8 @@ def test_a_link_only_tool_has_no_stock_route():
 async def test_table_detects_again_only_after_a_loss():
     runs = []
     table = RouteTable(lambda: runs.append(1) or det(), lambda: 0.0)
-    assert (await table.resolve("auto", tool="t")).route == "stock"  # nothing detected yet
-    table.refresh()
+    # FTP-F2a (FTP-PLAN 3.1): nothing detected yet is detected first, because FTP is never chosen on "not known"
+    assert (await table.resolve("auto", bit=1, tool="t")).route == "link" and len(runs) == 1
     assert (await table.resolve("auto", bit=1, tool="t")).route == "link" and len(runs) == 1
     table.mark_lost("test")
     await table.resolve("auto", bit=1, tool="t")
@@ -229,7 +230,7 @@ class Rig:
         target = link.LinkTarget("127.0.0.1", KEY, console.port)
 
         def factory(t):
-            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)
+            lk = link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0)
             self.links.append(lk)
             return lk
 
@@ -297,9 +298,9 @@ async def test_reboot_waits_the_full_120_clock_seconds(make, isolated_env):
 
     scenario0, _ = reboot_scenario()
     rig = rig_for(make(scenario), isolated_env)
-    start = link.Clock(SCALE).now()
+    start = WaitClock(SCALE).now()
     text = await rig.text("n3ds_reboot")
-    clocks.append(link.Clock(SCALE).now() - start)
+    clocks.append(WaitClock(SCALE).now() - start)
     assert "UNKNOWN" in text and clocks[0] >= link.RECONNECT_REBOOT_S - 5
 
 
@@ -481,7 +482,7 @@ def _remove(console, **kw):
 
     out, err = io.StringIO(), io.StringIO()
     target = kw.pop("target", link.LinkTarget("127.0.0.1", KEY, console.port))
-    code = run_remove(out, err, target=target, link_factory=lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0), **kw)
+    code = run_remove(out, err, target=target, link_factory=lambda t: link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0), **kw)
     return code, out.getvalue() + err.getvalue()
 
 
@@ -492,7 +493,7 @@ def test_remove_ok(make):
 
 
 def test_remove_failed(make):
-    console = make(lambda c: c.serve({frames.T_SELF_REMOVE: lambda c, f: c.err(int(frames.ErrorCode.RUNNING_TITLE), 0)}))
+    console = make(lambda c: c.serve({frames.T_SELF_REMOVE: lambda c, f: c.err(int(frames.ErrorCode.RUNNING_TITLE), 0), frames.T_STATUS: lambda c, f: c.ok(status_payload())}))  # remove reads STATUS first (AU4a)
     assert _remove(console, assume_yes=True)[0] == 1
 
 

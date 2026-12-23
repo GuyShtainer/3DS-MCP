@@ -103,6 +103,7 @@ async def test_end_running_session_is_a_clean_d_ok_eof(isolated_env, tmp_path, m
         assert rig.next.sent("D;4d") == ["D;4d"] and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_kill_running_caught_app_detaches_then_closes(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app())
@@ -124,6 +125,7 @@ async def _stopped(rig, *, fault: bool, close_app=None):  # noqa: ANN001, ANN202
     return session
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_stopped_app_is_detached_then_closed_by_kill_app(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         session = await _stopped(rig, fault=False)
@@ -132,6 +134,7 @@ async def test_stopped_app_is_detached_then_closed_by_kill_app(isolated_env, tmp
         assert rig.closed == 1 and rig.next.sent("D;") == ["D;4d"] and rig.next.forbidden == []  # LF-7 Q2: detach first, then the close
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_faulted_app_is_never_detached_by_kill_app(isolated_env, tmp_path, monkeypatch) -> None:
     """LF-7c1 A3 (Q2): a fault-stopped app is never detached (D would run the faulting instruction again) and never closed."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
@@ -153,6 +156,7 @@ async def test_faulted_app_is_never_detached_by_end_catch_kill(isolated_env, tmp
         assert session.ended is None and rig.next.sent("D") == [] and rig.closed == 0 and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_end_catch_kill_of_a_break_stop_detaches_then_closes(isolated_env, tmp_path, monkeypatch) -> None:
     """LF-7c1 B1: ``end_catch(kill=True)`` goes the way ``n3ds_kill`` does: D first (the detach is on the wire when the close runs), then the close."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
@@ -168,6 +172,7 @@ async def test_end_catch_kill_of_a_break_stop_detaches_then_closes(isolated_env,
         assert seen == [True] and session.ended is not None and rig.next.sent("D;") == ["D;4d"] and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_end_catch_close_failure_after_the_detach_propagates(isolated_env, tmp_path, monkeypatch) -> None:
     """A close that fails after the detach raises (never a silent "killed"); the app is then loose, which the error says."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
@@ -178,6 +183,7 @@ async def test_end_catch_close_failure_after_the_detach_propagates(isolated_env,
         assert rig.next.sent("D;") == ["D;4d"] and rig.next.forbidden == []
 
 
+# LF-CLOSE: keeps the old detach-then-close mechanics alive with a fake hook; no real console route reaches it (the module refuses every close).
 async def test_end_catch_uses_the_callers_close_not_the_launch_one(isolated_env, tmp_path, monkeypatch) -> None:
     """LF-7c1 B2: the ``close_app`` handed to ``end_catch`` runs; the launch-time one is only a fallback."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:

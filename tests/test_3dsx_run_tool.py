@@ -12,7 +12,9 @@ import pytest
 from tests.fakes.elfgen import elf
 from tests.fakes.netloader import FakeNetloader
 from tests.test_c10_scan import Guard, Log, git_ok, make_repo
+from threeds_mcp.install import hbtools
 from threeds_mcp.install.hbtools import build_hb_tools
+from threeds_mcp.server.facade import ProcessInfo
 from threeds_mcp.server.results import Reason, ResultClass, Unknown
 
 pytestmark = pytest.mark.anyio
@@ -778,3 +780,42 @@ async def test_b2f_a_gate_deadline_far_off_is_never_reached_by_the_tidy(tmp_path
     clock.now = 0.0
     await k.send("G")
     assert len(k.packets("delete")) == 3 and clock.left() >= 2.0  # the full 3-delete tidy, with the gate's slack left
+
+
+# ---- M2: the save check is told which process holds the app that was sent ------------------------------------------------------
+class Saves:
+    """``SdFiles`` as the tool sees it: the lists it reads, one per call, and what it is told."""
+
+    def __init__(self, *lists):
+        self.lists, self.told = list(lists), []
+
+    async def processes_or_none(self):
+        got = self.lists.pop(0) if len(self.lists) > 1 else self.lists[0]
+        return None if got is None else frozenset(got)
+
+    def note_started(self, apps, processes):
+        self.told.append((list(apps), set(processes)))
+
+
+MENU, APP_PROC = ProcessInfo(11, "menu"), ProcessInfo(60, "takeover")
+
+
+@pytest.mark.parametrize("later", [[[MENU, APP_PROC]], [[MENU], [MENU, APP_PROC]]], ids=["at_once", "a_look_later"])
+async def test_the_new_process_after_a_send_is_told_to_the_save_check(tmp_path, monkeypatch, later):
+    monkeypatch.setattr(hbtools, "PID_LOOK_PAUSE_S", 0.0)
+    fake, saves = FakeNetloader(), Saves([MENU], *later)
+    spec, session, binary, _ = rig(tmp_path, port=fake.port, saves=saves)
+    result = await spec.fn(session, str(binary), [], route="3dslink")
+    fake.thread.join(5)
+    assert result.cls is ResultClass.OK and saves.told == [(["demo"], {APP_PROC})] and result.data["pids"] == [60], result.text
+    assert hbtools.NOT_SEEN_NOTE not in result.text
+
+
+@pytest.mark.parametrize("lists", [([MENU],), (None,)], ids=["no_new_process", "unreadable"])
+async def test_a_process_that_cannot_be_told_apart_is_said_in_the_answer(tmp_path, monkeypatch, lists):
+    monkeypatch.setattr(hbtools, "PID_LOOK_PAUSE_S", 0.0)
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port, saves=Saves(*lists))
+    result = await spec.fn(session, str(binary), [], route="3dslink")
+    fake.thread.join(5)
+    assert result.cls is ResultClass.OK and hbtools.NOT_SEEN_NOTE in result.text and "pids" not in result.data, result.text

@@ -43,6 +43,7 @@ class FakeClock:
         self.now = 0.0
         self.sleeps: list[float] = []
         self.hooks: dict[int, Callable[[], Any]] = {}
+        self.settled: Callable[[], bool] = lambda: True  # the stub has read the last ``c``
 
     def __call__(self) -> float:
         return self.now
@@ -55,7 +56,17 @@ class FakeClock:
             if hasattr(result, "__await__"):
                 await result
         self.now += seconds
-        await anyio.sleep(0.002)  # let the stub see the ``c``
+        await anyio.sleep(0.002)
+        with anyio.move_on_after(30):
+            while not self.settled():
+                await anyio.sleep(0.002)
+
+
+class LoopbackPacer(Pacer):
+    """The real pacer, told at most 10 ms per halt: a longer halt over loopback is the Mac's load, and it would stretch every gap."""
+
+    def gap(self, halted_s: float) -> float:
+        return super().gap(min(halted_s, 0.010))
 
 
 class FakeCalibration:
@@ -105,14 +116,21 @@ class Rig:
     def interrupts(self) -> int:
         return self.sends().count("\x03")
 
+    async def heard(self, resumes: int) -> None:
+        """Until the stub has read ``resumes`` ``c`` packets of the sampler (it reads on its own task, later on a loaded Mac)."""
+        with anyio.move_on_after(30):
+            while self.resumes() < resumes:
+                await anyio.sleep(0.005)
+        await anyio.sleep(0.02)  # a packet sent after them would show now
+
     async def go(self, seconds: int = 60, *, threads: str = "running", stack: bool = True, hz: float = 2.5, hush: Callable[[], None] | None = None,
                  time_left: Callable[[], float] | None = None, share: float = 0.10) -> sampler.Run:
-        pacer = Pacer(hz, share, random.Random(5))
+        pacer = LoopbackPacer(hz, share, random.Random(5))
         with anyio.fail_after(60):
             return await sampler.run(
                 self.session, self.view, pacer, seconds=seconds, threads=threads, stack=stack, hush=hush,
                 time_left=time_left or (lambda: BUDGET_S - self.clock.now), clock=self.clock, sleep=self.clock.sleep,
-                calibration=FakeCalibration(), seed=5,
+                calibration=FakeCalibration(), seed=5, halt_clock=self.clock,
             )
 
 
@@ -143,6 +161,7 @@ async def rig(tmp_path: Path, *, proof_text: str = "") -> AsyncIterator[Rig]:
                                run_dir=tmp_path / "run", record_dir=tmp_path, timeout=1.0, halt_budget=1.0)  # fmt: skip
         out = Rig(stub, session, FakeClock(), SimpleNamespace(symbolizer=FakeSymbolizer(stub), cfi=None, in_text=lambda a: 0x100000 <= a < 0x200000,
                                                               build_id="ab" * 8), tmp_path, latches)
+        out.clock.settled = lambda: session.ended is not None or session.state != "running" or out.resumes() >= out.interrupts()
         async with anyio.create_task_group() as tasks:
             session.bind_spawn(tasks.start_soon)
             session.start(tasks.start_soon)
@@ -172,6 +191,7 @@ async def test_runs_to_seconds(tmp_path: Path) -> None:
         r.mix()
         run = await r.go(20)
         assert run.ended == "done" and run.samples >= 8
+        await r.heard(run.samples)
         assert r.interrupts() == run.samples and r.resumes() == run.samples
         assert r.session.state == "running" and r.session.ended is None
         assert 20 <= r.clock.now < 25
@@ -297,6 +317,7 @@ async def test_slow_reads_end_ok_deadline_and_no_read_is_cancelled(tmp_path: Pat
         run = await r.go(60, threads="all", time_left=left)
         assert run.ended == "deadline" and run.samples >= 1
         assert any(row["cut"] for row in run.sample_rows)
+        await r.heard(r.interrupts())
         assert r.resumes() == r.interrupts() and r.session.ended is None and r.session.state == "running"
         assert not any("unexpected" in row["text"] for row in r.session.log.lines("all"))  # nothing dropped as unexpected (m7: this once could not fail)
 
@@ -312,6 +333,7 @@ async def test_cancel_in_a_gap_leaves_nothing_halted(tmp_path: Path) -> None:
                 await r.go(60)
 
             tg.start_soon(body)
+        await r.heard(2)
         assert r.interrupts() == 2 and r.resumes() == 2 and r.session.state == "running"
 
 

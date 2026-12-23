@@ -108,6 +108,7 @@ def test_a_factor_that_is_not_a_whole_positive_number_is_an_error(factor):
         downscale(Pixels(4, 4, bytes(48)), factor)
 
 
+@pytest.mark.real_time
 @pytest.mark.parametrize(("width", "height"), [(400, 240), (320, 240)])
 @pytest.mark.parametrize("factor", [2, 4])
 def test_every_whole_3ds_screen_divides(width, height, factor):

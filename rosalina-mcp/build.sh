@@ -14,12 +14,21 @@
 #        MCP_DEFINES=-DMCP_DEBUG plus one -D per switch of the set; read by patch P1)
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
 #        --measure-launch (size only: release + MCP_LAUNCH, named release-launch, never the install pair)
+#        --pack (release or --debug=auto only, size only: the linked file's .code is repacked by the repack tool before the size
+#               check; named release-pack, or debug-auto-pack, never the install pair; OFF in every normal build until a console has booted it;
+#               like --measure-launch it deletes an existing out/rosalina.cxi and MANIFEST.json and makes no new install pair)
+#        --measure-nocheats (size only: release + MCP_NO_CHEATS, named release-nocheats, never the install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
+#        --link-tests (Mac only, in the PC step: run tests/link before the PC is asked; a failure stops the build. The flag is not passed to
+#               the PC. The manifest gets link_tests=ran, or skipped without the flag, plus source_commit and tree_clean: see provenance.py)
 # Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode (a debug
 # set is named debug-<set>):
 #   rosalina-<name>.cxi   MANIFEST-<name>.json   stack-<name>.txt   nm-<name>.txt (release and debug only for the last two)
 # The build step deletes this mode's outputs first, so a failed build leaves no stale file. The drill manifest records
 # the drill file's size S and SHA-256 (drill_size, drill_sha256); its own sha256/size are the stock file it was cut from.
+# A patched build also writes `frozen_key` and `frozen_missing` into its manifest (AUTO-UPDATE-PLAN 4.2): the SHA-256 of the
+# frozen set (frozen.list) preprocessed with this build's own flags, see tools/frozen_key.py. A rule it checks that fails
+# stops the build before the compile.
 # After a good PC run the Mac copies rosalina-<mode>.cxi and MANIFEST-<mode>.json to out/rosalina.cxi and
 # out/MANIFEST.json (the pair `3ds-mcp rosalina install` reads; a drill run makes no pair) and deletes the old pair first.
 # shellcheck disable=SC2034 # the SET_* variables are read by set_members through eval
@@ -42,14 +51,18 @@ SET_h1c_net="MCP_TOOL_PROBE MCP_PROBE_NETLEVERS"                               #
 SET_full="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_PROBE_SENSE MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"
 SET_release="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_RADIO"                        # S2-1 (R1 takes it out if the size needs the room)
 SET_launch="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH"                      # LF-2 (LAUNCH-FIX-PLAN 6, 10): the launch sitting's debug set = release - MCP_RADIO + MCP_LAUNCH
+SET_launch_close="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH MCP_APP_CLOSE"                                 # CLOSE-SWITCH: the launch set + the old close, for a sitting that tries it (never a release, in no default set)
+SET_auto="$SET_release MCP_AUTO_UPDATE MCP_NO_CHEATS"                  # AU3a: the auto-update sitting's debug set = release + both switches (never a release, never in RELEASE_OK)
 SET_old="$SET_release MCP_OLD3DS_OK"                                   # the Old consoles set (MULTI-CONSOLE 5.1): never a release, never in RELEASE_OK
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"             # the only switches a release build may hold
 # MCP_LAUNCH is in no release: RELEASE_OK stays as it is until Guy picks G1 (LAUNCH-FIX-PLAN 10). `--measure-launch` builds release + MCP_LAUNCH
-# only to record its size (out/*-release-launch.*; never copied to the install pair).
+# only to record its size (out/*-release-launch.*; never copied to the install pair). `--measure-nocheats` does the same for
+# release + MCP_NO_CHEATS (CHEAT-OUT: patch P15 leaves Luma's cheat menu out). MCP_NO_CHEATS is in no release either, and a release
+# holds it exactly when it holds MCP_AUTO_UPDATE (NEEDS both ways, check_release_members).
 TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_OLD3DS_OK"
-KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch"
+KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch launch-close auto"
 SETS="h1c h1b full old"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
-NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST"
+NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST MCP_AUTO_UPDATE:MCP_NO_CHEATS MCP_APP_CLOSE:MCP_LAUNCH"
 
 die() { printf 'build.sh: FAIL: %s\n' "$*" >&2; exit 1; }
 
@@ -59,46 +72,60 @@ set_members() {
     eval "printf '%s' \"\${SET_$var:-}\""
 }
 
+# A list of switches that holds a switch of NEEDS but not the one it needs fails. $1 = a name for the message, $2 = the switches.
+check_needs() {
+    for pair in $NEEDS; do
+        have=${pair%%:*}; need=${pair##*:}
+        case " $2 " in *" $have "*) case " $2 " in *" $need "*) ;; *) die "$1 holds $have but not $need" ;; esac ;; esac
+    done
+}
+
 # Fails before any fetch on an unknown or empty set name, or a set whose switch lacks the one it needs.
 check_set() { # $1 = set name
     case "$1" in ''|*[!a-z0-9-]*) die "debug set '$1' is not a name of [a-z0-9-]+ (known: $KNOWN_SETS)" ;; esac
     case " $KNOWN_SETS " in *" $1 "*) ;; *) die "unknown debug set '$1' (known: $KNOWN_SETS)" ;; esac
-    members=$(set_members "$1")
-    for pair in $NEEDS; do
-        have=${pair%%:*}; need=${pair##*:}
-        case " $members " in *" $have "*) case " $members " in *" $need "*) ;; *) die "set $1 holds $have but not $need" ;; esac ;; esac
-    done
+    check_needs "set $1" "$(set_members "$1")"
 }
 
-# A release build holds only what RELEASE_OK allows.
+# A release build holds only what RELEASE_OK allows. MCP_NO_CHEATS and MCP_AUTO_UPDATE go in together (CHEAT-OUT decision 1):
+# NEEDS covers auto-update without the cut; the second loop covers the cut without auto-update.
 check_release_members() {
     for m in $SET_release; do
         case " $RELEASE_OK " in *" $m "*) ;; *) die "SET_release holds $m, which a release build may not (RELEASE_OK: $RELEASE_OK)" ;; esac
     done
+    check_needs "SET_release" "$SET_release"
+    case " $SET_release " in *" MCP_NO_CHEATS "*) case " $SET_release " in *" MCP_AUTO_UPDATE "*) ;; *) die "SET_release holds MCP_NO_CHEATS but not MCP_AUTO_UPDATE" ;; esac ;; esac
 }
 
-STEP=all; STOCK=0; DEBUG=0; MEASURE=0; DRILL=0; SETNAME=""; HOST_TESTS=1
+STEP=all; STOCK=0; DEBUG=0; MEASURE=0; PACK=0; DRILL=0; SETNAME=""; HOST_TESTS=1; LINK_TESTS=0
 case "${1:-}" in fetch|build|number|lib|sets) STEP=$1; shift ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --stock) STOCK=1 ;;
         --debug) DEBUG=1; SETNAME=full ;;
         --debug=*) DEBUG=1; SETNAME=${1#--debug=}; check_set "$SETNAME" ;;
-        --measure-launch) MEASURE=1 ;;
+        --measure-launch) [ "$MEASURE" = 0 ] || die "two --measure flags"; MEASURE=launch ;;
+        --measure-nocheats) [ "$MEASURE" = 0 ] || die "two --measure flags"; MEASURE=nocheats ;;
+        --pack) PACK=1 ;;
         --no-host-tests) HOST_TESTS=0 ;;
+        --link-tests) LINK_TESTS=1 ;;
         --drill) [ $# -ge 2 ] || die "--drill needs a size"; DRILL=$2; STOCK=1; shift ;;
         *) die "unknown flag $1" ;;
     esac
     shift
 done
 MODE=patched; [ "$STOCK" = 1 ] && MODE=stock
+# AU3a: --pack also goes with --debug=auto (the sitting build does not fit without it), never with another debug set
+[ "$PACK" = 0 ] || { [ "$STOCK" = 0 ] && [ "$MEASURE" = 0 ] && [ "$DRILL" = 0 ] && { [ "$DEBUG" = 0 ] || [ "$SETNAME" = auto ]; } || die "--pack is for a plain release build only (or --debug=auto)"; }
 [ "$DEBUG" = 0 ] || check_set "$SETNAME"
 # SET = what the stamp and the manifest call this build; MEMBERS = the -D switches it compiles with (patched builds only)
 MEMBERS=""
 if [ "$DRILL" != 0 ]; then NAME=drill; SET=drill
 elif [ "$STOCK" = 1 ]; then NAME=stock; SET=stock
-elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
-elif [ "$MEASURE" = 1 ]; then NAME=release-launch; SET=release-launch; MEMBERS="$SET_release MCP_LAUNCH"
+elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; [ "$PACK" = 0 ] || NAME="debug-$SETNAME-pack"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
+elif [ "$PACK" = 1 ]; then NAME=release-pack; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members
+elif [ "$MEASURE" = launch ]; then NAME=release-launch; SET=release-launch; MEMBERS="$SET_release MCP_LAUNCH"
+elif [ "$MEASURE" = nocheats ]; then NAME=release-nocheats; SET=release-nocheats; MEMBERS="$SET_release MCP_NO_CHEATS"
 else NAME=release; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members; fi
 # shellcheck disable=SC2086 # $MEMBERS is a word list on purpose
 SWITCHES_JSON=$(printf '%s\n' $MEMBERS | sort | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
@@ -141,7 +168,7 @@ for path in sys.argv[1:]:
         continue
     if isinstance(n, int) and not isinstance(n, bool) and 2 <= n <= 65535 and (best == "" or n > best):
         best = n
-print(best)' "$OUT/MANIFEST.json" "$OUT/MANIFEST-release.json" "$OUT/MANIFEST-debug.json" "$OUT"/MANIFEST-debug-*.json) || seen=""
+print(best)' "$OUT/MANIFEST.json" "$OUT/MANIFEST-release.json" "$OUT/MANIFEST-debug.json" "$OUT/MANIFEST-release-pack.json" "$OUT"/MANIFEST-debug-*.json) || seen=""
         [ -z "$seen" ] || last=$seen
     fi
     [ "$last" -lt 65535 ] || die "build number counter is at 65535 (a u16); it never wraps: see PLAN 3.5"
@@ -156,6 +183,8 @@ do_fetch() {
     git -C "$UP" reset -q --hard
     git -C "$UP" clean -qfdx
     git -C "$UP" checkout -q --detach "$LUMA_COMMIT"
+    # AU4d: what the Mac's checkout was before the copy (the PC has no .git); STAMP_TREE is taken after the copy, below
+    stamp_head=$(PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance fetch-head --repo "$ROOT") || die "provenance fetch-head failed"
     [ "$(git -C "$UP" rev-parse HEAD)" = "$LUMA_COMMIT" ] || die "HEAD is not $LUMA_COMMIT"
     [ "$(git -C "$UP" rev-parse "$LUMA_TAG^{commit}")" = "$LUMA_COMMIT" ] || die "tag $LUMA_TAG is not $LUMA_COMMIT"
     if [ "$STOCK" = 0 ]; then
@@ -179,7 +208,9 @@ do_fetch() {
         number=$(do_number) || exit 1
         build_line="STAMP_BUILD=$number"
     fi
+    stamp_tree=$(PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance fingerprint "$UP") || die "provenance fingerprint failed"
     printf 'STAMP_COMMIT=%s\nSTAMP_MODE=%s\nSTAMP_DEBUG=%s\nSTAMP_SET=%s\n' "$LUMA_COMMIT" "$MODE" "$DEBUG" "$SET" > "$OUT/fetch-stamp.env"
+    printf '%s\nSTAMP_TREE=%s\n' "$stamp_head" "$stamp_tree" >> "$OUT/fetch-stamp.env"
     [ -z "$build_line" ] || echo "$build_line" >> "$OUT/fetch-stamp.env"
     echo "fetch ok: $LUMA_TAG $LUMA_COMMIT ($MODE)"
 }
@@ -194,9 +225,52 @@ check_toolchain() {
     [ "$have_gcc" = "$GCC_VERSION" ] || die "gcc is '$have_gcc', pins.env says '$GCC_VERSION'"
 }
 
+# The toolchain line the manifest records (gcc and the pacman versions), also an input of the frozen key. One line, no CR.
+toolchain_line() {
+    printf 'gcc %s;%s' "$(arm-none-eabi-gcc -dumpfullversion | tr -d '\r')" \
+        "$(pacman -Q devkitARM libctru 2>/dev/null | tr -d '\r' | tr '\n' ' ' | sed 's/ *$//')"
+}
+
+# AUTO-UPDATE-PLAN 4.2: the frozen key of this build (patched builds only). Sets FROZEN_KEY and FROZEN_MISSING (compact JSON).
+# The make probe prints CFLAGS (with the build's -D list, MCP_DEFINES included) and the include paths; the tool preprocesses
+# every frozen file with them. A rule broken or a listed file missing (not 'pending') stops the build here.
+compute_frozen_key() {
+    vars="$OUT/frozen-vars-$NAME.txt"
+    make --no-print-directory -s -C "$SM/rosalina" -f Makefile -f "$RM/tools/frozen_vars.mk" frozen-vars > "$vars" ||
+        die "the make probe for the frozen key failed (does the Luma Makefile still have CFLAGS and INCLUDE?)"
+    packflag=""; [ "$PACK" = 0 ] || packflag=1 # AU3a: a packed build's key also covers the packer's files
+    fk=$(python3 "$RM/tools/frozen_key.py" key --rm "$RM" --src-root "$SM/rosalina/source/mcp" --make-vars "$vars" \
+        --cc arm-none-eabi-gcc --toolchain-line "$(toolchain_line)" ${packflag:+--pack}) || die "frozen key failed (reason above)"
+    FROZEN_KEY=$(printf '%s' "$fk" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["frozen_key"])') || die "frozen key output unreadable"
+    FROZEN_MISSING=$(printf '%s' "$fk" | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["missing"], separators=(",", ":")))') || die "frozen key output unreadable"
+    echo "frozen key $FROZEN_KEY (missing: $FROZEN_MISSING)"
+}
+
+# AU3b: the early file stands in src/glue but its frozen.list line still says pending (half built: mcp_main.c, mcp_work.c, mcp_plat.c
+# and mcp_mem.c do not use it yet). A pending file that exists is hashed as usual, so the key would look real: stop every set that
+# holds MCP_AUTO_UPDATE until AU3b2 opens it. A set without the switch never reads the file.
+check_early_lock() {
+    case " $MEMBERS " in *" MCP_AUTO_UPDATE "*) ;; *) return 0 ;; esac
+    [ -f "$RM/src/glue/mcp_early.c" ] || return 0
+    if grep -Eq '^early[[:space:]]+glue/mcp_early\.c[[:space:]]+pending' "$RM/frozen.list"; then
+        die "the early file is half built; AU3b2 opens it"
+    fi
+    return 0
+}
+
+# AU1b C4: the frozen key's first 8 bytes as two 32-bit defines for the module (no code reads them yet). Needs FROZEN_KEY and
+# FROZEN_MISSING. A build with a frozen file still missing carries zeros: its key names a half-built set, so it must never match.
+# Both names are stamps (frozen_key.py STAMP_DEFINES): they cannot enter the key they carry.
+frozen_key_defines() {
+    if [ "$FROZEN_MISSING" != "[]" ]; then printf '%s' "-DMCP_FROZEN_KEY_A=0x0u -DMCP_FROZEN_KEY_B=0x0u"; return 0; fi
+    case "$FROZEN_KEY" in *[!0-9a-f]*|'') die "frozen key '$FROZEN_KEY' is not lower-case hex" ;; esac
+    [ "${#FROZEN_KEY}" = 64 ] || die "frozen key '$FROZEN_KEY' is not 64 hex characters"
+    printf '%s' "-DMCP_FROZEN_KEY_A=0x$(printf '%s' "$FROZEN_KEY" | cut -c1-8)u -DMCP_FROZEN_KEY_B=0x$(printf '%s' "$FROZEN_KEY" | cut -c9-16)u"
+}
+
 # Delete this mode's outputs (M0 SF-10), so a failed build cannot leave a stale file behind.
 clear_outputs() {
-    rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt"
+    rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt" "$OUT/prepack-$NAME.cxi" "$OUT/pack-$NAME.json"
     rm -rf "$OUT/obj-$NAME"
 }
 
@@ -251,6 +325,13 @@ do_build() {
     got=$(sha256sum "$RM/tools-win/makerom.exe" | cut -d' ' -f1)
     [ "$got" = "$MAKEROM_SHA256" ] || die "makerom.exe sha256 $got is not the pinned $MAKEROM_SHA256"
     PATH="$RM/tools-win:$PATH"; export PATH
+    frozenfields=""
+    if [ "$MODE" = patched ]; then
+        check_early_lock
+        compute_frozen_key
+        export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }$(frozen_key_defines)"
+        frozenfields="--field frozen_key=$FROZEN_KEY --json-field frozen_missing=$FROZEN_MISSING"
+    fi
     clear_outputs
     # legacy names of the old script: the persistent PC staging tree must never hand them back to the Mac
     rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json" "$OUT/stack-report.txt"
@@ -263,6 +344,12 @@ do_build() {
     if [ "$STOCK" = 0 ]; then # SZ-3, WO-2 bytes S2: every object, for tools/hot_ident.sh (the hot code is the same with and without LTO)
         mkdir -p "$OUT/obj-$NAME"
         cp "$SM"/rosalina/build/*.o "$OUT/obj-$NAME/"
+        # AU1b C2: the calls of every frozen object, read from the object (a patched build only; stock has none)
+        if [ "$MODE" = patched ]; then
+            REQ_ALL=""; case " $MEMBERS " in *" MCP_AUTO_UPDATE "*) REQ_ALL=1 ;; esac # AU3b2: an auto build must have built every listed frozen file
+            python3 "$RM/tools/frozen_key.py" objects --rm "$RM" --src-root "$SM/rosalina/source/mcp" --obj-dir "$OUT/obj-$NAME" \
+                --nm arm-none-eabi-nm ${REQ_ALL:+--require-all} > /dev/null || die "a frozen object breaks the call rule (reason above)"
+        fi
     fi
     if [ "$STOCK" = 0 ]; then
         # Not piped: the nm status must show. A symbol list that cannot be read fails the build too.
@@ -271,6 +358,11 @@ do_build() {
         # a release build carries no probe code: #ifdef and the unset above are the means, this is the proof (M1s-2 review nit 9)
         if [ "$DEBUG" = 0 ] && grep -q 'McpProbe_' "$OUT/nm-$NAME.txt"; then die "release build carries McpProbe_ symbols"; fi
         check_tags "$OUT/nm-$NAME.txt"
+        # CHEAT-OUT: with MCP_NO_CHEATS no engine symbol may stay (the linker drops what nothing calls); without it the menu must be there
+        case " $MEMBERS " in
+            *" MCP_NO_CHEATS "*) if grep -q -E ' (Cheat_|RosalinaMenu_Cheats|cheatBuffer)' "$OUT/nm-$NAME.txt"; then die "MCP_NO_CHEATS build still carries cheat symbols"; fi ;;
+            *) grep -q ' RosalinaMenu_Cheats' "$OUT/nm-$NAME.txt" || die "build without MCP_NO_CHEATS has lost RosalinaMenu_Cheats" ;;
+        esac
     fi
     if [ "$STOCK" = 0 ]; then
         # stack check (PLAN 12, glue rule): worst path per thread entry from the call-graph files patch P1 asks GCC for
@@ -289,6 +381,15 @@ do_build() {
         else
             cat "$OUT/stack-$NAME.txt"; die "stack check failed"
         fi
+    fi
+    packfields=""
+    if [ "$PACK" = 1 ]; then
+        # PACK-1: repack only after the link, before the size check; the tool writes nothing unless two unpackers read the
+        # new code back to the exact original. The pre-pack file stays beside the result as the proof's other half.
+        cp "$BASE" "$OUT/prepack-$NAME.cxi"
+        python3 -m threeds_mcp.rosalina.repack "$OUT/prepack-$NAME.cxi" "$OUT/pack-$NAME.cxi.tmp" --cap "$SIZE_CAP" --json "$OUT/pack-$NAME.json" || die "repack refused; nothing was packed"
+        mv "$OUT/pack-$NAME.cxi.tmp" "$BASE"
+        packfields="--json-field pack=$(python3 -I -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),sort_keys=True,separators=(",",":")))' "$OUT/pack-$NAME.json")"
     fi
     python3 -m threeds_mcp.rosalina.cxi check "$BASE" --cap "$SIZE_CAP"
     [ "$MODE" != patched ] || check_build_marker "$SM/rosalina/rosalina.elf" "$STAMP_BUILD"
@@ -318,22 +419,22 @@ do_build() {
         drillfields="--json-field drill_size=$dsize --field drill_sha256=$dsha"
     fi
     numfields=""; [ "$MODE" != patched ] || numfields="--json-field build_number=$STAMP_BUILD"
-    # shellcheck disable=SC2086 # $drillfields and $numfields are flag lists on purpose (no spaces inside a value)
+    # shellcheck disable=SC2086 # $drillfields, $numfields, $frozenfields and $packfields are flag lists on purpose (no spaces inside a value)
     python3 -m threeds_mcp.rosalina.cxi manifest "$BASE" --cap "$SIZE_CAP" --out "$OUT/MANIFEST-$NAME.json" \
         --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$(case $NAME in debug-*) echo debug ;; *) echo "$NAME" ;; esac)" --field "debug=$DEBUG" \
         --field "host_tests=$([ "$HOST_TESTS" = 1 ] && echo ran || echo skipped)" --field "debug_set=$SET" --json-field "debug_switches=$SWITCHES_JSON" \
         --field "build_name=$([ "$STOCK" = 1 ] && echo "stock-$LUMA_TAG" || echo "$BUILD_NAME")" \
-        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields
+        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields $packfields $frozenfields
 }
 
 do_pc() {
     PCB=${BUILD_PC:-$ROOT/../../tools/pc/build-pc}
     LIST="$OUT/pc.list"
-    printf '%s\n' rosalina-mcp/build.sh rosalina-mcp/pins.env rosalina-mcp/patches rosalina-mcp/host rosalina-mcp/tools-win \
+    printf '%s\n' rosalina-mcp/build.sh rosalina-mcp/pins.env rosalina-mcp/frozen.list rosalina-mcp/patches rosalina-mcp/host rosalina-mcp/tools-win \
         rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
-    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-launch"
+    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-$MEASURE"; [ "$PACK" = 0 ] || flags="$flags --pack"
     [ "$HOST_TESTS" = 1 ] || flags="$flags --no-host-tests"
     [ "$DRILL" = 0 ] || flags="$flags --drill $DRILL"
     # S2-1: the lossless host fixture is generated (git-ignored, 895 KB), here on the Mac, before the tree goes to the PC; the list
@@ -342,20 +443,31 @@ do_pc() {
     clear_outputs
     [ "$DRILL" != 0 ] || rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json"
     rm -rf "$OUT/pc"
+    # AU4d: the proof fields. Snapshot first; with --link-tests the Mac's link tests run before the PC is asked
+    PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance before "$OUT/provenance-before.json" --repo "$ROOT" --upstream "$UP" ||
+        die "provenance before failed"
+    link=skipped
+    if [ "$LINK_TESTS" = 1 ]; then
+        (cd "$ROOT" && "${LINK_TESTS_PYTHON:-python3}" -m pytest -q tests/link) || die "tests/link failed: the PC was not asked"
+        link=ran
+    fi
     # shellcheck disable=SC2086 # $flags is a flag list on purpose
     python3 "$PCB" --owner rosalina-mcp --tree "$ROOT" --list "$LIST" --id "rosalina-$(date +%s)" --deadline 3600 --jobs 2 \
         --into "$OUT/pc" --devkitpro "${DEVKITPRO_PC_OVERRIDE:-$DEVKITPRO_PC}" --env "SIZE_CAP_OVERRIDE=$SIZE_CAP" \
         --pull 'rosalina-mcp/out/**' -- "sh rosalina-mcp/build.sh build$flags" || return $?
     # only this mode's files: the PC tree persists and holds other modes' and legacy files
-    for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt" "nm-$NAME.txt"; do
+    for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt" "nm-$NAME.txt" "prepack-$NAME.cxi" "pack-$NAME.json"; do
         [ ! -f "$OUT/pc/rosalina-mcp/out/$f" ] || cp "$OUT/pc/rosalina-mcp/out/$f" "$OUT/$f"
     done
     # SZ-3: the objects too (clear_outputs above removed the old copy; out/pc is wiped on the next run)
     [ ! -d "$OUT/pc/rosalina-mcp/out/obj-$NAME" ] || cp -R "$OUT/pc/rosalina-mcp/out/obj-$NAME" "$OUT/obj-$NAME"
     [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
+    # before the copy to MANIFEST.json (a packed build makes no such copy: its own MANIFEST-$NAME.json is the one stamped)
+    PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.provenance stamp "$OUT/MANIFEST-$NAME.json" "$OUT/provenance-before.json" --link-tests "$link" \
+        --repo "$ROOT" --upstream "$UP" --fetch-stamp "$OUT/fetch-stamp.env" || die "provenance stamp failed"
     if [ "$DRILL" = 0 ]; then
         PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina-$NAME.cxi" --cap "$SIZE_CAP"
-        if [ "$MEASURE" = 0 ]; then
+        if [ "$MEASURE" = 0 ] && [ "$PACK" = 0 ]; then
             cp "$OUT/rosalina-$NAME.cxi" "$OUT/rosalina.cxi"
             cp "$OUT/MANIFEST-$NAME.json" "$OUT/MANIFEST.json"
         fi

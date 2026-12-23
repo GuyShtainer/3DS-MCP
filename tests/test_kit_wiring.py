@@ -93,6 +93,25 @@ async def test_n3ds_kit_save_through_the_wiring_choice_reaches_the_effect_ledger
     ledger.require_save_copy(console, TITLE)
 
 
+async def test_the_home_and_back_tool_gets_the_link_picture(isolated_env, monkeypatch):
+    seen: dict[str, object] = {}
+    real = wiring_module.build_comeback_tools
+
+    def spy(*args, **kw):  # noqa: ANN002, ANN003, ANN202
+        seen.update(kw)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(wiring_module, "build_comeback_tools", spy)
+    (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+
+    async def no_neutral() -> int:
+        raise AssertionError("not used")
+
+    build_wiring(neutral=no_neutral)
+    assert seen["shot"] is wiring_module.link_picture
+
+
 async def test_build_wiring_builds_the_kit_tools_from_the_kit_choice(isolated_env, monkeypatch):
     seen: dict[str, object] = {}
 

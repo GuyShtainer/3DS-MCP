@@ -242,7 +242,9 @@ async def test_crash_while_attached_saves_the_stop_reply_and_is_unknown(isolated
         with pytest.raises(Unknown) as caught:
             await g.client.read("0MCPTEST", "g_frame", 8)
         saved = list(tmp_path.glob("gdb-stop-reply-0mcptest-*.txt"))
-        assert len(saved) == 1 and "S0b" in saved[0].read_text() and str(saved[0]) in caught.value.text
+        assert len(saved) == 1 and "S0b" in saved[0].read_text() and saved[0].name in caught.value.text
+        assert str(tmp_path) not in caught.value.text and "/" not in caught.value.text and "S0b" not in caught.value.text
+        assert "stop reply saved to" in caught.value.text and "signal 11" in caught.value.text and "in the run folder" in caught.value.text
         assert g.stub.sent("vKill") == [] and g.stub.sent("k") == []  # a crash never sends k by itself
         await anyio.sleep(0.05)
         assert g.stub.attached is None and g.stub.count("resumed_on_close") == 1
@@ -251,9 +253,12 @@ async def test_crash_while_attached_saves_the_stop_reply_and_is_unknown(isolated
 async def test_crash_without_a_run_folder_saves_to_the_state_dir(isolated_env):
     async with gdb_rig(state_dir()) as g:
         g.stub.crash_reply = b"T0b"
-        with pytest.raises(Unknown):
+        with pytest.raises(Unknown) as caught:
             await g.client.read("0MCPTEST", "g_frame", 8)
-        assert list((state_dir() / "gdb-stop-replies").glob("gdb-stop-reply-*.txt"))
+        saved = list((state_dir() / "gdb-stop-replies").glob("gdb-stop-reply-*.txt"))
+        assert saved
+        text = caught.value.text
+        assert saved[0].name in text and "/" not in text and "T0b" not in text and "gdb-stop-replies" in text
 
 
 async def test_reconnect_after_a_reboot_is_a_new_luma_check(isolated_env):
@@ -348,3 +353,45 @@ async def test_failed_vrun_is_an_error_not_a_crash(isolated_env):
         g.stub.vrun_reply = b"E01"
         with pytest.raises(GdbError):
             await g.client.launch()
+
+
+# ---- no raw address and no host path in the texts (mcp-353) ---------------------------------------------------------
+OUTSIDE_FRAME = b"build_id=TESTBUILD1\ng_frame_addr=0xFFFF0000\ng_build_id_addr=0x110000\n\n"
+OUTSIDE_BUILD = b"build_id=TESTBUILD1\ng_frame_addr=0x100000\ng_build_id_addr=0xFFFF0000\n\n"
+
+
+async def test_a_symbol_outside_the_regions_is_named_without_its_address_by_read(isolated_env):
+    from tests.fakes.files import BOOT_PATH
+
+    async with gdb_rig(state_dir()) as g:
+        g.rig.files.files[BOOT_PATH] = OUTSIDE_FRAME
+        error = await refused(g.client.read("0MCPTEST", "g_frame", 4), Reason.BAD_ARGUMENT)
+        assert "g_frame" in error.text and "testapp" in error.text and "0x" not in error.text
+
+
+async def test_a_symbol_outside_the_regions_is_named_without_its_address_by_read_symbol_span(isolated_env):
+    from dataclasses import replace
+
+    from tests.appprobe_support import Sym
+    from tests.fakes.files import BOOT_PATH
+
+    async with gdb_rig(state_dir()) as g:
+        g.rig.manifests._by_name["testapp"] = replace(TESTAPP, symbols=(Sym("g_frame", 4, "u32"),))
+        g.rig.files.files[BOOT_PATH] = OUTSIDE_FRAME
+        error = await refused(g.client.read_symbol_span("0MCPTEST", "g_frame", 0, 4), Reason.BAD_ARGUMENT)
+        assert "g_frame" in error.text and "testapp" in error.text and "0x" not in error.text
+
+
+async def test_a_build_id_symbol_outside_the_regions_is_named_without_its_address(isolated_env):
+    from tests.fakes.files import BOOT_PATH
+
+    async with gdb_rig(state_dir()) as g:
+        g.rig.files.files[BOOT_PATH] = OUTSIDE_BUILD
+        error = await refused(g.client.read("0MCPTEST", "g_frame", 4), Reason.BAD_ARGUMENT)
+        assert "g_build_id" in error.text and "testapp" in error.text and "0x" not in error.text
+
+
+async def test_an_address_the_caller_typed_is_still_echoed(isolated_env):
+    async with gdb_rig(state_dir()) as g:
+        error = await refused(g.client.read("0MCPTEST", "0xFFFF0000", 4), Reason.BAD_ARGUMENT)
+        assert "0xffff0000" in error.text

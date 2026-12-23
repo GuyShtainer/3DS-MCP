@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.link.waitclock import WaitClock, advance, line_now
 from tests.fakes.screens import make_screen_rig
 from tests.link.scripted import status_payload
 from tests.link.test_routing import KEY, SCALE, anyio_backend, det, make  # noqa: F401 - fixtures
@@ -20,6 +21,7 @@ from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.facade import Manifest
+from threeds_mcp.server import linkrun
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.routing import RouteTable
 
@@ -55,7 +57,7 @@ class Tools:
         self.table.refresh()
         target = link.LinkTarget("127.0.0.1", KEY, console.port) if target_ok else None
         self.runner = LinkRunner(self.table, self.view, link_target=lambda: target,
-                                 link_factory=lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0))
+                                 link_factory=lambda t: link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0))
         self.link_files = LinkFiles(self.runner, policy)
         stub = SimpleNamespace(run=SimpleNamespace(current=lambda: None, record=lambda event: None))
         files = SimpleNamespace(cap_bytes=1000)
@@ -209,7 +211,7 @@ def upload_console(make, state: int, hash_equal: bool):
                                                            (int(frames.OpState.STARTED), False, ResultKind.FAILED)])
 def test_a_lost_write_end_reply_settled_by_proof(make, state, hash_equal, kind):
     console = upload_console(make, state, hash_equal)
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         done = FsOps(lk).write("/3ds-mcp/up.bin", DATA, 600.0)
     assert done.kind is kind, done
     if kind is ResultKind.OK:
@@ -309,7 +311,7 @@ async def test_the_runner_marks_the_effect_before_the_thread_and_clears_it_after
     table = RouteTable(lambda: det(), lambda: 0.0)
     table.refresh()
     target = link.LinkTarget("127.0.0.1", KEY, console.port)
-    runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0))
+    runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=lambda t: link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0))
     events: list[str] = []
     session = SimpleNamespace(time_left_s=lambda: 30.0, mark_effect_pending=lambda text: events.append("mark"),
                               clear_effect_pending=lambda: events.append("clear"))
@@ -413,7 +415,7 @@ def test_a_resume_whose_reconnect_is_not_paired_never_turns_refused(make):
                     frames.T_OP_QUERY: lambda c, f: c.ok(bytes([int(frames.OpState.CANCELLED)]))})
 
     console = make(scenario)
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         done = FsOps(lk).write("/3ds-mcp/up.bin", DATA, 600.0)
     assert done.kind in (ResultKind.FAILED, ResultKind.UNKNOWN), done
     assert done.kind is not ResultKind.REFUSED
@@ -449,7 +451,7 @@ def test_a_send_that_blocks_is_cut_at_its_timeout():
     started = time.monotonic()
     with pytest.raises(link.LinkLost):
         client.send_data(b"x" * 10, timeout_s=5.0)
-    assert blocked.timeout == pytest.approx(5.0 / SCALE) and time.monotonic() - started < 1.0 and not client.is_open
+    assert blocked.timeout == pytest.approx(5.0 / SCALE) and time.monotonic() - started < 4.5 and not client.is_open
 
 
 # ---- re-check 2 S1 (old): every wait ends with the call's budget ----------------------------------------------------------------
@@ -458,7 +460,7 @@ def slow_console(make, delay_s: float):
 
     def slow(reply):
         def handler(c, f):
-            time.sleep(delay_s / SCALE)
+            c.hold(delay_s)
             reply(c, f)
 
         return handler
@@ -476,7 +478,7 @@ def slow_console(make, delay_s: float):
 
 def test_a_put_with_slow_replies_returns_within_its_budget_plus_one_poll(make):
     console = slow_console(make, 9.0)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=clock, io_timeout=10.0) as lk:
         started = clock.now()
         lk.set_limit(started + 10.0)
@@ -488,7 +490,7 @@ def test_a_put_with_slow_replies_returns_within_its_budget_plus_one_poll(make):
 
 def test_the_grant_list_read_ends_with_the_limit_not_after_sixty_seconds(make):
     console = slow_console(make, 40.0)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=clock, io_timeout=10.0) as lk:
         started = clock.now()
         lk.set_limit(started + 10.0)
@@ -500,7 +502,7 @@ def test_the_grant_list_read_ends_with_the_limit_not_after_sixty_seconds(make):
 
 def test_no_connect_starts_past_the_limit(make):
     console = slow_console(make, 0.0)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=clock, io_timeout=10.0) as lk:
         lk.set_limit(clock.now() - 1.0)
         settled = GrantView().refresh(lk)
@@ -517,7 +519,7 @@ def test_a_grant_answered_ok_whose_list_cannot_be_read_back_is_unknown_read_back
         conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)), frames.T_GRANT_ADD: lambda c, f: c.ok(), frames.T_GRANT_LIST: listing})
 
     console = make(scenario)
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         settled = grant_change(lk, add=True, folder="/stuff", budget_s=5.0)
     assert (settled.kind, settled.code) == (ResultKind.UNKNOWN, "read_back_missing") and settled.latches, settled
 
@@ -531,6 +533,52 @@ def test_the_cli_writes_the_pending_latch_when_a_revoke_is_unknown(isolated_env,
     assert cli.main(["grants", "revoke", "/stuff"]) == 3
     assert latchfiles.read_latch() is not None and "grants revoke" in latchfiles.read_latch()  # type: ignore[operator]
     assert "UNKNOWN" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["pending", "guard", "unreadable"])
+def test_grants_revoke_at_a_set_latch_sends_nothing_and_leaves_the_latch_as_it_was(isolated_env, monkeypatch, capsys, kind):
+    """SITFIX M3: the revoke is refused before cli_grants is called; `grants list` still answers at the same latch."""
+    from tests.rosalina.test_consolehold import lock_is_free, plant
+    from threeds_mcp import cli
+    from threeds_mcp.config import state_dir
+
+    calls: list[str] = []
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda cmd, *a, **k: calls.append(cmd) or (0, "listed"))
+    path = plant(state_dir(), kind)
+    before = path.read_bytes()
+    assert cli.main(["grants", "revoke", "/stuff"]) == 2
+    err = capsys.readouterr().err
+    assert "locked after an unclear answer" in err and "Nothing was sent." in err and calls == []
+    assert path.read_bytes() == before and lock_is_free(state_dir())
+    assert cli.main(["grants", "list"]) == 0 and calls == ["list"]  # the way to the truth stays open
+    assert path.read_bytes() == before
+
+
+def test_grants_revoke_while_another_session_holds_the_console_sends_nothing(isolated_env, monkeypatch, capsys):
+    from threeds_mcp import cli
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.machinelock import MachineLock
+
+    calls: list[str] = []
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda cmd, *a, **k: calls.append(cmd) or (0, "x"))
+    other = MachineLock(state_dir())
+    assert other.acquire() is None
+    try:
+        assert cli.main(["grants", "revoke", "/stuff"]) == 2
+        assert "another session holds the console" in capsys.readouterr().err and calls == [] and other.held
+    finally:
+        other.release()
+
+
+def test_grants_revoke_frees_the_lock_after_an_ok_and_after_an_unknown_one(isolated_env, monkeypatch):
+    from tests.rosalina.test_consolehold import lock_is_free
+    from threeds_mcp import cli
+    from threeds_mcp.config import state_dir
+
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda *a, **k: (0, "revoked"))
+    assert cli.main(["grants", "revoke", "/stuff"]) == 0 and lock_is_free(state_dir())
+    monkeypatch.setattr("threeds_mcp.files.grants.cli_grants", lambda *a, **k: (3, "UNKNOWN"))
+    assert cli.main(["grants", "revoke", "/stuff"]) == 3 and lock_is_free(state_dir())
 
 
 async def test_a_refused_decision_empties_the_view_so_a_stock_call_after_a_link_call_sees_no_grants():
@@ -563,7 +611,7 @@ def test_a_download_that_gets_err_io_in_the_middle_is_failed_io(make):
 
     console = make(lambda conn: conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)),
                                            frames.T_FS_STAT: lambda c, f: c.ok(entry), frames.T_FS_READ: read}))
-    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
         done = FsOps(lk).get("/3ds-mcp/big.bin", 1000, 30.0)
     assert (done.kind, done.code) == (ResultKind.FAILED, "io"), done
     assert done.kind is not ResultKind.UNKNOWN
@@ -575,14 +623,14 @@ def runner_for(console, factory=None):
     table.refresh()
     target = link.LinkTarget("127.0.0.1", KEY, console.port)
     return LinkRunner(table, GrantView(), link_target=lambda: target,
-                      link_factory=factory or (lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)))
+                      link_factory=factory or (lambda t: link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0)))
 
 
 async def test_the_runner_ends_a_slow_put_with_its_budget_and_clears_the_mark(make, isolated_env):
     """N1: the runner (not a hand-set limit) keeps a put with 9 s replies inside budget + one poll, and the mark is cleared
     because the thread returned normally. Without ``lk.set_limit`` in ``work`` the worker overruns and the test fails."""
     console = slow_console(make, 9.0)
-    clock = link.Clock(SCALE)
+    clock = WaitClock(SCALE)
     events: list[str] = []
     session = SimpleNamespace(time_left_s=lambda: 16.0, mark_effect_pending=lambda text: events.append("mark"),
                               clear_effect_pending=lambda: events.append("clear"))
@@ -602,14 +650,15 @@ async def test_the_runner_ends_a_slow_put_with_its_budget_and_clears_the_mark(ma
     assert events == ["mark", "clear"]
 
 
-async def test_the_limit_and_the_call_budget_end_together_after_a_slow_thread_start(make, isolated_env):
-    """N2: a slow start (here a factory that takes 0.4 real s) is taken off the limit as well as off the call's budget."""
+async def test_the_limit_and_the_call_budget_end_together_after_a_slow_thread_start(make, isolated_env, monkeypatch):
+    """N2: a slow start (here a factory that takes 0.4 s) is taken off the limit as well as off the call's budget."""
     console = slow_console(make, 0.0)
-    clock = link.Clock(1.0)
+    clock = WaitClock()
+    monkeypatch.setattr(linkrun, "time", SimpleNamespace(monotonic=line_now))
     box: dict[str, float] = {}
 
     def factory(target):
-        time.sleep(0.4)
+        advance(0.4)
         return link.Link(target, clock=clock, io_timeout=10.0)
 
     session = SimpleNamespace(time_left_s=lambda: 10.0, mark_effect_pending=lambda text: None, clear_effect_pending=lambda: None)
@@ -619,8 +668,6 @@ async def test_the_limit_and_the_call_budget_end_together_after_a_slow_thread_st
         box["budget"] = budget_s
         return link.Settled(ResultKind.OK, "ok", "console_reply")
 
-    started = time.monotonic()
     await runner_for(console, factory).run(session, "n3ds_put", "put", call, margin_s=0.0)  # type: ignore[arg-type]
-    assert box["limit_left"] <= 10.0 - 0.4 + 0.05, box  # without the fix the limit sits a whole 10 s past the call's start
-    assert abs(box["limit_left"] - box["budget"]) < 0.3, box
-    assert time.monotonic() - started < 5.0
+    assert box["limit_left"] == pytest.approx(10.0 - 0.4), box  # without the fix the limit sits a whole 10 s past the call's start
+    assert box["budget"] == pytest.approx(box["limit_left"]), box

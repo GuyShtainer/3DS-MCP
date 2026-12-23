@@ -2,6 +2,7 @@
  * PING and STATUS (PROTOCOL.md sections 4 and 8). STATUS is answered from memory and never waits for the SD.
  * M1b-2: OP_QUERY (from the op ring and the pending list, in memory), REBOOT, SELF_REMOVE and the SELFTEST fake jobs.
  */
+#include "small.h"
 #include <string.h>
 
 #include "cmd.h"
@@ -58,6 +59,27 @@ static void status_radio(const CmdCtx *c, uint8_t *t)
 }
 #endif
 
+#ifdef MCP_AUTO_UPDATE
+/* Bytes 136..153 (AU2a): the trial's 18 (trial_status_fill), or all 0xFF with no handle (the caller filled 0xFF). While trial_apply (or the page's keep or go-back) runs it holds the
+ * trial lock over whole-file hashes and trial_status_fill would wait on it, so STATUS never calls it then: state 7 (APPLYING), seconds 0xFFFF, the auto flag, byte 153 0xFF, the rest 0. */
+static void status_trial(const CmdCtx *c, uint8_t *t)
+{
+    if (c->trial == NULL) {
+        return;
+    }
+    if (cmd_fs_update_applying(c)) {
+        memset(t, 0, TRIAL_STATUS_LEN);
+        t[0] = (uint8_t)TRIAL_APPLYING;
+        t[4] = 0xFFu;
+        t[5] = 0xFFu;
+        t[16] = (uint8_t)(c->trial_auto ? 1u : 0u);
+        t[17] = 0xFFu;
+        return;
+    }
+    trial_status_fill(c->trial, plat_now_ms(), c->trial_auto, c->trial_marker, c->trial_bad, t);
+}
+#endif
+
 /* Bytes 94..119 (cmd.h table): the fields no slice fills yet at "not read", the ini's two bytes, 110 and 111 (M5-1), the encoder core. */
 static void status_tail(const CmdCtx *c, uint8_t *t)
 {
@@ -78,6 +100,9 @@ static void status_tail(const CmdCtx *c, uint8_t *t)
     t[119 - 94] = (core == 1 || core == 3) ? (uint8_t)core : 0xFFu;
 #ifdef MCP_RADIO
     status_radio(c, t + (130 - 94)); /* 120..129 stay 0xFF: the sensors plan's bytes, sent as filler until that plan builds */
+#endif
+#ifdef MCP_AUTO_UPDATE
+    status_trial(c, t + (136 - 94)); /* 136..153: the update trial (AU2a); 120..135 are 0xFF filler in a build with no radio */
 #endif
 }
 

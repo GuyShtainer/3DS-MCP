@@ -44,8 +44,15 @@ MC_REASONS = frozenset({
 })  # fmt: skip
 
 
+FTP_REASONS = frozenset({  # FTP-F2a (FTP-PLAN 4.4): the FTP road's reasons; F2b and later declare them on their tools
+    "ftp_unreachable", "ftp_login", "ftp_lost", "ftp_error", "ftp_unsettled", "ftp_not_proven",
+})  # fmt: skip
+
+AU_REASONS = frozenset({"module_update_off"})  # AU4d: the module update's reasons (a person runs it; the tool only refuses)
+
+
 def kit_reasons() -> set[str]:
-    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS
+    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS - FTP_REASONS - AU_REASONS
 
 
 def declared_reasons() -> set[str]:
@@ -310,9 +317,9 @@ def test_debugger_off_failed_is_neutral_about_the_debugger_being_on():
 
 
 def test_flag_off_does_not_send_the_ai_back_to_the_tool_that_refused():
-    """K16-FIXC N3: n3ds_kill itself raises FLAG_OFF when link_launch_app is off; the line says so and ends at the console."""
+    """K16-FIXC N3, reworded by LF-CLOSE: n3ds_kill only checks an app closed from HOME; the line ends at the console."""
     text = shown(Reason.FLAG_OFF, ResultClass.REFUSED)
-    assert "link_launch_app" in text and "needs link_launch_app, else close the app at the console" in text
+    assert "n3ds_kill checks an app closed from HOME, else close the app at the console" in text
     assert "close an app with n3ds_kill" not in text
 
 
@@ -331,3 +338,10 @@ def test_no_public_fix_line_names_guy():
     """K16-FIXC N7: public text says the human at the guard window, not a person's name."""
     lines = [entry[0] for entry in FIX_LINES.values()] + list(UNKNOWN_LINES.values()) + [UNKNOWN_LOOK_LINE]
     assert [line for line in lines if "Guy" in line] == []
+
+
+def test_the_catch_stopped_line_is_true_on_the_link_route_too():
+    """LF-CLOSE-FIX2 I: kill_if_stopped is refused on the link route, so the line must say what to do there (close from HOME, else hold power)."""
+    line = FIX_LINES[Reason.CATCH_STOPPED][0]
+    assert "link route" in line and "HOME" in line and "hold power" in line and "stock route" in line
+    assert len(line) <= MAX_LINE_CHARS

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 
+from tests.link.waitclock import WaitClock
 from tests.link._shared import KEY as FAKE_KEY
 from tests.link.test_routing import SCALE, anyio_backend, det  # noqa: F401 - fixtures
 from threeds_mcp.kit import transport_link as tl
@@ -47,7 +48,7 @@ class Rig:
         self.links: list[link.Link] = []
 
         def factory(t):  # noqa: ANN001, ANN202
-            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)
+            lk = link.Link(t, clock=WaitClock(SCALE), io_timeout=10.0)
             self.links.append(lk)
             self.opened += 1
             return lk
@@ -64,7 +65,7 @@ class Rig:
         self.mkdirs("/3ds-mcp/kit")  # the app's inbox (nothing in the Mac code makes it; see the report)
 
     def mkdirs(self, folder: str) -> None:
-        with link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+        with link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
             ops = FsOps(lk)
             parts = folder.split("/")[1:]
             for i in range(1, len(parts) + 1):
@@ -75,11 +76,11 @@ class Rig:
     def seed(self, path: str, data: bytes) -> None:
         """Put a file on the console's card as the kit app would (the tests' own link; folders made on the way)."""
         self.mkdirs(path.rsplit("/", 1)[0])
-        with link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+        with link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
             assert FsOps(lk).write(path, data).kind is OK
 
     def peek(self, path: str) -> link.Settled:
-        with link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+        with link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port), clock=WaitClock(SCALE), io_timeout=10.0) as lk:
             return FsOps(lk).get(path, 1 << 20)
 
     def close(self) -> None:

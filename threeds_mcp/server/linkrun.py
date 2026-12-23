@@ -29,7 +29,8 @@ SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
 FILE_MARGIN_S = 6.0  # the file tools: a connect and one poll; their budgets are the stock ones (10 s and 30 s)
 LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}
 LinkFactory = Callable[[link.LinkTarget], link.Link]
-_REFUSAL_REASONS = {"not_granted": Reason.NOT_GRANTED, "path_policy": Reason.PATH_POLICY, "grant_never": Reason.GRANT_NEVER}
+_REFUSAL_REASONS = {"not_granted": Reason.NOT_GRANTED, "path_policy": Reason.PATH_POLICY, "grant_never": Reason.GRANT_NEVER,
+                    "bad_argument": Reason.BAD_ARGUMENT}
 
 
 def default_link_factory(target: link.LinkTarget) -> link.Link:
@@ -119,9 +120,10 @@ class LinkRunner:
         target = self._target()
         return None if target is None else self._observe(self._factory(target))
 
-    async def decide(self, tool: str, *, bit: int = CAP_FILES, link_only: bool = False) -> RouteDecision:
-        """The road for ``tool``: link, or stock for a tool that has one (``auto``)."""
-        return await self.routes.resolve("auto", bit=bit, link_only=link_only, tool=tool)
+    async def decide(self, tool: str, *, bit: int = CAP_FILES, link_only: bool = False, requested: str = "auto") -> RouteDecision:
+        """The road for ``tool``: link, or stock for a tool that has one (``auto``), or the road ``requested`` names (``ftp`` is
+        answered for every tool: the FTP runner makes the look)."""
+        return await self.routes.resolve(requested, bit=bit, link_only=link_only, tool=tool)
 
     async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,

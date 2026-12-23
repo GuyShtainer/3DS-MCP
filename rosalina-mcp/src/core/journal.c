@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The journal and its op ring. See journal.h. */
+#include "small.h"
 #include "journal.h"
 
 #include <string.h>

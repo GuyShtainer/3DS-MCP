@@ -481,7 +481,9 @@ static void test_status94(void)
     world(1);
     plat_mem_set_space(12345u, 99999u);
     expect(open_role(0, MCP_ROLE_CONTROL) == 0, "M1c-1: control");
-#ifdef MCP_RADIO
+#ifdef MCP_AUTO_UPDATE
+    expect(CMD_STATUS_LEN == 154u, "C11: CMD_STATUS_LEN is 154 with the update trial (AU2a)");
+#elif defined(MCP_RADIO)
     expect(CMD_STATUS_LEN == 136u, "CMD_STATUS_LEN is 136 with the radio bytes (WO-1)");
 #else
     expect(CMD_STATUS_LEN == 120u, "CMD_STATUS_LEN is 120 (PROTOCOL 8.1, v3.6)");

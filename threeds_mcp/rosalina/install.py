@@ -42,13 +42,14 @@ except ImportError:  # not a POSIX host: no F_FULLFSYNC, plain fsync only
     fcntl = None  # type: ignore[assignment]
 
 from threeds_mcp import config
-from threeds_mcp.rosalina import cxi
+from threeds_mcp.rosalina import cxi, trialcard
 
 MODULE_DIR = "luma/sysmodules"
 MODULE_NAME = "rosalina.cxi"
 MODULE = f"{MODULE_DIR}/{MODULE_NAME}"
 MODULE_NEW = f"{MODULE}.new"
 MODULE_BAK = f"{MODULE}.bak"
+MODULE_BAD = f"{MODULE}.bad"  # the module a failed update trial moved aside (rosalina-mcp trial.h)
 KEY_DIR = "luma/mcp"
 KEY_FILE = f"{KEY_DIR}/key.bin"
 KEY_TEMP = f"{KEY_FILE}.new"  # `--new-key` writes here first, then renames over KEY_FILE (R2-N7)
@@ -335,6 +336,7 @@ class Build:
     sha256: str
     drill: bool
     build_number: int = 0  # from the manifest (0 = none); SELF_UPDATE carries it to the console's page
+    manifest: dict[str, object] | None = None  # the manifest the build was checked against (None for a drill); AU4b reads it
 
 
 def pinned_cap() -> int:
@@ -357,15 +359,24 @@ def set_files(set_name: str) -> tuple[str, str]:
         raise InstallError(f"{set_name!r} is not a set name (lower-case letters, digits and '-')")
     if set_name == "release":
         return "rosalina-release.cxi", "MANIFEST-release.json"
+    if set_name == "release-pack":  # build.sh --pack names a release build so; the files carry no "debug"
+        return "rosalina-release-pack.cxi", "MANIFEST-release-pack.json"
     return f"rosalina-debug-{set_name}.cxi", f"MANIFEST-debug-{set_name}.json"
 
 
 def manifest_set(manifest: dict[str, object]) -> str | None:
-    """The set a manifest records: its `debug_set`; `release` for an older release manifest; None when unknown."""
+    """The set a manifest records: its `debug_set`; `release` for an older release manifest; None when unknown.
+
+    A manifest with a `pack` field is a packed build (AU4a2): its set name ends in `-pack`, the name its files carry.
+    """
     named = manifest.get("debug_set")
     if isinstance(named, str) and named:
-        return named
-    return "release" if manifest.get("mode") == "release" else None
+        recorded: str | None = named
+    else:
+        recorded = "release" if manifest.get("mode") == "release" else None
+    if recorded is not None and "pack" in manifest and not recorded.endswith("-pack"):
+        return f"{recorded}-pack"
+    return recorded
 
 
 def load_build(build_dir: Path, drill: bool, set_name: str | None = None) -> Build:
@@ -426,7 +437,7 @@ def load_build(build_dir: Path, drill: bool, set_name: str | None = None) -> Bui
         raise InstallError(f"{name} does not match the SHA-256 in {manifest_name}")
     number = manifest.get("build_number")
     ok = isinstance(number, int) and not isinstance(number, bool) and 0 < number < 2**32
-    return Build(data, digest, False, number if ok else 0)
+    return Build(data, digest, False, number if ok else 0, manifest)
 
 
 def read_manifest(path: Path) -> dict[str, object]:
@@ -448,11 +459,11 @@ def read_manifest(path: Path) -> dict[str, object]:
     return manifest
 
 
-_FIXED_MANIFESTS = ("MANIFEST.json", "MANIFEST-release.json", "MANIFEST-debug.json")  # PLAN 3.5 "Which manifests", in this order
+_FIXED_MANIFESTS = ("MANIFEST.json", "MANIFEST-release.json", "MANIFEST-debug.json", "MANIFEST-release-pack.json")  # PLAN 3.5 "Which manifests", in this order
 
 
 def manifest_names(build_dir: Path | None = None) -> list[str]:
-    """The manifests to look at: the three fixed names, then every `MANIFEST-debug-<set>.json` in the folder, sorted."""
+    """The manifests to look at: the fixed names (the three of PLAN 3.5, then the packed release's), then every `MANIFEST-debug-<set>.json` in the folder, sorted."""
     folder = build_dir or DEFAULT_BUILD_DIR
     try:
         extra = sorted(p.name for p in folder.glob("MANIFEST-debug-*.json"))
@@ -589,9 +600,9 @@ class NameState:
 
 
 def three_names(target: Target) -> list[NameState]:
-    """Step 5: read back `.cxi`, `.cxi.bak` and `.cxi.new`: size and SHA-256 of each, or None when absent."""
+    """Step 5: read back `.cxi`, `.cxi.bak`, `.cxi.new` and `.cxi.bad`: size and SHA-256 of each, or None when absent."""
     states = []
-    for path in (MODULE, MODULE_BAK, MODULE_NEW):
+    for path in (MODULE, MODULE_BAK, MODULE_NEW, MODULE_BAD):
         size = target.size(path)
         digest = None if size is None else sha256(target.read(path))
         states.append(NameState(path.rsplit("/", 1)[-1], size, digest))
@@ -752,12 +763,44 @@ def _restore_mac_key(console_id: str, old_key: bytes | None) -> None:
 def state_unknown(target: Target, cause: TargetError) -> InstallError:
     """The error for a `TargetError` after the first card write: the cause, the three-name report if it can be had
     once (on a new connection for FTP), and "state unknown: run check"."""
-    lines = [f"{cause}; state unknown: run `3ds-mcp rosalina check --sd|--ftp`, then the install again"]
+    then = "then the install again"
+    fresh: Target | None = None
     try:
-        lines.append("card now:\n" + "\n".join(format_names(three_names(target.fresh()))))
+        fresh = target.fresh()
+        if any(fresh.size(path) is not None for path in (trialcard.REC_PATH, trialcard.REC_TMP_PATH)):
+            then = "then do what it says; never the install while the update record is there"
+    except (InstallError, *ftplib.all_errors):
+        then = "then do what it says (the update record could not be asked, so not the install)"
+    lines = [f"{cause}; state unknown: run `3ds-mcp rosalina check --sd|--ftp`, {then}"]
+    try:
+        if fresh is None:
+            raise InstallError("no new connection")
+        lines.append("card now:\n" + "\n".join(format_names(three_names(fresh))))
     except (InstallError, *ftplib.all_errors):
         lines.append("(the card could not be read either)")
     return InstallError("\n".join(lines))
+
+
+def refuse_open_trial(target: Target) -> None:
+    """Refuse the install while a module update on the card is not finished (AUTO-UPDATE-PLAN 4.9, AU4a2).
+
+    The record (`update-trial` or its `.tmp`), or no record and no `rosalina.cxi` with both `.bad` and `.new` there, or a
+    card that cannot be asked: the install would delete or overwrite what may be the only good module. Nothing is changed.
+    """
+    refusal = InstallError(
+        "a module update on this card is not finished; nothing was changed. Run `3ds-mcp rosalina check` with the same "
+        "--sd or --ftp and do what it says; do not run the install before that")
+    try:
+        if target.size(trialcard.REC_PATH) is not None:
+            raise refusal
+        if target.size(trialcard.REC_TMP_PATH) is not None and trialcard.read_record(target).kind != "none":  # a cut `.tmp` alone is "none" (m8)
+            raise refusal
+        if target.size(MODULE) is None and target.size(MODULE_BAD) is not None and target.size(MODULE_NEW) is not None:
+            raise refusal
+    except (InstallError, *ftplib.all_errors) as exc:
+        if exc is refusal:
+            raise
+        raise InstallError(f"{refusal} (the card could not be asked: {exc})") from exc
 
 
 def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, out: TextIO, key_over_ftp: bool = False,
@@ -766,6 +809,7 @@ def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, o
     """Run the six steps of PLAN section 3.2. Raises `InstallError` at the first failure. ``console_id`` picks whose key the
     Mac stores (``n1``: today's files); ``new_key`` makes step 6 the re-key of MULTI-CONSOLE 2.1."""
     build = load_build(build_dir, drill, set_name)
+    refuse_open_trial(target)
     if new_key and drill:
         raise InstallError("--new-key and --drill do not go together: the drill file writes no key")
     old_key = preflight_rekey(target, console_id, replace, ask, is_tty) if new_key else None
@@ -792,7 +836,7 @@ def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, o
 
 
 def _login_failure(exc: BaseException) -> str:
-    if isinstance(exc, ftplib.error_perm) and str(exc).startswith("530"):
+    if isinstance(exc, (ftplib.error_perm, ftplib.error_temp)) and str(exc).startswith(("530", "430")):
         return ("ftpd refused the login; set THREEDS_MCP_FTP_USER and THREEDS_MCP_FTP_PASS, "
                 "or [ftp] user/password in console.toml")
     return f"cannot reach the console's FTP server: {type(exc).__name__}"

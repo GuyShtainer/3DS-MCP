@@ -28,7 +28,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # K1 (catch runs)
     Reason.CATCH_LIVE: ("End the catch with n3ds_catch_end, then ask again.", frozenset({R})),
     Reason.CATCH_STOPPED: (
-        "The caught app is stopped. svcBreak: n3ds_continue or n3ds_catch_end; our breakpoint: n3ds_step_over_break; fault: kill_if_stopped (gdb_kill) or hold power.",
+        "Stopped. svcBreak: n3ds_continue/n3ds_catch_end; our break: n3ds_step_over_break. Fault: stock route kill_if_stopped; link route HOME's Close, else hold power.",
         frozenset({R, F}),
     ),
     Reason.CATCH_LOST_STOPPED: (
@@ -147,7 +147,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # Gate, steps 1 to 7.
     Reason.NOT_REGISTERED: ("That tool is not registered on this server; check its name and the tool group the server started with, then ask again.", R_ONLY),
     Reason.INERT: ("The server is inert; fix the console setting its start-up report names, restart it, then ask again.", R_ONLY),  # no raise site today
-    Reason.FLAG_OFF: ("Flag off: a calibration flag comes from its sitting, a console permission by hand; n3ds_kill needs link_launch_app, else close the app at the console.", R_ONLY),
+    Reason.FLAG_OFF: ("Flag off: a calibration flag comes from its sitting, a console permission by hand; n3ds_kill checks an app closed from HOME, else close the app at the console.", R_ONLY),
+    Reason.CLOSE_FROM_HOME: ("A close from here leaves HOME's card stale and the app freezes on reopen; close it from HOME: press HOME, tap Close, confirm.", R_ONLY),
     Reason.FENCE_NO_RECORD: ("The call has no fence record; the AI asks again as a new call, not a replay.", R_ONLY),
     Reason.FENCE_UNAVAILABLE: ("The fence could not be checked, so the call was stopped; ask again, and read the server log if it repeats.", R_ONLY),
     Reason.LOCK_HELD: ("Another server session holds the machine lock (its pid is named); end that session or wait for it, then ask again.", R_ONLY),
@@ -156,7 +157,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.LATCH_SET: ("An earlier UNKNOWN latched the server; look at the console; the human clears the latch in the guard window before anything else.", R_ONLY),
     Reason.GUARD_UNREACHABLE: ("The guard window did not answer; start the guard app on the Mac, then ask again.", R_ONLY),
     Reason.GUARD_TOO_OLD: ("The guard app is older than this server needs; update the guard app, then ask again.", R_ONLY),
-    Reason.GUARD_NOT_BOUND: ("Answer the bind prompt in the guard window (its code is named), then ask again.", R_ONLY),
+    Reason.GUARD_NOT_BOUND: ("Press b in the guard window and answer its bind prompt (the client's code is named), then ask again.", R_ONLY),
     Reason.LEASE_NONE: ("Grant a lease in the guard window, then ask again.", R_ONLY),
     Reason.LEASE_SHORT: ("The guard's lease is shorter than this call needs; grant a longer lease in the guard window, then ask again.", R_ONLY),
     Reason.LUMA_VERSION: ("This Luma3DS version is not accepted (the accepted ones are named); update or roll back Luma by hand, then ask again.", RF),
@@ -243,10 +244,17 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.NOT_GRANTED: ("That folder is outside the granted roots; the human grants the folder first, then ask again.", R_ONLY),
     Reason.GRANT_NEVER: ("That folder can never be granted (system and Luma paths, the card root); choose another folder.", R_ONLY),
     Reason.LINK_UNSETTLED: ("The link could not prove what happened; look at the console; the human clears the latch.", U_ONLY),
+    Reason.MODULE_UPDATE_OFF: ("A person at the Mac can run `3ds-mcp rosalina update --apply`; do not try another way.", R_ONLY),
     Reason.NOT_BUILT: ("That route needs the kit link, which is not wired on this server; use another route.", R_ONLY),
     Reason.STREAM_BUSY: ("Both of the Mac's stream slots are in use; stop a stream, then ask again.", R_ONLY),
     Reason.RECIPE_CONSOLE: ("A step names another console than the run's pin; fix the console in the recipe, then start the run again.", R_ONLY),
     Reason.CONSOLE_REQUIRED: ("No recipe run is open; start one with n3ds_recipe_start.", R_ONLY),
+    Reason.FTP_UNREACHABLE: ("Nothing on port 5000 greeted like ftpd; open ftpd on the console, or use another route, then ask again.", R_ONLY),
+    Reason.FTP_LOGIN: ("ftpd did not accept the login; check the FTP login in the settings, or turn the password off in ftpd, then ask again.", R_ONLY),
+    Reason.FTP_LOST: ("The FTP connection dropped or ran out of time; look at the console, then ask again.", F_ONLY),
+    Reason.FTP_ERROR: ("Read the text: it says what is on the card now; change the request or ask again. An ftpd number, when there is one, is in the data.", F_ONLY),
+    Reason.FTP_UNSETTLED: ("FTP could not prove what happened; look at the console; the human clears the latch.", U_ONLY),
+    Reason.FTP_NOT_PROVEN: ("FTP cannot prove it reached this console; use the link (pair it), or the stock route, or read only.", R_ONLY),
 }
 
 
