@@ -389,3 +389,80 @@ def days_left(policy: Policy, today: date) -> int:
 def warns(policy: Policy, today: date) -> bool:
     """True when ``WARN_DAYS`` or fewer are left."""
     return days_left(policy, today) <= WARN_DAYS
+
+
+# ------------------------------------------------------------------------------------------------------------ network
+_ROUTE, _ARP = "/sbin/route", "/usr/sbin/arp"
+_NO_ROUTER = "cannot read the home router; is a VPN on?"
+_MAC_PART = re.compile(r"[0-9A-Fa-f]{1,2}")
+_INTERFACE = re.compile(r"[a-z][a-z0-9]{0,15}")  # also keeps a parsed word from being read as an option
+
+
+def check_console_host(host: str) -> None:
+    """Refuse unless ``host`` is a private IPv4 literal that is not this machine; a name cannot be proven private."""
+    try:
+        address = ipaddress.IPv4Address(host) if isinstance(host, str) else None
+    except ValueError:
+        address = None
+    if address is None or not address.is_private or address.is_loopback or address.is_unspecified or address.is_reserved:
+        raise PolicyError("not_private", "a console's host must be a private IPv4 address")
+
+
+def gateway_hash(salt_hex: str, mac: str) -> str:
+    """sha256 over the salt bytes and the router's address, lower case with two digits per part."""
+    parts = mac.split(":")
+    if len(parts) != 6 or not all(_MAC_PART.fullmatch(part) for part in parts):
+        raise PolicyError("gateway_unreadable", _NO_ROUTER)
+    plain = ":".join(part.lower().zfill(2) for part in parts)
+    return hashlib.sha256(bytes.fromhex(salt_hex) + plain.encode("ascii")).hexdigest()
+
+
+def check_gateway(policy: Policy, mac: str) -> None:
+    """Refuse unless the router at ``mac`` is the recorded one."""
+    found = gateway_hash(policy.network.gateway_salt, mac)
+    if not hmac.compare_digest(found, policy.network.gateway_hash):
+        raise PolicyError("not_home_network", "network.gateway_hash: this is not the recorded home router")
+
+
+def _output(run: Callable[..., subprocess.CompletedProcess], command: list[str]) -> str:
+    try:
+        done = run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+                   encoding="ascii", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        raise PolicyError("gateway_unreadable", _NO_ROUTER) from None
+    if done.returncode != 0:
+        raise PolicyError("gateway_unreadable", _NO_ROUTER)
+    return done.stdout
+
+
+def _found(pattern: str, text: str) -> str:
+    match = re.search(pattern, text, re.MULTILINE)
+    if match is None:
+        raise PolicyError("gateway_unreadable", _NO_ROUTER)
+    return match.group(1)
+
+
+def read_gateway_mac(console_host: str, *, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
+    """The hardware address of the router on the interface that reaches the console, so a VPN that takes the default
+    route does not hide it. The address is returned for hashing only: never print, log or store it."""
+    check_console_host(console_host)
+    interface = _found(r"^\s*interface:\s*(\S+)\s*$", _output(run, [_ROUTE, "-n", "get", console_host]))
+    if _INTERFACE.fullmatch(interface) is None:
+        raise PolicyError("gateway_unreadable", _NO_ROUTER)
+    gateway = _found(r"^\s*gateway:\s*(\S+)\s*$", _output(run, [_ROUTE, "-n", "get", "-ifscope", interface, "default"]))
+    try:
+        ipaddress.IPv4Address(gateway)
+    except ValueError:
+        raise PolicyError("gateway_unreadable", _NO_ROUTER) from None
+    return _found(r" at ((?:[0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2}) ", _output(run, [_ARP, "-n", gateway]))
+
+
+def record_gateway(text: str, mac: str, salt_hex: str) -> str:
+    """Return the draft ``text`` with its two empty router lines filled; refuse when one is not there."""
+    if _SALT.fullmatch(salt_hex) is None:
+        raise PolicyError("bad_value", "network.gateway_salt: must be 32 hex digits")
+    for key, value in (("gateway_salt", salt_hex.lower()), ("gateway_hash", gateway_hash(salt_hex, mac))):
+        text, count = re.subn(rf'^([ \t]*{key}[ \t]*=[ \t]*)""', rf'\g<1>"{value}"', text, flags=re.MULTILINE)
+        if count != 1:
+            raise PolicyError("missing_key", f"network.{key}: the draft needs exactly one empty line for it")
+    return text

@@ -6,6 +6,7 @@ run time so no address-shaped text is in the file.
 
 import ast
 import stat
+import subprocess
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -176,7 +177,7 @@ def mac(last: str = "01") -> str:
 
 def installed_text(text: str = FIXTURE) -> str:
     """``text`` with the two router lines filled, as an installed file has them."""
-    digest = "cd" * 32
+    digest = pol.gateway_hash(SALT, mac())
     return edit('gateway_salt = ""', f'gateway_salt = "{SALT}"',
                 edit('gateway_hash = ""', f'gateway_hash = "{digest}"', text))
 
@@ -263,3 +264,66 @@ def test_p5_no_variable_moves_the_path(monkeypatch, tmp_path):
     names |= {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     names |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
     assert not names & {"environ", "environb", "getenv", "argv", "expanduser", "expandvars", "home"}
+
+
+# --- the gateway and the console's host
+def address(last: int, first: int = 10) -> str:
+    return ".".join(str(part) for part in (first, 0, 0, last))
+
+
+def test_p4_only_the_recorded_router_is_home():
+    """Red when the compare goes."""
+    text = pol.record_gateway(FIXTURE, mac(), SALT)
+    policy = pol.parse_policy(text, today=TODAY)
+    short = ":".join(["2", "1B", "0", "c", "d", "1"])
+    assert mac() not in text and short not in text
+    pol.check_gateway(policy, mac())
+    pol.check_gateway(policy, short)
+    assert refused(pol.check_gateway, policy, mac("02")).code == "not_home_network"
+
+
+def test_record_gateway_needs_both_empty_lines():
+    """No red proof."""
+    text = edit('gateway_hash = ""', "", FIXTURE)
+    assert refused(pol.record_gateway, text, mac(), SALT).code == "missing_key"
+
+
+def test_host_private_only():
+    """Red when the check becomes "parses as an address"."""
+    pol.check_console_host(address(23))
+    for host in (".".join(["8"] * 4), address(1, first=127), "console.example"):
+        assert refused(pol.check_console_host, host).code == "not_private"
+
+
+def fake_run(arp_line: str, calls: list):
+    """``route`` and ``arp`` with made-up text: the console is on en7, the default route on a tunnel."""
+
+    def run(argv, **options):
+        calls.append(argv)
+        assert options["timeout"] == 5 and options["stderr"] == subprocess.DEVNULL
+        if argv[0] == "/usr/sbin/arp":
+            out = arp_line
+        elif argv[-1] != "default":
+            out = f"   route to: {argv[-1]}\n  interface: en7\n"
+        elif "-ifscope" in argv:
+            out = f"   route to: default\n    gateway: {address(1)}\n  interface: en7\n"
+        else:
+            out = "   route to: default\n  interface: utun3\n"
+        return subprocess.CompletedProcess(argv, 0, out)
+
+    return run
+
+
+def test_run_the_router_is_read_on_the_consoles_interface():
+    """Red when ``route -n get default`` is asked."""
+    calls: list = []
+    line = f"? ({address(1)}) at {mac()} on en7 ifscope [ethernet]\n"
+    assert pol.read_gateway_mac(address(23), run=fake_run(line, calls)) == mac()
+    assert calls[1] == ["/sbin/route", "-n", "get", "-ifscope", "en7", "default"]
+
+
+def test_run_an_incomplete_entry_is_unreadable():
+    """Red when a failed parse is ``not_home_network``."""
+    line = f"? ({address(1)}) at (incomplete) on en7 ifscope [ethernet]\n"
+    error = refused(pol.read_gateway_mac, address(23), run=fake_run(line, []))
+    assert error.code == "gateway_unreadable" and "is a VPN on?" in str(error)
