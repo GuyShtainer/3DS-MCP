@@ -39,7 +39,16 @@ from threeds_mcp.input._rules import (
     hold_cap_ms,
     is_neutral,
 )
-from threeds_mcp.input.samples import PICTURE_TAIL_S, ProcessGone, Sample, SampleRun, parse_samples, run_samples
+from threeds_mcp.input.samples import (
+    PICTURE_TAIL_S,
+    ProcessGone,
+    Sample,
+    SampleRun,
+    Spans,
+    held_spans,
+    parse_samples,
+    run_samples,
+)
 from threeds_mcp.input.tools import MOVE_TAIL_MS, play_budget
 from threeds_mcp.link import client as link_client
 from threeds_mcp.link.frames import SCREEN_BOTTOM, SCREEN_TOP
@@ -131,6 +140,7 @@ class _Plan:
         self.long_hold = long_hold
         self.samples: tuple[Sample, ...] = ()
         self.total_ms = 0  # the caller's script, without the neutral tail
+        self.spans: Spans = held_spans(script)  # when something is held: what a sample is judged against
         self.reads: dict[str, tuple[str, int]] = {}  # sampled name -> (type, bytes)
 
 
@@ -156,7 +166,10 @@ def _check(manifest: Manifest, parsed: list[Step], calibration: CalibrationFacad
                     "the user must accept it (n3ds_manifest_accept)"
                 ) from exc
             raise
-    return _Plan(script, _held_longer_than_short_cap(script, short))
+    plan = _Plan(script, _held_longer_than_short_cap(script, short))
+    if not plan.spans:
+        raise _bad("nothing is held in these steps")
+    return plan
 
 
 def _only_the_hold_is_long(parsed: list[Step]) -> bool:
@@ -324,12 +337,12 @@ async def _no_picture(screen: str, deadline_s: float) -> Pixels:
     raise link_client.LinkNotPaired("no picture route is wired")
 
 
-def _store_pictures(screens: Any, run: SampleRun, anchor: float, total_ms: int) -> None:
+def _store_pictures(screens: Any, run: SampleRun, anchor: float, spans: Spans) -> None:
     """Write the pictures into the run folder once ``during`` is final. A failed write is that sample's error."""
     for record in run.records:
         if record.pixels is None:
             continue
-        stem = "hold-during" if record.row(anchor, total_ms)["during"] else "hold-late"
+        stem = "hold-during" if record.row(anchor, spans)["during"] else "hold-late"
         screen = record.sample.shot
         try:
             shot = screens.to_shot_result(MacroResult(stem=stem, pixels={screen: record.pixels}))
@@ -437,7 +450,7 @@ def build_hold_tools(
         a frame counter that moves; after a long hold the tool reads that counter, sends a fresh neutral and reads it again.
         samples: up to 8, in time order, taken while the script plays, {ms, read: [symbol names]} or {ms, shot: "top"|"bottom"}
         (4 pictures at most); ms counts from the start of your steps. Each answer has start_ms, end_ms and during (true only
-        when wholly inside, 200 ms from both ends). A picture takes 1 to 2 s: put it at least 2.2 s before the hold's end.
+        when wholly inside one stretch of held input, 200 ms from both of its ends; steps that hold nothing are refused). A picture takes 1 to 2 s: put it at least 2.2 s before the hold's end.
         Reads halt the app for a moment: do not measure speed in a hold with samples.
         Example, ZR held and the C-stick turned for 2 s: app="myapp", steps=[{"buttons": ["ZR"], "ms": 2000, "cstick": [1.0, 0.0]}].
         A moving finger: 33 or 50 ms per touch step, each step with the next point."""
@@ -498,8 +511,8 @@ def build_hold_tools(
         if not script_plan.samples:
             return result
         anchor = outcome.anchor_mono or t0  # the guard's own start: arming the input can take seconds
-        _store_pictures(session.console.screens, run, anchor, script_plan.total_ms)
-        rows = [record.row(anchor, script_plan.total_ms) for record in run.records]
+        _store_pictures(session.console.screens, run, anchor, script_plan.spans)
+        rows = [record.row(anchor, script_plan.spans) for record in run.records]
         timing = "guard" if outcome.anchor_mono else "estimated"
         return replace(result, data={**result.data, "samples": rows, "timing": timing})
 

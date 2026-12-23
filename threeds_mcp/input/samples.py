@@ -7,7 +7,7 @@ ordinary error stays in its sample; a hard one (``SampleRun.hard``) ends the sam
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,6 +17,7 @@ from threeds_mcp.gdb.client import GdbError, HaltExpired
 from threeds_mcp.gdb.tools import PEEK_MAX_NAMES
 from threeds_mcp.link.client import LinkError, LinkNotPaired
 from threeds_mcp.screens.image import Pixels
+from threeds_mcp.script import Step
 from threeds_mcp.server.results import Reason, Refused
 
 SAMPLE_MAX = 8
@@ -90,9 +91,33 @@ def parse_samples(raw: object, total_ms: int) -> tuple[Sample, ...]:
     return tuple(samples)
 
 
-def during(start_ms: int, end_ms: int, total_ms: int) -> bool:
-    """True only for a sample that lies wholly inside the hold, ``SAMPLE_EDGE_MS`` from both ends."""
-    return start_ms >= SAMPLE_EDGE_MS and end_ms <= total_ms - SAMPLE_EDGE_MS
+Spans = tuple[tuple[int, int], ...]
+
+
+def _holds_input(step: Step) -> bool:
+    """A button, a touch, or a stick away from its centre. A stick written as ``[0, 0]`` holds nothing."""
+    return bool(step.buttons) or step.touch is not None or any(stick is not None and any(stick) for stick in (step.cpad, step.cstick))
+
+
+def held_spans(steps: Sequence[Step]) -> Spans:
+    """The stretches ``(start_ms, end_ms)`` of the script in which something is held; neighbouring steps are one stretch.
+    The one rule of the tool, its samples and the recipe plan."""
+    spans: list[tuple[int, int]] = []
+    at = 0
+    for step in steps:
+        end = at + step.ms
+        if _holds_input(step):
+            if spans and spans[-1][1] == at:
+                spans[-1] = (spans[-1][0], end)
+            else:
+                spans.append((at, end))
+        at = end
+    return tuple(spans)
+
+
+def during(start_ms: int, end_ms: int, spans: Spans) -> bool:
+    """True only for a sample that lies wholly inside one held stretch, ``SAMPLE_EDGE_MS`` from both of its ends."""
+    return any(start_ms >= first + SAMPLE_EDGE_MS and end_ms <= last - SAMPLE_EDGE_MS for first, last in spans)
 
 
 @dataclass
@@ -108,12 +133,12 @@ class SampleRecord:
     file: str = ""
     sha256: str = ""
 
-    def row(self, anchor: float, total_ms: int) -> dict[str, Any]:
+    def row(self, anchor: float, spans: Spans) -> dict[str, Any]:
         """The record as answered, its times counted from ``anchor`` (the start of the hold on the sampler's clock)."""
         row: dict[str, Any] = {"ms": self.sample.ms, "kind": self.sample.kind, "start_ms": None, "end_ms": None, "during": False}
         if self.started is not None and self.ended is not None:
             start, end = round((self.started - anchor) * 1000), round((self.ended - anchor) * 1000)
-            row.update(start_ms=start, end_ms=end, during=during(start, end, total_ms))
+            row.update(start_ms=start, end_ms=end, during=during(start, end, spans))
         for key, value in (("values", self.values), ("error", self.error), ("file", self.file), ("sha256", self.sha256)):
             if value:
                 row[key] = value

@@ -986,3 +986,13 @@ def test_a_hold_over_the_manifests_max_hold_ms_is_refused_and_zero_means_no_plan
 ])
 def test_a_bad_hold_step_does_not_parse(step, words):
     refused("invalid", words, text=MINI + f'[[step]]\ndo = "hold"\n{step}\n', name="mini")
+
+
+@pytest.mark.parametrize("step, words", [
+    ('steps = [{ ms = 2000 }]', "nothing is held"),
+    ('steps = [{ cpad = [0, 0], ms = 2000 }]', "nothing is held"),
+    ('steps = [{ buttons = ["A"], ms = 100 }, { ms = 1800 }]\nsamples = [{ ms = 700, read = ["g_frame"] }]',
+     "sample 1 at 700 ms lies in no held stretch \\(held: 0-100 ms\\)"),
+])
+def test_a_hold_with_nothing_held_where_it_looks_is_not_planned(step, words):
+    refused("invalid", words, text=MINI + f'[[step]]\ndo = "hold"\n{step}\n', name="mini")

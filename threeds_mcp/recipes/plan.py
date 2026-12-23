@@ -22,7 +22,7 @@ from typing import Any, Literal
 from threeds_mcp.files.paths import canonical, is_under
 from threeds_mcp.files.paths import key as path_key
 from threeds_mcp.guard import LEASE_MAX_MINUTES
-from threeds_mcp.input.samples import parse_samples
+from threeds_mcp.input.samples import held_spans, parse_samples
 from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.schema import (
     GDB_KILL,
@@ -42,6 +42,7 @@ from threeds_mcp.recipes.steps import (
     LITERAL_MAX,
     STEP_TYPES,
 )
+from threeds_mcp.script import step_from_dict
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_REPLY_MARGIN_S,
     CLOSE_ASK_TIMEOUT_S,
@@ -468,7 +469,13 @@ def _hold_args(ctx: _Context, step: Step) -> dict[str, Any]:
         samples = parse_samples(p["samples"], total) if "samples" in p else ()
     except Refused as exc:
         raise RecipeError("invalid", f"{ctx.where(step)}: {exc.text}") from None
-    for sample in samples:
+    spans = held_spans([step_from_dict(item) for item in p["steps"]])
+    if not spans:
+        raise RecipeError("invalid", f"{ctx.where(step)}: nothing is held in these steps")
+    for number, sample in enumerate(samples, start=1):
+        if not any(first <= sample.ms <= last for first, last in spans):
+            held = ", ".join(f"{first}-{last} ms" for first, last in spans)
+            raise RecipeError("invalid", f"{ctx.where(step)}: sample {number} at {sample.ms} ms lies in no held stretch (held: {held})")
         for name in sample.read:
             _symbol(ctx, step, name)
     check = p.get("check")

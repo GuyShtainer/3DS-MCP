@@ -22,7 +22,8 @@ from tests.test_hold_tool import Rig, latched
 from threeds_mcp.gdb.client import GdbError, HaltExpired
 from threeds_mcp.input import holds, samples
 from threeds_mcp.input.holds import build_hold_tools
-from threeds_mcp.input.samples import Sample, during, parse_samples, run_samples
+from threeds_mcp.input.samples import Sample, during, held_spans, parse_samples, run_samples
+from threeds_mcp.script import step_from_dict
 from threeds_mcp.link import client as link_client
 from threeds_mcp.screens import Screens
 from threeds_mcp.screens.image import Pixels
@@ -79,7 +80,8 @@ def test_samples_that_are_no_list_are_refused():
 
 
 def test_during_is_wholly_inside_both_edges():
-    assert during(200, 700, 900) and not during(199, 700, 900) and not during(200, 701, 900)
+    held = ((0, 900),)
+    assert during(200, 700, held) and not during(199, 700, held) and not during(200, 701, held)
 
 
 # ---------------------------------------------------------------- AT2.2: the sampler on a fake clock
@@ -119,7 +121,7 @@ async def test_t8_samples_run_in_order_at_their_times_and_a_late_one_is_not_duri
         return PICTURE
 
     run = await _run([{"ms": 0, "read": READ}, {"ms": 300, "shot": "top"}, {"ms": 1000, "read": READ}], clock, shot=slow)
-    rows = [r.row(50.0, 2000) for r in run.records]
+    rows = [r.row(50.0, ((0, 2000),)) for r in run.records]
     assert [(r["start_ms"], r["end_ms"], r["during"]) for r in rows] == [(0, 10, False), (300, 1800, True), (1800, 1810, False)]
     assert rows[0]["values"] == {"g_frame": {"type": "u32", "value": 1}} and run.records[1].pixels is PICTURE
     assert deadlines == [1.7 + samples.PICTURE_TAIL_S] and run.hard is None
@@ -562,3 +564,35 @@ async def test_the_budget_grows_by_what_can_come_after_the_play(isolated_env, mo
         assert deadline([{"ms": 0, "shot": "top"}]) - plain >= samples.PICTURE_TAIL_S + link_client.CONNECT_TIMEOUT_S
         for bad in ("x", [None], 3):
             assert deadline(bad) == plain
+
+
+# ---------------------------------------------------------------- "during" means while something is held
+def _spans(*steps: dict) -> tuple:
+    return held_spans([step_from_dict(step) for step in steps])
+
+
+def test_held_stretches_join_neighbours_and_a_neutral_step_ends_one():
+    a, b, rest = {"buttons": ["A"], "ms": 1000}, {"buttons": ["B"], "ms": 1000}, {"ms": 200}
+    one = _spans(a, b)
+    assert one == ((0, 2000),) and during(900, 950, one)
+    two = _spans(a, rest, a)
+    assert two == ((0, 1000), (1200, 2200)) and not during(1100, 1110, two) and during(1500, 1510, two)
+    assert _spans({"touch": [1, 1], "ms": 100}) == ((0, 100),) and _spans({"cpad": [0.5, 0], "ms": 100}) == ((0, 100),)
+    assert _spans(rest, {"cpad": [0, 0], "cstick": [0, 0], "ms": 100}) == ()
+
+
+async def test_a_sample_after_the_input_was_let_go_is_not_during(isolated_env, monkeypatch, tmp_path):
+    async with sampled(monkeypatch, tmp_path) as s:
+        s.script(seconds=0.9)
+        steps = [{"buttons": ["A"], "ms": 100}, {"ms": 800}]
+        text, data = await s.data([{"ms": 400, "read": READ}, {"ms": 500, "shot": "top"}], steps=steps)
+        read, picture = data["samples"]
+        assert read["during"] is False and picture["during"] is False, text
+        assert picture["file"].startswith("shot-hold-late-")
+
+
+async def test_a_hold_that_holds_nothing_is_refused_with_no_packet(isolated_env, monkeypatch, tmp_path):
+    async with sampled(monkeypatch, tmp_path) as s:
+        text = await s.r.h.text("n3ds_hold", app="HOLDAPP", steps=[{"ms": 900}])
+        assert text.startswith("REFUSED bad_argument") and "nothing is held" in text, text
+        assert s.r.guard.plays == [] and s.r.order == []
