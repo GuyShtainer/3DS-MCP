@@ -46,7 +46,7 @@ CHECK_REASONS = frozenset({Reason.RECIPE_INVALID, Reason.RECIPE_MISMATCH, Reason
 START_REASONS = CHECK_REASONS | {Reason.RECIPE_CONSOLE, Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.LATCH_SET, Reason.BUSY, Reason.LOCK_HELD,
                                  Reason.STATE_DIR_UNUSABLE, Reason.LEASE_SHORT, Reason.LEASE_NONE, Reason.INTERNAL}  # fmt: skip
 NEXT_REASONS = frozenset({Reason.CONSOLE_REQUIRED, Reason.BUSY, Reason.INTERNAL, Reason.RECIPE_TAINTED, Reason.EXPECT_FAILED, Reason.LOG_HELD,
-                          Reason.HUMAN_NO, Reason.CATCH_LEFT, Reason.LINK_DROPPED, Reason.LEASE_SHORT})  # fmt: skip
+                          Reason.HUMAN_NO, Reason.CATCH_LEFT, Reason.LINK_DROPPED, Reason.LEASE_SHORT, Reason.NEEDS_HUMAN})  # fmt: skip
 END_REASONS = frozenset({Reason.CONSOLE_REQUIRED, Reason.BUSY, Reason.INTERNAL, Reason.CATCH_LEFT})
 
 
