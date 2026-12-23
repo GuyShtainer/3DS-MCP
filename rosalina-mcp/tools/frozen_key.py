@@ -564,12 +564,13 @@ def check_objects(fl: FrozenList, obj_dir: Path, nm: str, require_all: bool = Fa
     return bad, notes
 
 
-def check_allowed_defs(fl: FrozenList, obj_dir: Path, nm: str, project_stems: set[str]) -> list[str]:
+def check_allowed_defs(fl: FrozenList, obj_dir: Path, nm: str, project_stems: set[str], lto_nm: str) -> list[str]:
     """AU3fix m8: a project object outside the frozen list must not define a name an ``allow`` line lets a frozen file call.
 
     Such an object would stand in for the library function the frozen code trusts. ``project_stems`` are the file stems of
     the project's own sources (the build folder holds Luma's objects too, which are not ours to judge); a frozen entry's
-    own object is not looked at here. Objects built from LTO bytecode only cannot be read and are skipped.
+    own object is not looked at here. An object with only LTO bytecode is read with ``lto_nm`` (gcc-nm, which loads the
+    compiler's LTO plugin); one that still shows no names is an error, never skipped.
     """
     frozen = {Path(e.path).stem for e in fl.compiled()}
     bad: list[str] = []
@@ -578,7 +579,10 @@ def check_allowed_defs(fl: FrozenList, obj_dir: Path, nm: str, project_stems: se
             continue
         defined, _, lto = object_symbols(nm, obj)
         if lto:
-            continue
+            defined, _, lto = object_symbols(lto_nm, obj)
+            if lto:
+                bad.append(f"{obj.name}: {lto_nm} shows only LTO bytecode, so its names cannot be checked")
+                continue
         for name in sorted(defined):
             if any(fnmatch.fnmatchcase(name, pat) for pat in fl.allow):
                 bad.append(f"{obj.name}: a project object outside the frozen list defines {name}, which an allow line trusts")
@@ -634,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--toolchain-line", default="")
     ap.add_argument("--obj-dir", type=Path, help="objects: the folder of the built .o files")
     ap.add_argument("--nm", default="arm-none-eabi-nm", help="objects: the nm to read them with")
+    ap.add_argument("--lto-nm", default="arm-none-eabi-gcc-nm", help="objects: the nm that reads LTO objects")
     ap.add_argument("--pack", action="store_true", help="key: the build is packed, so the packer's files enter the key")
     ap.add_argument("--require-all", action="store_true", help="objects: every listed compiled file must have an object (an auto-update build)")
     ap.add_argument("--strict", action="store_true", help="a pending file that is missing is an error too")
@@ -653,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise FrozenError("objects needs --obj-dir")
             fl_obj = parse_list((args.rm / "frozen.list").read_text())
             bad, notes = check_objects(fl_obj, args.obj_dir, args.nm, args.require_all)
-            bad += check_allowed_defs(fl_obj, args.obj_dir, args.nm, project_stems(args.src_root))
+            bad += check_allowed_defs(fl_obj, args.obj_dir, args.nm, project_stems(args.src_root), args.lto_nm)
             for line in notes:
                 print(f"frozen_key: {line}", file=sys.stderr)
             if bad:

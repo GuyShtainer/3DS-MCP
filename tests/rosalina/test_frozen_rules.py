@@ -283,10 +283,28 @@ def test_m8_a_project_object_outside_the_frozen_list_defining_an_allowed_name_fa
     (objs / "other.o").write_text("00000000 T LightLock_Lock\n00000004 T fine\n")
     (objs / "luma.o").write_text("00000000 T LightLock_Init\n")  # not a project source: not judged
     fl = fk.parse_list((rm / "frozen.list").read_text())
-    bad = fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"})
+    bad = fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}, str(nm))
     assert bad == ["other.o: a project object outside the frozen list defines LightLock_Lock, which an allow line trusts"]
     (objs / "other.o").write_text("00000004 T fine\n")
-    assert fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}) == []
+    assert fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}, str(nm)) == []
+
+
+def test_f4_an_lto_object_is_read_with_the_lto_nm_and_one_it_cannot_read_fails(tmp_path):
+    rm = make_tree(tmp_path)
+    (rm / "frozen.list").write_text(OBJ_LIST)
+    fl = fk.parse_list((rm / "frozen.list").read_text())
+    objs = tmp_path / "objs"
+    objs.mkdir()
+    (objs / "other.o").write_text("00000000 D __gnu_lto_v1\n")
+    nm, lto_nm = tmp_path / "nm-stub", tmp_path / "lto-nm-stub"
+    nm.write_text(NM)
+    lto_nm.write_text("#!/bin/sh\necho '00000000 T LightLock_Lock'\n")
+    nm.chmod(0o755)
+    lto_nm.chmod(0o755)
+    bad = fk.check_allowed_defs(fl, objs, str(nm), {"other"}, str(lto_nm))
+    assert bad == ["other.o: a project object outside the frozen list defines LightLock_Lock, which an allow line trusts"]
+    bad = fk.check_allowed_defs(fl, objs, str(nm), {"other"}, str(nm))
+    assert len(bad) == 1 and "cannot be checked" in bad[0]
 
 
 # AU3FIT: the sources built with small.h's flags. Not here on purpose: every frozen file, and the paths where time counts
