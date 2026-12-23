@@ -448,6 +448,8 @@ def build_hold_tools(
         per step and the whole script at most the manifest's max_hold_ms. A neutral tail is added when the last step is not neutral. Never HOME, never the
         menu combo. Without max_hold_ms in the manifest a hold is limited like n3ds_press. The app must be in front with
         a frame counter that moves; after a long hold the tool reads that counter, sends a fresh neutral and reads it again.
+        After a short hold there is no such proof: the app may freeze then and the answer is still OK ("short hold"). A sample
+        that fails hard while the guard is still arming does not stop the script: it plays to its end, then is proven released.
         samples: up to 8, in time order, taken while the script plays, {ms, read: [symbol names]} or {ms, shot: "top"|"bottom"}
         (4 pictures at most); ms counts from the start of your steps. Each answer has start_ms, end_ms and during (true only
         when wholly inside one stretch of held input, 200 ms from both of its ends; steps that hold nothing are refused). A picture takes 1 to 2 s: put it at least 2.2 s before the hold's end.
