@@ -49,6 +49,7 @@ from threeds_mcp.screens.macro import Capture, MacroConfig, MacroResult, ShotMac
 from threeds_mcp.screens.menuscripts import menu_scripts
 from threeds_mcp.screens.sdcard import ShotCard
 from threeds_mcp.screens.timing import CONFIRM_TTL_S, GDB_CALL_TIMEOUT_S
+from threeds_mcp.server.answers import under_keeper
 from threeds_mcp.server.deadlines import ToolBudget, screenshot_budget
 from threeds_mcp.server.facade import ClockSample, Console, ContextState, ShotResult, Which
 from threeds_mcp.server.gate import GateSession
@@ -183,7 +184,8 @@ class Screens:
         if provider == DEFERRED:
             providers.append(DeferredCheck())
         if provider == CONFIRM:
-            providers.append(ConfirmCheck(console.guard, bound_s=console.calibration.param("confirm_bound_s")))
+            bound_s = console.calibration.param("confirm_bound_s")
+            providers.append(ConfirmCheck(console.guard, bound_s=bound_s, in_macro=True))
         return ChainCheck(providers)
 
     @property
@@ -338,6 +340,7 @@ class Screens:
         ``on_missed="return"`` a missed shot returns ``MacroOutcome.MISSED`` (menu deferred, context unknown) instead.
         """
         console = self._need()
+        await self._require_a_person(console)
         cal = console.calibration
         ctx = console.context.current()
         name = tool or session.spec.name
@@ -398,6 +401,7 @@ class Screens:
         Returns ``AProbeResult(bmp=False)`` when no BMP appeared; a BMP (the menu was open) plays the B tail and
         raises ``Unknown(MENU_UNPROVEN)``; so do two BMPs. Needs a narrow name window (>= 3 fresh counted shots)."""
         console = self._need()
+        await self._require_a_person(console)
         cal = console.calibration
         a_to_name = cal.param("shot_a_to_name_ms")
         max_age_s = cal.param("clock_max_age_min") * 60.0
@@ -414,6 +418,11 @@ class Screens:
         except Unknown:
             console.context.invalidate()  # the A went out: the context is no longer known
             raise
+
+    async def _require_a_person(self, console: Console) -> None:
+        """The menu macro opens Rosalina's menu: under a keeper it is ``Refused`` before anything is asked or sent."""
+        if await under_keeper(console.guard):
+            raise Refused(Reason.NEEDS_HUMAN, "the menu screenshot macro is not used unattended; n3ds_screen takes the picture through the link")
 
     def _default_q(self, a_to_name_ms: float) -> float | None:
         """Console clock model offset plus the calibrated A-to-name delay, or None without a model."""

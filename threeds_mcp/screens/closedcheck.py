@@ -23,7 +23,9 @@ from typing import Protocol
 import anyio
 
 from threeds_mcp.screens.timing import CONFIRM_MARGIN_S, G_FRAME_GAP_MS, GDB_CALL_TIMEOUT_S
+from threeds_mcp.server.answers import NOBODY, is_unattended
 from threeds_mcp.server.facade import GdbFacade, GuardFacade
+from threeds_mcp.server.results import Reason, Refused
 
 CLOSED_QUESTION = "Is the Rosalina menu closed?"
 Sleep = Callable[[float], Awaitable[None]]
@@ -101,12 +103,16 @@ class ConfirmCheck:
 
     name = "confirm"
 
-    def __init__(self, guard: GuardFacade, question: str = CLOSED_QUESTION, bound_s: float | None = None) -> None:
+    def __init__(self, guard: GuardFacade, question: str = CLOSED_QUESTION, bound_s: float | None = None,
+                 *, in_macro: bool = False) -> None:
         self._guard, self._question = guard, question
+        self._in_macro = in_macro  # after the macro's plays a refusal would skip the latch: "unattended" is a no there
         self._bound_s = bound_s  # the longest the human may take (+ margin); None: only the caller's bound applies
 
     async def check(self, tool: str) -> CheckResult:
-        """Yes on ``y``, no on anything else (a timeout included), unknown when the guard cannot ask."""
+        """Yes on ``y``, no on anything else (a timeout included), unknown when the guard cannot ask.
+
+        Under a keeper nobody was asked: ``Refused`` ``needs_human``, except inside the macro, where it is a no."""
         try:
             if self._bound_s is None:
                 answer = await self._guard.confirm(self._question, tool)
@@ -115,6 +121,8 @@ class ConfirmCheck:
                     answer = await self._guard.confirm(self._question, tool)
         except PROVIDER_ERRORS as exc:
             return CheckResult(Verdict.UNKNOWN, self.name, f"guard could not ask: {type(exc).__name__}")
+        if is_unattended(answer) and not self._in_macro:
+            raise Refused(Reason.NEEDS_HUMAN, f"{NOBODY}, so the question cannot be answered: {self._question}")
         if answer.yes:
             return CheckResult(Verdict.YES, self.name, "confirmed by the user")
         return CheckResult(Verdict.NO, self.name, answer.reason or "not confirmed")
