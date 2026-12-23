@@ -70,6 +70,10 @@ def _build_parser() -> argparse.ArgumentParser:
     stress.add_argument("--step-s", type=float, default=None, dest="step_s", help="seconds per step (the plan's is 300)")
     stress.add_argument("--forget-journal", action="store_true", dest="forget_journal",
                         help="empty the put journal after a typed confirm (a terminal only; the card files stay)")
+    policy = sub.add_parser("policy", help="the unattended policy: check a draft, or say what the installed file allows")
+    policy_sub = policy.add_subparsers(dest="policy_cmd", required=True)
+    policy_sub.add_parser("check", help="judge a draft and print the sudo lines (never runs them)").add_argument("file")
+    policy_sub.add_parser("doctor", help="what the installed file allows")
     unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
     unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
     unknowns.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -304,6 +308,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _grants(args)
     if args.command == "doctor":
         return _doctor(args)
+    if args.command == "policy":
+        from datetime import date
+
+        from threeds_mcp.unattended import policycmd  # late: keeps the hook fast
+
+        if args.policy_cmd == "check":
+            return policycmd.check(Path(args.file), today=date.today(), out=sys.stdout)
+        return policycmd.doctor(today=date.today(), out=sys.stdout)
     if args.command == "init":
         return _init(args)
     if args.command == "run":  # before resolve_host: the emulator and report modes need no console and no config
