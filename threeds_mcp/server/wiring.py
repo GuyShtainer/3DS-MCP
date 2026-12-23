@@ -23,6 +23,7 @@ import socket
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,8 @@ from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import FtpLook, RouteTable
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
+from threeds_mcp.unattended.policy import load_installed
+from threeds_mcp.unattended.toolswitch import SwitchBoard
 
 LOG = logging.getLogger("threeds_mcp.server")
 SETUP_HINT = "no console.toml: run `python -m threeds_mcp setup --host <console ip>`, then restart the server"
@@ -151,6 +154,7 @@ class Wiring:
     emu_binding: Any = None  # K13-BIND: the emulator tool's seams; ``assemble_wiring`` binds its recipe services
     release: Any = None  # L5: this console's release-pending reader (``releaserecord.ReleaseWatch``)
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
+    switches: SwitchBoard | None = None  # which tools the unattended policy lets run
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
@@ -159,6 +163,7 @@ class Wiring:
         gate.release = self.release  # L5: a console on a release is REFUSED released before any packet
         gate.radio = self.radio  # WO-3: a console tool meets the record of a Wi-Fi off the Mac asked for
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
+        gate.switches = self.switches  # the unattended policy's switches (None: refused while unattended)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
             self._configure_catch(gate)
@@ -378,6 +383,7 @@ def build_wiring(
     )  # fmt: skip
     console_ref.append(console)
     wiring.console = console
+    wiring.switches = SwitchBoard(lambda: load_installed(today=date.today()), manifests.names)
     screens.bind(console)
     wiring.extras.append(lambda: _manifest_status(manifests))
     wiring.extras.append(lambda: {"clock": {"load_problem": clock.load_problem, "save_error": clock.save_error}})

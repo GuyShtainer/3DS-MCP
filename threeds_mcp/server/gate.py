@@ -60,6 +60,7 @@ from threeds_mcp.server.results import (
     unknown,
 )
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.unattended.toolswitch import TOOL_SWITCH, Refusal, SwitchBoard
 
 LOG = logging.getLogger("threeds_mcp.gate")
 
@@ -155,6 +156,10 @@ class ArmService(Protocol):
 
     async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome: ...
 
+    async def delete_setting(self, session: GateSession) -> str | None: ...
+
+    async def menu_config(self, session: GateSession) -> str | None: ...
+
 
 @dataclass
 class CallInfo:
@@ -220,6 +225,7 @@ class GateSession:
     at_boundary: bool = False  # a recipe parent is between steps (the runner clears it before each step, ``absorb`` sets it)
     worst_child: ResultClass | None = None  # the worst class a step ended with (UNKNOWN > FAILED > REFUSED > OK)
     worst_reason: Reason | None = None  # ... and its reason
+    unattended: bool | None = None  # what the last ``recheck`` of this session read from the guard; None: not asked yet
 
     def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget, call: CallInfo | None = None) -> None:
         self._gate = gate
@@ -426,6 +432,7 @@ class GateSession:
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
                 raise Refused(Reason.GUARD_NOT_BOUND, f"press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
+        self.unattended = status.unattended
         if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
             return status
         if status.lease_s is None or status.lease_s <= 0:
@@ -473,6 +480,12 @@ class GateSession:
         if refusal:
             raise Refused(Reason.POLICY_REFUSED, refusal)
 
+    async def is_unattended(self) -> bool:
+        """The mode the last ``recheck`` read; with none yet, the guard's status is asked."""
+        if self.unattended is None:
+            self.unattended = (await self._gate.console.guard.status()).unattended
+        return self.unattended
+
     async def play(
         self, script: Sequence[Step], lease_required_s: float | None = None, *, origin: Origin = "tool"
     ) -> PlayOutcome:
@@ -489,6 +502,8 @@ class GateSession:
             steps = validate_script(script)
         except ScriptError as exc:
             raise Refused(Reason.BAD_ARGUMENT, f"invalid script: {exc}") from exc
+        if await self.is_unattended():
+            await self._gate.check_input(self)  # before the ARM: input that is switched off is never armed either
         await self._gate.ensure_input_armed(self)
         link = self._gate.link
         if link.due and self.spec.name not in HEALTH_TOOLS:
@@ -615,6 +630,7 @@ class Gate:
         self.release: Any = None  # L5 (``releaserecord.ReleaseWatch``): a console away on a release; None: none is looked for
         self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
+        self.switches: SwitchBoard | None = None  # the unattended policy's switches, set by the wiring; None refuses every listed tool
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
         self._observers: list[Observer] = []
@@ -1020,6 +1036,8 @@ class Gate:
                 session._scope = scope
                 if checks:
                     await session.recheck()
+                    if session.unattended:
+                        self._check_tool(session, args)  # zero packets; recipe steps and group members come through here too
                     if spec.precheck is not None:
                         spec.precheck(args)  # everything decidable without the console: Refused, zero packets (PLAN 5)
                     if self.radio is not None:  # WIRELESS-OFF.md 26.4, after checks 5 and 6 and before any packet (recheck N S-A)
@@ -1038,6 +1056,8 @@ class Gate:
                                 await self._ensure_latched(session, gone.latch or gone.text)
                                 self.release.end_record()  # the record ends only after the latch is down
                             return self._finish(gone, session)
+                    if session.unattended:
+                        await self._check_first_setup(session)
                     if spec.needs_gdb:
                         await self.check_gdb(session)
                 session.call.body_started = True
@@ -1150,8 +1170,50 @@ class Gate:
             text = f"{text}; the durable latch could not be written ({session.latch_error}); in-memory latch set"
         return unknown(reason, text)
 
+    # ---- the unattended policy's switches --------------------------------------------------
+    def _board(self, tool: str) -> SwitchBoard | None:
+        """The switch board. With none, every tool of the table is refused (fail closed); a name the table does not hold is
+        no tool of a real server (tests/test_unattended_switches.py) and only a test registers one."""
+        if self.switches is None and tool in TOOL_SWITCH:
+            raise Refused(Reason.POLICY_REFUSED, "this server holds no switch table for the policy")
+        return self.switches
+
+    @staticmethod
+    def _obey(refusal: Refusal | None) -> None:
+        if refusal is not None:
+            raise Refused(refusal.reason, refusal.text)
+
+    def _check_tool(self, session: GateSession, args: Mapping[str, Any]) -> None:
+        board = self._board(session.spec.name)
+        if board is not None:
+            self._obey(board.check(self._console_id, session.spec.name, args))
+
+    async def _check_first_setup(self, session: GateSession) -> None:
+        board = self._board(session.spec.name)
+        if board is None:
+            return
+
+        async def read() -> str | None:
+            return None if self.arm_link is None else await self.arm_link.delete_setting(session)
+
+        self._obey(await board.first_setup(self._console_id, session.spec.name, read, self.console.clock.mono()))
+
+    async def check_input(self, session: GateSession) -> None:
+        """Before a play in unattended mode: the ``input`` switch, then this console's own menu combo. Raises ``Refused``."""
+        board = self._board(session.spec.name)
+        if board is None:
+            return
+        self._obey(board.check_switch(self._console_id, "input"))
+
+        async def read() -> str | None:
+            return None if self.arm_link is None else await self.arm_link.menu_config(session)
+
+        self._obey(await board.check_combo(self._console_id, read, self.console.clock.mono()))
+
     # ---- check 7 -------------------------------------------------------------------------
     async def check_gdb(self, session: GateSession | None = None) -> None:
+        if session is not None and await session.is_unattended() and (board := self._board(session.spec.name)) is not None:
+            self._obey(board.check_switch(self._console_id, "debugger_own"))
         check = await self.console.gdb.check()
         if not check.ok:
             raise Refused(Reason.GDB_UNAVAILABLE, check.error)
