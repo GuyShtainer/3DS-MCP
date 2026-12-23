@@ -19,7 +19,7 @@ import anyio.to_thread
 from threeds_mcp.config import current_console_id
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.install import kit_guard
-from threeds_mcp.install.cia import CiaError, inspect_install
+from threeds_mcp.install.cia import CiaError, InstallFacts, inspect_install
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.install.link_install import MODES, LinkTitles, TitleListing, decide_replace
 from threeds_mcp.link import client as link
@@ -32,6 +32,8 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
 from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.standing.scope import install_problem
+from threeds_mcp.unattended.installs import InstallPolicy, InstallRefused
 
 CONFIRM_BOUND_S = 130.0  # the guard client's confirm reply bound (asyncguard.confirm)
 LIST_BUDGET = ToolBudget.of(30.0)
@@ -39,6 +41,7 @@ UPLOAD_BYTES_PER_S = 200 * 1024  # a slow Wi-Fi floor for the budget, not a prom
 INSTALL_MAX_BUDGET_S = 1800.0
 REBOOT_FIRST = "If an install was cancelled in FBI or another installer since the last boot, reboot first."
 ROUTE = "link"  # the install confirm's route (Phase 2 AMENDMENT-1): the link asks its own question
+ADOPT_STEP = "delete the old copy once at the console"
 INCOMPLETE_NOTE = (f"the list can be incomplete: the console's AM scan stops at {TITLE_SCAN_MAX} SD titles, and this list "
                    "holds that many")
 
@@ -53,6 +56,7 @@ class TitleManifest:
     install_proof: str
     digest: str
     save_size: int  # the manifest's save_size (0 when the file leaves it out: schema.py defaults it to 0); must be 0 to install
+    repo: str | None = None  # the manifest's repo line: the scan of an install with nobody at the window reads it
 
 
 def _tid_text(title_id: int) -> str:
@@ -90,11 +94,13 @@ def parse_title_id(text: str) -> int | None:
 
 def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of: Callable[[str], TitleManifest | None] | None = None,
                            confirms: InstallConfirms | None = None, kit_title_id: int | None = None,
-                           reviewed_hashes: Callable[[], frozenset[str]] | None = None) -> list[ToolSpec]:
+                           reviewed_hashes: Callable[[], frozenset[str]] | None = None,
+                           policy: InstallPolicy | None = None) -> list[ToolSpec]:
     """``manifest_of(app)``: the accepted manifest's install facts (None: no such manifest). ``confirms``: the install confirm
     record (``state/installs.json``). Without ``manifest_of`` every install is REFUSED (Phase 2's rules cannot be applied).
     ``kit_title_id`` and ``reviewed_hashes`` are the kit install guard's seams (R5.1; default: ``kit_guard.KIT_TITLE_ID`` and
-    ``kitapp/REVIEWED-HASHES.txt`` read at each install)."""
+    ``kitapp/REVIEWED-HASHES.txt`` read at each install). ``policy`` decides installs and deletes while nobody is at the
+    guard window (None: they are REFUSED then)."""
 
     async def read_listing(session: GateSession, tool: str, decision) -> tuple[TitleListing | None, ToolResult | None]:  # noqa: ANN001
         """The title list as one read-only link call: (listing, None), or (None, the rendered failure)."""
@@ -119,8 +125,54 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             answer = await guard.confirm(question, tool)
         except OSError:
             return refused(Reason.NEEDS_CONFIRM, "this needs a human at the guard window, and the guard did not answer")
+        if answer.reason == "unattended":  # a keeper took over from the window between the mode's check and the question
+            return refused(Reason.NEEDS_HUMAN, "nobody is at the guard window; nothing was sent")
         if answer.yes is not True:
             return refused(Reason.ANSWERED_NO, f"the human did not say yes ({answer.reason or 'no answer'}); nothing was sent")
+        return None
+
+    def no_policy() -> ToolResult:
+        return refused(Reason.POLICY_REFUSED, "nobody is at the guard window and this server has no install policy; nothing was sent")
+
+    def policy_slot(facts: InstallFacts, listing: TitleListing, entry: TitleEntry | None, mode: str) -> ToolResult | None:
+        """The slot's rule with nobody at the window: empty, or a copy the link installed. None: install."""
+        tid = _tid_text(facts.title_id)
+        if mode == "never" and entry is not None:
+            verdict = decide_replace(mode, entry)
+            return refused(Reason.TITLE_EXISTS, f"{tid}: {verdict.message}")
+        if entry is not None and not entry.owned:  # replace own and any alike: a yes of the policy is not a person's yes
+            return refused(Reason.NEEDS_ADOPT, f"{tid}: the link did not install the copy on the console; {ADOPT_STEP}; nothing was sent")
+        if entry is None and listing.truncated:
+            return refused(Reason.NEEDS_HUMAN, f"{tid}: {INCOMPLETE_NOTE}, so whether a copy is installed cannot be known; nothing was sent")
+        problem = install_problem(tid, {"cia_title_id": tid, "slot": "absent" if entry is None else "owned", "save_size": facts.save_size,
+                                        "nocrypto": facts.nocrypto, "seed": facts.needs_seed, "vet": "clean", "c10_hits": 0})
+        if problem is not None:
+            return refused(Reason.NEEDS_HUMAN, f"{tid}: the install rule says {problem}; nothing was sent")
+        return None
+
+    async def ask_install(session: GateSession, tool: str, app: str, manifest: TitleManifest, facts: InstallFacts,
+                          entry: TitleEntry | None, over_foreign: bool) -> ToolResult | None:
+        """The window's questions: over a copy the link did not install, then the first install of a manifest. None: go on."""
+        if over_foreign:
+            assert entry is not None
+            question = (f"Install over {_tid_text(facts.title_id)} (product {entry.product}, installed {entry.size} bytes, new CIA "
+                        f"{facts.size} bytes)? The link did not install the copy on the console.\n{REBOOT_FIRST}\n"
+                        "Replace? The installed copy is deleted first. If the install then fails, no copy is left: the old one is gone "
+                        "and the new one is not installed. y/N")
+            denied = await ask(session, tool, question)
+            if denied is not None:
+                return denied
+        if confirms is None or not confirms.has(ROUTE, manifest.digest, facts.title_id):  # Phase 2 PLAN 7.3: once per (digest, title id, route)
+            question = (f"Install {app} ({_tid_text(facts.title_id)}) through the link? An installed title with this ID and its own save "
+                        f"archive will be replaced.\n{REBOOT_FIRST}\nInstall? y/N")
+            denied = await ask(session, tool, question)
+            if denied is not None:
+                return denied
+            try:
+                if confirms is not None:
+                    confirms.record(ROUTE, manifest.digest, facts.title_id)
+            except OSError:
+                pass  # the yes stands for this call; the human is asked again next time
         return None
 
     async def n3ds_title_list(session: GateSession) -> ToolResult:
@@ -143,7 +195,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         installed copy first, and if the install then fails no copy is left. The CIA's content must not need a seed, and content 0 must be unencrypted (NoCrypto) so its save size can be read. A system
         title, a running title and a protected title are refused by the console. After an OK the title list is read again and
         must show the title with the TMD's version. If an install was cancelled in FBI or another installer since the last
-        boot, reboot first. If AM refuses a cancel, the next install needs a reboot: call n3ds_reboot."""
+        boot, reboot first. If AM refuses a cancel, the next install needs a reboot: call n3ds_reboot. With nobody at the guard
+        window nothing is asked: the unattended policy must list the app, the title ID and every scan find, and the slot must be empty or ours."""
         if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
             return held
         tool = "n3ds_title_install"
@@ -178,36 +231,34 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
                            "keep saves on the SD card")
         if facts.needs_seed:
             return refused(Reason.NEEDS_SEED, "the CIA's content needs a seed (NCCH flag 0x18F, bit 0x20); the console cannot install it")
+        unattended = await session.is_unattended()
+        if unattended:  # nobody can be asked: the policy decides, and refuses before any link call
+            if policy is None:
+                return no_policy()
+            try:
+                title = policy.check_listed(app, facts.title_id)
+                await anyio.to_thread.run_sync(policy.check_scan, title, app, Path(path), data, manifest.repo)
+            except InstallRefused as exc:
+                return refused(exc.reason, exc.text)
         decision = await runner.decide(tool, bit=CAP_INSTALL, link_only=True)
         listing, failure = await read_listing(session, tool, decision)
         if listing is None:
             return failure  # type: ignore[return-value]
         entry = listing.find(facts.title_id)
-        verdict = decide_replace(replace, entry)
-        if verdict.action == "refuse":
-            reason = Reason.NOT_OWNED if verdict.code == "not_owned" else Reason.TITLE_EXISTS
-            return refused(reason, f"{_tid_text(facts.title_id)}: {verdict.message}")
-        replace_old = verdict.replace
-        if verdict.action == "ask":
-            assert entry is not None
-            question = (f"Install over {_tid_text(facts.title_id)} (product {entry.product}, installed {entry.size} bytes, new CIA "
-                        f"{facts.size} bytes)? The link did not install the copy on the console.\n{REBOOT_FIRST}\n"
-                        "Replace? The installed copy is deleted first. If the install then fails, no copy is left: the old one is gone "
-                        "and the new one is not installed. y/N")
-            denied = await ask(session, tool, question)
+        if unattended:
+            denied = policy_slot(facts, listing, entry, replace)
             if denied is not None:
                 return denied
-        if confirms is None or not confirms.has(ROUTE, manifest.digest, facts.title_id):  # Phase 2 PLAN 7.3: once per (digest, title id, route)
-            question = (f"Install {app} ({_tid_text(facts.title_id)}) through the link? An installed title with this ID and its own save "
-                        f"archive will be replaced.\n{REBOOT_FIRST}\nInstall? y/N")
-            denied = await ask(session, tool, question)
+            replace_old = entry is not None
+        else:
+            verdict = decide_replace(replace, entry)
+            if verdict.action == "refuse":
+                reason = Reason.NOT_OWNED if verdict.code == "not_owned" else Reason.TITLE_EXISTS
+                return refused(reason, f"{_tid_text(facts.title_id)}: {verdict.message}")
+            replace_old = verdict.replace
+            denied = await ask_install(session, tool, app, manifest, facts, entry, verdict.action == "ask")
             if denied is not None:
                 return denied
-            try:
-                if confirms is not None:
-                    confirms.record(ROUTE, manifest.digest, facts.title_id)
-            except OSError:
-                pass  # the yes stands for this call; the human is asked again next time
         note = ""
         if manifest.install_proof == "build_id":
             note += "; the build id is read at the next launch"
@@ -245,16 +296,25 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
 
         from threeds_mcp.server.budgets import bulk_lock  # noqa: PLC0415 - budgets imports the screens, which import this package
         with bulk_lock(current_console_id(), tool):  # S6 (MULTI-CONSOLE 2.4): one bulk job at a time across all consoles
+            if unattended:  # written before anything is sent; a line that cannot be written stops the install
+                try:
+                    await anyio.to_thread.run_sync(policy.write_line, "install_own", facts.sha256, tool, current_console_id())  # type: ignore[union-attr]
+                except InstallRefused as exc:
+                    return refused(exc.reason, exc.text)
             return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what)
 
     async def n3ds_title_delete(session: GateSession, title_id: str, also_ticket: bool = False) -> ToolResult:
         """Delete an installed SD title through the link (title_id: 16 hex digits; also_ticket removes its ticket too). A title the
         link installed is deleted at once; any other title needs a human at the guard window to say yes (the agent cannot). The
-        console refuses system, running and protected titles, and obeys its own delete setting. Proven by the title list."""
+        console refuses system, running and protected titles, and obeys its own delete setting. Proven by the title list. With
+        nobody at the guard window only a title the link installed is deleted: nothing is asked, and any other is REFUSED."""
         tool = "n3ds_title_delete"
         tid = parse_title_id(title_id)
         if tid is None:
             return refused(Reason.BAD_ARGUMENT, "title_id is 16 hex digits")
+        unattended = await session.is_unattended()
+        if unattended and policy is None:
+            return no_policy()
         decision = await runner.decide(tool, bit=CAP_DELETE, link_only=True)
         listing, failure = await read_listing(session, tool, decision)
         if listing is None:
@@ -262,7 +322,12 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         entry = listing.find(tid)
         if entry is None and not listing.truncated:
             return refused(Reason.BAD_ARGUMENT, f"{_tid_text(tid)} is not in the console's title list; nothing was sent")
-        if entry is None or not entry.owned:
+        if unattended:
+            if entry is None:
+                return refused(Reason.NEEDS_HUMAN, f"{_tid_text(tid)}: {INCOMPLETE_NOTE}, and this title is not in it; nothing was sent")
+            if not entry.owned:
+                return refused(Reason.NEEDS_ADOPT, f"{_tid_text(tid)}: the link did not install it; {ADOPT_STEP}; nothing was sent")
+        elif entry is None or not entry.owned:
             product = "unknown" if entry is None else entry.product
             denied = await ask(session, tool, f"Delete {_tid_text(tid)} (product {product})? The link did not install it"
                                f"{' and its ticket goes too' if also_ticket else ''}. Delete? y/N")
@@ -288,13 +353,21 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
                 return refused(Reason.FILES_CHANGED, f"{what}: {settled.message}")
             return render(settled, what)
 
+        if unattended:
+            try:
+                digest = hashlib.sha256(_tid_text(tid).encode()).hexdigest()
+                await anyio.to_thread.run_sync(policy.write_line, "delete_own", digest, tool, current_console_id())  # type: ignore[union-attr]
+            except InstallRefused as exc:
+                return refused(exc.reason, exc.text)
         return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what)
 
     return [
         ToolSpec("n3ds_title_list", n3ds_title_list, Kind.CONSOLE, n3ds_title_list.__doc__ or "", LIST_BUDGET),
         ToolSpec("n3ds_title_install", n3ds_title_install, Kind.CONSOLE, n3ds_title_install.__doc__ or "", install_budget,
-                 reasons=frozenset({Reason.KIT_HASH_UNREVIEWED})),
-        ToolSpec("n3ds_title_delete", n3ds_title_delete, Kind.CONSOLE, n3ds_title_delete.__doc__ or "", delete_budget),
+                 reasons=frozenset({Reason.KIT_HASH_UNREVIEWED, Reason.POLICY_REFUSED, Reason.NEEDS_HUMAN, Reason.NEEDS_ADOPT,
+                                    Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.C10_SECURE_VALUE})),
+        ToolSpec("n3ds_title_delete", n3ds_title_delete, Kind.CONSOLE, n3ds_title_delete.__doc__ or "", delete_budget,
+                 reasons=frozenset({Reason.POLICY_REFUSED, Reason.NEEDS_HUMAN, Reason.NEEDS_ADOPT})),
     ]
 
 

@@ -117,6 +117,8 @@ from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import FtpLook, RouteTable
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
+from threeds_mcp.standing.log import StandingLog
+from threeds_mcp.unattended.installs import InstallPolicy
 from threeds_mcp.unattended.policy import load_installed
 from threeds_mcp.unattended.toolswitch import SwitchBoard
 
@@ -465,7 +467,8 @@ def build_wiring(
         *build_grant_tools(runner, grant_view),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
-        *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
+        *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where),
+                                policy=InstallPolicy(lambda: load_installed(today=date.today()), StandingLog(where / "unattended-installs.log"))),
         *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr, saves=files),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
@@ -790,7 +793,7 @@ def _title_manifest(manifests: ManifestRegistry, app: str) -> TitleManifest | No
     tid, manifest, digest = _title_id_of(manifests, app), manifests.get(app), manifests.widening_digest(app)
     if tid is None or manifest is None or digest is None:
         return None
-    return TitleManifest(app, tid, manifest.install_proof, digest, manifest.save_size)
+    return TitleManifest(app, tid, manifest.install_proof, digest, manifest.save_size, manifest.repo)
 
 
 def _vfile_connect(host: str, *, nodelay: bool = False) -> Callable[[str, int, float], socket.socket] | None:
