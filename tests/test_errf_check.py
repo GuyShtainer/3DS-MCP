@@ -10,11 +10,13 @@ import pytest
 from tests.fakes.crashfiles import errdisp_text
 from tests.fakes.errflink import ERRDISP, NORMAL, Rig
 from tests.link.test_routing import anyio_backend, det  # noqa: F401 - fixture
+from tests.test_unattended_switches import MANIFESTS, Loader, policy
 from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.tools import LinkFiles
 from threeds_mcp.link import client as link
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.routing import RouteTable
+from threeds_mcp.unattended.toolswitch import SwitchBoard
 
 pytestmark = pytest.mark.anyio
 
@@ -185,6 +187,31 @@ async def test_the_template_is_needed(monkeypatch, tmp_path):
     bare = Rig(monkeypatch, tmp_path, with_template=False)
     text = await bare.text("n3ds_errf_check")
     assert text.startswith("REFUSED bad_argument") and "errdisp-top" in text and bare.world.shots == 0
+
+
+# ---- nobody there (UN-U3b step 7) -----------------------------------------------------------------------------------
+def _nobody_there(rig) -> None:
+    """A keeper's guard and the policy's switch board, every switch on: the gate lets the tool start."""
+    rig.rig.guard.mode, rig.rig.guard.refused, rig.rig.guard.parks = "unattended", {"n1": ""}, {}
+    rig.rig.harness.gate.switches = SwitchBoard(Loader(policy()), lambda: MANIFESTS)
+
+
+async def test_nobody_there_and_the_screen_is_up_means_no_press_and_no_reboot(rig):
+    """Red when the check stands after the press."""
+    _nobody_there(rig)
+    rig.world.armed = 2
+    text = await rig.text("n3ds_errf_check")
+    assert text.startswith("REFUSED needs_human") and "nothing was pressed and the console was not restarted" in text
+    assert rig.world.presses == [] and rig.world.reboots == []
+    assert len(list((rig.run_folder / "shot").glob("errf-*-top.png"))) == 1
+
+
+async def test_nobody_there_and_no_error_screen_is_still_ok(rig):
+    """Red when the whole tool is refused."""
+    _nobody_there(rig)
+    rig.world.screen = NORMAL
+    assert (await rig.text("n3ds_errf_check")).startswith("OK: no error screen")
+    assert rig.world.presses == [] and rig.world.reboots == []
 
 
 # ---- the Mac's wall -------------------------------------------------------------------------------------------------

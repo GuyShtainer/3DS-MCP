@@ -722,7 +722,7 @@ def build_link_file_tools(
         """Look at the top screen for Rosalina's error screen (an "An error occurred" fatal err:f that the debugger never sees)
         and recover. A live catch refuses it first (REFUSED catch_live or catch_stopped, before any press). No screen: OK "no error screen". With the screen: press A when input is armed (up to 5 s for the log
         to grow), force a reboot, then read /luma/errdisp.txt and say what it holds; the shot or the file is kept in the run
-        folder. Needs the saved template errdisp-top (saved once at the first hardware sitting)."""
+        folder. In unattended mode, with the screen up, nothing is pressed and nothing restarted (REFUSED needs_human). Needs the saved template errdisp-top (saved once at the first hardware sitting)."""
         if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7 / X12: the press reboots the console under a live catch
             return held
         try:
@@ -757,6 +757,23 @@ def build_link_file_tools(
             if seen.get("size") is not None and link_files.errdisp_size is None:
                 link_files.errdisp_size = seen["size"]
             return ok("no error screen", score=round(seen["score"], 2), route="link")
+
+        def keep_shot(stamp: str) -> str | None:
+            """The picture of the error screen in the run folder, or None when there is none to write it to."""
+            if (folder := folder_of()) is None:
+                return None
+            try:
+                path = evidence_path(folder, "shot", f"errf-{stamp}-top.png")
+                path.write_bytes(encode_png(seen["pixels"]))
+            except (EvidenceRefused, ImageError):
+                return None
+            return str(path)
+
+        if await session.is_unattended():  # the restart here is forced: nobody there may allow it
+            kept_shot = keep_shot(_stamp(console))
+            held_back = refused(Reason.NEEDS_HUMAN, "the error screen is up; nobody is at the guard window, so nothing was pressed "
+                                "and the console was not restarted")
+            return dataclasses.replace(held_back, data={"route": "link", "saved_to": kept_shot, "shot_saved_to": kept_shot})
         pressed, press_note = False, ""
         if seen["armed"]:
             hold = min(hold_cap_ms(session.console.calibration), MAX_GAP_MS)
@@ -790,14 +807,7 @@ def build_link_file_tools(
                     kept = str(path)
                 except EvidenceRefused:
                     pass
-            shot_kept: str | None = None
-            if folder is not None:  # the picture of the error screen is kept on every match, not only when the log gave nothing new
-                try:
-                    path = evidence_path(folder, "shot", f"errf-{stamp}-top.png")
-                    path.write_bytes(encode_png(seen["pixels"]))
-                    shot_kept = str(path)
-                except (EvidenceRefused, ImageError):
-                    pass
+            shot_kept = keep_shot(stamp)  # on every match, not only when the log gave nothing new
             if fresh:
                 entry = parse_errdisp(rec.text.decode("utf-8", "replace"))  # type: ignore[union-attr]
                 tail = "" if baseline is not None else " (no earlier check, so this entry may be an old one)"
@@ -811,7 +821,8 @@ def build_link_file_tools(
 
     budgets = {"n3ds_mkdir": LINK_BUDGET, "n3ds_rename": LINK_BUDGET, "n3ds_hash": LINK_BUDGET,
                "n3ds_crash_list": LINK_BUDGET, "n3ds_find": FIND_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
-    kit_reasons = {"n3ds_crash_get": frozenset({Reason.CRASH_UNDECODABLE, Reason.ELF_MISMATCH, Reason.ELF_TOO_BIG})}
+    kit_reasons = {"n3ds_crash_get": frozenset({Reason.CRASH_UNDECODABLE, Reason.ELF_MISMATCH, Reason.ELF_TOO_BIG}),
+                   "n3ds_errf_check": frozenset({Reason.NEEDS_HUMAN})}
     return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()))
             for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_find, n3ds_crash_get, n3ds_errf_check)]
 
