@@ -13,6 +13,7 @@ import socket
 import subprocess
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -310,14 +311,18 @@ def test_neutral_if_idle_touches_only_an_idle_console(tmp_path):
 
 def test_k7a_a_second_keeper_sends_nothing(harness):
     """Red when neutral goes out before the socket is claimed, or the loser removes the socket."""
-    first_rx = UdpReceiver()
+    harness.start()
+    harness.clear()
+    second = replace(harness.parts, stop=threading.Event())
+    fallback = threading.Timer(10, second.stop.set)
+    fallback.start()
     try:
-        with LiveGuard(first_rx, guard_socket_path()):
-            assert harness.run() == 3
-            assert all(receiver.drain(0.2) == [] for receiver in harness.rx.values())
-            assert guardclient.status()["reachable"] is True
+        assert run_keeper(guard_socket_path(), second) == 3
     finally:
-        first_rx.sock.close()
+        fallback.cancel()
+    assert all(receiver.drain(0.2) == [] for receiver in harness.rx.values())
+    assert guardclient.status()["reachable"] is True
+    assert harness.end() == 0
 
 
 def test_a_dead_tick_thread_ends_it_with_1(harness):

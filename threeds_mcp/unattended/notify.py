@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from threeds_mcp.config import validate_console_id
-from threeds_mcp.unattended.park import ParkRecord, read_park, save_park
+from threeds_mcp.unattended.park import ParkRecord, park_lock, read_park, save_park
 
 OSASCRIPT = "/usr/bin/osascript"
 TIMEOUT_S = 20
@@ -45,34 +45,42 @@ def notify_once(
     A failed send is recorded as ``notify_failed`` and not retried. False when not parked or already told.
     """
     validate_console_id(console_id)
-    record = read_park(directory)
-    if record is None or record.notified:
-        return False
+    record: ParkRecord | None = None
+    failure: OSError | None = None
+    try:
+        with park_lock(directory):  # two processes must not both find the park unmarked
+            record = read_park(directory)
+            if record is None or record.notified:
+                return False
+            save_park(directory, replace(record, notified=True))  # an unreadable park gets a good record in its place
+    except OSError as exc:  # a lock that cannot be taken counts as a mark that was not saved
+        failure = exc
+        record = record or read_park(directory)
+        if record is None or record.notified:
+            return False
     marked = replace(record, notified=True)
     key = (console_id, record.reason)
     sent_before = key in _SENT_UNMARKED
-    try:
-        save_park(directory, marked)  # for an unreadable park this also puts a good record in its place
-    except OSError as exc:
-        if sent_before:
-            return False
-        _LOG.warning("park mark of console %s not saved: %s", console_id, exc)
-        _SENT_UNMARKED.add(key)
-        saved = False
-    else:
+    saved = failure is None
+    if saved:
         _SENT_UNMARKED.discard(key)
         if sent_before:
             return False
-        saved = True
+    else:
+        if sent_before:
+            return False
+        _LOG.warning("park mark of console %s not saved: %s", console_id, failure)
+        _SENT_UNMARKED.add(key)
 
     if _send(notice_text(console_id, record), notify_argv, run) or not saved:
         return True
     # Sending takes a while: a park that was cleared or replaced meanwhile must not be written back.
-    if read_park(directory) == marked:
-        try:
-            save_park(directory, replace(marked, notify_failed=True))
-        except OSError as exc:
-            _LOG.warning("failed notice of console %s not recorded: %s", console_id, exc)
+    try:
+        with park_lock(directory):
+            if read_park(directory) == marked:
+                save_park(directory, replace(marked, notify_failed=True))
+    except OSError as exc:
+        _LOG.warning("failed notice of console %s not recorded: %s", console_id, exc)
     return True
 
 

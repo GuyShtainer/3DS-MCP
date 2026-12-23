@@ -1,19 +1,21 @@
 """The park file: a console that needs a person's hands (or a pause) says why and what to do (UNATTENDED-PLAN §4.3).
 
 One ``parked.json`` (0600) in that console's own folder. The caller passes the folder in (``console_state_dir(id)``).
-Only "no such file" means not parked; anything that cannot be read safely counts as parked.
+Only "no such file" means not parked; anything that cannot be read safely counts as parked. Who reads and then writes or
+removes the file does it under ``park_lock``.
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import secrets
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -70,6 +72,24 @@ class ParkRecord:
         return HAND_STEPS[self.reason]
 
 
+@contextlib.contextmanager
+def park_lock(directory: Path) -> Iterator[None]:
+    """An exclusive ``flock`` on the console's own folder (made first when missing); ``OSError`` when it cannot be taken.
+
+    Held only around a read and the write that follows from it, never while a command runs. It does not nest: a second
+    ``flock`` of the same folder on a new descriptor waits for ever, also in the same process. The unknown-list locks the
+    same folder for the one-console id, so never call one inside the other.
+    """
+    folder = Path(directory)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def write_park(
     directory: Path,
     reason: str,
@@ -82,16 +102,17 @@ def write_park(
 
     An existing park is kept (the first reason wins) unless its reason is in ``REPLACEABLE`` and the new one differs.
     An unreadable file counts as a park and is left as it is (the notice replaces it). Raises ``ValueError`` for an
-    unknown reason, before anything is written, and ``OSError`` when the file cannot be written.
+    unknown reason, before anything is written, and ``OSError`` when the file cannot be written or locked.
     """
     if reason not in HAND_STEPS:
         raise ValueError(f"unknown park reason: {reason!r}")
-    current = read_park(directory)
-    if current is not None and (current.reason not in REPLACEABLE or current.reason == reason):
-        return current
-    record = ParkRecord(reason, float(clock()), boot_count, detail[:MAX_DETAIL])
-    save_park(directory, record)
-    return record
+    with park_lock(directory):
+        current = read_park(directory)
+        if current is not None and (current.reason not in REPLACEABLE or current.reason == reason):
+            return current
+        record = ParkRecord(reason, float(clock()), boot_count, detail[:MAX_DETAIL])
+        save_park(directory, record)
+        return record
 
 
 def read_park(directory: Path) -> ParkRecord | None:
@@ -112,7 +133,8 @@ def read_park(directory: Path) -> ParkRecord | None:
 def save_park(directory: Path, record: ParkRecord) -> None:
     """Write ``record`` whole (temp file, fsync, rename), replacing whatever is there, a symlink included.
 
-    Unconditional: ``write_park`` is the call that respects an existing park. Raises ``OSError``.
+    Unconditional: ``write_park`` is the call that respects an existing park. Raises ``OSError``. It takes no lock
+    (``read_park`` neither): it is called under ``park_lock``, and taking that again would wait for ever.
     """
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -131,15 +153,24 @@ def save_park(directory: Path, record: ParkRecord) -> None:
     _fsync_dir(folder)
 
 
-def clear_park(directory: Path) -> bool:
-    """Remove the park; True when there was one. It never clears a latch. Raises ``OSError`` when it cannot."""
+def clear_park(directory: Path, *, only: ParkRecord | None = None) -> bool:
+    """Remove the park; True when it was removed. It never clears a latch. Raises ``OSError`` when it cannot.
+
+    With ``only``, a park is removed only when its ``reason`` and ``since`` are those of ``only`` (the notice changes the
+    other fields), so a park written after ``only`` was read stays.
+    """
     folder = Path(directory)
-    try:
-        os.unlink(folder / PARK_FILE)
-    except FileNotFoundError:
-        return False
-    _fsync_dir(folder)
-    return True
+    with park_lock(folder):
+        if only is not None:
+            current = read_park(folder)
+            if current is None or (current.reason, current.since) != (only.reason, only.since):
+                return False
+        try:
+            os.unlink(folder / PARK_FILE)
+        except FileNotFoundError:
+            return False
+        _fsync_dir(folder)
+        return True
 
 
 def unpark_due(
