@@ -12,6 +12,7 @@ time and never hold an address, a folder or a title id.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import os
 import re
 import signal
@@ -39,6 +40,7 @@ from threeds_mcp.guard import (
     listener_mode,
     make_udp_sender,
 )
+from threeds_mcp.ir import neutral_packet
 from threeds_mcp.unattended import windowlock
 from threeds_mcp.unattended.notify import notify_once
 from threeds_mcp.unattended.park import clear_park, read_park, unpark_due, write_park
@@ -52,6 +54,7 @@ EXIT_NOT_STARTED = 2  # no valid policy, or no console
 ROUTER_REFRESH_S = 30.0  # of the sleep clock; well under GATEWAY_MAX_AGE_S
 ROUTER_POLL_S = 1.0  # how often the router thread looks at the sleep clock
 RETRY_SEND_S = 10.0  # of the sleep clock
+RETRY_HELD_S = 1.0  # the same, while the console may still hold an input
 LOOP_S = 0.1
 LATCH_LOOK_S = 2.0  # of the sleep clock
 RESUME_RETRY_S = 1.0  # after a try to serve again that failed
@@ -68,8 +71,9 @@ Sender = tuple[Callable[[bytes], None], socket.socket]
 
 
 def log(text: str) -> None:
-    """One timed line on stderr."""
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} 3ds-mcp keeper: {text}", file=sys.stderr, flush=True)
+    """One timed line on stderr. A line that cannot be written is lost: a full disk must not end the keeper."""
+    with contextlib.suppress(OSError, ValueError):
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} 3ds-mcp keeper: {text}", file=sys.stderr, flush=True)
 
 
 # --- the real sources ------------------------------------------------------------
@@ -144,13 +148,15 @@ class AlreadyRunning(Exception):
 
 
 class _WatchedSend:
-    """A console's sender that remembers whether its last send failed; the error still reaches the engine."""
+    """A console's sender that remembers whether its last send failed, and whether the last packet that did leave held an
+    input; the error still reaches the engine."""
 
     def __init__(self, send: Callable[[bytes], None], sleep_clock: Callable[[], float]) -> None:
         self._send = send
         self._sleep_clock = sleep_clock
         self.failed_at: float | None = None  # sleep clock of the last send, when it failed
         self.error: int | None = None
+        self.held = False  # the last packet that left was not neutral
 
     def __call__(self, packet: bytes) -> None:
         try:
@@ -158,7 +164,7 @@ class _WatchedSend:
         except OSError as exc:
             self.error, self.failed_at = exc.errno, self._sleep_clock()
             raise
-        self.failed_at = None
+        self.failed_at, self.held = None, packet != neutral_packet()
 
 
 class KeeperTicker(Ticker):
@@ -214,6 +220,7 @@ class Keeper:
         self._stop = threading.Event()
         self._ticker: Ticker | None = None
         self._tick_thread: threading.Thread | None = None
+        self.deaf = False  # the socket thread ended while serving
         self._built = False  # the engines' latches have not been taken over yet by ``close``
         self._next_save = 0.0
         # These outlive a step aside: the latches not on disk, what was parked, who is being told, what was logged.
@@ -344,7 +351,7 @@ class Keeper:
 
     def retry_failed_sends(self) -> None:
         """Ask again for neutral on a console whose last send failed (macOS may still be asking about the local
-        network). That console only, and never while it plays."""
+        network). That console only, and never while it plays; sooner while it may still hold an input."""
         assert self.engine is not None
         for ident, watched in self._watched.items():
             failed_at = watched.failed_at
@@ -355,7 +362,7 @@ class Keeper:
                 log(f"cannot send to {ident} (error {watched.error}): if macOS asks about the local network, "
                     "answer Allow; else the console is off")  # fmt: skip
             member = self.engine.member(ident)
-            if member is not None and self.parts.sleep_clock() - failed_at >= RETRY_SEND_S:
+            if member is not None and self.parts.sleep_clock() - failed_at >= (RETRY_HELD_S if watched.held else RETRY_SEND_S):
                 member.neutral_if_idle()
 
     def _judge_parks(self) -> None:
@@ -464,7 +471,13 @@ def _stop_on_signals(stop: threading.Event) -> Callable[[], None]:
 
 def _serve_again(keeper: Keeper) -> bool:
     """After a step aside: the same path as a start, the engines new from disk. False to wait and look again."""
-    if not keeper.build():
+    try:
+        built = keeper.build()
+    except Exception as exc:  # noqa: BLE001 - a console file mid-change: log the type, try again
+        keeper._log_once(f"could not build ({type(exc).__name__}); trying again")
+        keeper.close()
+        return False
+    if not built:
         keeper._log_once("no console to serve; waiting")
         return False
     try:
@@ -489,6 +502,11 @@ def _run(keeper: Keeper, serving: bool) -> None:
                 keeper.close()
                 log("a guard window holds the console; stepped aside")
         elif serving:
+            assert keeper.server is not None
+            if not keeper.server.listening():
+                keeper.deaf = True
+                log("the socket thread ended; stopping so that the keeper is started again")
+                break
             keeper.save_latches()
             keeper.retry_failed_sends()
             keeper.look_at_latches()
@@ -512,7 +530,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
 def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     """Run the keeper until ``parts.stop`` or a stop signal; return an exit code.
 
-    0: stopped. 1: the tick thread failed. 2: no valid policy at the start, or no console. 3: another keeper owns the
+    0: stopped. 1: the tick thread or the socket thread ended. 2: no valid policy at the start, or no console. 3: another keeper owns the
     socket (or it cannot be claimed at all). With 2 and 3 nothing is sent. A guard window at the start is waited for. A wrong or unreadable router does not stop the start: the rules refuse until
     it is right.
     """
@@ -561,6 +579,8 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
                 uninstall()
     if keeper.error is not None:
         log(f"the tick thread failed ({type(keeper.error).__name__})")
+        return EXIT_TICK_FAILED
+    if keeper.deaf:
         return EXIT_TICK_FAILED
     log("stopped")
     return EXIT_STOPPED
