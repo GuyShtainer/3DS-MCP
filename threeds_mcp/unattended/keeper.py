@@ -2,7 +2,9 @@
 (UNATTENDED-PLAN revision 4, 3.1, 3.2 point 1).
 
 ``run_keeper`` is the whole program. ``Keeper`` is one life of it: ``build`` makes the engines new from disk, ``serve``
-claims the socket and starts, ``close`` ends neutral and frees the socket. Log lines go to stderr with a time and never
+claims the socket and starts, ``close`` ends neutral and frees the socket. While a guard window holds its lock the
+keeper is closed and waits; then it builds and serves again, the same way as at a start (3.2 point 5). A console that
+latches is parked and the owner is told once (3.2 point 6). Log lines go to stderr with a time and never
 hold an address, a folder or a title id.
 """
 
@@ -10,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -20,6 +23,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
+from functools import partial
 from pathlib import Path
 
 from threeds_mcp.config import console_state_dir, ir_port, read_console_config
@@ -30,8 +34,12 @@ from threeds_mcp.guard import (
     GuardServer,
     Ticker,
     _host_key,
+    listener_mode,
     make_udp_sender,
 )
+from threeds_mcp.unattended import windowlock
+from threeds_mcp.unattended.notify import notify_once
+from threeds_mcp.unattended.park import clear_park, read_park, unpark_due, write_park
 from threeds_mcp.unattended.peer import read_peer
 from threeds_mcp.unattended.policy import Policy, PolicyError, load_installed, read_gateway_mac
 from threeds_mcp.unattended.rules import Peer, PolicyRules
@@ -42,6 +50,11 @@ EXIT_NOT_STARTED = 2  # no valid policy, or no console
 ROUTER_REFRESH_S = 30.0  # well under GATEWAY_MAX_AGE_S
 RETRY_SEND_S = 10.0  # of the sleep clock
 LOOP_S = 0.1
+LATCH_LOOK_S = 2.0  # of the sleep clock
+RESUME_RETRY_S = 1.0  # after a try to serve again that failed
+# What of a refusal may be logged: the op and the code. The rest can hold a pid, a folder or a client's own text.
+_REFUSED_OP = re.compile(r"REFUSED (hello|play|confirm)\b")
+_REFUSED_CODE = re.compile(r": ([a-z_]+)(?::|$)|\((GUARD_HOST_MISMATCH)\)")
 _CAFFEINATE = "/usr/bin/caffeinate"
 _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -96,7 +109,7 @@ class KeeperParts:
     ``load()`` is read at every use; ``consoles()`` gives ``{id: host}``; ``folder(id)`` is a console's state folder;
     ``read_mac(host)`` reads the router; ``combo(id)`` is the menu combo text; ``sender(host)`` returns ``(send,
     socket)``; ``clock`` times the ticks; ``sleep_clock`` must go on during sleep; ``peer_of(conn)`` says who connected;
-    ``start_awake()`` keeps the machine up; ``stop`` ends ``run_keeper``.
+    ``start_awake()`` keeps the machine up; ``notify(folder, id, argv)`` tells the owner about a park, once; ``stop`` ends ``run_keeper``.
     """
 
     load: Callable[[], Policy] = installed_policy
@@ -110,6 +123,7 @@ class KeeperParts:
     wall: Callable[[], float] = time.time
     peer_of: Callable[[socket.socket], Peer | None] = read_peer
     start_awake: Callable[[], None] = keep_awake
+    notify: Callable[[Path, str, list[str]], object] = notify_once
     stop: threading.Event = field(default_factory=threading.Event)
 
 
@@ -154,6 +168,11 @@ class Keeper:
         self._stop = threading.Event()
         self._ticker: Ticker | None = None
         self._tick_thread: threading.Thread | None = None
+        # These outlive a step aside: what was parked, who is being told, what was logged.
+        self._parked: set[str] = set()  # latched consoles whose park is written
+        self._telling: dict[str, threading.Thread] = {}
+        self._logged: set[str] = set()
+        self._next_look = 0.0
 
     @property
     def error(self) -> BaseException | None:
@@ -205,9 +224,11 @@ class Keeper:
         except (RuntimeError, OSError) as exc:
             raise AlreadyRunning(type(exc).__name__) from exc
         self._claimed = True
+        self._next_look = self.parts.sleep_clock() + LATCH_LOOK_S
         self._stop = threading.Event()
         atexit.register(self.engine.shutdown_neutral)
         self.engine.neutral_burst()  # neutral on start
+        self._judge_parks()  # before the first look at the latches
         self._ticker = Ticker(self.engine, self.parts.clock)
         self._tick_thread = threading.Thread(target=self._ticker.run, args=(self._stop,), name="keeper-ticks")
         self._tick_thread.start()
@@ -237,6 +258,76 @@ class Keeper:
             member = self.engine.member(ident)
             if member is not None and self.parts.sleep_clock() - failed_at >= RETRY_SEND_S:
                 member.neutral_if_idle()
+
+    def _judge_parks(self) -> None:
+        """Remove each ``latched_wait`` park whose console's latch files are gone (a person cleared it in the window)."""
+        assert self.engine is not None
+        for engine in self.engine.all_engines():
+            ident = engine.console_id
+            latched = engine.latch_state()[0]
+            if not latched:
+                self._parked.discard(ident)
+            folder = self.parts.folder(ident)
+            record = read_park(folder)
+            if record is None or record.reason != "latched_wait" or not unpark_due(record, latched=latched):
+                continue
+            try:
+                clear_park(folder, only=record)
+            except OSError as exc:
+                self._log_once(f"the park of {ident} could not be removed (error {exc.errno})")
+
+    def look_at_latches(self) -> None:
+        """Every ``LATCH_LOOK_S``: park a console that newly latched, and tell the owner about any park not yet told.
+
+        The message goes out on its own thread, one at a time per console. A failure is logged and tried again at the
+        next look.
+        """
+        assert self.engine is not None
+        now = self.parts.sleep_clock()
+        if now < self._next_look:
+            return
+        self._next_look = now + LATCH_LOOK_S
+        for engine in self.engine.all_engines():
+            ident = engine.console_id
+            folder = self.parts.folder(ident)
+            try:
+                if not engine.latch_state()[0]:
+                    self._parked.discard(ident)
+                elif ident not in self._parked:
+                    write_park(folder, "latched_wait", clock=self.parts.wall)
+                    self._parked.add(ident)
+            except OSError as exc:
+                self._log_once(f"the park of {ident} could not be written (error {exc.errno})")
+                continue
+            record = read_park(folder)
+            telling = self._telling.get(ident)
+            if record is None or record.notified or (telling is not None and telling.is_alive()):
+                continue
+            # Not a daemon: a stop waits for a message that is on its way (the park is already marked as told).
+            thread = self._telling[ident] = threading.Thread(target=self._tell, args=(folder, ident), name="keeper-notify")
+            thread.start()
+
+    def _tell(self, folder: Path, ident: str) -> None:
+        try:
+            self.parts.notify(folder, ident, list(self.parts.load().notify_command))
+        except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, try at the next look
+            self._log_once(f"the owner could not be told about {ident} ({type(exc).__name__})")
+
+    def log_refusals(self) -> None:
+        """Log each refused hello, play or confirm by its code, each line once, so that repeats cannot flood the log."""
+        assert self.engine is not None
+        for engine in self.engine.all_engines():
+            for text in tuple(engine.actions):
+                op = _REFUSED_OP.match(text)
+                if op is None:
+                    continue
+                code = _REFUSED_CODE.search(text)
+                self._log_once(f"refused {op[1]}: {(code[1] or code[2]) if code else 'no code'}")
+
+    def _log_once(self, line: str) -> None:
+        if line not in self._logged:
+            self._logged.add(line)
+            log(line)
 
     def close(self) -> None:
         """Stop, end neutral and free the socket. Safe to call twice, and after a ``serve`` that claimed nothing."""
@@ -271,11 +362,50 @@ def _stop_on_signals(stop: threading.Event) -> Callable[[], None]:
     return uninstall
 
 
+def _serve_again(keeper: Keeper) -> bool:
+    """After a step aside: the same path as a start, the engines new from disk. False to wait and look again."""
+    if not keeper.build():
+        keeper._log_once("no console to serve; waiting")
+        return False
+    try:
+        keeper.serve()
+    except AlreadyRunning:
+        keeper.close()  # before the next build
+        return False
+    log("serving")
+    return True
+
+
+def _run(keeper: Keeper, serving: bool) -> None:
+    """The main loop: step aside while a window holds its lock, serve again when it is free."""
+    parts, lock = keeper.parts, windowlock.lock_path(keeper.sock_path)
+    next_try = 0.0
+    # Not stop.wait(): a stop signal's handler runs in this thread, and set() needs the lock that wait() may hold.
+    while not parts.stop.is_set() and keeper.error is None:
+        if windowlock.held(lock):
+            if serving:
+                serving = False
+                keeper.log_refusals()
+                keeper.close()
+                log("a guard window holds the console; stepped aside")
+        elif serving:
+            keeper.retry_failed_sends()
+            keeper.look_at_latches()
+        elif time.monotonic() >= next_try:
+            serving = _serve_again(keeper)
+            next_try = 0.0 if serving else time.monotonic() + RESUME_RETRY_S
+        if serving:
+            keeper.log_refusals()
+        time.sleep(LOOP_S)
+    if keeper.engine is not None:
+        keeper.log_refusals()
+
+
 def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     """Run the keeper until ``parts.stop`` or a stop signal; return an exit code.
 
-    0: stopped. 1: the tick thread failed. 2: no valid policy at the start, or no console. 3: another guard owns the
-    socket. With 2 and 3 nothing is sent. A wrong or unreadable router does not stop the start: the rules refuse until
+    0: stopped. 1: the tick thread failed. 2: no valid policy at the start, or no console. 3: another keeper owns the
+    socket (or it cannot be claimed at all). With 2 and 3 nothing is sent. A guard window at the start is waited for. A wrong or unreadable router does not stop the start: the rules refuse until
     it is right.
     """
     parts = parts or KeeperParts()
@@ -294,20 +424,27 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
             log("not started: no console to serve")
             return EXIT_NOT_STARTED
         uninstall = _stop_on_signals(parts.stop)
-        try:
-            keeper.serve()
-        except AlreadyRunning as exc:
-            log(f"not started: the socket could not be claimed ({exc}); is another guard running? Nothing was sent.")
-            return EXIT_ALREADY_RUNNING
+        serving = False
+        if windowlock.held(windowlock.lock_path(sock_path)):
+            keeper.close()
+            log("a guard window holds the console; waiting")
+        else:
+            try:
+                keeper.serve()
+                serving = True
+            except AlreadyRunning as exc:
+                keeper.close()
+                if listener_mode(sock_path) in (None, "unattended"):  # nobody answers, or another keeper does
+                    log(f"not started: the socket could not be claimed ({exc}); is another guard running? Nothing was sent.")
+                    return EXIT_ALREADY_RUNNING
+                log("a guard window owns the socket; waiting")
         try:
             parts.start_awake()
         except OSError as exc:
             log(f"cannot keep the machine awake (error {exc.errno}); going on")
-        log("serving")
-        # Not stop.wait(): a stop signal's handler runs in this thread, and set() needs the lock that wait() may hold.
-        while not parts.stop.is_set() and keeper.error is None:
-            keeper.retry_failed_sends()
-            time.sleep(LOOP_S)
+        if serving:
+            log("serving")
+        _run(keeper, serving)
     finally:
         try:
             keeper.close()

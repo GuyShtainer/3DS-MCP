@@ -58,7 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from threeds_mcp import __version__
+from threeds_mcp import __version__, guardclient
 from threeds_mcp.config import ONE_CONSOLE_ID
 from threeds_mcp.config import state_dir as default_state_dir
 from threeds_mcp.hostdigest import digests_equal, host_digest
@@ -72,8 +72,9 @@ from threeds_mcp.script import (
     total_ms,
     validate_script,
 )
+from threeds_mcp.unattended import windowlock
 
-if TYPE_CHECKING:  # type names only: the guard imports nothing from unattended/ at run time
+if TYPE_CHECKING:  # type names only: at run time the guard takes only windowlock from unattended/
     from threeds_mcp.unattended.rules import KeeperRules, Peer
 
 TICK_S = 1 / 60
@@ -84,6 +85,7 @@ SHUTDOWN_NEUTRALS = 3
 STALL_S = 0.1  # a tick this late while playing aborts the script
 MAX_JSON_DEPTH = 8
 EXIT_ALREADY_RUNNING = 3
+TAKEOVER_S = 3.0  # how long a window waits for the keeper to free the socket
 LEASE_MIN_MINUTES = 1
 LEASE_MAX_MINUTES = 120
 MAX_REQUEST_BYTES = 1 << 20
@@ -2301,12 +2303,20 @@ def _host_key(host: str) -> str:
     return host.strip().rstrip(".").casefold()
 
 
+def listener_mode(sock_path: Path) -> str | None:
+    """Who answers on the guard socket: None when nobody does, else the ``mode`` its ``status`` says ("" for a window,
+    "unattended" for a keeper). It asks ``status`` and nothing else."""
+    reply = guardclient.status(sock_path)
+    return str(reply.get("mode", "")) if reply.get("reachable") else None
+
+
 def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False,
               consoles: Sequence[tuple[str, str, int, Path | None]] | None = None) -> int:  # fmt: skip
     """Run the guard in this terminal until ``q`` or a signal; return an exit code.
 
     Exit 2: no terminal, or two ids on one host (``CONSOLE_HOST_DUPLICATE``, nothing is sent). Exit 3: another guard already owns the
-    socket (nothing is sent). ``phase0`` lets any local process play until the first hello (the sittings' probes only).
+    socket (nothing is sent). A keeper that owns it is not "another guard": the window takes the window lock, the keeper steps
+    aside, and the window holds the lock until its socket is closed. ``phase0`` lets any local process play until the first hello (the sittings' probes only).
     ``consoles`` (protocol 3) lists ``(id, host, port, latch folder)`` for every enabled console; None serves ``n1`` on ``host``.
     """
     stdin = stream_in or sys.stdin
@@ -2331,9 +2341,30 @@ def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phas
     handler = KeyHandler(engine)
     stop = threading.Event()
     server = GuardServer(engine, sock_path)
+    lock = windowlock.lock_path(sock_path)
+    lock_fd: int | None = None
     try:
-        server.start()  # claim the socket FIRST: a second guard must disturb nothing
+        try:
+            server.start()  # claim the socket FIRST: a second guard must disturb nothing
+        except RuntimeError:
+            if listener_mode(sock_path) != "unattended":
+                raise
+            lock_fd = windowlock.take(lock)  # the keeper steps aside and removes its socket file
+            deadline = time.monotonic() + TAKEOVER_S
+            # Not start() at once: a keeper that is closing removes the file at the path as its last act, ours too.
+            while sock_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            server.start()
+            for member in engine.all_engines():
+                member.load_latch()  # a latch the keeper wrote while these engines were made
+        else:
+            try:
+                lock_fd = windowlock.take(lock)
+            except OSError as exc:
+                print(f"3ds-mcp guard: the window lock cannot be taken (error {exc.errno}); going on.", file=sys.stderr)
     except (RuntimeError, OSError) as exc:
+        if lock_fd is not None:
+            windowlock.release(lock_fd)
         for sock in udps:
             sock.close()
         print(f"3ds-mcp guard: {exc}. Is another guard running in this account? Nothing was sent.",
@@ -2359,6 +2390,8 @@ def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phas
             tick_thread.join(1)
         engine.shutdown_neutral()  # the last packets the guard ever sends are neutral
         server.close()
+        if lock_fd is not None:
+            windowlock.release(lock_fd)  # only now: the keeper claims the socket as soon as it is free
         if uninstall is not None:
             uninstall()
         if out is not None:
