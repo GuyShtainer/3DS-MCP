@@ -57,7 +57,11 @@ def _since(value: str, now: float) -> str:
         if STAMP.fullmatch(value) is None:
             raise SheetError("since must be exactly YYYYMMDDTHHMMSSZ (UTC), or empty for the last 24 hours", code="bad_argument")
         return value
-    return dt.datetime.fromtimestamp(now - DAY_S, dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    return _stamp(now - DAY_S)
+
+
+def _stamp(unix_s: float) -> str:
+    return dt.datetime.fromtimestamp(unix_s, dt.UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 class RunsUnreadable(Exception):
@@ -76,12 +80,14 @@ class Skipped(NamedTuple):
     older: int = 0  # beyond the newest ``RUNS_MAX``
     unreadable: int = 0  # ``report_runs_with_sha`` refused it (an emulator run, an unsafe folder)
     other_recipe: int = 0  # its recipe sha256 is none the loader holds now
+    future: int = 0  # stamped more than a day after the host's clock: it would stay the newest for good
 
     def lines(self) -> list[str]:
         texts = (
             (self.older, f"older run folders not read (limit {RUNS_MAX})"),
             (self.unreadable, "run folders could not be read as console runs"),
             (self.other_recipe, "runs of recipes that are not on this computer in that version are not counted"),
+            (self.future, "run folders are stamped more than a day in the future and are not counted"),
         )
         return [f"{count} {text}" for count, text in texts if count]
 
@@ -97,7 +103,7 @@ def _shas_held(loader: Any) -> set[str]:
     return out
 
 
-def read_runs(root: Path, loader: Any, keys: set[str], since: str) -> tuple[list[Outcome], list[Outcome], Skipped]:
+def read_runs(root: Path, loader: Any, keys: set[str], since: str, now: float) -> tuple[list[Outcome], list[Outcome], Skipped]:
     """``(inside, before, skipped)``: the outcomes of the run folders at or after ``since`` (by the stamp in the name) and of the earlier ones that
     are among the newest ``RUNS_MAX``, each oldest first, only for recipes in ``keys``. A missing folder is no runs;
     ``RunsUnreadable`` for any other failure."""
@@ -107,6 +113,9 @@ def read_runs(root: Path, loader: Any, keys: set[str], since: str) -> tuple[list
         return [], [], Skipped()
     except OSError as exc:
         raise RunsUnreadable("the runs folder cannot be read (" + type(exc).__name__ + ")") from None
+    latest = _stamp(now + DAY_S)
+    found_names = len(names)
+    names = [n for n in names if n[:16] <= latest]
     snap = _Snapshot(loader)
     inside: list[Outcome] = []
     before: list[Outcome] = []
@@ -120,7 +129,7 @@ def read_runs(root: Path, loader: Any, keys: set[str], since: str) -> tuple[list
             continue
         other += sum(1 for o in found if o.key in shas and shas[o.key] not in held)
         (inside if name[:16] >= since else before).extend(o for o in found if o.key in keys)
-    return inside, before, Skipped(max(0, len(names) - RUNS_MAX), unreadable, other)
+    return inside, before, Skipped(max(0, len(names) - RUNS_MAX), unreadable, other, found_names - len(names))
 
 
 def _candidates(folder: Path, kind: str) -> list[Path]:
@@ -130,7 +139,8 @@ def _candidates(folder: Path, kind: str) -> list[Path]:
         if kind == "log":
             return sorted(p for p in (folder / "files").iterdir() if _APP_LOG.fullmatch(p.name))[:FILES_MAX]
         if kind == "shots":
-            return sorted(folder.glob("shot-*.png"))[:FILES_MAX]
+            # a picture taken after the input was let go proves nothing about the hold
+            return sorted(p for p in folder.glob("shot-*.png") if not p.name.startswith("shot-hold-late"))[:FILES_MAX]
     except OSError:
         return []
     return [folder / ("recipe/steps.jsonl" if kind == "values" else "recipe/recipe.sha256")]
@@ -230,7 +240,7 @@ def build_sheet_tool(services: Callable[[], RecipeServices], console: Any) -> li
             return refused(Reason.BAD_ARGUMENT if exc.code in {"bad_argument", "none", "ambiguous"} else Reason.RECIPE_INVALID, exc.text)
         keys = {f"{sheet.app}/{r.recipe}" for r in sheet.rows if r.recipe}
         try:
-            runs, before, skipped = read_runs(root, loader, keys, wanted)
+            runs, before, skipped = read_runs(root, loader, keys, wanted, now)
         except RunsUnreadable as exc:
             return failed(Reason.INTERNAL, str(exc))
         if build:

@@ -540,3 +540,18 @@ def test_a_cut_run_ended_by_a_run_of_another_build_is_still_named():
     cut = run("a", Verdict.NOT_RUN, build="", cause="no verdict")
     result = judge(one, [run("a", Verdict.PASS), cut, run("a", Verdict.PASS, build="b" * 12)], B1)
     assert table(result)["a"] == ("passed", "passed; unknown 1 of 2 runs (1 run(s) of an older build not counted)")
+
+
+async def test_a_late_hold_picture_is_no_evidence(tmp_path):
+    s = Setup(tmp_path, kinds='"shots"')
+    _stored_run(s.root, "20270115T080000Z", s.data, "PASS", pictures={"shot-hold-late-001_top.png": PNG})
+    row = (await s.call(app="testapp", since="20270101T000000Z")).data["rows"][0]
+    assert row["verdict"] == "open" and row["why"] == "evidence missing: shots", row
+
+
+async def test_a_run_folder_more_than_a_day_ahead_is_not_counted_and_said_so(tmp_path):
+    s = Setup(tmp_path)
+    _stored_run(s.root, "20270116T090000Z", s.data, "PASS")  # 25 hours after the host's now
+    res = await s.call(app="testapp")
+    assert res.data["rows"][0]["runs"] == 0 and res.data["next"] == "mini", res.data["rows"][0]
+    assert "1 run folders are stamped more than a day in the future and are not counted" in res.text
