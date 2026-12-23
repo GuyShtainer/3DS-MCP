@@ -252,6 +252,7 @@ class RouteTable:
         self._status_at = 0.0
         self.refreshes = 0
         self._lost_hooks: list[Callable[[], None]] = []
+        self._status_hooks: list[Callable[[frames.Status], None]] = []
         self._arm_check_due = True  # the next STATUS is the first since a loss (or since the server started): look for a leftover arm
         self.arm_notice: str | None = None  # M5-1 B: words for the user when a service the link started is still on after a loss
         self._notice_unshown = False  # the notice was made and no tool result has carried it yet (S3)
@@ -294,6 +295,15 @@ class RouteTable:
         """Call ``hook`` whenever ``mark_lost`` runs (the grant view empties itself: PLAN 6.3a)."""
         self._lost_hooks.append(hook)
 
+    def add_status_hook(self, hook: Callable[[frames.Status], None]) -> None:
+        """Call ``hook`` with each STATUS ``note_status`` takes (the restart note is settled by it)."""
+        self._status_hooks.append(hook)
+
+    @property
+    def last_boot_count(self) -> int | None:
+        """The boot count of the newest STATUS any link call read, or None."""
+        return getattr(self._status, "boot_count", None)
+
     def note_status(self, status: frames.Status | None) -> None:
         """Remember the newest STATUS any link call read, for ``describe``."""
         if status is not None:
@@ -304,6 +314,8 @@ class RouteTable:
                 self._notice_unshown = self.arm_notice is not None
             elif self.arm_notice is not None and not armed_bits(status):
                 self.arm_notice, self._notice_unshown = None, False  # it was stopped (by hand, or by the Mac's own DISARM)
+            for hook in self._status_hooks:
+                hook(status)
 
     def take_notice(self) -> str | None:
         """The arm notice once: the first tool result after a loss carries it (PLAN 4.4, S3); ``n3ds_status`` shows it for as long

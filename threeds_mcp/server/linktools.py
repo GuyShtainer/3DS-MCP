@@ -7,6 +7,7 @@ UNKNOWN it returns is latched by the gate until a human clears it.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import dataclasses
 import time
@@ -29,6 +30,7 @@ from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, 
 from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.config import state_dir
+from threeds_mcp.unattended import freeze
 
 # Kept back from the gate's time when it is handed to the link as ``budget_s``: one slow connect (connect timeout plus two
 # handshake reads), one reply read after the last deadline check, and one poll (review M9 re-check R-S5).
@@ -145,6 +147,12 @@ def build_link_tools(
     ``end_catch_budget_s`` the time it needs; without ``end_catch`` a live catch always refuses."""
     factory = link_factory or _default_factory
 
+    def settle_restart_note(status: frames.Status) -> None:
+        with contextlib.suppress(OSError):  # a note is never worth a failed call
+            freeze.settle_note((radio_directory or state_dir)(), getattr(status, "boot_count", None), time.time())
+
+    routes.add_status_hook(settle_restart_note)
+
     async def n3ds_reboot(session: GateSession, force: bool = False) -> ToolResult:
         """Restart the console through the Rosalina-MCP link (link only). OK only after the console is back and its boot
         count is one higher; no return within 120 s is UNKNOWN and latches. While an application runs the console refuses
@@ -178,9 +186,16 @@ def build_link_tools(
         t0 = time.monotonic()
         budget_s = max(session.time_left_s() - SETTLE_MARGIN_S, 0.0)  # read here: the worker thread cannot be cut
 
+        directory = (radio_directory or state_dir)()
+
         def run() -> link.Settled:
             with factory(target) as lk:
+                with contextlib.suppress(OSError):  # no note: the restart still goes, the caller here sees its result
+                    freeze.write_note(directory, freeze.RestartNote(time.time(), routes.last_boot_count))
                 settled = lk.reboot(force, max(budget_s - (time.monotonic() - t0), 0.0))
+                if settled.kind is not link.ResultKind.UNKNOWN:  # it restarted, or nothing did
+                    with contextlib.suppress(OSError):
+                        freeze.drop_note(directory)
                 routes.note_status(lk.last_status)
                 return settled
 
