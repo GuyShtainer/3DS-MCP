@@ -47,9 +47,9 @@ class World:
         return table
 
 
-def resolve(table: RouteTable):  # noqa: ANN201
+def resolve(table: RouteTable, requested: str = "auto"):  # noqa: ANN201
     async def go():  # noqa: ANN202
-        return await table.resolve("auto", link_only=True, tool="probe")
+        return await table.resolve(requested, link_only=True, tool="probe")
 
     return anyio.run(go)
 
@@ -83,7 +83,20 @@ def test_a_slow_code_waits_thirty_seconds(code: str) -> None:
     assert w.runs == 1
 
 
-@pytest.mark.parametrize("code", [*NEVER_BY_AGE, ""])
+@pytest.mark.parametrize("code", ["inert", "refused"])
+def test_an_old_inert_or_refused_is_looked_at_again_only_by_a_call_that_may_use_ftp(code: str) -> None:
+    """FTP-PLAN 3.1: ``auto`` detects such an answer again after 30 s; the tidy watchers and a named link never do."""
+    w = World(code)
+    table = w.table()
+    w.t = 1e6
+    assert not table.redetect_due()
+    resolve(table, "link")
+    assert w.runs == 0
+    resolve(table)
+    assert w.runs == 1
+
+
+@pytest.mark.parametrize("code", ["version", "no_host", ""])
 def test_these_are_never_detected_again_by_age(code: str) -> None:
     w = World(code)
     table = w.table()
