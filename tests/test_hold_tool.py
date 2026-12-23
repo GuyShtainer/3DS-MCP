@@ -490,3 +490,26 @@ async def test_settle_is_called_only_when_the_proof_is_complete(monkeypatch, fra
     assert text == verdict and bool(session.settled) is settled
     if session.settled:  # the fresh neutral went out before the settle, and a good answer went before the fresh neutral
         assert log.index("fresh") < log.index("settle") and log.index("fresh") > 0
+
+
+@pytest.mark.parametrize("then, want", [("stop", "FAILED expect_failed"), ("gone", "FAILED gdb_unavailable")])
+async def test_after_an_expired_halt_the_second_proof_decides_the_answer(isolated_env, monkeypatch, then, want):
+    """The resume proof saw frames; the app stands still, or cannot be read, by the time of the second release proof."""
+    async with hold_rig() as r:
+        real, seen = holds.read_frame, []
+
+        async def read(client, app, boot):
+            if "play" in r.order:
+                seen.append(1)
+                if len(seen) == 1:
+                    raise holds.HaltExpired(1.0, True)
+                if then == "gone":
+                    raise GdbError("the app cannot be read")
+                r.g.stub.frame_ticks = False
+            return await real(client, app, boot)
+
+        monkeypatch.setattr(holds, "read_frame", read)
+        text = await r.h.text("n3ds_hold", app="HOLDAPP", steps=[{"buttons": ["A"], "ms": 900}])
+        words = "frames stand still" if then == "stop" else "gone or unreadable"
+        assert text.startswith(want) and words in text and "g_frame advancing" not in text, text
+        assert not latched(r)

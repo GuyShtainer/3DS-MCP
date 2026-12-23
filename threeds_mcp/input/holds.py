@@ -265,7 +265,8 @@ async def _released(
     *, limit_s: float, expired: HaltExpired | None = None,
 ) -> ToolResult:  # fmt: skip
     """``prove_released``, with the one rule for an expired halt (``expired``: one a sample already hit): UNKNOWN unless
-    frames advance; then the proof once more, FAILED deadline, never OK. A second expiry is UNKNOWN."""
+    frames advance; then the proof once more, FAILED deadline, never OK; FAILED with the proof's own reason when it finds the
+    app standing still or gone. A second expiry is UNKNOWN."""
     if expired is None:
         try:
             return await prove_released(session, client, app, boot, outcome, done, limit_s=limit_s)
@@ -276,9 +277,11 @@ async def _released(
     except Unknown as exc:
         raise _unproven(exc.text) from exc
     try:
-        await prove_released(session, client, app, boot, outcome, done, limit_s=limit_s)
+        proof = await prove_released(session, client, app, boot, outcome, done, limit_s=limit_s)
     except HaltExpired as again:
         raise _unproven(f"the halt budget ran out again after the hold: {again}") from again
+    if proof.reason in (Reason.EXPECT_FAILED, Reason.GDB_UNAVAILABLE):  # the app stands still or is gone: ``answer`` says it advances
+        return failed(proof.reason, f"{expired}; then {proof.text}", halt_s=round(expired.halt_s, 3))
     return answer
 
 
