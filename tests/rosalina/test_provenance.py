@@ -190,6 +190,12 @@ def test_build_sh_runs_the_link_tests_before_the_pc_and_stamps_before_the_copy_t
     assert '--link-tests "$link"' in pc and "link=skipped" in pc and "link=ran" in pc
 
 
+def test_build_sh_never_sends_the_macs_own_host_test_programs_to_the_pc():
+    sent = TEXT[TEXT.index('LIST="$OUT/pc.list"'):TEXT.index('> "$LIST"')]
+    assert "rosalina-mcp/host " in sent  # the folder goes whole, so its build outputs need their own lines
+    assert "'!rosalina-mcp/host/build/*'" in sent and "'!rosalina-mcp/host/build-san/*'" in sent
+
+
 def test_build_sh_fetch_writes_the_three_stamp_lines_and_the_flag_is_known():
     fetch = TEXT[TEXT.index("do_fetch() {"):TEXT.index("check_toolchain()")]
     assert "fetch-head" in fetch and "STAMP_TREE=" in fetch and fetch.index("fetch-head") < fetch.index('cp -R "$RM/src/."')
