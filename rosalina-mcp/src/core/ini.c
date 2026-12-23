@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * mcp.ini parser and writer, see ini.h.
  */
+#include "small.h"
 #include "ini.h"
 
 #include <string.h>

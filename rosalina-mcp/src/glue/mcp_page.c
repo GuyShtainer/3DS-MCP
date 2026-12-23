@@ -19,6 +19,7 @@
  * 2026-11-18), so the press never reaches the app beneath. In debug builds START opens the probe list of PLAN section 14:
  * choosing a probe starts it on a background thread and closes the menu, because the numbers are taken with the menu shut. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "draw.h"

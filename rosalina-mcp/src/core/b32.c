@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Base32 (RFC 4648), see b32.h.
  */
+#include "small.h"
 #include "b32.h"
 
 static const char k_alpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";

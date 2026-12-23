@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Replace sequences and their recovery. See fsseq.h. */
+#include "small.h"
 #include "fsseq.h"
 
 #include <string.h>

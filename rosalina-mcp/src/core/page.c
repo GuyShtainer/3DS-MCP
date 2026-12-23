@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The MCP page as pure functions, see page.h.
  */
+#include "small.h"
 #include "page.h"
 
 #include <string.h>

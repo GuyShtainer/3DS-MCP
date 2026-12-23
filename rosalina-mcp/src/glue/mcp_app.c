@@ -15,6 +15,7 @@
 
 #ifdef MCP_LAUNCH
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "MyThread.h"

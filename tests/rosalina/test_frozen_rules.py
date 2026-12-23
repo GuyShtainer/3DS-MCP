@@ -289,6 +289,25 @@ def test_m8_a_project_object_outside_the_frozen_list_defining_an_allowed_name_fa
     assert fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}) == []
 
 
+# AU3FIT: the sources built with small.h's flags. Not here on purpose: every frozen file, and the paths where time counts
+# (the stream encoder, the network loop, the session and frame code).
+SMALL = {
+    *("cmd_title cia cmd_link page cmd_fs fsseq journal ini lists policy autostart b32 rngfb cmd_sys numtext".split()),
+    *("mcp_am mcp_page mcp_main mcp_work mcp_mem mcp_boot".split()),
+    *("cmd cmd_app netctl touchnav cmd_shot mcp_app mcp_plat".split()),
+}
+
+
+def test_small_h_is_the_first_include_of_exactly_the_listed_sources():
+    found = set()
+    for path in sorted((REPO / "rosalina-mcp" / "src").rglob("*.[ch]")):
+        includes = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("#include")]
+        if '#include "small.h"' in includes:
+            assert includes[0] == '#include "small.h"', f"{path.name}: small.h must come before every other include"
+            found.add(path.stem)
+    assert found == SMALL
+
+
 def test_m8_the_allow_lines_enter_the_key(tmp_path):
     rm = make_tree(tmp_path)
     fl = fk.parse_list((rm / "frozen.list").read_text())

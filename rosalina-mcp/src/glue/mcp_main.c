@@ -16,6 +16,7 @@
  * for it a bounded time. Mcp_OnSleepQuery / Mcp_OnSleepDenied (patch P4) answer PTM's sleep query; Mcp_SaveSettingsGate (patch
  * P8) refuses Luma's "Save settings" in inert mode. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "menu.h"

@@ -15,6 +15,7 @@
  * delivered cmd_fs_delivered (mcp_net) turns the transfer OPEN and the bytes flow (cmd_fs_data / cmd_fs_pull on the net side, cmd_fs_pump on
  * the worker's side). If the OK never reaches the Mac the transfer is dropped as if the connection had ended.
  */
+#include "small.h"
 #include "cmd_fs.h"
 #include "cmd_title.h"
 
