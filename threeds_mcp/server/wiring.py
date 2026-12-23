@@ -120,7 +120,7 @@ from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
 from threeds_mcp.screens.templates import TemplateStore
 from threeds_mcp.standing.log import StandingLog
 from threeds_mcp.unattended.installs import InstallPolicy
-from threeds_mcp.unattended.oneway import OneWay
+from threeds_mcp.unattended.oneway import STORE_FOLDER, OneWay
 from threeds_mcp.unattended.policy import load_installed
 from threeds_mcp.unattended.toolswitch import SwitchBoard
 
@@ -390,7 +390,7 @@ def build_wiring(
     console_ref.append(console)
     wiring.console = console
     wiring.switches = SwitchBoard(lambda: load_installed(today=date.today()), manifests.names)
-    wiring.oneway = OneWay(lambda: load_installed(today=date.today()), TemplateStore(where / "oneway"))
+    wiring.oneway = OneWay(lambda: load_installed(today=date.today()), TemplateStore(where / STORE_FOLDER))
     screens.bind(console)
     wiring.extras.append(lambda: _manifest_status(manifests))
     wiring.extras.append(lambda: {"clock": {"load_problem": clock.load_problem, "save_error": clock.save_error}})
