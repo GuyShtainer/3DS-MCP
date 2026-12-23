@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * LF-1: APP_LAUNCH and APP_CLOSE. See cmd_app.h. */
+#include "small.h"
 #include "cmd_app.h"
 
 #ifdef MCP_LAUNCH

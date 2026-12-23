@@ -13,6 +13,7 @@
  * from FBI or NSA. Threading: every call here comes from mcp_work, never mcp_net (the core guarantees it), so the
  * statics need no lock. No heap; every handle is closed on every path; every result code is returned to the core. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "mcp_glue.h"

@@ -6,6 +6,7 @@
  * state in the header. Where the registers are seen to have changed after the headers went out, END flag bit 1
  * (SHOT_END_LATE_TORN) says so. That bit is this build's addition to PROTOCOL.md; see the hand-back notes.
  */
+#include "small.h"
 #include "cmd_shot.h"
 
 #include <string.h>

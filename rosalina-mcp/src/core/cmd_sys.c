@@ -2,6 +2,7 @@
  * PING and STATUS (PROTOCOL.md sections 4 and 8). STATUS is answered from memory and never waits for the SD.
  * M1b-2: OP_QUERY (from the op ring and the pending list, in memory), REBOOT, SELF_REMOVE and the SELFTEST fake jobs.
  */
+#include "small.h"
 #include <string.h>
 
 #include "cmd.h"

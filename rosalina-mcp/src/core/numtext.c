@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "small.h"
 #include "numtext.h"
 
 static const char k_digits[] = "0123456789abcdef";

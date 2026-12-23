@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * mcp.ini parser and writer, see ini.h.
  */
+#include "small.h"
 #include "ini.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #include "numtext.h"
@@ -88,81 +90,63 @@ static int key_is(const uint8_t *k, size_t kn, const char *name)
 
 typedef struct {
     McpIni cfg;
-    uint32_t seen; /* bit per known key */
+    uint32_t seen; /* bit per row of k_field */
     int end_seen;
 } Parse;
 
-enum {
-    K_ENABLED,
-    K_PORT,
-    K_WRITE,
-    K_INSTALL,
-    K_DELETE,
-    K_LAUNCH,
-    K_PROTECT,
-    K_QUALITY,
-    K_FPS,
-    K_FLOOR,
-    K_HELD,
+/* The keys of the file, once, for the reader and the writer, in the order the writer uses. size 1, 2 or 4: a decimal number of
+ * that many bytes in lo..hi; F_WORD: one byte, an index into k_word; F_LIST: the protect ids. */
+#define F_WORD 0u
+#define F_LIST 8u
+typedef struct {
+    char name[15];
+    uint8_t size;
+    uint8_t off;
+    uint16_t lo;
+    uint32_t hi;
+} Field;
+#define FIELD(key, sz, lo_, hi_) { #key, sz, (uint8_t)offsetof(McpIni, key), lo_, hi_ }
+
+static const Field k_field[] = {
+    FIELD(enabled, 1u, 0u, 1u),
+    FIELD(port, 2u, INI_PORT_MIN, INI_PORT_MAX),
+    FIELD(allow_write, 1u, 0u, 1u),
+    FIELD(allow_install, 1u, 0u, 1u),
+    FIELD(allow_delete, F_WORD, 0u, 2u),
+    FIELD(allow_launch, F_WORD, 0u, 2u),
 #ifdef MCP_AUTO_UPDATE
-    K_AUTO,
+    FIELD(auto_update, 1u, 0u, 1u),
 #endif
-    K_COUNT
+    FIELD(protect, F_LIST, 0u, 0u),
+    FIELD(stream_quality, 1u, 0u, 3u),
+    FIELD(stream_fps, 1u, 1u, INI_FPS_MAX),
+    FIELD(sys_floor_kb, 4u, INI_FLOOR_KB_MIN, INI_FLOOR_KB_MAX),
+    FIELD(held_cap_kb, 4u, 0u, INI_HELD_KB_MAX),
 };
+#define FIELDS (sizeof k_field / sizeof k_field[0])
+static const char k_word[3][4] = {"own", "any", "off"}; /* by IniDelete */
+_Static_assert(offsetof(McpIni, held_cap_kb) < 256u, "Field.off is one byte");
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the number copies below start at the low byte");
 
-static int apply_flag(const uint8_t *v, size_t vn, uint8_t *dst)
+static int apply_field(const Field *f, const uint8_t *v, size_t vn, McpIni *c)
 {
-    uint32_t x;
-    if (parse_dec(v, vn, 0, 1, &x) != 0) {
+    uint32_t x = 0;
+    size_t size = f->size;
+    if (size == F_LIST) {
+        return parse_protect(v, vn, c);
+    }
+    if (size == F_WORD) {
+        while (x < 3u && !(vn == 3u && memcmp(v, k_word[x], 3) == 0)) {
+            x++;
+        }
+        if (x == 3u) {
+            return -1;
+        }
+        size = 1u;
+    } else if (parse_dec(v, vn, f->lo, f->hi, &x) != 0) {
         return -1;
     }
-    *dst = (uint8_t)x;
-    return 0;
-}
-
-static int apply_delete(const uint8_t *v, size_t vn, uint8_t *dst)
-{
-    if (vn == 3u && memcmp(v, "own", 3) == 0) {
-        *dst = INI_DELETE_OWN;
-    } else if (vn == 3u && memcmp(v, "any", 3) == 0) {
-        *dst = INI_DELETE_ANY;
-    } else if (vn == 3u && memcmp(v, "off", 3) == 0) {
-        *dst = INI_DELETE_OFF;
-    } else {
-        return -1;
-    }
-    return 0;
-}
-
-static int apply_num(const uint8_t *v, size_t vn, int which, McpIni *c)
-{
-    uint32_t x;
-    if (which == K_PORT) {
-        if (parse_dec(v, vn, INI_PORT_MIN, INI_PORT_MAX, &x) != 0) {
-            return -1;
-        }
-        c->port = (uint16_t)x;
-    } else if (which == K_QUALITY) {
-        if (parse_dec(v, vn, 0, 3, &x) != 0) {
-            return -1;
-        }
-        c->stream_quality = (uint8_t)x;
-    } else if (which == K_FPS) {
-        if (parse_dec(v, vn, 1, INI_FPS_MAX, &x) != 0) {
-            return -1;
-        }
-        c->stream_fps = (uint8_t)x;
-    } else if (which == K_HELD) {
-        if (parse_dec(v, vn, 0, INI_HELD_KB_MAX, &x) != 0) {
-            return -1;
-        }
-        c->held_cap_kb = x;
-    } else {
-        if (parse_dec(v, vn, INI_FLOOR_KB_MIN, INI_FLOOR_KB_MAX, &x) != 0) {
-            return -1;
-        }
-        c->sys_floor_kb = x;
-    }
+    memcpy((uint8_t *)c + f->off, &x, size);
     return 0;
 }
 
@@ -173,8 +157,7 @@ static int apply_line(Parse *p, const uint8_t *line, size_t n)
     size_t at;
     const uint8_t *val;
     size_t vn;
-    int which = -1;
-    int rc;
+    unsigned which = 0;
 
     while (kn < n && ((line[kn] >= (uint8_t)'a' && line[kn] <= (uint8_t)'z') ||
                       (line[kn] >= (uint8_t)'0' && line[kn] <= (uint8_t)'9') || line[kn] == (uint8_t)'_')) {
@@ -207,53 +190,17 @@ static int apply_line(Parse *p, const uint8_t *line, size_t n)
         p->end_seen = 1;
         return 0;
     }
-    if (key_is(line, kn, "enabled")) {
-        which = K_ENABLED;
-    } else if (key_is(line, kn, "port")) {
-        which = K_PORT;
-    } else if (key_is(line, kn, "allow_write")) {
-        which = K_WRITE;
-    } else if (key_is(line, kn, "allow_install")) {
-        which = K_INSTALL;
-    } else if (key_is(line, kn, "allow_delete")) {
-        which = K_DELETE;
-    } else if (key_is(line, kn, "allow_launch")) {
-        which = K_LAUNCH;
-    } else if (key_is(line, kn, "protect")) {
-        which = K_PROTECT;
-    } else if (key_is(line, kn, "stream_quality")) {
-        which = K_QUALITY;
-    } else if (key_is(line, kn, "stream_fps")) {
-        which = K_FPS;
-    } else if (key_is(line, kn, "sys_floor_kb")) {
-        which = K_FLOOR;
-    } else if (key_is(line, kn, "held_cap_kb")) {
-        which = K_HELD;
-#ifdef MCP_AUTO_UPDATE
-    } else if (key_is(line, kn, "auto_update")) {
-        which = K_AUTO;
-#endif
+    while (which < FIELDS && !key_is(line, kn, k_field[which].name)) {
+        which++;
     }
-    if (which < 0) {
+    if (which == FIELDS) {
         return 0; /* unknown key, well-formed: ignored */
     }
-    if ((p->seen & (1u << (unsigned)which)) != 0u) {
+    if ((p->seen & (1u << which)) != 0u) {
         return -1; /* duplicate */
     }
-    p->seen |= 1u << (unsigned)which;
-    switch (which) {
-    case K_ENABLED: rc = apply_flag(val, vn, &p->cfg.enabled); break;
-    case K_WRITE: rc = apply_flag(val, vn, &p->cfg.allow_write); break;
-    case K_INSTALL: rc = apply_flag(val, vn, &p->cfg.allow_install); break;
-    case K_DELETE: rc = apply_delete(val, vn, &p->cfg.allow_delete); break;
-    case K_LAUNCH: rc = apply_delete(val, vn, &p->cfg.allow_launch); break;
-#ifdef MCP_AUTO_UPDATE
-    case K_AUTO: rc = apply_flag(val, vn, &p->cfg.auto_update); break;
-#endif
-    case K_PROTECT: rc = parse_protect(val, vn, &p->cfg); break;
-    default: rc = apply_num(val, vn, which, &p->cfg); break;
-    }
-    return rc;
+    p->seen |= 1u << which;
+    return apply_field(&k_field[which], val, vn, &p->cfg);
 }
 
 static int parse_all(Parse *p, const uint8_t *data, size_t len)
@@ -350,20 +297,17 @@ static void put_hex16(Out *o, uint64_t v)
     put_mem(o, t, 16u);
 }
 
+static uint32_t field_num(const McpIni *c, const Field *f)
+{
+    uint32_t v = 0;
+    memcpy(&v, (const uint8_t *)c + f->off, f->size == F_WORD ? 1u : f->size);
+    return v;
+}
+
 int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
 {
-    static const char *const k_del[3] = {"own", "any", "off"};
     Out o;
-    if (c == NULL || out == NULL || written == NULL) {
-        return -1;
-    }
-    if (c->enabled > 1u || c->allow_write > 1u || c->allow_install > 1u || c->allow_delete > 2u || c->allow_launch > 2u ||
-#ifdef MCP_AUTO_UPDATE
-        c->auto_update > 1u ||
-#endif
-        c->protect_count > INI_MAX_PROTECT || c->port < INI_PORT_MIN || c->stream_quality > 3u ||
-        c->stream_fps < 1u || c->stream_fps > INI_FPS_MAX || c->sys_floor_kb < INI_FLOOR_KB_MIN ||
-        c->sys_floor_kb > INI_FLOOR_KB_MAX || c->held_cap_kb > INI_HELD_KB_MAX) {
+    if (c == NULL || out == NULL || written == NULL || c->protect_count > INI_MAX_PROTECT) {
         return -1;
     }
     for (unsigned i = 0; i < c->protect_count; i++) {
@@ -377,38 +321,30 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
     o.cap = cap;
     o.at = 0;
     o.bad = 0;
-    put_str(&o, "enabled = ");
-    put_dec(&o, c->enabled);
-    put_str(&o, "\nport = ");
-    put_dec(&o, c->port);
-    put_str(&o, "\nallow_write = ");
-    put_dec(&o, c->allow_write);
-    put_str(&o, "\nallow_install = ");
-    put_dec(&o, c->allow_install);
-    put_str(&o, "\nallow_delete = ");
-    put_str(&o, k_del[c->allow_delete]);
-    put_str(&o, "\nallow_launch = ");
-    put_str(&o, k_del[c->allow_launch]);
-#ifdef MCP_AUTO_UPDATE
-    put_str(&o, "\nauto_update = ");
-    put_dec(&o, c->auto_update);
-#endif
-    put_str(&o, "\nprotect = ");
-    for (unsigned i = 0; i < c->protect_count; i++) {
-        if (i > 0u) {
-            put_str(&o, ",");
+    for (const Field *f = k_field; f < k_field + FIELDS; f++) {
+        put_str(&o, f->name);
+        put_str(&o, " = ");
+        if (f->size == F_LIST) {
+            for (unsigned i = 0; i < c->protect_count; i++) {
+                if (i > 0u) {
+                    put_str(&o, ",");
+                }
+                put_hex16(&o, c->protect[i]);
+            }
+        } else {
+            uint32_t v = field_num(c, f);
+            if (v < f->lo || v > f->hi) {
+                return -1; /* the reader would refuse it */
+            }
+            if (f->size == F_WORD) {
+                put_str(&o, k_word[v]);
+            } else {
+                put_dec(&o, v);
+            }
         }
-        put_hex16(&o, c->protect[i]);
+        put_str(&o, "\n");
     }
-    put_str(&o, "\nstream_quality = ");
-    put_dec(&o, c->stream_quality);
-    put_str(&o, "\nstream_fps = ");
-    put_dec(&o, c->stream_fps);
-    put_str(&o, "\nsys_floor_kb = ");
-    put_dec(&o, c->sys_floor_kb);
-    put_str(&o, "\nheld_cap_kb = ");
-    put_dec(&o, c->held_cap_kb);
-    put_str(&o, "\nend = 1\n");
+    put_str(&o, "end = 1\n");
     if (o.bad) {
         return -1;
     }

@@ -14,6 +14,7 @@
  * a time per arena (mcp_net for the shot, mcp_work for the job and for the debug hold); the table is
  * guarded by a LightLock anyway. */
 
+#include "small.h"
 #include <3ds.h>
 #include "csvc.h"
 #include "menu.h"

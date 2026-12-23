@@ -12,6 +12,7 @@
  * a power cut left (epoch, journal, file sequences), starts the command layer and mcp_net, then runs the command worker
  * (cmd_worker_step) until Luma ends. It never blocks mcp_net: the two meet only in the core, under plat_lock. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "MyThread.h"

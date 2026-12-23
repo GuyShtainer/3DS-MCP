@@ -27,6 +27,7 @@ static void *g_hook_arg;
 
 void plat_trial_reset(void)
 {
+    plat_trial_refuse_writes(0);
     g_takes = 0;
     g_reboots = 0;
     g_reboot_ret = 1;
@@ -98,9 +99,18 @@ int TrialFs_Read(const char *path, uint8_t *buf, size_t cap, size_t *len)
     return TRIAL_FS_OK;
 }
 
+static int g_refuse_writes;
+void plat_trial_refuse_writes(int on)
+{
+    g_refuse_writes = on;
+}
+
 int TrialFs_Write(const char *path, const uint8_t *data, size_t len)
 {
     PlatFile f;
+    if (g_refuse_writes) {
+        return TRIAL_FS_ERR;
+    }
     if (plat_fs_open(path, PLAT_O_RDWR | PLAT_O_CREATE, &f) != PLAT_OK) {
         return TRIAL_FS_ERR;
     }

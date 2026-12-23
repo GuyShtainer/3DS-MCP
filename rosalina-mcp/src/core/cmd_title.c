@@ -12,6 +12,7 @@
  * Every way out of an open install goes through cancel_install (AM cancel, the ticket rule, the `cancel` line). The stop rule
  * (PLAN 4.4, N1) is the same path: cmd_title_abandon, never the blanket 5 s cancel of cmd.c.
  */
+#include "small.h"
 #include "cmd_title.h"
 
 #include <string.h>

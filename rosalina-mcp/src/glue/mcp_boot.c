@@ -16,6 +16,7 @@
  * SD rule (PLAN 2.3): every function here is called from mcp_work only. A log that cannot be written is dropped; the start
  * never waits on it. Also makes the two folders the link needs when they are missing. */
 
+#include "small.h"
 #include <3ds.h>
 #include "mcp_glue.h"
 #include "plat.h"

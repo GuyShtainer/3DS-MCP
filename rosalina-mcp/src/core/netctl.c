@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * See netctl.h.
  */
+#include "small.h"
 #include "netctl.h"
 
 #include <stddef.h>

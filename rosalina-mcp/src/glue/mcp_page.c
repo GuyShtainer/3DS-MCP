@@ -19,6 +19,7 @@
  * 2026-11-18), so the press never reaches the app beneath. In debug builds START opens the probe list of PLAN section 14:
  * choosing a probe starts it on a background thread and closes the menu, because the numbers are taken with the menu shut. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "draw.h"
@@ -120,18 +121,53 @@ static bool g_folders;
 static int g_shown_ready; /* S2: what draw_page last drew: an update offered, and its first 4 SHA bytes; the keys act on this */
 static u8 g_shown_sha[4];
 
-static void put(u32 row, u32 color, size_t n)
+static void say(u32 row, u32 color, const char *s)
 {
-    (void)n;
-    Draw_DrawString(10, ROW_Y(row), color, g_line);
+    Draw_DrawString(10, ROW_Y(row), color, s);
+}
+
+static void put(u32 row) /* the row just written to g_line */
+{
+    say(row, COLOR_WHITE, g_line);
+}
+
+static void frame_end(void)
+{
+    Draw_FlushFramebuffer();
+    Draw_Unlock();
+}
+
+#ifdef MCP_RADIO
+static bool radio_page(PageLink link)
+{
+    return link == PG_RADIO_OFF || link == PG_RADIO_RETRY;
+}
+#endif
+
+/* What the keys mean now, for the legend and for the press: one place, so the two cannot differ. Reads the ini into g_ini. */
+static void keys_fill(PageKeyIn *k, PageLink link)
+{
+    memset(k, 0, sizeof *k); /* AU1b B2: a new input defaults to "not a real press" until the glue sets it */
+    McpMain_GetIni(&g_ini);
+    k->link = link;
+    k->enabled = g_ini.enabled;
+    k->link_running = McpMain_LinkRunning() ? 1 : 0;
+#ifdef MCP_RADIO
+    if (radio_page(link))
+    {
+        PlatRadioState rs;
+        memset(&rs, 0, sizeof rs);
+        (void)plat_radio_state(&rs);
+        k->radio_settle = rs.settle;
+    }
+#endif
 }
 
 static void page_clear(void)
 {
     Draw_Lock();
     Draw_ClearFramebuffer();
-    Draw_FlushFramebuffer();
-    Draw_Unlock();
+    frame_end();
 }
 
 /* The pairing code: made once the link is ready and the page has been open a second, never while paired; replaced by the core
@@ -158,34 +194,32 @@ static void draw_folders(void)
     const GrantList *g = McpMain_Grants();
     u32 n = page_folder_count(g);
     Draw_Lock();
-    Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, "Folders the AI may write (R or B: back)");
+    say(0, COLOR_TITLE, "Folders the AI may write (R or B: back)");
     for (u32 i = 0; i < n && i < 18u; i++)
     {
         (void)page_folder_line(g, i, g_line, sizeof g_line);
-        Draw_DrawString(10, ROW_Y(2u + i), COLOR_WHITE, g_line);
+        say(2u + i, COLOR_WHITE, g_line);
     }
-    Draw_FlushFramebuffer();
-    Draw_Unlock();
+    frame_end();
 }
 
 static void draw_inert(void)
 {
     Draw_Lock();
-    Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
-    Draw_DrawString(10, ROW_Y(3), COLOR_WHITE, McpMain_InertWord());
+    say(0, COLOR_TITLE, McpPage_MenuTitle);
+    say(3, COLOR_WHITE, McpMain_InertWord());
 #ifdef MCP_RADIO
     {
         PlatStat st; /* WIRELESS-OFF.md 26.2.4: one stat when the page opens (the SD is up by then), never in Mcp_Init */
         if (plat_fs_stat(RADIO_NOTE_PATH, &st) == PLAT_OK)
         {
-            Draw_DrawString(10, ROW_Y(5), COLOR_WHITE, "If MCP turned Wi-Fi off before this restart,");
-            Draw_DrawString(10, ROW_Y(6), COLOR_WHITE, "turn it on in HOME Menu settings");
+            say(5, COLOR_WHITE, "If MCP turned Wi-Fi off before this restart,");
+            say(6, COLOR_WHITE, "turn it on in HOME Menu settings");
         }
     }
 #endif
-    Draw_DrawString(10, ROW_Y(8), COLOR_WHITE, "B: back");
-    Draw_FlushFramebuffer();
-    Draw_Unlock();
+    say(8, COLOR_WHITE, "B: back");
+    frame_end();
 }
 
 #ifdef MCP_DEBUG
@@ -228,7 +262,6 @@ static const char k_debug_tools[] = "debug tools:"
 static void draw_page(PageLink link, bool paired)
 {
     PageLinkIn li;
-    u32 code = 0;
     u32 ip = McpNet_Ip();
     u32 st_code = 0;
     (void)McpMain_State(&st_code);
@@ -236,21 +269,17 @@ static void draw_page(PageLink link, bool paired)
     uint64_t freeb = 0;
     int a_mode;
     PageKeyIn ka;
-    size_t n;
     u32 upd_build = 0;
-    (void)code;
     memset(&li, 0, sizeof li);
     li.link = link;
     li.code = st_code;
     li.minutes = McpNet_ReleaseLeftMin();
     li.clients = McpMain_ClientCount();
     li.paired = paired ? 1 : 0;
-    McpMain_GetIni(&g_ini);
+    keys_fill(&ka, link);
     (void)plat_region_free(PLAT_REGION_SYSTEM, &freeb);
-    memset(&ka, 0, sizeof ka);
-    ka.link = link;
 #ifdef MCP_RADIO
-    if (link == PG_RADIO_OFF || link == PG_RADIO_RETRY)
+    if (radio_page(link))
     {
         PlatRadioState rs;
         memset(&rs, 0, sizeof rs);
@@ -258,50 +287,47 @@ static void draw_page(PageLink link, bool paired)
         li.radio_s = rs.left_s;
         li.radio_settle = rs.settle;
         li.radio_boot = rs.boot_line;
-        ka.radio_settle = rs.settle;
     }
 #endif
-    ka.enabled = g_ini.enabled;
-    ka.link_running = McpMain_LinkRunning() ? 1 : 0;
     ka.update_ready = cmd_update_info(c, &upd_build, g_shown_sha); /* M6d: only a file that passed the read-back is offered */
     a_mode = page_a_mode(&ka);
     g_shown_ready = (a_mode == PAGE_A_UPDATE); /* a radio state wins over an offer: the page then draws the radio legend */
     Draw_Lock();
-    Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
-    n = page_line_mode(g_ini.enabled, g_line, sizeof g_line);
-    put(2, COLOR_WHITE, n);
-    n = page_line_link(&li, g_line, sizeof g_line);
-    put(3, COLOR_WHITE, n);
-    n = page_line_wifi(link, ip, g_line, sizeof g_line);
-    put(4, COLOR_WHITE, n);
-    n = page_line_ports(g_ini.port, g_line, sizeof g_line);
-    put(5, COLOR_WHITE, n);
-    n = page_line_onoff("Input:      ", inputRedirectionEnabled, g_line, sizeof g_line);
-    put(6, COLOR_WHITE, n);
-    n = page_line_onoff("Debugger:   ", gdbServer.super.running, g_line, sizeof g_line);
-    put(7, COLOR_WHITE, n);
-    n = page_line_allowed(&g_ini, g_line, sizeof g_line);
-    put(8, COLOR_WHITE, n);
-    n = page_line_ai_writes(McpMain_Grants(), g_line, sizeof g_line);
-    put(9, COLOR_WHITE, n);
-    n = page_line_memory(freeb, McpMem_Floor(), c->low_memory != 0u, g_line, sizeof g_line);
-    put(10, COLOR_WHITE, n);
+    say(0, COLOR_TITLE, McpPage_MenuTitle);
+    (void)page_line_mode(g_ini.enabled, g_line, sizeof g_line);
+    put(2);
+    (void)page_line_link(&li, g_line, sizeof g_line);
+    put(3);
+    (void)page_line_wifi(link, ip, g_line, sizeof g_line);
+    put(4);
+    (void)page_line_ports(g_ini.port, g_line, sizeof g_line);
+    put(5);
+    (void)page_line_onoff("Input:      ", inputRedirectionEnabled, g_line, sizeof g_line);
+    put(6);
+    (void)page_line_onoff("Debugger:   ", gdbServer.super.running, g_line, sizeof g_line);
+    put(7);
+    (void)page_line_allowed(&g_ini, g_line, sizeof g_line);
+    put(8);
+    (void)page_line_ai_writes(McpMain_Grants(), g_line, sizeof g_line);
+    put(9);
+    (void)page_line_memory(freeb, McpMem_Floor(), c->low_memory != 0u, g_line, sizeof g_line);
+    put(10);
     if (link == PG_LOW_MEMORY) /* PLAN 4.4: the link ended by itself; what it armed stays on for the Mac, and the user is told */
     {
         uint8_t st[2] = { 0u, 0u };
         (void)plat_arm_state(st);
-        n = page_line_lost(st[0], st[1], 0, g_line, sizeof g_line);
-        put(12, COLOR_WHITE, n);
-        n = page_line_lost(st[0], st[1], 1, g_line, sizeof g_line);
-        put(16, COLOR_WHITE, n);
+        (void)page_line_lost(st[0], st[1], 0, g_line, sizeof g_line);
+        put(12);
+        (void)page_line_lost(st[0], st[1], 1, g_line, sizeof g_line);
+        put(16);
     }
 #ifdef MCP_RADIO
-    if (link == PG_RADIO_OFF || link == PG_RADIO_RETRY) /* the radio text takes rows 11 to 16, the pairing block waits (WIRELESS-OFF.md 26.6) */
+    if (radio_page(link)) /* the radio text takes rows 11 to 16, the pairing block waits (WIRELESS-OFF.md 26.6) */
     {
         for (u32 row = 0; row < (u32)PAGE_RADIO_ROWS; row++)
         {
-            n = page_line_radio(&li, (int)row, g_line, sizeof g_line);
-            put(11u + row, COLOR_WHITE, n);
+            (void)page_line_radio(&li, (int)row, g_line, sizeof g_line);
+            put(11u + row);
         }
     }
     else
@@ -309,24 +335,23 @@ static void draw_page(PageLink link, bool paired)
     if (McpNet_BadSockets() != 0u)
         Draw_DrawFormattedString(10, ROW_Y(11), COLOR_WHITE, "not non-blocking, closed: %-6lu             ", McpNet_BadSockets());
 #ifdef MCP_DEBUG
-    Draw_DrawString(10, ROW_Y(20), COLOR_WHITE, k_debug_tools);
+    say(20, COLOR_WHITE, k_debug_tools);
 #endif
 #ifdef MCP_RADIO
-    if (link != PG_RADIO_OFF && link != PG_RADIO_RETRY)
+    if (!radio_page(link))
 #endif
     for (u32 row = 0; row < 3u; row++)
     {
-        n = page_line_pair(paired ? 1 : 0, (int)row, ip, g_code, g_have_code ? 1 : 0, g_line, sizeof g_line);
-        put(13u + row, COLOR_WHITE, n);
+        (void)page_line_pair(paired ? 1 : 0, (int)row, ip, g_code, g_have_code ? 1 : 0, g_line, sizeof g_line);
+        put(13u + row);
     }
     for (u32 row = 0; row < 3u; row++)
     {
-        n = (a_mode == PAGE_A_UPDATE) ? page_line_update(upd_build, g_shown_sha, (int)row, g_line, sizeof g_line) /* A and X answer it, B leaves */
-                            : page_line_keys(a_mode, (int)row, g_line, sizeof g_line);
-        put(17u + row, COLOR_TITLE, n);
+        (void)((a_mode == PAGE_A_UPDATE) ? page_line_update(upd_build, g_shown_sha, (int)row, g_line, sizeof g_line) /* A and X answer it, B leaves */
+                            : page_line_keys(a_mode, (int)row, g_line, sizeof g_line));
+        say(17u + row, COLOR_TITLE, g_line);
     }
-    Draw_FlushFramebuffer();
-    Draw_Unlock();
+    frame_end();
 }
 
 #ifdef MCP_TOOL_PROBE
@@ -436,9 +461,6 @@ void McpPage_Show(void)
         PageLink link = link_of(McpMain_State(NULL));
         bool paired;
         u32 pressed;
-#ifdef MCP_AUTO_UPDATE
-        memset(&ki, 0, sizeof ki); /* AU1b B2: the new inputs default to "not a real press" until the AU3 glue sets them */
-#endif
         if (link == PG_INERT) /* N1: checked before anything that takes plat_lock (McpPlat_Paired, McpMain_GetIni): an inert boot has no lock set up */
         {
             draw_inert();
@@ -468,23 +490,9 @@ void McpPage_Show(void)
             continue;
         }
 #endif
-        ki.link = link;
-        McpMain_GetIni(&g_ini);
-        ki.enabled = g_ini.enabled;
-        ki.link_running = McpMain_LinkRunning() ? 1 : 0;
+        keys_fill(&ki, link);
         ki.update_ready = g_shown_ready; /* S2: what was drawn, not a second read */
         ki.folder_view = g_folders ? 1 : 0;
-#ifdef MCP_RADIO
-        if (link == PG_RADIO_OFF || link == PG_RADIO_RETRY)
-        {
-            PlatRadioState rs;
-            memset(&rs, 0, sizeof rs);
-            (void)plat_radio_state(&rs);
-            ki.radio_settle = rs.settle;
-        }
-        else
-            ki.radio_settle = 0u;
-#endif
         if (act(page_key(&ki, pressed), link))
             break;
     }

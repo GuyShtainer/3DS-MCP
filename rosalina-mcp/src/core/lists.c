@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * owned.txt, grants.txt and epoch: strict parsers and writers, see lists.h.
  */
+#include "small.h"
 #include "lists.h"
 
 #include <string.h>

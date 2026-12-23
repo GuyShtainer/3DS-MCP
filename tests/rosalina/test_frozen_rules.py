@@ -283,10 +283,47 @@ def test_m8_a_project_object_outside_the_frozen_list_defining_an_allowed_name_fa
     (objs / "other.o").write_text("00000000 T LightLock_Lock\n00000004 T fine\n")
     (objs / "luma.o").write_text("00000000 T LightLock_Init\n")  # not a project source: not judged
     fl = fk.parse_list((rm / "frozen.list").read_text())
-    bad = fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"})
+    bad = fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}, str(nm))
     assert bad == ["other.o: a project object outside the frozen list defines LightLock_Lock, which an allow line trusts"]
     (objs / "other.o").write_text("00000004 T fine\n")
-    assert fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}) == []
+    assert fk.check_allowed_defs(fl, objs, str(nm), {"seal", "other"}, str(nm)) == []
+
+
+def test_f4_an_lto_object_is_read_with_the_lto_nm_and_one_it_cannot_read_fails(tmp_path):
+    rm = make_tree(tmp_path)
+    (rm / "frozen.list").write_text(OBJ_LIST)
+    fl = fk.parse_list((rm / "frozen.list").read_text())
+    objs = tmp_path / "objs"
+    objs.mkdir()
+    (objs / "other.o").write_text("00000000 D __gnu_lto_v1\n")
+    nm, lto_nm = tmp_path / "nm-stub", tmp_path / "lto-nm-stub"
+    nm.write_text(NM)
+    lto_nm.write_text("#!/bin/sh\necho '00000000 T LightLock_Lock'\n")
+    nm.chmod(0o755)
+    lto_nm.chmod(0o755)
+    bad = fk.check_allowed_defs(fl, objs, str(nm), {"other"}, str(lto_nm))
+    assert bad == ["other.o: a project object outside the frozen list defines LightLock_Lock, which an allow line trusts"]
+    bad = fk.check_allowed_defs(fl, objs, str(nm), {"other"}, str(nm))
+    assert len(bad) == 1 and "cannot be checked" in bad[0]
+
+
+# AU3FIT: the sources built with small.h's flags. Not here on purpose: every frozen file, and the paths where time counts
+# (the stream encoder, the network loop, the session and frame code).
+SMALL = {
+    *("cmd_title cia cmd_link page cmd_fs fsseq journal ini lists policy autostart b32 rngfb cmd_sys numtext".split()),
+    *("mcp_am mcp_page mcp_main mcp_work mcp_mem mcp_boot".split()),
+    *("cmd cmd_app netctl touchnav cmd_shot mcp_app mcp_plat".split()),
+}
+
+
+def test_small_h_is_the_first_include_of_exactly_the_listed_sources():
+    found = set()
+    for path in sorted((REPO / "rosalina-mcp" / "src").rglob("*.[ch]")):
+        includes = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("#include")]
+        if '#include "small.h"' in includes:
+            assert includes[0] == '#include "small.h"', f"{path.name}: small.h must come before every other include"
+            found.add(path.stem)
+    assert found == SMALL
 
 
 def test_m8_the_allow_lines_enter_the_key(tmp_path):

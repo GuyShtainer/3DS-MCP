@@ -539,7 +539,8 @@ static TrialAction count_and_go(Trial *t, const TrialDecision *d, int sys_ok, ui
             go_stuck(t, TRIAL_STUCK_COUNT_WRITE); /* this boot never reboots */
             return TRIAL_ACT_NONE;
         }
-        /* a rollback needs no new file: the renames bring the old build back, uncounted, never asking for a reset */
+        /* a rollback needs no new file: the renames bring the old build back, uncounted. It asks for no reset itself, but
+         * boots stays below the ceiling, so the reboot loop asks: from 30 s on, ten times, while the link is not READY */
         TrialAction a;
         t->boots = TRIAL_CEILING;
         a = rollback(t, 0);

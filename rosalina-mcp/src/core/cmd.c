@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Command dispatch, the pending list, the worker's step and the network side's delivery of replies. See cmd.h.
  */
+#include "small.h"
 #include "cmd.h"
 #include "cmd_stream.h"
 

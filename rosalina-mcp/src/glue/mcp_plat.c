@@ -13,6 +13,7 @@
  * PLAT_E_NOSYS in this build). Threading: every SD call comes from mcp_work only (PLAN 2.3: mcp_net never touches the
  * SD), so the file table and the directory cache need no lock. The key's RAM copy is read by mcp_net under the lock. */
 
+#include "small.h"
 #include <3ds.h>
 #include <string.h>
 #include "mcp_glue.h"

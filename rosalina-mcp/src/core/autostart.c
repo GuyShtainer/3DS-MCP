@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The start-up decisions, see autostart.h.
  */
+#include "small.h"
 #include "autostart.h"
 
 #include <string.h>

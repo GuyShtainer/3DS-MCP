@@ -14,6 +14,7 @@ void plat_trial_set_reboot(int ret);  /* what TrialFs_Reboot answers (1 taken, 0
 long plat_trial_lock_takes(void);     /* TrialFs_Lock calls since reset */
 int plat_trial_lock_held(void);       /* 1 while the trial lock is held */
 int plat_trial_marker_drops(void);
+void plat_trial_refuse_writes(int on); /* 1: TrialFs_Write fails, renames still work; reset clears it */
 /* cb(arg) runs once, inside the n-th TrialFs_Hash from now (n = 1: the next), with the trial lock held and the plat lock free. */
 void plat_trial_on_hash(int n, void (*cb)(void *), void *arg);
 
