@@ -147,6 +147,7 @@ async def test_the_frames_standing_still_at_the_home_menu_are_failed_and_not_set
         h = harness(g, comeback_tools(g))
         text = await h.text("n3ds_home_and_back", app="testapp")
         assert text.startswith("FAILED expect_failed") and "still at the HOME menu" in text and "2 HOME presses" in text, text
+        assert "the next input goes to the HOME menu" in text and g.rig.guard.latch_calls == []
         assert len(g.rig.guard.plays) == 2
 
 
@@ -182,7 +183,7 @@ async def test_a_second_home_refused_after_the_first_is_unknown_and_latches(isol
         assert len(g.rig.guard.plays) == 1 and g.rig.guard.latch_calls
 
 
-async def test_a_refused_read_after_a_press_is_failed_naming_the_presses(isolated_env):
+async def test_a_refused_read_after_a_press_is_unknown_naming_the_presses(isolated_env):
     async with gdb_rig(state_dir()) as g:
         seed(g)
         g.stub.frame_ticks = True
@@ -193,7 +194,8 @@ async def test_a_refused_read_after_a_press_is_failed_naming_the_presses(isolate
 
         g.rig.guard.on_play = on_play
         text = await h.text("n3ds_home_and_back", app="testapp")
-        assert text.startswith("FAILED bad_argument") and "1 HOME press " in text, text
+        assert text.startswith("LATCH SET") and "UNKNOWN bad_argument" in text and "1 HOME press " in text, text
+        assert "suspended" in text and g.rig.guard.latch_calls
 
 
 async def test_away_s_outside_one_to_sixty_is_refused_before_anything(isolated_env):
@@ -330,3 +332,31 @@ async def test_a_lease_that_ran_out_during_the_away_time_is_still_unknown(isolat
         _h, text = await _home_and_back_with_a_lease(g, monkeypatch, 0, drop_to=5.0)
         assert "UNKNOWN lease_short" in text and g.rig.guard.latch_calls, text
         assert len(g.rig.guard.plays) == 1
+
+
+@pytest.mark.parametrize("after", [0, 1, 2])
+async def test_a_read_that_fails_after_a_home_press_is_unknown_and_latches(isolated_env, monkeypatch, after):
+    """``after``: the number of HOME presses sent when the debugger stops answering; before any press it is as before."""
+    async with gdb_rig(state_dir()) as g:
+        seed(g)
+        g.stub.frame_ticks = True
+        real = comeback.front.read_frame
+
+        async def read(*args):
+            if len(g.rig.guard.plays) >= after:
+                raise comeback.GdbError("the debugger did not answer")
+            return await real(*args)
+
+        monkeypatch.setattr(comeback.front, "read_frame", read)
+
+        async def on_play(guard, number):
+            g.stub.frame_ticks = False
+
+        g.rig.guard.on_play = on_play
+        text = await harness(g, comeback_tools(g)).text("n3ds_home_and_back", app="testapp")
+        assert len(g.rig.guard.plays) == after, text
+        if after:
+            assert text.startswith("LATCH SET") and "UNKNOWN gdb_unavailable" in text and "may be suspended" in text, text
+            assert g.rig.guard.latch_calls
+        else:
+            assert text.startswith("FAILED gdb_unavailable") and g.rig.guard.latch_calls == [], text

@@ -7,7 +7,8 @@ the console does not list and proves the boot file changed.
 The gate's rule after a play (``server/gate.py``): once input was sent, a RAISED ``Refused``, a deadline or an error is UNKNOWN
 and latches, unless ``session.settle`` was called since. So after a play this module RETURNS ``failed(...)``, turns a ``Refused``
 of a read into that ``failed(...)``, and settles only when the frames are seen advancing. Frames that stand still at the HOME
-menu are no proof, so nothing settles there. The UNKNOWN latch is never weakened here.
+menu are no proof, so nothing settles there. A read that fails after a press is UNKNOWN: nobody knows whether the app is
+suspended, and the next press could start a title. The UNKNOWN latch is never weakened here.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ RESTART_EXTRA_S = 25.0  # on top of ``n3ds_launch``'s own budget
 LAUNCH_BUDGET_RSP = 4  # ``n3ds_launch`` is ``op_budget(4)``: four RSP timeouts, and the link's steps when the link is wired
 LINK_STEP_S = 40.0  # copied from ``gdb/tools.py`` (the arm, the title read); a test pins that the two agree
 BUDGET_SLACK_S = 2.0
+NEXT_GOES_HOME = "the app is suspended; the next input goes to the HOME menu"
 
 
 async def _wait(seconds: float) -> None:
@@ -111,7 +113,9 @@ def build_comeback_tools(client: GdbClient, calibration: Any, arming: LaunchArmi
         Needs gdb_attach. The app must be in front with its frame counter advancing (else REFUSED, nothing pressed). OK only when,
         after the second press, the pid and the boot file's start_ms are the same and the frame counter advances. The first press
         that does not take (the app still runs in front) is FAILED with no second press. If the second press is refused after the
-        first was sent, the app stays suspended at the HOME menu: UNKNOWN, and the latch holds until a human clears it.
+        first was sent, the app stays suspended at the HOME menu: UNKNOWN, and the latch holds until a human clears it. A read that
+        fails after a press is UNKNOWN too, because the app may be suspended there. Frames that stand still after the second
+        press are FAILED: the app is suspended and the next input goes to the HOME menu.
         """
         home_precheck({"app": app, "away_s": away_s})
         manifest = client.resolve_target(app)
@@ -152,7 +156,7 @@ def build_comeback_tools(client: GdbClient, calibration: Any, arming: LaunchArmi
                 return failed(Reason.APP_NOT_RUNNING, said(f"{app} is gone from the process list"))
             boot_after, start_after = await front.boot_and_start(client, name)
             if not await front.advancing(client, name, boot_after, G_FRAME_GAP_S):
-                return failed(Reason.EXPECT_FAILED, said("still at the HOME menu: the frame counter does not advance"))
+                return failed(Reason.EXPECT_FAILED, said(f"still at the HOME menu: the frame counter does not advance; {NEXT_GOES_HOME}"))
             session.settle("the frame counter advances again: the app is in front")
             if start_ms is None or start_after is None:
                 return failed(Reason.EXPECT_FAILED, said("the app runs again, but its start_ms could not be read, so it is not proven to be the same run"),
@@ -221,9 +225,9 @@ async def _start_ms_or_none(client: GdbClient, name: str) -> int | None:
 
 
 async def _after_presses(call: Awaitable[ToolResult], session: GateSession, client: GdbClient, target: str, presses: Any, said: Any) -> ToolResult:
-    """Map the end of ``n3ds_home_and_back``. Before any press the errors are the plain ones. After one: a ``GdbError`` is FAILED and says
-    how many presses were sent; a ``Refused`` of a read is that FAILED; a halt expiry is FAILED only when the frames are proven advancing
-    (then settled), else UNKNOWN; ``Unknown`` passes up and latches."""
+    """Map the end of ``n3ds_home_and_back``. Before any press the errors are the plain ones. After one: a ``GdbError`` or a ``Refused``
+    of a read is UNKNOWN (the app may be suspended) and says how many presses were sent; a halt expiry is FAILED only when the frames
+    are proven advancing (then settled), else UNKNOWN; ``Unknown`` passes up and latches."""
     try:
         return await call
     except HaltExpired as exc:
@@ -233,8 +237,10 @@ async def _after_presses(call: Awaitable[ToolResult], session: GateSession, clie
             return failed(result.reason or Reason.DEADLINE, said(result.text))
         return result
     except GdbError as exc:
-        return failed(exc.reason, said(str(exc)))
+        if not presses():
+            return failed(exc.reason, said(str(exc)))
+        raise Unknown(exc.reason, said(f"{exc}; the app may be suspended at the HOME menu")) from exc
     except Refused as exc:
         if not presses():
             raise
-        return failed(exc.reason, said(exc.text))
+        raise Unknown(exc.reason, said(f"{exc.text}; the app may be suspended at the HOME menu")) from exc

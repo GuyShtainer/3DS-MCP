@@ -155,6 +155,9 @@ do = "home_back"             # n3ds_home_and_back: HOME, then the same app again
 away_s = 5
 ```
 
+A `home_back` whose reads fail after a HOME press is UNKNOWN and latches (the app may be suspended). One whose frames stand
+still after the second press is FAILED, and the app is left suspended.
+
 ## A whole recipe
 
 For an invented app `demo`. It needs the flag `log_read_running`, because its speed lines are read while the app runs.
