@@ -420,3 +420,19 @@ async def test_a_save_by_its_name_alone_waits_for_the_app_to_close(world, path):
     before = len(w.t.links)
     text = await w.call("n3ds_put", local="@source", path=path)
     assert text.startswith("REFUSED") and RUNNING in text and len(w.t.links) == before, text
+
+
+@pytest.mark.parametrize("started", [True, False], ids=["the_check_switched_it_on", "it_was_on_already"])
+async def test_a_refusal_after_the_check_says_when_it_left_the_debugger_on(world, started):
+    w = world(listed=False)
+    w.gdb.check_result = LumaCheck(True, "v13.4", False)
+
+    async def arm_debugger(session):
+        w.gdb.check_result = LumaCheck(True, "v13.4", True)
+        return SimpleNamespace(kind="ok", started=started, text="")
+
+    w.t.gate.arm_link = SimpleNamespace(arm_debugger=arm_debugger)
+    w.during_list = lambda: setattr(w.t.rig.guard, "lease_s", None)
+    text = await w.call("n3ds_put", local="@source", path=SAVE)
+    assert text.startswith("REFUSED") and Reason.LEASE_NONE.value in text, text
+    assert ("the debugger on and it is on now" in text) is started, text
