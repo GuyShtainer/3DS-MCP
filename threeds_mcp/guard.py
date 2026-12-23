@@ -102,6 +102,7 @@ TAKEOVER_S = 3.0  # how long a window waits for the keeper to free the socket
 LEASE_MIN_MINUTES = 1
 LEASE_MAX_MINUTES = 120
 MAX_REQUEST_BYTES = 1 << 20
+SECOND_REASON_WAIT_S = 0.05  # of latch.lock, held while the engine lock is: more would stop every console's ticks
 _EPS = 1e-9
 
 PROTOCOL = 3  # 3: one engine per console, ops that name an id, the host digest (MULTI-CONSOLE 2.6); 2 had one console
@@ -317,6 +318,8 @@ class GuardEngine:
         self._latch_serial = ""  # of the guard's own record
         self._latch_cls = OTHER_CLASS
         self._unrecorded = False  # an event did not reach the disk: what is there is not all that happened
+        self._own_unwritten = False  # the last write of latch.json failed
+        self._owed: dict[str, str] = {}  # {second reason: class} that did not reach latch-pending.json
         self._hello: dict[int, Client] = {}
         self._bound: Client | None = None
         self._enforcing = False  # phase0 only, sticky: set by the first hello
@@ -424,9 +427,44 @@ class GuardEngine:
                 os.fsync(handle.fileno())
             os.replace(temp, self.state / LATCH_FILE)
         except OSError as exc:
+            self._own_unwritten = True
             self._note(f"LATCH NOT PERSISTED: {exc}")
             return False
+        self._own_unwritten = False
         return True
+
+    def _own_owed(self) -> bool:
+        """Latched, and latch.json does not hold the record of memory."""
+        return self._latched and (self._own_unwritten or not os.path.lexists(self.state / LATCH_FILE))
+
+    def _write_second(self, text: str, cls: str) -> bool:
+        """Append a second reason to latch-pending.json without waiting long (the caller holds the engine lock); one that did
+        not get there is owed."""
+        try:
+            write_pending(text, self.state, console_id=self.console_id, cls=cls, lock_wait_s=SECOND_REASON_WAIT_S)
+        except OSError as exc:
+            self._unrecorded = True
+            self._owed[text] = stricter_class(self._owed.get(text, cls), cls)
+            self._note(f"LATCH REASON NOT PERSISTED: {exc}")
+            return False
+        self._owed.pop(text, None)
+        return True
+
+    def save_latch(self) -> bool:
+        """Write again what of this console's latch is not on disk; True when nothing is owed. The record keeps its serial and
+        class: a retry is not a new event."""
+        with self._lock:
+            if self._own_owed():
+                self._persist_latch()
+            for text, cls in list(self._owed.items()):
+                self._write_second(text, cls)
+            return not (self._own_owed() or self._owed)
+
+    def owed_reasons(self) -> list[tuple[str, str]]:
+        """``(reason, class)`` of each reason that is not on disk, the guard's own record first."""
+        with self._lock:
+            own = [(self._latch_reason, self._latch_cls)] if self._own_owed() else []
+            return own + list(self._owed.items())
 
     def set_latch(self, reason: str, cls: str = OTHER_CLASS) -> bool:
         """Latch and persist; return whether the reason reached the disk. ``cls`` is the latch class (``latchfiles.CLASSES``).
@@ -449,11 +487,7 @@ class GuardEngine:
                 self._latch_cls = stricter_class(self._latch_cls, cls)
                 return self._persist_event()
             persisted = self._persist_latch()
-            try:
-                write_pending(text, self.state, console_id=self.console_id, cls=cls)
-            except OSError as exc:
-                self._unrecorded = True
-                self._note(f"LATCH REASON NOT PERSISTED: {exc}")
+            if not self._write_second(text, cls):
                 return False
             self._note(f"LATCHED (another reason): {text}")
             return persisted
@@ -513,7 +547,8 @@ class GuardEngine:
         if self._latched:
             self._note("latch NOT fully cleared: a reason arrived after the list was shown")
             return False
-        self._unrecorded = False
+        self._unrecorded = self._own_unwritten = False
+        self._owed.clear()
         self._note("latch cleared")
         return True
 

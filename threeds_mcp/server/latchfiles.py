@@ -207,7 +207,7 @@ def _write_entries(base: Path, entries: list[Entry]) -> Path:
 
 
 def write_pending(reason: str, directory: Path | None = None, *, console_id: str = ONE_CONSOLE_ID, gid: str | None = None,
-                  cls: str = OTHER_CLASS) -> Path:
+                  cls: str = OTHER_CLASS, lock_wait_s: float = LOCK_WAIT_S) -> Path:
     """Append ``reason`` to ``latch-pending.json`` under ``latch.lock`` (S3, R2-S2): it no longer keeps only the first. ``console_id`` is
     the entry's source id, ``gid`` its group and ``cls`` its latch class. The same (text, id, gid) again is a new event: that entry is
     replaced in place with a new serial and time (one that had no serial keeps none, so it stays a person's). Every call leaves one
@@ -216,7 +216,7 @@ def write_pending(reason: str, directory: Path | None = None, *, console_id: str
     base = directory or state_dir()
     base.mkdir(parents=True, exist_ok=True)
     target = base / PENDING_LATCH_FILE
-    with latch_lock(base):
+    with latch_lock(base, wait_s=lock_wait_s):
         if _reason_of(target) is not None and not _parses(target):
             log_latch(base, console_id, Entry(reason, console_id, gid, cls=class_of(cls)))
             return target  # an unreadable record stays as it is: a human looks at it
