@@ -5,6 +5,7 @@ Each test's docstring names the change that must turn it red.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -12,7 +13,7 @@ import time
 
 import pytest
 
-from threeds_mcp.unattended import park
+from threeds_mcp.unattended import notify, park
 
 NOW = 1_800_000_000.0
 
@@ -118,3 +119,114 @@ def test_a_recovery_pause_ends_at_local_midnight():
     assert park.unpark_due(record, now=at(20, 23, 59)) is False
     assert park.unpark_due(record, now=at(21, 0, 0)) is True
     assert park.unpark_due(record, now=at(21, 23, 50)) is True  # the same hour, another day
+
+
+PHONE = ["/fake/phone", "--to", "owner"]
+QUIET = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 20, "check": False}
+
+
+class FakeRun:
+    """Stands in for ``subprocess.run``: keeps every call, sends nothing."""
+
+    def __init__(self, *, fail=None, returncode=0, on_call=None):
+        self.calls, self.kwargs = [], []
+        self.fail, self.returncode, self.on_call = fail, returncode, on_call
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        self.kwargs.append(kwargs)
+        if self.on_call:
+            self.on_call()
+        if self.fail:
+            raise self.fail
+        return subprocess.CompletedProcess(argv, self.returncode)
+
+
+def test_the_notice_goes_once_phone_then_banner(tmp_path):
+    """Red when: the "told" mark is dropped."""
+    parked(tmp_path, "boot_paused")
+    run = FakeRun()
+    assert notify.notify_once(tmp_path, "n1", PHONE, run=run) is True
+    assert notify.notify_once(tmp_path, "n1", PHONE, run=run) is False
+    text = "3ds-mcp: console n1 parked (boot_paused). Open the Rosalina menu, choose MCP, press A."
+    assert run.calls == [
+        [*PHONE, text],
+        ["/usr/bin/osascript", "-e", f'display notification "{text}" with title "3ds-mcp"'],
+    ]
+    assert run.kwargs == [QUIET, QUIET]
+    record = park.read_park(tmp_path)
+    assert record.notified and not record.notify_failed
+
+
+@pytest.mark.parametrize(
+    ("argv", "run_args", "programs"),
+    [
+        ([], {"fail": OSError("no such program")}, ["/usr/bin/osascript"]),
+        (PHONE, {"returncode": 1}, ["/fake/phone", "/usr/bin/osascript"]),
+        (PHONE, {"fail": subprocess.TimeoutExpired("phone", 20)}, ["/fake/phone", "/usr/bin/osascript"]),
+        (["relative-phone"], {}, ["/usr/bin/osascript"]),
+    ],
+    ids=["empty_argv_and_oserror", "non_zero_exit", "timeout", "not_absolute"],
+)
+def test_a_failed_notice_is_marked_and_not_retried(tmp_path, argv, run_args, programs):
+    """Red when: the error is let through."""
+    parked(tmp_path, "app_open")
+    run = FakeRun(**run_args)
+    assert notify.notify_once(tmp_path, "n1", argv, run=run) is True
+    assert notify.notify_once(tmp_path, "n1", argv, run=run) is False
+    assert [call[0] for call in run.calls] == programs
+    record = park.read_park(tmp_path)
+    assert record.notified and record.notify_failed
+
+
+def test_the_mark_is_saved_before_anything_is_sent(tmp_path):
+    """Red when: the mark is saved after the send."""
+    parked(tmp_path, "app_open")
+    seen = []
+    run = FakeRun(on_call=lambda: seen.append(park.read_park(tmp_path).notified))
+    notify.notify_once(tmp_path, "n1", PHONE, run=run)
+    assert seen == [True, True]
+
+
+def test_an_unreadable_park_is_told_once_and_replaced(tmp_path):
+    """Red when: the unreadable file is not replaced by a good record."""
+    (tmp_path / "parked.json").write_text("{not json", encoding="utf-8")
+    os.chmod(tmp_path / "parked.json", 0o600)
+    run = FakeRun()
+    notify.notify_once(tmp_path, "n1", [], run=run)
+    notify.notify_once(tmp_path, "n1", [], run=run)
+    assert len(run.calls) == 1
+    stored = json.loads((tmp_path / "parked.json").read_text(encoding="utf-8"))
+    assert stored["reason"] == "park_file_unreadable" and stored["notified"] is True
+
+
+def test_a_full_disk_does_not_repeat_the_notice(tmp_path, monkeypatch):
+    """Red when: the process-wide set of sent notices goes."""
+    parked(tmp_path, "console_silent")
+
+    def full_disk(directory, record):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(notify, "save_park", full_disk)
+    run = FakeRun()
+    assert notify.notify_once(tmp_path, "f7", [], run=run) is True  # an id of its own: the set outlives the test
+    assert notify.notify_once(tmp_path, "f7", [], run=run) is False
+    assert len(run.calls) == 1
+
+
+def test_nothing_private_reaches_a_message_or_a_summary(tmp_path):
+    """Red when: ``detail`` is printed."""
+    title = "000400000F3DE7E0"
+    address = ".".join(["10", "1", "2", "3"])
+    record = parked(tmp_path, "app_open", detail=f"{title} Fake Test App at {address}")
+    run = FakeRun()
+    notify.notify_once(tmp_path, "n1", PHONE, run=run)
+    shown = [
+        *(part for call in run.calls for part in call),
+        notify.notice_text("n1", record),
+        json.dumps(park.status_summary(park.read_park(tmp_path))),
+    ]
+    for private in (title, "Fake Test App", address):
+        assert not any(private in text for text in shown)
+    assert "console n1 " in shown[3] and "o3" not in " ".join(shown)
+    assert park.status_summary(None)["parked"] is False
