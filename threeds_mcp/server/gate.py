@@ -45,7 +45,7 @@ from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
-from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch, stricter_class
+from threeds_mcp.server.latchfiles import CATCH_STOPPED, ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch, stricter_class
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import LockHolder, MachineLock
 from threeds_mcp.server.results import (
@@ -261,6 +261,7 @@ class GateSession:
     worst_reason: Reason | None = None  # ... and its reason
     unattended: bool | None = None  # what the last ``recheck`` of this session read from the guard; None: not asked yet
     effect_seen: bool = False  # sticky: an effect mark was out in this call, cleared or not (the latch class reads it)
+    halts_before: int | None = None  # the client's ``unconfirmed_halts`` when this call started; None: not counted
 
     def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget, call: CallInfo | None = None) -> None:
         self._gate = gate
@@ -1052,7 +1053,7 @@ class Gate:
         A cancel inside a GDB halt cannot raise ``Unknown`` (lane G): the client counts it in
         ``unconfirmed_halts`` instead. When the count grew during this call the gate latches, whatever the
         body returned or however it ended (a cancel included), and a non-UNKNOWN result becomes UNKNOWN."""
-        halts_before = self.console.gdb.unconfirmed_halts
+        halts_before = session.halts_before = self.console.gdb.unconfirmed_halts
         try:
             result = await self._classified(session, body, args, checks=checks)
         except anyio.get_cancelled_exc_class():
@@ -1101,7 +1102,7 @@ class Gate:
             return result
         raised = self._raise_to_worst(session, result)
         if raised.cls is ResultClass.UNKNOWN and not session.latched and session.spec.kind is Kind.CONSOLE:
-            await self._ensure_latched(session, f"{session.spec.name}: {raised.reason.value if raised.reason else 'UNKNOWN'} (a step ended UNKNOWN)")
+            await self._ensure_latched(session, f"{session.spec.name}: {raised.reason.value if raised.reason else 'UNKNOWN'} (a step ended UNKNOWN)", cls=OTHER_CLASS)
             raised = self._finish(self._unknown(session, raised.reason or Reason.INTERNAL, raised.text), session)
         return raised
 
@@ -1137,7 +1138,7 @@ class Gate:
                             await self._record_radio_settle(session.call, self.radio.settled)
                         if gone is not None:
                             if self.radio.latch_text:  # an UNKNOWN settle latches like an UNKNOWN console tool (every UNKNOWN latches)
-                                await self._ensure_latched(session, self.radio.latch_text)
+                                await self._ensure_latched(session, self.radio.latch_text, cls="wireless")
                                 self.radio.end_record()  # the record ends only after the latch is down (N-2)
                             return self._finish(gone, session)
                     if self.release is not None:  # L5: before any packet, a console on a release is REFUSED released (or UNKNOWN, latched)
@@ -1171,7 +1172,7 @@ class Gate:
                 return ImageResult(done.cls, done.reason, done.text, done.data, done.latch, images=exc.images)
             return done
         except Unknown as exc:
-            await self._ensure_latched(session, exc.text or exc.reason.value)
+            await self._ensure_latched(session, exc.text or exc.reason.value, cls=self._raised_class(session, exc.reason))
             return self._finish(self._unknown(session, exc.reason, exc.text), session)
         except Failed as exc:
             if session.effect_pending is not None:
@@ -1195,7 +1196,8 @@ class Gate:
             return await self._pending_unknown(session, session.effect_reason, f"the tool returned {result.cls.value} while an effect was pending")
         result = self._raise_to_worst(session, result)  # PLAN 4 5.3 rule 3 (m3): BEFORE the latch check below, so a raised UNKNOWN latches
         if result.cls is ResultClass.UNKNOWN and spec.kind is Kind.CONSOLE:
-            await self._ensure_latched(session, f"{spec.name}: {result.text or 'UNKNOWN'}")  # UNKNOWN means latched
+            await self._ensure_latched(session, f"{spec.name}: {result.text or 'UNKNOWN'}",  # UNKNOWN means latched
+                                       cls=self._raised_class(session, result.reason))
         if result.cls is ResultClass.REFUSED and session.state_sent:  # "nothing was sent" is false: same reason, FAILED
             text = f"{result.text} (after a state change was sent)" if result.text else "after a state change was sent"
             result = ToolResult(ResultClass.FAILED, result.reason, text, result.data, result.latch)
@@ -1203,10 +1205,10 @@ class Gate:
             result = dataclasses.replace(result, data={**result.data, "arm_byte": session.arm_byte})
         return self._finish(result, session)
 
-    async def _pending_unknown(self, session: GateSession, reason: Reason, text: str) -> ToolResult:
+    async def _pending_unknown(self, session: GateSession, reason: Reason, text: str, *, cls: str | None = None) -> ToolResult:
         """UNKNOWN + latch for a call that ended with an effect pending. Never calls ``_stop_input`` (no input was sent)."""
         pending = session.effect_pending or "an effect may be under way"
-        await self._ensure_latched(session, f"{session.spec.name}: {reason.value} with an effect pending: {pending}")
+        await self._ensure_latched(session, f"{session.spec.name}: {reason.value} with an effect pending: {pending}", cls=cls)
         detail = f"{text}; {pending}" if text else pending
         return self._finish(self._unknown(session, reason, detail), session)
 
@@ -1218,9 +1220,10 @@ class Gate:
 
         name = session.spec.name
         if session.effect_pending is not None:
-            return await self._pending_unknown(session, session.effect_reason, str(exc))  # the original reason is in the text
+            stopped = CATCH_STOPPED if isinstance(exc, HaltExpired) else None
+            return await self._pending_unknown(session, session.effect_reason, str(exc), cls=stopped)  # the original reason is in the text
         if isinstance(exc, HaltExpired):
-            await self._ensure_latched(session, f"{name}: {exc}")
+            await self._ensure_latched(session, f"{name}: {exc}", cls=CATCH_STOPPED)
             return self._finish(self._unknown(session, Reason.DEADLINE, f"{exc}; not proven running again"), session)
         if session.unsettled:
             await self._ensure_latched(session, f"{name}: {exc.reason.value} after a play")
@@ -1251,9 +1254,9 @@ class Gate:
         LOG.error("%s", reason)
         if session.effect_pending is not None:  # a marker is out (m1's rule): the effect is not known, so this is the marked exit
             pending = session.effect_pending
-            await self._ensure_latched(session, f"{reason}; with an effect pending: {pending}")
+            await self._ensure_latched(session, f"{reason}; with an effect pending: {pending}", cls=OTHER_CLASS)
             return self._finish(self._unknown(session, session.effect_reason, f"{reason}; {pending}"), session)
-        await self._ensure_latched(session, reason)
+        await self._ensure_latched(session, reason, cls=OTHER_CLASS)  # missing evidence is a person's, whatever the tool
         if name == "n3ds_put":
             known = "the file was written; its record was not, so the server latched"
         else:
@@ -1403,7 +1406,7 @@ class Gate:
         with anyio.CancelScope(shield=True):
             sent = await self._direct_neutral("after the guard was lost")
             session.call.neutral = "direct" if sent else "failed"
-            self._write_pending(session, f"guard lost during {session.spec.name}: {detail}", cls=self._class_for(session))
+            self._write_pending(session, f"guard lost during {session.spec.name}: {detail}", cls=self._halted(session, self._class_for(session)))
         self._note_run_latch(f"guard lost during {session.spec.name}: {detail}")
         session.latched = True
         session.latch_seen = f"guard lost during {session.spec.name}"
@@ -1475,12 +1478,26 @@ class Gate:
             return own or OTHER_CLASS
         return "input" if own is None else stricter_class("input", own)
 
+    def _raised_class(self, session: GateSession, reason: Reason | None) -> str:
+        """The class of an UNKNOWN the tool itself raised or returned: the tool's own once its effect mark was out, else
+        ``other``. Unsettled input does not make it ``input``, and a lost catch is not classed here: both ``other``."""
+        if session.unsettled or reason in (Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED):
+            return OTHER_CLASS
+        return self._class_for(session)
+
+    def _halted(self, session: GateSession, cls: str) -> str:
+        """``catch_lost_stopped`` for a call in which a halt was not confirmed as resumed, whatever latches it: the app may
+        stand still, and only a person may clear that."""
+        if session.halts_before is not None and self.console.gdb.unconfirmed_halts != session.halts_before:
+            return CATCH_STOPPED
+        return cls
+
     async def _ensure_latched(self, session: GateSession, reason: str, *, cls: str | None = None) -> None:
         """Set the latch once: ask the guard; if it is gone, write the pending record. ``cls`` None: ``_class_for``."""
         self._invalidate_context()
         if session.latched:
             return
-        cls = self._class_for(session) if cls is None else cls
+        cls = self._halted(session, self._class_for(session) if cls is None else cls)
         with anyio.CancelScope(shield=True):
             done = False
             try:
@@ -1654,7 +1671,7 @@ class Gate:
         if session is not None and session.worst_child is ResultClass.UNKNOWN and not session.latched:
             # a recipe parent whose step ended UNKNOWN is UNKNOWN and latched, whatever else is true (rule 3)
             with anyio.CancelScope(shield=True):
-                await self._ensure_latched(session, f"{spec.name}: cancelled after a step ended UNKNOWN")
+                await self._ensure_latched(session, f"{spec.name}: cancelled after a step ended UNKNOWN", cls=OTHER_CLASS)
         if session is None or not (call.body_started or session.latched or session.effect_pending is not None or session.debugger_arm_sent):
             result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)  # check 7's ARM sets a mark before body_started
         elif session.latched or session.effect_pending is not None or (session.unsettled and not session.abort_acked):
@@ -1681,7 +1698,7 @@ class Gate:
         else:
             text = "cancelled while the tool ran; it may be half done"
             with anyio.CancelScope(shield=True):
-                await self._ensure_latched(session, f"{spec.name}: {text}")
+                await self._ensure_latched(session, f"{spec.name}: {text}", cls=OTHER_CLASS)
             result = self._finish(self._unknown(session, Reason.CANCELLED, text), session)
         with anyio.CancelScope(shield=True):
             return await self._record(spec, args, result, call, bounded=True)
