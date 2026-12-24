@@ -21,7 +21,7 @@ from tests.test_unattended_gate import FREE, keeper_guard
 from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.input.tools import play_budget
-from threeds_mcp.server import dispatch
+from threeds_mcp.server import app, dispatch
 from threeds_mcp.server.app import idle_release_tick
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.link import client as link
@@ -448,8 +448,8 @@ async def test_a_refused_idle_release_is_not_logged_as_one(fake, isolated_env, c
     """Red when the tick logs without reading the answer."""
     r = await armed(fake, isolated_env)
     r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + 1  # noqa: SLF001
-    answers = iter([None, "copy-1"])
-    r.h.gate.set_job_probe(lambda: next(answers))  # a folder copy begins as the mutex is taken
+    answers = iter([None])
+    r.h.gate.set_job_probe(lambda: next(answers, "copy-1"))  # a folder copy begins just after the tick looked
     with caplog.at_level(logging.WARNING):
         await idle_release_tick(r.h.gate)
     assert r.h.gate.lock.held and "min idle" not in caplog.text
@@ -461,6 +461,20 @@ async def test_a_bad_idle_tick_is_logged_and_the_loop_goes_on(fake, isolated_env
     r.h.gate.pin = MagicMock(side_effect=RuntimeError("made up"))
     await idle_release_tick(r.h.gate)
     assert "idle release failed" in caplog.text and r.h.gate.lock.held
+
+
+async def test_the_idle_releaser_runs_the_tick(fake, isolated_env, monkeypatch):
+    """Red when the loop does not call the tick."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + 1  # noqa: SLF001
+    monkeypatch.setattr(app, "IDLE_CHECK_S", 0.01)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(app._idle_releaser, r.h.gate)  # noqa: SLF001
+        with anyio.fail_after(10):
+            while r.h.gate.lock.held:
+                await anyio.sleep(0.01)
+        tasks.cancel_scope.cancel()
+    assert r.arms == [ON, OFF]
 
 
 async def test_a_slow_release_holds_back_and_latches_no_console(isolated_env, tmp_path, monkeypatch):
@@ -488,3 +502,27 @@ async def test_a_slow_release_holds_back_and_latches_no_console(isolated_env, tm
     assert got.cls.value == "OK" and ended == ["n2", "n1"], got.text
     assert [rig.gates[c].latch_reason() for c in ("n1", "n2")] == [None, None]
     assert not rig.gates["n1"].lock.held and not rig.gates["n2"].lock.held
+
+
+async def test_a_release_that_waits_for_a_worker_thread_latches_nothing(isolated_env, tmp_path, monkeypatch):
+    """Red when the release sits inside the fan's time bound: the wait for a thread can be cut, and the cut latches."""
+    rig = Rig(tmp_path, ids=("n1", "n2"))
+    for cid in ("n1", "n2"):
+        gate = rig.gates[cid]
+        gate.console.guard.last_mode, gate.disarm = "unattended", lambda budget_s: None
+        assert gate.lock.acquire() is None
+    release_spec = rig.d.slots["n1"].registry.spec("n3ds_release")
+    monkeypatch.setattr(dispatch, "FAN_GRACE_S", 0.1 - release_spec.budget_for({}).deadline_s)  # the bound is 0.1 s
+    threads, other, got = anyio.to_thread.current_default_thread_limiter(), object(), []
+    monkeypatch.setattr(threads, "total_tokens", 1)
+    await threads.acquire_on_behalf_of(other)  # every worker thread is taken
+
+    async def call() -> None:
+        got.append(await rig.d.call(release_spec, {}, None, "u1"))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(call)
+        await anyio.sleep(0.3)  # past the bound
+        threads.release_on_behalf_of(other)
+    assert got[0].cls.value == "OK", got[0].text
+    assert [rig.gates[c].latch_reason() for c in ("n1", "n2")] == [None, None]
