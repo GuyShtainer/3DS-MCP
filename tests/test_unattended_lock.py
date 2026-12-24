@@ -14,7 +14,7 @@ import pytest
 
 from tests.fakes.guard import FakeGuard
 from tests.link.conftest import fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
-from tests.link.test_m5_1 import ArmRig
+from tests.link.test_m5_1 import ArmRig, read_status
 from tests.test_guard_server import LiveGuard, raw_request
 from tests.test_unattended_gate import FREE, keeper_guard
 from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
@@ -295,12 +295,22 @@ async def test_a_disarm_whose_answer_is_lost_latches(fake, isolated_env):
     assert not r.h.gate.lock.held
 
 
-async def test_a_queued_call_runs_with_the_lock_and_looks_again(fake, isolated_env):
-    """Red when a queued call does not take the lock again."""
+async def test_a_press_soon_after_a_let_go_arms_again(fake, isolated_env):
+    """Red when the STATUS after the DISARM is not noted: the press reads "input is on" and sends no ARM."""
     r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))  # another link tool's STATUS, seconds old: input is on
+    assert (await r.h.gate.let_go()).cls.value == "OK"
+    await r.text("n3ds_t_press5")
+    assert r.arms == [ON, OFF, ON] and r.byte("input") == 2
+
+
+async def test_a_queued_call_runs_with_the_lock_and_arms_anew(fake, isolated_env):
+    """Red when a queued call does not take the lock again, or the STATUS after the DISARM is not noted."""
+    r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))
     await press_behind_a_let_go(r)
-    assert r.h.gate.lock.held and r.arms[:2] == [ON, OFF]
-    r.h.gate.oneway.forget.assert_called()
+    assert r.h.gate.lock.held and r.arms == [ON, OFF, ON]
+    r.h.gate.oneway.forget.assert_called()  # it looks again
 
 
 async def test_a_queued_call_is_refused_when_another_process_took_the_lock(fake, isolated_env):

@@ -257,6 +257,7 @@ class Wiring:
             lk.set_limit(lk.clock.now() + budget_s)  # the connect and both STATUS reads end with the budget too
             problem, stopped = release_link_armed_bits(lk, budget_s, arm_carried=runner.arm_carried)
         finally:
+            runner.routes.note_status(lk.last_status)  # else a play soon after still reads "input is on" and sends no ARM
             lk.close()
         if problem is None:
             return f"what the link armed was stopped (DISARM bits {stopped})" if stopped else None

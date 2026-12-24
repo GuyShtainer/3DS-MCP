@@ -9,7 +9,7 @@ from threeds_mcp.link.client import Link, ResultKind, Settled
 
 
 def _read_status(lk: Link) -> Settled:
-    return lk.read_only(frames.ROLE_CONTROL, lambda client: client.status_info())
+    return lk.read_only(frames.ROLE_CONTROL, lambda client: lk._observed(client.status_info()))  # noqa: SLF001
 
 
 def _names(bits: int) -> str:
