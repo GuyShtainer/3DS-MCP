@@ -35,7 +35,7 @@ from threeds_mcp.server.latchfiles import (
     read_entries,
 )
 from threeds_mcp.server.machinelock import MachineLock
-from threeds_mcp.unattended import freeze, recover
+from threeds_mcp.unattended import freeze, recover, restartbound
 from threeds_mcp.unattended import policy as unattended_policy
 from threeds_mcp.run.unknowns import UnknownLedger
 
@@ -98,7 +98,7 @@ def default_sources() -> Sources:
 
     return Sources(load=load, enabled_ids=consoles.enabled_ids, connect=_connect_guard,
                    mode=lambda: listener_mode(guard_socket_path()), parent=os.getppid, folder=console_state_dir,
-                   parts=lambda directory, console_id: freeze.Parts(directory, console_id, load=load))
+                   parts=lambda directory, console_id: restartbound.bounded(freeze.Parts(directory, console_id, load=load)))
 
 
 def _start_refusal(console_id: str | None, sources: Sources) -> str:
