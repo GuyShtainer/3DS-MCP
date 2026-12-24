@@ -5,21 +5,33 @@ from __future__ import annotations
 import functools
 import json
 import os
+import time
+from types import SimpleNamespace
 
 import anyio
 import anyio.lowlevel
 import pytest
 
+from tests.link.test_m6c import ROOT, FakeSd, StuckSd, make_tree, new_job
+from tests.link.test_m6c import FakeClock as CardClock
 from tests.server_helpers import PRESS, Harness, build
 from tests.test_guard_engine import FakeClock
-from tests.test_mc1b2_groups import FileGuard
-from threeds_mcp.config import guard_socket_path, state_dir
+from tests.test_kit_wiring import KIT_MANIFEST, Manifests
+from tests.test_mc1b2_groups import FileGuard, Rig
+from threeds_mcp.config import ConsoleConfig, console_state_dir, guard_socket_path, state_dir, write_console_config
+from threeds_mcp.files.treejob import scan_tree
+from threeds_mcp.server import app
+from threeds_mcp.server import wiring as wiring_module
+from threeds_mcp.server.gate import ServerIdentity
 from threeds_mcp.gdb.client import HaltExpired
 from threeds_mcp.guard import GuardEngine, GuardServer
+from threeds_mcp.link.client import ResultKind
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, read_entries
+from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.run import RecordError
+from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.server.results import Failed, Reason, Refused, ResultClass, Unknown, failed, ok, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.unattended.rules import Peer
@@ -340,3 +352,107 @@ class DownGuard(AsyncGuard):
 
     async def latch(self, console_id: str, reason: str, *, cls: str = "other") -> bool:
         return False
+
+
+# -- step 5: jobs and groups -------------------------------------------------------------------------------------------------
+def classes_of(text: str, path=None) -> list[str]:
+    """The classes of the pending entries whose text holds ``text``."""
+    return [entry.cls for entry in read_entries(path or state_dir() / PENDING_LATCH_FILE) or [] if text in entry.text]
+
+
+def real_wiring(monkeypatch):
+    """``build_wiring`` with a loopback console, bound to its gate. Returns it with the ``on_unknown`` its folder-copy tools got."""
+    seen: dict[str, object] = {}
+    real = wiring_module.build_tree_tools
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(wiring_module, "build_tree_tools", spy)
+    (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+
+    async def no_neutral() -> int:
+        raise AssertionError("not used")
+
+    wiring = wiring_module.build_wiring(neutral=no_neutral)
+    app.assemble_wiring(wiring, identity=ServerIdentity(4711, "test", "KQZT"))
+    return wiring, seen["on_unknown"]
+
+
+def tree_callback(wiring, tree, monkeypatch):
+    return tree
+
+
+def hbldr_callback(wiring, tree, monkeypatch):
+    client = SimpleNamespace(host_fence=object(), processes=object())
+    route = wiring_module._hbldr_route(object(), client, object(), None, lambda: None, object(), wiring)  # noqa: SLF001
+    return route.files._on_unknown  # noqa: SLF001
+
+
+def kit_callback(wiring, tree, monkeypatch):
+    monkeypatch.setattr(wiring_module, "load_reviewed", lambda: frozenset({"a" * 64}))
+    client = SimpleNamespace(processes=object())
+    kit = wiring_module._kit_client(client, Manifests(KIT_MANIFEST), object(), object(), EffectLedger(),  # noqa: SLF001
+                                    link_files=object(), wiring=wiring)  # fmt: skip
+    return kit._files._put_seam._on_unknown  # noqa: SLF001
+
+
+@pytest.mark.parametrize("built", [tree_callback, hbldr_callback, kit_callback])
+def test_c11_a_folder_copy_that_ends_unknown_latches_as_a_link_write(isolated_env, tmp_path, monkeypatch, built):
+    """Red when that builder's ``on_unknown`` is the bare ``job_latch``."""
+    wiring, tree = real_wiring(monkeypatch)
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    clock = CardClock()
+    sd = FakeSd(clock)
+    sd.write_script[f"{ROOT}/{plan.files[0].rel}"] = ("unknown",)
+    job = new_job(plan, sd, clock, on_unknown=built(wiring, tree, monkeypatch))
+    wiring.jobs.start(job)
+    deadline = time.monotonic() + 10
+    while job.active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not job.active and job.state == "unknown"
+    assert classes_of("folder copy tree-test") == ["link_write"]
+
+
+def test_c11_a_server_exit_in_the_middle_of_a_copy_latches_as_a_link_write(isolated_env, tmp_path, monkeypatch):
+    """Red when ``shutdown_jobs`` sends no class."""
+    wiring, _ = real_wiring(monkeypatch)
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    clock = CardClock()
+    sd = StuckSd(clock)
+    wiring.jobs.start(new_job(plan, sd, clock))
+    assert sd.inside.wait(10)
+    try:
+        assert wiring.shutdown_jobs(wait_s=0.3) is not None
+        assert classes_of("the server stopped") == ["link_write"]
+    finally:
+        sd.release.set()
+
+
+def test_c11_with_no_gate_bound_the_class_still_reaches_the_record(isolated_env):
+    """Red when the no-gate path drops ``cls``."""
+    ungated = wiring_module.Wiring(console=SimpleNamespace(guard=FileGuard()), link=LinkWatch())  # type: ignore[arg-type]
+    ungated.job_latch("no gate yet", cls="link_write")
+    assert classes_of("no gate yet") == ["link_write"]
+
+
+def test_c11_an_unproven_exit_disarm_stays_other(isolated_env, monkeypatch):
+    """Red when ``job_latch`` defaults to a lighter class, or ``shutdown_disarm`` sends one."""
+    link_stub = SimpleNamespace(clock=CardClock(), set_limit=lambda at: None, close=lambda: None)
+    wiring = wiring_module.Wiring(console=SimpleNamespace(guard=FileGuard()), link=LinkWatch())  # type: ignore[arg-type]
+    wiring.runner = SimpleNamespace(open_link=lambda: link_stub, arm_carried=False)
+    problem = SimpleNamespace(code="link_unsettled", message="no reply", kind=ResultKind.UNKNOWN)
+    monkeypatch.setattr(wiring_module, "release_link_armed_bits", lambda lk, budget, arm_carried: (problem, 0))
+    assert wiring.shutdown_disarm() is not None
+    assert classes_of("DISARM") == ["other"]
+
+
+async def test_c12_a_group_mirror_says_group_and_the_member_keeps_its_own_class(isolated_env, tmp_path):
+    """Red when the mirror copies the member's class (or sends none)."""
+    rig = Rig(tmp_path, ids=("n1", "o3"))
+    assert (await rig.start(["n1", "o3"])).cls is ResultClass.OK
+    await rig.gates["n1"].latch_from_task("n1", "boom", "x", cls="install")
+    assert classes_of("latched in group", console_state_dir("o3") / PENDING_LATCH_FILE) == ["group"]
+    assert classes_of("boom") == ["install"]

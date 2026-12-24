@@ -231,6 +231,6 @@ class GroupBook:
                     continue
                 try:
                     write_pending(f"group member {console_id} latched in group {group.gid}", console_state_dir(member), console_id=member,
-                                  gid=group.gid)  # fmt: skip
+                                  gid=group.gid, cls="group")  # fmt: skip
                 except (OSError, ValueError):
                     LOG.warning("could not mirror the group latch of %s into %s", console_id, member)

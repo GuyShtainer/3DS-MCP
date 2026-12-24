@@ -17,6 +17,7 @@ Fail-closed choices (WIRING-NOTES, "Wiring decisions"):
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import socket
@@ -224,12 +225,12 @@ class Wiring:
         """The latch reason as the folder-copy job reads it before each change; with no gate bound it fails closed."""
         return self._gates[0].latch_reason() if self._gates else "no gate is bound"
 
-    def job_latch(self, reason: str) -> None:
-        """A folder-copy job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN)."""
+    def job_latch(self, reason: str, *, cls: str = "other") -> None:
+        """A job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN), under the latch class ``cls``."""
         if not self._gates:  # no gate to route through: the guard's own pending record still holds the latch
-            self.console.guard.latch_pending(self.console_id, reason)
+            self.console.guard.latch_pending(self.console_id, reason, cls=cls)
             return
-        self._gates[0].latch_from_thread(reason)
+        self._gates[0].latch_from_thread(reason, cls=cls)
 
     def shutdown_jobs(self, wait_s: float = 3.0) -> str | None:
         """Server exit: cancel a running folder copy, wait briefly, and when a change of its is still out record the pending latch
@@ -240,7 +241,7 @@ class Wiring:
         job, path = stopped
         what = f"{path} was being written" if path else "its own unknown result was being latched"
         reason = f"folder copy {job.job_id}: the server stopped while {what}; the card may hold a half change"
-        self.job_latch(reason)
+        self.job_latch(reason, cls="link_write")
         return reason
 
     def shutdown_disarm(self, budget_s: float = 10.0) -> str | None:
@@ -471,7 +472,7 @@ def build_wiring(
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files, ftp=ftp),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols, ftp=ftp),
-        *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched, on_unknown=wiring.job_latch),
+        *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched, on_unknown=functools.partial(wiring.job_latch, cls="link_write")),
         *build_grant_tools(runner, grant_view, GrantLog.for_console(console_id), load=lambda: load_installed(today=date.today())),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
@@ -526,7 +527,7 @@ def _hbldr_route(kit: KitClient | None, client: GdbClient, manifests: ManifestRe
         found = [m for m in (manifests.get(name) for name in manifests.names()) if m is not None and is_host(m)]
         return found[0] if len(found) == 1 else None  # none or more than one accepted host: the route refuses
 
-    files = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=wiring.job_latch)
+    files = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=functools.partial(wiring.job_latch, cls="link_write"))
     return HbldrRoute(kit=kit, files=files, arming=arming, fence=client.host_fence, host=host, processes=client.processes,
                       state=HostRunState(run_id_of))
 
@@ -550,7 +551,7 @@ def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunn
         return None
     put = None
     if link_files is not None and wiring is not None:  # K11: the plugin and mod files go through the hbldr route's put seam, with the kit's own name wall
-        put = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=wiring.job_latch,
+        put = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=functools.partial(wiring.job_latch, cls="link_write"),
                           allowed=PUT_PATH, where="the kit's plugins/ and mods/ folders", tool="kit")
     return KitClient(console_id, state_dir(), LinkKitFiles(runner, put), processes=client.processes, arming=arming, manifest=kit,
                      effects=effects, catch_live=lambda: catch_guard(client) is not None)
