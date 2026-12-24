@@ -9,11 +9,19 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import socket
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from typing import TextIO
+
+from threeds_mcp import consoles
+from threeds_mcp.config import ConfigError, guard_socket_path, validate_console_id
+from threeds_mcp.guard import listener_mode, peer_pid
+from threeds_mcp.unattended import policy as unattended_policy
 
 NOT_STARTED = "not_started"  # the job would not start; exit 2. Every other outcome exits 0
 
@@ -42,14 +50,63 @@ class Report:
 class Sources:
     """What the job reads and does; a test passes its own."""
 
+    load: Callable[[], unattended_policy.Policy]  # the installed policy; raises PolicyError
+    enabled_ids: Callable[[], Collection[str]]
+    connect: Callable[[], socket.socket]  # to the guard's socket; raises OSError when nobody listens
+    mode: Callable[[], str | None]  # what the listener's status says of itself
+    parent: Callable[[], int]
     wall: Callable[[], float] = time.time
 
 
+def _connect_guard() -> socket.socket:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(1.0)
+        sock.connect(str(guard_socket_path()))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
 def default_sources() -> Sources:
-    return Sources()
+    return Sources(load=lambda: unattended_policy.load_installed(today=date.today()), enabled_ids=consoles.enabled_ids,
+                   connect=_connect_guard, mode=lambda: listener_mode(guard_socket_path()), parent=os.getppid)
+
+
+def _start_refusal(console_id: str | None, sources: Sources) -> str:
+    """"" when the job may start, else a short reason. Only the keeper may start it: the policy says recover for this
+    console, and the process at the guard's socket is our parent and calls itself unattended."""
+    if console_id is None:
+        return "no_console_id"
+    try:
+        validate_console_id(console_id)
+    except ConfigError:
+        return "bad_console_id"
+    try:
+        policy = sources.load()
+    except unattended_policy.PolicyError as exc:
+        return f"policy_{exc.code}"
+    if policy.latch.mode != "recover":
+        return "latch_mode"
+    if not unattended_policy.covers(policy, console_id, sources.enabled_ids()):
+        return "not_covered"
+    try:
+        with sources.connect() as sock:
+            peer = peer_pid(sock)
+    except OSError:
+        return "no_guard"
+    if peer is None or peer != sources.parent():
+        return "not_the_parent"
+    return "" if sources.mode() == "unattended" else "not_a_keeper"
 
 
 def _run(console_id: str | None, neutral: bool | None, sources: Sources, report: Report) -> None:
+    refusal = _start_refusal(console_id, sources)
+    if refusal:
+        report.outcome, report.reason = NOT_STARTED, refusal
+        return
+    report.console = console_id  # type: ignore[assignment]  # checked: not None and of the id form
     report.outcome, report.reason = NOT_STARTED, "not_built"
 
 
