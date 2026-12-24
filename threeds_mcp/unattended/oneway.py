@@ -4,10 +4,15 @@ A few taps from HOME lie things nobody can take back: an update notice, the wire
 an A outside a listed app is played only when the lower screen is still the one the agent was last shown and is not a saved
 one-way screen. Anything unknown is a refusal, before any input. The gate asks here only while the guard's status says
 ``unattended``. There is no link here: the screen and the running title come through the ``look`` callable the gate hands over.
+
+Each script that may play also gets one word for the transcript, where it started: ``app`` (a listed app proven in front),
+``home`` (no title running), ``other`` (any other title, or a listed app not proven to be in front) or ``unknown``. The word
+refuses nothing, sends nothing and holds no title id and no name.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 
@@ -19,6 +24,8 @@ from threeds_mcp.script import Step
 from threeds_mcp.server.gate import GateSession, Look, LookRefused
 from threeds_mcp.server.results import Reason, Refused
 from threeds_mcp.unattended.policy import Policy, PolicyError
+
+LOG = logging.getLogger(__name__)
 
 STORE_FOLDER = "oneway"  # in a console's state folder; tools/oneway_save.py writes it
 SAME_MAX = 12.0  # the largest mean difference per channel in one block that still counts as the same screen
@@ -56,13 +63,20 @@ def _touches(step: Step) -> bool:
     return step.touch is not None or "TOUCH" in step.buttons
 
 
+def _listed(policy: Policy) -> frozenset[str]:
+    """The title ids of every app the policy lists."""
+    return frozenset(title_id for title in policy.titles.values() for title_id in title.title_ids)
+
+
 class OneWay:
     """One per console: what the agent was last shown, and which listed app this server saw arrive in front."""
 
-    def __init__(self, load: Callable[[], Policy], store: TemplateStore, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, load: Callable[[], Policy], store: TemplateStore, clock: Callable[[], float] = time.monotonic,
+                 recent_title: Callable[[], int | None] = lambda: None) -> None:  # fmt: skip
         self._load = load
         self._store = store
         self._clock = clock
+        self._recent_title = recent_title  # the running title of a fresh STATUS already read, for a script that takes no look
         self.forget()
 
     def forget(self) -> None:
@@ -100,6 +114,29 @@ class OneWay:
         arrived = self._last_title is not None and self._last_title != title
         return title == self._in_front or self._launched or arrived
 
+    def _place(self, title: int | None) -> str:
+        """The transcript's word for where a script starts, from one reading of the running title. Changes nothing. A note
+        only, so anything that goes wrong here is ``unknown`` and never a refusal."""
+        try:
+            if title is None or self._waiting():
+                return "unknown"
+            if title == 0:
+                return "home"
+            return "app" if self._proves(title, _listed(self._load())) else "other"
+        except PolicyError:
+            return "unknown"
+        except Exception as exc:  # noqa: BLE001 - a note must never stop a script; the type only, a message could name a title
+            LOG.warning("the place of a script was not read: %s", type(exc).__name__)
+            return "unknown"
+
+    def _place_without_look(self) -> str:
+        try:
+            title = self._recent_title()
+        except Exception as exc:  # noqa: BLE001 - as in ``_place``
+            LOG.warning("the place of a script was not read: %s", type(exc).__name__)
+            return "unknown"
+        return self._place(title)
+
     def _read(self, title: int | None, listed: frozenset[str]) -> bool:
         """Take one reading of the running title and return whether a listed app is proven in front."""
         if self._waiting():
@@ -127,21 +164,23 @@ class OneWay:
             screens.append((name, template.pixels))
         return screens, None
 
-    async def before_play(self, session: GateSession, steps: Sequence[Step], look: LookFn) -> None:
-        """Let the script play, or raise ``Refused`` before any input. The first rule that fits wins."""
+    async def before_play(self, session: GateSession, steps: Sequence[Step], look: LookFn) -> str:
+        """Let the script play and return where it starts (``app``, ``home``, ``other`` or ``unknown``), or raise ``Refused``
+        before any input. The first rule that fits wins."""
         protected = _holds(steps, _touches) + _holds(steps, lambda step: "A" in step.buttons)
         home = any("HOME" in step.buttons for step in steps)
         if not protected:
+            place = self._place_without_look()
             if home:
-                self._saw_home()
-            return
+                self._saw_home()  # after the word: it says where the script started
+            return place
         if home:
             raise Refused(Reason.BAD_ARGUMENT, "HOME and a touch or A in one script: split it: HOME first, then look")
         try:
             policy = self._load()
         except PolicyError as exc:
             raise Refused(Reason.POLICY_REFUSED, f"{exc.code}: {exc}") from exc
-        listed = frozenset(title_id for title in policy.titles.values() for title_id in title.title_ids)
+        listed = _listed(policy)
         saved, unusable = await anyio.to_thread.run_sync(self._saved)
         stepped = session.call.tag is not None
 
@@ -149,9 +188,12 @@ class OneWay:
             return not self._proves(title, listed) and protected == 1 and not stepped and unusable is None
 
         seen = await look(wants_picture)
-        if self._read(None if seen is None else seen.title, listed):
+        title = None if seen is None else seen.title
+        front = self._read(title, listed)
+        place = self._place(title)
+        if front:
             self._shown = None
-            return
+            return place
         if protected > 1:
             raise Refused(Reason.BAD_ARGUMENT, "outside a listed app one touch or one A per call")
         if stepped:
@@ -160,6 +202,7 @@ class OneWay:
             raise Refused(Reason.FIRST_SETUP_MISSING, unusable)
         await self._compare(None if seen is None else seen.pixels, saved)
         self._shown = None  # one look serves one press
+        return place
 
     async def _compare(self, pixels: dict[str, Pixels] | None, saved: list[tuple[str, Pixels]]) -> None:
         lower = None if pixels is None else pixels.get("bottom")

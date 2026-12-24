@@ -190,13 +190,15 @@ class ArmService(Protocol):
 class CallInfo:
     """What the transcript line of one gated call carries besides tool/args/class/reason/latch (TRANSCRIPT.md).
 
-    ``sent_ms`` are the send times of every play of the call, in ms after ``anchor_mono`` (the call's start)."""
+    ``sent_ms`` are the send times of every play of the call, in ms after ``anchor_mono`` (the call's start). ``places`` are
+    the words for where each script of an unattended call started, in the order played."""
 
     call_id: str
     anchor_wall: float
     anchor_mono: float
     lease_left_s: float | None = None
     sent_ms: list[float] = field(default_factory=list)
+    places: list[str] = field(default_factory=list)
     fenced: bool = False  # the call passed the fence: from here on it owes the transcript one line, whatever its end
     session: GateSession | None = None  # set once the console mutex is held (the cancel path reads its flags)
     neutral: str = ""  # how a cancel / deadline / lost guard ended the input: "guard" | "direct" | "failed" | ""
@@ -538,7 +540,7 @@ class GateSession:
         if link.due and self.spec.name not in HEALTH_TOOLS:
             raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_ir_health (test app) or n3ds_screenshot first")
         await self.recheck(lease_required_s)
-        await self._gate.check_one_way(self, steps)  # under a keeper a touch or an A needs a look; before any input
+        place = await self._gate.check_one_way(self, steps)  # under a keeper a touch or an A needs a look; before any input
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
@@ -551,12 +553,16 @@ class GateSession:
         listed = getattr(self._gate.console.guard, "lists_console", None)
         if listed is not None and not listed(self._gate.console_id):  # R2-N10/§2.2: a console the guard does not list fails closed
             raise Refused(Reason.GUARD_NO_CONSOLE, f"the guard does not list {self._gate.console_id}")
+        if place is not None:  # noted before the send: a call cut in the middle of its script still has it
+            self.call.places.append(place)
         if listed is not None:  # the real guard client names the console; a protocol-2 guard ignores the id
             outcome = await self._gate.console.guard.play(steps, console_id=self._gate.console_id)
         else:
             outcome = await self._gate.console.guard.play(steps)
         if not outcome.reached:
             self.played, self.settled = was_played, was_settled  # never left the process; an earlier play still counts
+            if place is not None:
+                self.call.places.pop()  # this script ran nowhere
             raise Refused(Reason.GUARD_UNREACHABLE, outcome.error)
         self.call.note_sends(outcome)
         if outcome.lost:
@@ -1266,23 +1272,23 @@ class Gate:
 
         self._obey(await board.check_combo(self._console_id, read, self.console.clock.mono()))
 
-    async def check_one_way(self, session: GateSession, steps: Sequence[Step]) -> None:
-        """A script about to be played: under a keeper ``oneway`` judges it (``Refused`` before any input); under a window
-        everything known is forgotten, so nothing from then counts later."""
+    async def check_one_way(self, session: GateSession, steps: Sequence[Step]) -> str | None:
+        """A script about to be played: under a keeper ``oneway`` judges it (``Refused`` before any input) and says where it
+        starts; under a window everything known is forgotten, so nothing from then counts later, and there is no word (None)."""
         oneway = self.oneway
         if not session.unattended:
             if oneway is not None:
                 oneway.forget()
-            return
+            return None
         if oneway is None:  # the rule of ``_board``: only a test registers a tool the table does not hold
             if session.spec.name in TOOL_SWITCH:
                 raise Refused(Reason.POLICY_REFUSED, "this server holds no record of the one-way screens")
-            return
+            return None
 
         async def look(wants_picture: Callable[[int | None], bool]) -> Look | None:
             return None if self.arm_link is None else await self.arm_link.look(session, wants_picture)
 
-        await oneway.before_play(session, steps, look)
+        return await oneway.before_play(session, steps, look)
 
     # ---- check 7 -------------------------------------------------------------------------
     async def check_gdb(self, session: GateSession | None = None) -> None:
@@ -1622,6 +1628,8 @@ class Gate:
         }
         if call.neutral:
             entry["neutral"] = call.neutral
+        if call.places:  # only an unattended call has them
+            entry["place"] = list(call.places)
         if call.tag is not None:  # a recipe step's call: which parent call and which step (PLAN 4 5.2 point 7)
             entry["parent_call"] = call.parent_call_id
             entry["step"] = {

@@ -333,6 +333,13 @@ class RouteTable:
         byte = self._status.input_arm
         return byte if byte in (1, 2) else None
 
+    def recent_title(self, max_age_s: float = 5.0) -> int | None:
+        """The running title of a STATUS read at most ``max_age_s`` old: 0 is none; None is no recent read or a build that does
+        not say. For the transcript's ``place`` note only: the id never reaches the AI."""
+        if self._status is None or self._now() - self._status_at > max_age_s:
+            return None
+        return self._status.running_title
+
     def redetect_due(self) -> bool:
         """True when the next routed call detects again: after ``mark_lost``, or when a cached "stock" answer is old enough
         (``RETRY_FAST`` after ``REDETECT_FAST_S``, ``RETRY_SLOW`` after ``REDETECT_SLOW_S``). Pure: reads the cache and the clock,
