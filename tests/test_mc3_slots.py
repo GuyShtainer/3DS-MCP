@@ -28,11 +28,12 @@ GID = "g-20261214-120000-ab12"
 
 
 class HoldGate(FakeGate):
-    """A fake gate with the real ``Gate.hold`` (it needs only a mutex)."""
+    """A fake gate with the real ``Gate.hold`` (it needs a mutex, and no latch stands)."""
 
     def __init__(self, cid: str, log: list[str]) -> None:
         super().__init__(cid)
         self._mutex = anyio.Lock()
+        self._free_if_latched = lambda: None
         self.order = log
         self.hold = lambda token, tool, use_id, try_s=0.05: self._hold(token, tool, use_id, try_s)
 
