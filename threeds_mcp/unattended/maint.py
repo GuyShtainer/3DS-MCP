@@ -24,6 +24,7 @@ from typing import TextIO
 from threeds_mcp import consoles
 from threeds_mcp.config import ConfigError, console_state_dir, guard_socket_path, validate_console_id
 from threeds_mcp.guard import listener_mode, peer_pid
+from threeds_mcp.link import frames
 from threeds_mcp.server.gate import module_update_latch
 from threeds_mcp.server.latchfiles import (
     CATCH_STOPPED,
@@ -62,6 +63,7 @@ class Report:
     checks: list[dict[str, object]] = field(default_factory=list)
     started: float = 0.0  # Mac wall seconds
     ended: float = 0.0
+    boot_count: int | None = None  # of the last STATUS a look got; None: no look got one
 
     def line(self) -> str:
         return json.dumps({"job": "recover", **asdict(self)})
@@ -195,6 +197,20 @@ def _since(directory: Path, entries: list[Entry]) -> tuple[str, list[str]]:
     return "ok", ids
 
 
+def _noting_boot(parts: freeze.Parts, report: Report) -> freeze.Parts:
+    """Wrap ``parts.look`` and return ``parts``: every STATUS it gets leaves its boot count on the line."""
+    look: Callable[[], frames.Status | None] = parts.look  # type: ignore[assignment]  # set by ``__post_init__``
+
+    def noting() -> frames.Status | None:
+        status = look()
+        if status is not None:
+            report.boot_count = status.boot_count
+        return status
+
+    parts.look = noting
+    return parts
+
+
 def _look(neutral: bool | None, sources: Sources, report: Report) -> None:
     """Read what waits and judge it; the caller holds the console's lock."""
     directory = sources.folder(report.console)
@@ -209,7 +225,8 @@ def _look(neutral: bool | None, sources: Sources, report: Report) -> None:
     if reason:
         report.outcome, report.reason, report.park = FAIL, reason, park
         return
-    run = recover.Run(sources.parts(directory, report.console), directory, report.console, neutral, entries, sources.folder)
+    parts = _noting_boot(sources.parts(directory, report.console), report)
+    run = recover.Run(parts, directory, report.console, neutral, entries, sources.folder)
     results = recover.run_checks(run, report.classes)
     report.checks = [{"class": cls, **asdict(check)} for cls, group in results for check in group]
     report.park = run.park

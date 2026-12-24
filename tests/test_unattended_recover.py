@@ -478,7 +478,7 @@ def test_v14_stdout_is_exactly_the_one_line(tmp_path, monkeypatch, capsys, outco
     line = one_line(out)
     assert line["outcome"] == outcome and set(line) == {
         "job", "console", "outcome", "park", "reason", "serials", "ledger_ids", "ledger", "classes", "checks", "started",
-        "ended"}
+        "ended", "boot_count"}
     assert f"{LISTED:016X}" not in out.upper() and "stalled" not in out
     assert not re.search(r"\d+\.\d+\.\d+\.\d+", out)
 
@@ -791,3 +791,18 @@ def test_n5_the_restart_is_sent_only_to_the_start_that_was_looked_at(tmp_path, c
     report = rig.run()
     assert (checked(report)["restart"][0], reboots, len(logins)) == (kind, sent, 1)
     assert report.outcome == ("pass" if sent else "cannot_run") and freeze.read_note(rig.folder) is None
+
+
+# ---- the job's side of the keeper's recovery (brief UN-U3c-2, G1 to G3) --------------------------------------------------
+@pytest.mark.parametrize(("setup", "boot"), [
+    (lambda rig: None, 8),
+    (lambda rig: latch(rig, "catch_lost_stopped: the app stands", "catch_lost_stopped"), None),
+], ids=["looked", "a-persons"])
+def test_g3_the_line_says_the_boot_count_of_the_last_look(tmp_path, setup, boot):
+    """Red when the first look is reported (7), or a 0 is made up where none was taken."""
+    rig = good(tmp_path)
+    latch(rig)
+    setup(rig)
+    report = rig.run()
+    assert report.boot_count == boot
+    assert json.loads(report.line())["boot_count"] == boot
