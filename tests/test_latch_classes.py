@@ -474,11 +474,14 @@ def test_c11_an_unproven_exit_disarm_stays_other(isolated_env, monkeypatch):
     """Red when ``job_latch`` defaults to a lighter class, or ``shutdown_disarm`` sends one."""
     link_stub = SimpleNamespace(clock=CardClock(), set_limit=lambda at: None, close=lambda: None)
     wiring = wiring_module.Wiring(console=SimpleNamespace(guard=FileGuard()), link=LinkWatch())  # type: ignore[arg-type]
-    wiring.runner = SimpleNamespace(open_link=lambda: link_stub, arm_carried=False)
+    forgot: list[bool] = []
+    routes = SimpleNamespace(forget_recent=lambda: forgot.append(True))  # no note_status: an unproven DISARM must not call it
+    wiring.runner = SimpleNamespace(open_link=lambda: link_stub, arm_carried=False, routes=routes)
     problem = SimpleNamespace(code="link_unsettled", message="no reply", kind=ResultKind.UNKNOWN)
     monkeypatch.setattr(wiring_module, "release_link_armed_bits", lambda lk, budget, arm_carried: (problem, 0))
     assert wiring.shutdown_disarm() is not None
     assert classes_of("DISARM") == ["other"]
+    assert forgot == [True]
 
 
 async def test_c12_a_group_mirror_says_group_and_the_member_keeps_its_own_class(isolated_env, tmp_path):
