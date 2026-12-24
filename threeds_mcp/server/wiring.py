@@ -172,6 +172,7 @@ class Wiring:
         gate.switches = self.switches  # the unattended policy's switches (None: refused while unattended)
         gate.oneway = self.oneway  # the one-way screens under a keeper (None: refused while unattended)
         gate.disarm = partial(self.shutdown_disarm, at="release")  # a lock let go under a keeper leaves the console not armed
+        gate.forget_status = None if self.routes is None else self.routes.forget_recent  # after the lock was away
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
             self._configure_catch(gate)
