@@ -155,3 +155,29 @@ def test_the_built_server_reads_the_title_id_from_the_accepted_app_file(isolated
     monkeypatch.setattr(ManifestRegistry, "get", lambda self, name: accepted.get(name))
     read = wiring.switches._title_id_of  # noqa: SLF001 - the seam itself: a policy file would have to be installed
     assert read("fake-app") == OTHER_ID and read("no-such-app") is None
+
+
+async def test_a_second_console_keeps_both_grant_logs_of_its_own(isolated_env, monkeypatch):
+    """Red when the homebrew tools or the run tools are given a bare ``GrantLog()``."""
+    from tests.test_kit_wiring import KIT_MANIFEST, Manifests, build  # noqa: PLC0415
+    from tests.test_tool_groups import IDENT, no_neutral  # noqa: PLC0415
+    from threeds_mcp.config import ConsoleConfig, config_dir, console_config_dir, using_console, write_console_config  # noqa: PLC0415
+    from threeds_mcp.files.grants import LOG_NAME  # noqa: PLC0415
+    from threeds_mcp.server import app, wiring  # noqa: PLC0415
+
+    kit = build(Manifests(KIT_MANIFEST), frozenset({"a" * 64}), monkeypatch)
+    monkeypatch.setattr(wiring, "_kit_client", lambda *a, **kw: kit)
+    seen: dict[str, object] = {}
+    real_hb, real_kit = wiring.build_hb_tools, wiring.build_kit_tools
+    monkeypatch.setattr(wiring, "build_hb_tools", lambda *a, **kw: seen.update(hb=kw.get("log")) or real_hb(*a, **kw))
+    monkeypatch.setattr(wiring, "build_kit_tools", lambda client, deps=None: seen.update(run=deps) or real_kit(client, deps))
+    with using_console("o3"):
+        write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+    app.assemble_wiring(wiring.build_wiring(neutral=no_neutral, console_id="o3"), identity=IDENT)
+    deps = seen["run"]
+    assert deps.console_id == "o3"  # type: ignore[attr-defined]
+    seen["hb"].append("grant", "/3ds/by-homebrew", "yes", "OK")  # type: ignore[union-attr]
+    deps.log.append("grant", "/3ds/by-run", "yes", "OK")  # type: ignore[attr-defined]
+    text = (console_config_dir("o3") / LOG_NAME).read_text()
+    assert "/3ds/by-homebrew" in text and "/3ds/by-run" in text
+    assert not (config_dir() / LOG_NAME).exists()

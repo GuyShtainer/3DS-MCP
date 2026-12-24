@@ -476,7 +476,8 @@ def build_wiring(
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where),
                                 policy=InstallPolicy(lambda: load_installed(today=date.today()), StandingLog(where / "unattended-installs.log"))),
-        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr, saves=files),
+        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr, saves=files,
+                        log=GrantLog.for_console(console_id)),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15
@@ -488,7 +489,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
-    wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens, link_hooks)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
+    wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens, link_hooks, console_id)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
@@ -555,7 +556,7 @@ def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunn
 
 
 def _run_deps(kit: KitClient | None, console: Any, client: GdbClient, manifests: ManifestRegistry, arming: Any, effects: EffectLedger,
-              screens: Any, link_hooks: Any) -> RunDeps | None:
+              screens: Any, link_hooks: Any, console_id: str) -> RunDeps | None:
     """K11: every seam of ``RunDeps`` set (None without the kit client: the run tools then answer ``kit_absent``).
 
     ``faulted`` is the safe default ``lambda t: False``: K19 (the fault state of a caught title) is not merged, and ``catch_live`` is
@@ -580,8 +581,8 @@ def _run_deps(kit: KitClient | None, console: Any, client: GdbClient, manifests:
         got = await screens.shot(session, "top")
         return {"status": got.status, "paths": dict(got.paths)}
 
-    return RunDeps(manifests, arming, ONE_CONSOLE_ID, effects, vet=vet, owned=link_hooks.owned,
-                   guard_of=lambda session: getattr(session.console, "guard", None), log=GrantLog(),
+    return RunDeps(manifests, arming, console_id, effects, vet=vet, owned=link_hooks.owned,
+                   guard_of=lambda session: getattr(session.console, "guard", None), log=GrantLog.for_console(console_id),
                    catch_live=lambda: catch_guard(client) is not None, faulted=lambda title: False, run_dir=run_dir,
                    kill=arming.kill, shot=shot)
 
