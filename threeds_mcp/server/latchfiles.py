@@ -212,11 +212,21 @@ def write_pending(reason: str, directory: Path | None = None, *, console_id: str
     """Append ``reason`` to ``latch-pending.json`` under ``latch.lock`` (S3, R2-S2): it no longer keeps only the first. ``console_id`` is
     the entry's source id, ``gid`` its group and ``cls`` its latch class. The same (text, id, gid) again is a new event: that entry is
     replaced in place with a new serial and time (one that had no serial keeps none, so it stays a person's). Every call leaves one
-    line in the history, after the record. A record that exists and cannot be read is left alone (it latches already)."""
+    line in the history, after the record. A record that exists and cannot be read is left alone (it latches already). A
+    record that cannot be written raises ``OSError``, and the event is still marked in ``last-latch.json``."""
     check_console_id(console_id)
     base = directory or state_dir()
     base.mkdir(parents=True, exist_ok=True)
     target = base / PENDING_LATCH_FILE
+    try:
+        return _append_pending(base, target, reason, console_id, gid, cls, lock_wait_s)
+    except OSError:
+        _mark_event(base, new_serial())  # a latch all the same: no run open now may PASS. No history line, the keeper retries
+        raise
+
+
+def _append_pending(base: Path, target: Path, reason: str, console_id: str, gid: str | None, cls: str,
+                    lock_wait_s: float) -> Path:
     with latch_lock(base, wait_s=lock_wait_s):
         if _reason_of(target) is not None and not _parses(target):
             log_latch(base, console_id, Entry(reason, console_id, gid, cls=class_of(cls)))
@@ -267,14 +277,20 @@ def read_last_latch(directory: Path) -> str | None:
     return serial if isinstance(serial, str) else None
 
 
-def log_latch(directory: Path, console_id: str, entry: Entry) -> None:
-    """The event's serial in ``last-latch.json``, then one ``latch`` line in the history. Neither write stops or undoes a
-    latch. A serial that cannot be written takes the old file with it: no file, no PASS for the runs open now."""
+def _mark_event(directory: Path, serial: str) -> None:
+    """``serial`` in ``last-latch.json``. A serial that cannot be written takes the old file with it: no file, no PASS for the
+    runs open now. Never raises ``OSError``."""
     try:
-        write_last_latch(directory, entry.serial or new_serial())  # a record without a serial is still a new event
+        write_last_latch(directory, serial)
     except OSError:
         with contextlib.suppress(OSError):
             (directory / LAST_LATCH_FILE).unlink(missing_ok=True)
+
+
+def log_latch(directory: Path, console_id: str, entry: Entry) -> None:
+    """The event's serial in ``last-latch.json``, then one ``latch`` line in the history. Neither write stops or undoes a
+    latch."""
+    _mark_event(directory, entry.serial or new_serial())  # a record without a serial is still a new event
     with contextlib.suppress(OSError):
         append_event(directory, {"event": "latch", "console": console_id, "serial": entry.serial, "class": entry.cls,
                                  "text": entry.text, "gid": entry.gid})

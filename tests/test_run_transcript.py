@@ -549,3 +549,20 @@ def test_n3c_a_latch_on_a_record_without_a_serial_is_still_a_new_event(tmp_path)
     first = latchfiles.read_last_latch(tmp_path)
     write_pending("lost a play", tmp_path, console_id="n1")
     assert first and latchfiles.read_last_latch(tmp_path) not in (None, first)
+
+
+def test_n4_a_latch_that_could_not_be_written_refuses_pass(tmp_path, monkeypatch):
+    """Red when the failed write is not marked: at the record, then at the lock."""
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "full")
+
+    for label, broken in (("record", "_write_entries"), ("lock", "latch_lock")):
+        store = passing(tmp_path, label)
+        with monkeypatch.context() as patch:
+            patch.setattr(latchfiles, broken, full)
+            with pytest.raises(OSError):
+                write_pending("lost a play", tmp_path, console_id="n1")
+        refused_pass(store)
+        store.end("UNPROVEN")
+    assert not (tmp_path / HISTORY_FILE).exists()
