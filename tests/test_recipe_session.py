@@ -58,7 +58,7 @@ class FakeGuard:
 
     async def confirm(self, question: str, tool: str, timeout_s: float | None = None) -> ConfirmResult:
         self.asked.append((question, tool, timeout_s))
-        return ConfirmResult(self.yes, "" if self.yes else "no answer")
+        return ConfirmResult(self.yes, "" if self.yes else "no")
 
 
 class FakeEffects:
@@ -220,7 +220,7 @@ async def test_ask_goes_to_the_guard_with_the_step_timeout_and_the_next_tool(rig
     assert await runner._ask("Is it on?", 45.0) == (True, "")  # noqa: SLF001
     assert rig.guard.asked == [("Is it on?", "n3ds_recipe_next", 45.0)]
     rig.guard.yes = False
-    assert await runner._ask("again?", 20.0) == (False, "no answer")  # noqa: SLF001
+    assert await runner._ask("again?", 20.0) == (False, "no")  # noqa: SLF001
 
 
 def test_the_process_name_comes_from_the_manifest(rig):
