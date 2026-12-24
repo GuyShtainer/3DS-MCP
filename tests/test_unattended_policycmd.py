@@ -3,6 +3,7 @@
 Every id, path and address here is made up; addresses are built at run time.
 """
 
+import functools
 import hashlib
 import io
 import json
@@ -18,7 +19,7 @@ import pytest
 from tests.fakes.elfgen import BUILD_ID, elf
 from tests.test_c10_scan import git_ok
 from tests.test_unattended_policy import FIXTURE, TITLE_ID, TODAY, WIRELESS_ROWS, FakeFs, edit
-from threeds_mcp import cli, config, consoles
+from threeds_mcp import cli, config, consoles, testapp
 from threeds_mcp.rosalina.ledger import BuildRow, LedgerStore
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended import policycmd
@@ -141,6 +142,17 @@ def test_a_named_find_that_is_not_there_is_said_and_left_out_of_the_line(tmp_pat
     code, out = run_check(tmp_path, FIXTURE, apps=registry(fake_app=repo))
     assert code == 0 and "  service ptm:sysm: named, not found now\n" in out
     assert 'scan_ok = ["service cfg:s"]\n' in out and "service cfg:s: named, not found" not in out
+
+
+def test_the_test_app_without_a_repo_line_is_scanned_at_the_checkout(tmp_path, monkeypatch):
+    """UN-FC2 R6. Red when ``_app_lines`` reads ``manifest.repo``: the test app is then "not scanned"."""
+    repo = app_repo(tmp_path / "repo", elf(services=("cfg:s",)))
+    monkeypatch.setattr(policycmd, "source_folder", functools.partial(testapp.source_folder, checkout=lambda: repo))
+    manifest = SimpleNamespace(repo="", title_id=testapp.TEST_APP_TITLE_ID)
+    code, out = run_check(tmp_path, FIXTURE, apps=SimpleNamespace(get={"fake-app": manifest}.get))
+    assert code == 0, out
+    assert f"repo: {repo}" in out and "  service cfg:s: named in scan_ok\n" in out
+    assert 'scan_ok = ["service cfg:s"]\n' in out and "not scanned" not in out
 
 
 def test_each_scanned_app_says_the_cia_list_is_not_known(tmp_path):

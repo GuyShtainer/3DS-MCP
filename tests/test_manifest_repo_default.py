@@ -10,11 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fakes.cia import sd_title
 from tests.kit6_support import BUILD_ID, fake_git, kit_elf
 from threeds_mcp.gdb.debugview import DebugSource
 from threeds_mcp.manifests.registry import CrashSymbols
 from threeds_mcp.server.results import Reason, Refused, Unknown
-from threeds_mcp.testapp import TEST_APP_TITLE_ID
+from threeds_mcp.testapp import TEST_APP_TITLE_ID, source_folder
 
 pytestmark = pytest.mark.anyio
 
@@ -67,3 +68,12 @@ async def test_an_unknown_from_the_boot_read_is_never_turned_into_a_refusal(tmp_
     view = DebugSource(lambda _n: SimpleNamespace(title_id=TEST_APP_TITLE_ID), lambda _t: None, lambda: tmp_path / "config", load_boot=boom)
     with pytest.raises(Unknown):
         await view.vetted("0MCPTEST")
+
+
+@pytest.mark.parametrize("empty", ["", None])
+def test_r1_the_source_folder_of_the_test_app_is_the_checkout_unless_it_names_one(tmp_path: Path, empty: str | None) -> None:
+    """UN-FC2 R1. Red when the title id is not compared (another title would get the checkout)."""
+    here = lambda: tmp_path  # noqa: E731
+    assert source_folder(TEST_APP_TITLE_ID, empty, checkout=here) == str(tmp_path)
+    assert source_folder(TEST_APP_TITLE_ID, "/made/up", checkout=here) == "/made/up"
+    assert source_folder(f"{sd_title(1):016X}", empty, checkout=here) == empty
