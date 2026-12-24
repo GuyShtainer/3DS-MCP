@@ -106,6 +106,10 @@ def _build_parser() -> argparse.ArgumentParser:
     from threeds_mcp.runcli.main import add_run  # light: the heavy modules load only when a mode runs
 
     add_run(sub)
+    maint_parser = sub.add_parser("maint")  # hidden (no help line): the keeper alone starts it
+    maint_parser.add_argument("job", choices=["recover"])
+    maint_parser.add_argument("--console", metavar="ID")  # required by the job, so that a missing one still gives its line
+    maint_parser.add_argument("--neutral", choices=["yes", "no"])
     grants = sub.add_parser("grants", help="the SD folders the AI may write to: `grants list`, `grants revoke <folder>|--all`")
     grants.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     gsub = grants.add_subparsers(dest="grants_cmd", required=True)
@@ -318,6 +322,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return policycmd.doctor(today=date.today(), out=sys.stdout)
     if args.command == "init":
         return _init(args)
+    if args.command == "maint":  # before resolve_host: the job reads the console's own files
+        from threeds_mcp.unattended import maint  # late: keeps the hook fast
+
+        return maint.run_command(args.console, args.neutral, sys.stdout)
     if args.command == "run":  # before resolve_host: the emulator and report modes need no console and no config
         from threeds_mcp.runcli.main import run_main
 
