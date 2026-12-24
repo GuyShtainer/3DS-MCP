@@ -147,7 +147,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # Gate, steps 1 to 7.
     # mcp-354, unattended use: what the agent does, then what a person does.
     Reason.PARKED: ("Report it and go on with other work; a person must do the hand step in the text.", R_ONLY),
-    Reason.POLICY_REFUSED: ("Report it and go on with other work; a person runs `3ds-mcp policy doctor` and fixes what it names.", R_ONLY),
+    Reason.POLICY_REFUSED: ("Report it and go on with other work; if the text above names the policy, a person runs `3ds-mcp policy doctor` and fixes what it names.", R_ONLY),
     Reason.NEEDS_HUMAN: ("Report it and go on with other work; a person does this at the Mac or the console.", R_ONLY),
     Reason.NEEDS_ADOPT: ("Report it and go on with other work; a person adopts the item named, once.", R_ONLY),
     Reason.FIRST_SETUP_MISSING: ("Report it and go on with other work; a person does the first set-up step named.", R_ONLY),

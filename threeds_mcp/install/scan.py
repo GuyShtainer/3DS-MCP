@@ -32,6 +32,7 @@ from typing import Any, Final, Protocol
 
 from threeds_mcp.install.cia import CiaError, parse_cia, read_regular
 from threeds_mcp.manifests.elf import MAX_ELF_BYTES, ElfError, _Section, _read_header, _read_sections, parse_elf  # noqa: PLC2701
+from threeds_mcp.screens.consent import guard_words
 
 # R10.3: the existing n3ds_title_install joins the scan only after H3, in its own small commit (like R1.1's flip).
 C10_ON_TITLE_INSTALL: Final = False
@@ -425,7 +426,7 @@ async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, 
         try:
             answer = await guard.confirm(question, tool)
             answer_yes = getattr(answer, "yes", None) is True
-            why = "yes" if answer_yes else (getattr(answer, "reason", "") or "no")
+            why = "yes" if answer_yes else (guard_words(getattr(answer, "reason", "")) or "no")
         except OSError:
             why = "the guard did not answer"
     if log is not None:

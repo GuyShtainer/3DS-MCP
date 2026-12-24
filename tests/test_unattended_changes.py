@@ -280,7 +280,7 @@ def test_a_sleep_during_a_play_of_the_keeper_latches(changes):
     # the reply can come before the latch is on the disk: the same locked section writes it just after the abort
     assert wait_until((changes.world.folder("n1") / "latch.json").exists)
     assert not (changes.world.folder("o3") / "latch.json").exists()
-    assert "latched n1" in changes.log()
+    assert wait_until(lambda: "latched n1" in changes.log())
     assert changes.end() == 0
     client.close()
 
