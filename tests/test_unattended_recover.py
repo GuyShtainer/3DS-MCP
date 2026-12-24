@@ -6,6 +6,7 @@ socket pair stands for the guard's parent. Each test names the change that must 
 from __future__ import annotations
 
 import json
+import re
 import os
 import socket
 from dataclasses import replace
@@ -20,6 +21,7 @@ from threeds_mcp.cli import main
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link import client as link
 from threeds_mcp.server import radiorecord
+from threeds_mcp.run.unknowns import UnknownLedger
 from threeds_mcp.rosalina.ledger import LEDGER_FILE
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, write_pending
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
@@ -321,6 +323,80 @@ def test_v10_a_class_with_no_check_cannot_run_and_restarts_nothing(tmp_path, cls
     report = rig.run()
     assert report.outcome == "cannot_run" and checked(report, cls) == {"not_built": ("no check for this class yet", None)}
     untouched(rig)
+
+
+# ---- V3, and any exception ---------------------------------------------------------------------------------------------
+def test_v3_the_same_text_latched_again_during_the_restart_is_a_change(tmp_path):
+    """Red when the texts are compared, not the serials."""
+    rig = good(tmp_path)
+    first = latch(rig)
+
+    def again(*args: Any) -> link.Settled:
+        latch(rig)  # same text, gid and id: a new serial
+        return rig.fake.reboot(*args)
+
+    rig.fake.parts.reboot = again
+    report = rig.run()
+    assert (report.outcome, report.reason, report.serials) == ("fail", "changed", [first])
+
+
+def test_an_exception_anywhere_cannot_run_and_names_only_its_type(tmp_path, capsys):
+    rig = good(tmp_path)
+    latch(rig)
+
+    def broken(*args: Any) -> None:
+        raise RuntimeError("the console at a secret place said no")
+
+    rig.fake.parts.look = broken
+    report = rig.run()
+    assert (report.outcome, report.reason) == ("cannot_run", "RuntimeError")
+    assert "secret place" not in report.line() + capsys.readouterr().err
+
+
+# ---- V14, V15: the line, and nothing written ---------------------------------------------------------------------------
+def _through_cli(rig: Rig, monkeypatch, capsys) -> str:
+    look = rig.fake.parts.look
+
+    def noisy() -> Any:
+        print("noise from something below")
+        return look()
+
+    rig.fake.parts.look = noisy
+    monkeypatch.setattr(maint, "default_sources", lambda: rig.sources)
+    assert main(["maint", "recover", "--console", rig.console, "--neutral", "yes"]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("outcome", ["pass", "cannot_run"])
+def test_v14_stdout_is_exactly_the_one_line(tmp_path, monkeypatch, capsys, outcome):
+    """V1 and V7 through ``cli.main``. Red when a print is left in."""
+    rig = good(tmp_path) if outcome == "pass" else Rig(tmp_path, status(), None, settled=link._unknown("no_reconnect", "x"))
+    latch(rig)
+    out = _through_cli(rig, monkeypatch, capsys)
+    line = one_line(out)
+    assert line["outcome"] == outcome and set(line) == {
+        "job", "console", "outcome", "park", "reason", "serials", "ledger_ids", "ledger", "classes", "checks", "started",
+        "ended"}
+    assert f"{LISTED:016X}" not in out.upper() and "stalled" not in out
+    assert not re.search(r"\d+\.\d+\.\d+\.\d+", out)
+
+
+def _files(folder: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(folder)): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def test_v15_a_pass_clears_and_writes_nothing_of_the_latch(tmp_path):
+    """Red when a latch is cleared: ``clear_checked`` or a recovery is called."""
+    rig = good(tmp_path)
+    latch(rig)
+    UnknownLedger(rig.folder).add("a_tool", "run1", WALL)
+    (rig.folder / "latch.json").write_text(json.dumps(
+        {"reason": "guard: the input stalled", "wall": WALL, "pid": 1, "serial": "s1", "class": "input"}), encoding="utf-8")
+    before = _files(rig.folder)
+    assert rig.run().outcome == "pass"
+    after = _files(rig.folder)
+    assert {name: after.get(name) for name in before} == before
+    assert set(after) - set(before) <= {"restart-note.json", "latch.lock", "console.lock"}
 
 
 # ---- the command -------------------------------------------------------------------------------------------------------

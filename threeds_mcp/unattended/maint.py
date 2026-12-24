@@ -189,13 +189,20 @@ def _look(neutral: bool | None, sources: Sources, report: Report) -> None:
     results = recover.run_checks(run, report.classes)
     report.checks = [{"class": cls, **asdict(check)} for cls, group in results for check in group]
     report.park = run.park
+    if sorted(entry.serial for entry in _waiting(directory)) != report.serials:  # one came or went while we looked
+        report.outcome, report.reason = FAIL, "changed"
+        return
     report.outcome = _verdict(results)
 
 
 def recover_console(console_id: str | None, neutral: bool | None, sources: Sources) -> Report:
     """One run of the job. ``neutral`` is what the keeper saw of its neutral packet; None: it did not say."""
     report = Report(started=sources.wall())
-    _run(console_id, neutral, sources, report)
+    try:
+        _run(console_id, neutral, sources, report)
+    except Exception as exc:  # any way out of a check is "cannot run", never a pass; the name alone, it holds no text
+        report.outcome, report.reason = CANNOT_RUN, type(exc).__name__
+        print(f"maint recover: {type(exc).__name__}", file=sys.stderr)
     report.ended = sources.wall()
     return report
 
