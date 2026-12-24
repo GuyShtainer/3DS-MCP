@@ -358,3 +358,59 @@ async def test_a_pin_that_appears_keeps_the_lock(fake, isolated_env, seen_free, 
     r.h.gate.pin = lambda: next(answers, ("group_open", "a group is open"))
     got = await r.h.gate.let_go()
     assert got.reason.value == "group_open" and r.arms == sent and r.h.gate.lock.held, got.text
+
+
+async def test_a_disarm_the_status_after_it_does_not_prove_makes_the_next_press_look(fake, isolated_env):
+    """Red when the remembered STATUS is not forgotten: the press reads "input is on" and sends no ARM."""
+    r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))  # another link tool's STATUS, seconds old: input is on
+    made = r.runner._factory  # noqa: SLF001
+
+    def factory(target):
+        lk = made(target)
+        arm, read = lk.arm, lk.read_only
+
+        def arm_then_lose_the_status(bits, *, disarm=False, budget_s=None):
+            done = arm(bits, disarm=disarm, budget_s=budget_s)
+            if disarm:
+                lk.read_only = lambda *_: link.Settled(link.ResultKind.FAILED, "cut", "none", "made up")
+            return done
+
+        lk.arm = arm_then_lose_the_status
+        return lk
+
+    r.runner._factory = factory  # noqa: SLF001
+    got = await r.h.gate.let_go()
+    assert got.cls.value == "OK" and "DISARM not done" in got.text, got.text
+    assert r.runner.routes.recent_input_arm() is None and r.runner.routes.recent_title() is None
+    r.runner._factory = made  # noqa: SLF001
+    plays = len(r.h.rig.guard.plays)
+    assert (await r.text("n3ds_t_press5")).startswith("REFUSED health_due")  # an ARM sends no input: the check comes first
+    assert r.arms == [ON, OFF, ON] and r.byte("input") == 2 and len(r.h.rig.guard.plays) == plays
+
+
+async def test_a_disarm_that_raises_forgets_what_was_remembered(fake, isolated_env):
+    """Red when only a returned problem forgets the STATUS."""
+    r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))
+    made = r.runner._factory  # noqa: SLF001
+
+    def factory(target):
+        lk = made(target)
+        lk.arm = MagicMock(side_effect=RuntimeError("made up"))
+        return lk
+
+    r.runner._factory = factory  # noqa: SLF001
+    assert (await r.h.gate.let_go()).cls.value == "OK"
+    assert r.runner.routes.recent_input_arm() is None
+
+
+@pytest.mark.parametrize("kind", [link.ResultKind.FAILED, link.ResultKind.UNKNOWN], ids=["failed", "unproven"])
+async def test_a_disarm_at_a_release_does_not_say_exit(fake, isolated_env, caplog, kind):
+    """Red when the release is handed the exit words."""
+    r = await armed(fake, isolated_env)
+    disarm_ends(r, kind)
+    with caplog.at_level(logging.WARNING):
+        got = await r.h.gate.let_go()
+    assert "release" in got.text and "exit: " not in got.text and "exit " not in got.text, got.text
+    assert "exit" not in caplog.text and not any("exit" in why for why in r.h.rig.guard.latch_calls)
