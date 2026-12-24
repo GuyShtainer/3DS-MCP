@@ -24,7 +24,7 @@ from threeds_mcp.link import client as link
 from threeds_mcp.server import radiorecord
 from threeds_mcp.run.unknowns import UnknownLedger
 from threeds_mcp.rosalina.ledger import LEDGER_FILE
-from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, write_pending
+from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, write_pending, read_entries
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import maint
 from threeds_mcp.unattended.policy import PolicyError
@@ -382,7 +382,7 @@ def test_v13_the_ids_listed_since_the_earliest_latch(tmp_path):
     ledger = UnknownLedger(rig.folder)
     now = time.time()
     ledger.add("old_tool", "run1", now - 3600)
-    ledger.add("new_tool", "run1", now + 2)
+    ledger.add("new_tool", "run1", read_entries(rig.folder / PENDING_LATCH_FILE)[0].time)  # the latch's own second
     old, new = [row["id"] for row in ledger.state().entries]
     report = rig.run()
     assert (report.ledger, report.ledger_ids) == ("ok", [new]) and old != new
