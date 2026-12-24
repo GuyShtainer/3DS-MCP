@@ -172,16 +172,17 @@ def build_stimuli_tools(
     monotonic: Callable[[], float] = time.monotonic,
     policy: Callable[[], Policy] = installed_policy,
     now: Callable[[], dt.datetime] = dt.datetime.now,
+    console_id: str = "n1",
 ) -> list[ToolSpec]:
     """The ``n3ds_show_picture`` and ``n3ds_play_sound`` specs bound to ``console`` (its ``run`` and ``calibration``).
 
     ``runner`` runs every command (injected by the tests), ``which`` finds ``qrencode``, ``directory`` returns the state
     folder, ``sources`` the host folders a file may be read from besides the run folder. Under a keeper ``policy`` and
-    ``now`` (local time) decide instead of the run's yes."""
+    ``now`` (local time) decide instead of the run's yes; ``console_id`` is the console the policy is asked about."""
 
     async def need_yes(seconds: float) -> ToolResult | None:
         if await under_keeper(getattr(console, "guard", None)):
-            return policy_refusal(policy, now, getattr(console, "console_id", "n1"), "stimuli", seconds)
+            return policy_refusal(policy, now, console_id, "stimuli", seconds)
         if flag_yes(directory(), STIMULI_FLAG, run_name_of(console)):
             return None
         return refused(Reason.BAD_ARGUMENT, f"your Mac's second screen goes full screen for {seconds:g} s: Guy must say yes first "
@@ -266,7 +267,7 @@ def build_stimuli_tools(
         length = float(seconds)
 
         def show() -> tuple[Path, CommandRun, float]:
-            with stimulus_lock(directory(), "n3ds_show_picture", getattr(console, "console_id", "n1")):
+            with stimulus_lock(directory(), "n3ds_show_picture", console_id):
                 if qr_text:
                     assert qrencode is not None
                     shown = _make_qr(qrencode, qr_text)
@@ -327,7 +328,7 @@ def build_stimuli_tools(
         length = float(seconds)
 
         def play() -> tuple[Path, CommandRun]:
-            with stimulus_lock(directory(), "n3ds_play_sound", getattr(console, "console_id", "n1")):
+            with stimulus_lock(directory(), "n3ds_play_sound", console_id):
                 heard = _make_tone(tone_hz, length) if tone_hz else copy_in(file, "sound")
                 record({"tool": "n3ds_play_sound", "source": "tone" if tone_hz else "file", "seconds": length, "tone_hz": tone_hz})
                 return heard, runner(sound_command(heard, length, player), {}, length + 5.0)

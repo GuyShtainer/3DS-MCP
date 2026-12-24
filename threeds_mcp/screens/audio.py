@@ -743,11 +743,13 @@ def build_audio_tools(
     mono: Callable[[], float] = time.monotonic,
     policy: Callable[[], Policy] = installed_policy,
     now: Callable[[], dt.datetime] = dt.datetime.now,
+    console_id: str = "n1",
 ) -> list[ToolSpec]:
     """The ``n3ds_audio_capture`` spec. ``runner`` is injected as in ``screens/camera.py``; ``dry_reader`` reads the ndsp "ran
     dry" counter of the running helper v2 app (None where nothing can); ``directory`` is the state folder. ``sound_source`` is the
     console side of ``input="link"`` (None: that input is refused); ``sleep`` and ``mono`` are the link pull's clock. Under a
-    keeper ``policy`` and ``now`` (local time) decide about the room microphone instead of the run's yes."""
+    keeper ``policy`` and ``now`` (local time) decide about the room microphone instead of the run's yes. ``console_id`` is the
+    console the policy is asked about and the lock files name."""
 
     def budget(args: Any) -> ToolBudget:
         return audio_budget(args, SOUND_START_BUDGET_S if sound_source is None else sound_source.start_budget_s())
@@ -776,7 +778,7 @@ def build_audio_tools(
         current = run.current() if run is not None else None
         run_name = Path(str(current.folder)).name if current is not None else None
         if room and await under_keeper(getattr(console, "guard", None)):
-            if (no := policy_refusal(policy, now, getattr(console, "console_id", "n1"), "room_mic", float(seconds))) is not None:
+            if (no := policy_refusal(policy, now, console_id, "room_mic", float(seconds))) is not None:
                 return no
         elif room and not room_mic_yes(state, run_name):
             return refused(Reason.ROOM_MIC_NOT_ALLOWED, "the room microphone needs Guy's yes for this run")
@@ -797,11 +799,11 @@ def build_audio_tools(
             if input == LINK:
                 assert sound_source is not None and side is not None  # noqa: S101
                 try:
-                    with capture_locks(state, getattr(console, "console_id", "n1"), link=True):
+                    with capture_locks(state, console_id, link=True):
                         return await _capture_link(session, sound_source, math.ceil(seconds), mode, app, out, side)
                 finally:
                     sound_source.close()
-            with capture_locks(state, getattr(console, "console_id", "n1")):
+            with capture_locks(state, console_id):
                 return await _capture(session, float(seconds), room, out)
         except Refused as exc:
             return refused(exc.reason, exc.text)

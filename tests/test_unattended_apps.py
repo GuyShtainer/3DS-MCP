@@ -21,7 +21,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.gate import GateSession, ServerIdentity
-from threeds_mcp.server.results import ToolResult, ok
+from threeds_mcp.server.results import Reason, ToolResult, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended.toolswitch import APP_TOOLS, SwitchBoard
@@ -181,3 +181,57 @@ async def test_a_second_console_keeps_both_grant_logs_of_its_own(isolated_env, m
     text = (console_config_dir("o3") / LOG_NAME).read_text()
     assert "/3ds/by-homebrew" in text and "/3ds/by-run" in text
     assert not (config_dir() / LOG_NAME).exists()
+
+
+def test_the_built_server_tells_the_sound_and_picture_tools_which_console_it_drives(isolated_env, monkeypatch):
+    """Red when the wiring leaves either builder on the default id."""
+    from tests.test_tool_groups import IDENT, no_neutral  # noqa: PLC0415
+    from threeds_mcp.config import ConsoleConfig, using_console, write_console_config  # noqa: PLC0415
+    from threeds_mcp.server import app, wiring  # noqa: PLC0415
+
+    seen: dict[str, str] = {}
+    for name in ("build_audio_tools", "build_stimuli_tools"):
+        real = getattr(wiring, name)
+        monkeypatch.setattr(wiring, name, lambda *a, _name=name, _real=real, **kw: seen.update({_name: kw.get("console_id")}) or _real(*a, **kw))
+    with using_console("o3"):
+        write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+    app.assemble_wiring(wiring.build_wiring(neutral=no_neutral, console_id="o3"), identity=IDENT)
+    assert seen == {"build_audio_tools": "o3", "build_stimuli_tools": "o3"}
+
+
+def test_sound_picture_and_room_microphone_on_a_second_console_ask_about_it(tmp_path, monkeypatch):
+    """Red when one of them asks the policy, or names its lock, with the default ``n1``."""
+    from dataclasses import replace  # noqa: PLC0415
+
+    from tests.test_audio_capture import CABLE, Runner as AudioRunner, sine  # noqa: PLC0415
+    from tests.test_stimuli import Console, Runner as PlayRunner, Ticker, which_of  # noqa: PLC0415
+    from tests.test_unattended_questions import at, call, guard_for, policy_with  # noqa: PLC0415
+    from tests.fakes.clock import FakeClock  # noqa: PLC0415
+    from threeds_mcp.run import RunStore  # noqa: PLC0415
+    from threeds_mcp.screens import audio, consent, stimuli  # noqa: PLC0415
+
+    base = policy_with(stimuli=True, room_mic=True)()
+    only_o3 = replace(base, proofs=replace(base.proofs, consoles=("o3",)))
+    asked: list[str] = []
+    locked: list[str] = []
+    real_allows, real_capture, real_stimulus = consent.allows, audio.capture_locks, stimuli.stimulus_lock
+    monkeypatch.setattr(consent, "allows", lambda rules, cid, switch: asked.append(cid) or real_allows(rules, cid, switch))
+    monkeypatch.setattr(audio, "capture_locks", lambda folder, cid="n1", **kw: locked.append(cid) or real_capture(folder, cid, **kw))
+    monkeypatch.setattr(stimuli, "stimulus_lock", lambda folder, tool, cid="n1": locked.append(cid) or real_stimulus(folder, tool, cid))
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "USB Audio Device")
+    monkeypatch.setattr(audio, "subprocess", SimpleNamespace(DEVNULL=-3, PIPE=-1, TimeoutExpired=TimeoutError))
+    run = RunStore(tmp_path / "runs", FakeClock(), inflight=lambda: 0)
+    run.start("sit")
+    console = Console(run, 2)
+    del console.console_id  # the real console object has none
+    console.guard = guard_for("unattended")
+    shown = {s.name: s for s in stimuli.build_stimuli_tools(
+        console, runner=PlayRunner(), which=which_of(), directory=lambda: tmp_path / "state", sources=lambda: (),
+        clock=lambda: 1_700_000_000.0, monotonic=Ticker(), policy=lambda: only_o3, now=at(12, 0), console_id="o3")}  # fmt: skip
+    heard = audio.build_audio_tools(console, runner=AudioRunner(sine(), listing=CABLE), platform="darwin",
+                                    directory=lambda: tmp_path, policy=lambda: only_o3, now=at(12, 0), console_id="o3")[0]  # fmt: skip
+    results = [call(shown["n3ds_play_sound"].fn, tone_hz=440), call(shown["n3ds_show_picture"].fn, qr_text="x"),
+               call(heard.fn, SimpleNamespace(), input="room", seconds=2)]  # fmt: skip
+    assert [r.reason for r in (results[0], results[2])] == [None, None], [r.text for r in results]
+    assert results[1].reason not in (Reason.SWITCHED_OFF, Reason.POLICY_REFUSED), results[1].text
+    assert asked == ["o3"] * 3 and locked == ["o3"] * 3

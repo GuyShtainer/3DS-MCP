@@ -479,9 +479,9 @@ def build_wiring(
         *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr, saves=files,
                         log=GrantLog.for_console(console_id)),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
-        *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
+        *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner), console_id=console_id),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15
-        *build_stimuli_tools(console),  # K15
+        *build_stimuli_tools(console, console_id=console_id),  # K15
         *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where, release=wiring.release,
                           end_catch=lambda session: end_catch_forced(client, arming, session),
                           end_catch_budget_s=lambda: catch_end_budget_s(console.calibration, link_hooks)),
