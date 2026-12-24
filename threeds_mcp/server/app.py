@@ -135,8 +135,10 @@ async def catch_idle_tick(gate: Gate, wiring: Wiring, now: float | None = None) 
 
 
 async def idle_release_tick(gate: Gate) -> None:
-    """Let the machine lock go after ``LOCK_IDLE_RELEASE_S`` without a console tool (``Gate.let_go``). It never raises."""
+    """Free a latched console's lock that a job or a catch kept (it has ended since), then let the machine lock go after
+    ``LOCK_IDLE_RELEASE_S`` without a console tool (``Gate.let_go``). It never raises."""
     try:
+        gate._free_if_latched()  # noqa: SLF001 - before the pin is looked at: a pinned latched console is freed too
         if gate.pin() is None and gate.lock.idle_due(gate.busy):  # S4, R2-N8: a pinned console keeps its lock
             released = await gate.let_go()
             if released.cls is ResultClass.OK:
