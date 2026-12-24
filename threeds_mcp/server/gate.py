@@ -993,13 +993,11 @@ class Gate:
         if spec.kind is Kind.SAFETY:
             call.session = GateSession(self, spec, budget, call)
             return await self._guarded(call.session, body, args, checks=False)
-        try:
-            holder = self._lock.acquire()
-        except OSError as exc:
-            return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
-        if holder is not None:
-            return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
+        if (turned_away := self._take_lock()) is not None:
+            return turned_away
         async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
+            if (turned_away := self._take_lock()) is not None:  # a ``let_go`` ahead of this call in the queue has freed it
+                return turned_away
             self._after_new_lock()
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
@@ -1018,6 +1016,16 @@ class Gate:
                         self._current_token = None  # cleared before the mutex is released
             finally:
                 self._lock.touch()
+
+    def _take_lock(self) -> ToolResult | None:
+        """Take the machine lock, or refresh it when it is held. None on success, else the refusal."""
+        try:
+            holder = self._lock.acquire()
+        except OSError as exc:
+            return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
+        if holder is not None:
+            return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
+        return None
 
     def _after_new_lock(self) -> None:
         """Run with the lock and the mutex held, before anything else. A release since the last call means another session may
