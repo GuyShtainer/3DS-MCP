@@ -162,7 +162,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.CLOSE_FROM_HOME: ("A close from here leaves HOME's card stale and the app freezes on reopen; close it from HOME: press HOME, tap Close, confirm.", R_ONLY),
     Reason.FENCE_NO_RECORD: ("The call has no fence record; the AI asks again as a new call, not a replay.", R_ONLY),
     Reason.FENCE_UNAVAILABLE: ("The fence could not be checked, so the call was stopped; ask again, and read the server log if it repeats.", R_ONLY),
-    Reason.LOCK_HELD: ("Another server session holds the machine lock (its pid is named); end that session or wait for it, then ask again.", R_ONLY),
+    Reason.LOCK_HELD: ("Another server session holds the machine lock (its pid is named); wait, or go on with other work, then ask again.", R_ONLY),
     Reason.STATE_DIR_UNUSABLE: ("The server's state folder cannot be written; free space or fix its permissions, then ask again.", RF),
     Reason.BUSY: ("Another job of this server is still running; wait for it to end or cancel it, then ask again.", RF),
     Reason.LATCH_SET: ("An earlier UNKNOWN latched the server; a person opens the guard, looks at the console and the human clears the latch there first.", R_ONLY),

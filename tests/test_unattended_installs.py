@@ -380,6 +380,25 @@ async def test_ask_a_keeper_that_took_over_mid_call_is_nobody_at_the_window(make
     assert refused(text, "needs_human") and "nobody is at the guard window" in text and sent.calls == [], text
 
 
+@pytest.mark.parametrize(("reason", "expected", "said"), [
+    ("[Errno 61] Connection refused", "needs_confirm", "the guard did not answer"),
+    ("no", "answered_no", "the human did not say yes"),
+    ("key n", "answered_no", "the human did not say yes"),
+])  # fmt: skip
+async def test_ask_a_guard_that_is_gone_is_not_a_persons_no(make, sent, reason, expected, said):
+    """Red when every no is read as a person's: the model would be told that the human refused."""
+    t = make("--title", FOREIGN, unattended=False)
+
+    async def answer(question, tool):
+        return ConfirmResult(False, reason)
+
+    t.rig.guard.confirm = answer
+    for _ in range(2):
+        text = await t.delete()
+        assert refused(text, expected) and said in text, text
+    assert sent.calls == []
+
+
 async def test_win_with_a_window_the_question_and_its_words_are_as_before(make, sent):
     """Red when the mode is not read: ``load`` must never be called."""
 

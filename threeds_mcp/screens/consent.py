@@ -105,7 +105,7 @@ def clear_flags(directory: Path | None = None) -> list[str]:
 HUMAN_REASONS = ("", "no", "timeout", "client gone")  # the guard's own words for a person's no or a lapsed question; "key <k>" too
 
 
-def _guard_error(reason: str) -> bool:
+def guard_error(reason: str) -> bool:
     """True when ``reason`` is a failure of the guard (a socket error, an unbound client) and not a person's answer."""
     return reason not in HUMAN_REASONS and not reason.startswith("key ")
 
@@ -165,7 +165,7 @@ def build_consent_tools(console: Any, *, directory: Any = state_dir) -> list[Too
             return refused(Reason.NEEDS_CONFIRM, "this needs a human at the guard window, and the guard did not answer")
         if is_unattended(answer):
             return refused(Reason.NEEDS_HUMAN, f"{NOBODY}; nothing was written")
-        if answer.yes is not True and _guard_error(answer.reason):  # no one answered: the guard failed, which is not a no
+        if answer.yes is not True and guard_error(answer.reason):  # no one answered: the guard failed, which is not a no
             return refused(Reason.NEEDS_CONFIRM, f"this needs a human at the guard window, and the guard did not answer ({answer.reason})")
         if answer.yes is not True:
             return refused(Reason.ANSWERED_NO, f"the human did not say yes ({answer.reason or 'no answer'}); nothing was written")

@@ -26,6 +26,7 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.link.detect import CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
 from threeds_mcp.link.frames import TITLE_SCAN_MAX, TitleEntry
+from threeds_mcp.screens.consent import guard_error
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
@@ -127,6 +128,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             return refused(Reason.NEEDS_CONFIRM, "this needs a human at the guard window, and the guard did not answer")
         if answer.reason == "unattended":  # a keeper took over from the window between the mode's check and the question
             return refused(Reason.NEEDS_HUMAN, "nobody is at the guard window; nothing was sent")
+        if answer.yes is not True and guard_error(answer.reason):  # no one answered: the guard failed, which is not a no
+            return refused(Reason.NEEDS_CONFIRM, "this needs a human at the guard window, and the guard did not answer")
         if answer.yes is not True:
             return refused(Reason.ANSWERED_NO, f"the human did not say yes ({answer.reason or 'no answer'}); nothing was sent")
         return None
