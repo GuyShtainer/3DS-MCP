@@ -120,6 +120,11 @@ def preflight_problems(status: frames.Status) -> list[str]:
     return problems
 
 
+def arm_word(value: int | None) -> str:
+    """One arm byte of a STATUS in words; None (not carried, not read or out of range) is never "off"."""
+    return {0: "off", 1: "on (by hand)", 2: "on (by the link)"}.get(value, "not reported")
+
+
 def caught_refusal(held: ToolResult, ending: str) -> ToolResult:
     """The refusal a tool that would reboot gives while a catch run is open (``held`` is ``catch_guard``'s answer, never None).
     A stopped app only ever gets the exits (the fix line of its reason) and the power-button warning: a reboot or HOME close under a stopped debugger froze the
@@ -286,10 +291,12 @@ def build_link_tools(
         # "latched" is a constant False: the gate refuses every console tool while a latch is set (gate.py _check_status), so
         # this body never runs under one.
         readings = {"battery_pct": status.battery_pct, "charging": status.charging, "sd_free": status.sd_free,
-                    "latched": False, "route": "link", "boot_count": status.boot_count, "ticks": status.ticks}  # fmt: skip  # X9: read-only, from STATUS; a recipe's drops_link compares it
+                    "latched": False, "route": "link", "boot_count": status.boot_count, "ticks": status.ticks,  # X9: read-only, from STATUS; a recipe's drops_link compares it
+                    "input": arm_word(status.input_arm), "debugger": arm_word(status.debugger_arm)}  # fmt: skip
+        read_now = f"; read now: input {readings['input']}, debugger {readings['debugger']}"
         if problems:
-            return ToolResult(ResultClass.REFUSED, Reason.NO_GO, "preflight: no-go: " + "; ".join(problems), readings)
-        return ok("preflight: go", **readings)
+            return ToolResult(ResultClass.REFUSED, Reason.NO_GO, "preflight: no-go: " + "; ".join(problems) + read_now, readings)
+        return ok("preflight: go" + read_now, **readings)
 
     async def n3ds_keep_awake(session: GateSession, on: bool = True, minutes: int = 30) -> ToolResult:
         """Keep the console from sleeping for ``minutes`` (1 to 30 per call; call again to renew), or end it with on=false
