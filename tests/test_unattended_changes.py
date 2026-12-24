@@ -211,7 +211,7 @@ def test_k9c_a_disabled_console_is_gone(changes):
     changes.look()
     changes.rebuilt()
     client = hello(guard_socket_path())
-    assert changes.send(client, "o3", HOSTS["o3"]) == {"ok": False, "error": "this guard does not serve that console"}
+    assert changes.send(client, "o3", HOSTS["o3"]) == {"ok": False, "error": "this guard does not serve that console", "started": False}
     assert changes.send(client, "n1", HOSTS["n1"])["status"] == "done"
     assert changes.end() == 0
     client.close()

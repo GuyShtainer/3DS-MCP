@@ -14,12 +14,16 @@ import pytest
 
 from tests.fakes.guard import FakeGuard
 from tests.link.conftest import fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
-from tests.link.test_m5_1 import ArmRig
+from tests.link.test_m5_1 import ArmRig, read_status
 from tests.test_guard_server import LiveGuard, raw_request
+from tests.test_mc1b2_groups import Rig
 from tests.test_unattended_gate import FREE, keeper_guard
 from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.input.tools import play_budget
+from threeds_mcp.server import app, dispatch
+from threeds_mcp.server.app import idle_release_tick
+from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.link import client as link
 from threeds_mcp.script import Step
 from threeds_mcp.server.asyncguard import AsyncGuard
@@ -295,12 +299,22 @@ async def test_a_disarm_whose_answer_is_lost_latches(fake, isolated_env):
     assert not r.h.gate.lock.held
 
 
-async def test_a_queued_call_runs_with_the_lock_and_looks_again(fake, isolated_env):
-    """Red when a queued call does not take the lock again."""
+async def test_a_press_soon_after_a_let_go_arms_again(fake, isolated_env):
+    """Red when the STATUS after the DISARM is not noted: the press reads "input is on" and sends no ARM."""
     r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))  # another link tool's STATUS, seconds old: input is on
+    assert (await r.h.gate.let_go()).cls.value == "OK"
+    await r.text("n3ds_t_press5")
+    assert r.arms == [ON, OFF, ON] and r.byte("input") == 2
+
+
+async def test_a_queued_call_runs_with_the_lock_and_arms_anew(fake, isolated_env):
+    """Red when a queued call does not take the lock again, or the STATUS after the DISARM is not noted."""
+    r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))
     await press_behind_a_let_go(r)
-    assert r.h.gate.lock.held and r.arms[:2] == [ON, OFF]
-    r.h.gate.oneway.forget.assert_called()
+    assert r.h.gate.lock.held and r.arms == [ON, OFF, ON]
+    r.h.gate.oneway.forget.assert_called()  # it looks again
 
 
 async def test_a_queued_call_is_refused_when_another_process_took_the_lock(fake, isolated_env):
@@ -348,3 +362,167 @@ async def test_a_pin_that_appears_keeps_the_lock(fake, isolated_env, seen_free, 
     r.h.gate.pin = lambda: next(answers, ("group_open", "a group is open"))
     got = await r.h.gate.let_go()
     assert got.reason.value == "group_open" and r.arms == sent and r.h.gate.lock.held, got.text
+
+
+async def test_a_disarm_the_status_after_it_does_not_prove_makes_the_next_press_look(fake, isolated_env):
+    """Red when the remembered STATUS is not forgotten: the press reads "input is on" and sends no ARM."""
+    r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))  # another link tool's STATUS, seconds old: input is on
+    made = r.runner._factory  # noqa: SLF001
+
+    def factory(target):
+        lk = made(target)
+        arm, read = lk.arm, lk.read_only
+
+        def arm_then_lose_the_status(bits, *, disarm=False, budget_s=None):
+            done = arm(bits, disarm=disarm, budget_s=budget_s)
+            if disarm:
+                lk.read_only = lambda *_: link.Settled(link.ResultKind.FAILED, "cut", "none", "made up")
+            return done
+
+        lk.arm = arm_then_lose_the_status
+        return lk
+
+    r.runner._factory = factory  # noqa: SLF001
+    got = await r.h.gate.let_go()
+    assert got.cls.value == "OK" and "DISARM not done" in got.text, got.text
+    assert r.runner.routes.recent_input_arm() is None and r.runner.routes.recent_title() is None
+    r.runner._factory = made  # noqa: SLF001
+    plays = len(r.h.rig.guard.plays)
+    assert (await r.text("n3ds_t_press5")).startswith("REFUSED health_due")  # an ARM sends no input: the check comes first
+    assert r.arms == [ON, OFF, ON] and r.byte("input") == 2 and len(r.h.rig.guard.plays) == plays
+
+
+async def test_a_disarm_that_raises_forgets_what_was_remembered(fake, isolated_env):
+    """Red when only a returned problem forgets the STATUS."""
+    r = await armed(fake, isolated_env)
+    r.runner.routes.note_status(read_status(r.fake))
+    made = r.runner._factory  # noqa: SLF001
+
+    def factory(target):
+        lk = made(target)
+        lk.arm = MagicMock(side_effect=RuntimeError("made up"))
+        return lk
+
+    r.runner._factory = factory  # noqa: SLF001
+    assert (await r.h.gate.let_go()).cls.value == "OK"
+    assert r.runner.routes.recent_input_arm() is None
+
+
+@pytest.mark.parametrize("kind", [link.ResultKind.FAILED, link.ResultKind.UNKNOWN], ids=["failed", "unproven"])
+async def test_a_disarm_at_a_release_does_not_say_exit(fake, isolated_env, caplog, kind):
+    """Red when the release is handed the exit words."""
+    r = await armed(fake, isolated_env)
+    disarm_ends(r, kind)
+    with caplog.at_level(logging.WARNING):
+        got = await r.h.gate.let_go()
+    assert "release" in got.text and "exit: " not in got.text and "exit " not in got.text, got.text
+    assert "exit" not in caplog.text and not any("exit" in why for why in r.h.rig.guard.latch_calls)
+
+
+# ---- the three ways a lock is let go ----------------------------------------------
+
+
+async def test_n3ds_release_under_a_keeper_disarms_and_a_press_arms_again(fake, isolated_env):
+    """Red when the tool calls ``release_lock``."""
+    r = await armed(fake, isolated_env)
+    assert (await r.text("n3ds_release")).startswith("OK")
+    assert r.arms == [ON, OFF] and r.byte("input") == 0 and not r.h.gate.lock.held
+    plays = len(r.h.rig.guard.plays)
+    assert (await r.text("n3ds_t_press5")).startswith("REFUSED health_due")  # an ARM sends no input: the check comes first
+    assert r.arms == [ON, OFF, ON] and r.byte("input") == 2 and len(r.h.rig.guard.plays) == plays
+
+
+@pytest.mark.parametrize(("past_s", "sent", "held"), [(1.0, [ON, OFF], False), (-30.0, [ON], True)], ids=["due", "not due"])
+async def test_the_idle_tick_lets_go_only_when_due(fake, isolated_env, caplog, past_s, sent, held):
+    """Red when the tick frees the lock without ``let_go``, or does not wait for the idle time."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + past_s  # noqa: SLF001
+    with caplog.at_level(logging.WARNING):
+        await idle_release_tick(r.h.gate)
+    assert r.arms == sent and r.h.gate.lock.held is held
+    assert ("min idle" in caplog.text) is not held
+
+
+async def test_a_refused_idle_release_is_not_logged_as_one(fake, isolated_env, caplog):
+    """Red when the tick logs without reading the answer."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + 1  # noqa: SLF001
+    answers = iter([None])
+    r.h.gate.set_job_probe(lambda: next(answers, "copy-1"))  # a folder copy begins just after the tick looked
+    with caplog.at_level(logging.WARNING):
+        await idle_release_tick(r.h.gate)
+    assert r.h.gate.lock.held and "min idle" not in caplog.text
+
+
+async def test_a_bad_idle_tick_is_logged_and_the_loop_goes_on(fake, isolated_env, caplog):
+    """Red when the tick lets an exception out."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.pin = MagicMock(side_effect=RuntimeError("made up"))
+    await idle_release_tick(r.h.gate)
+    assert "idle release failed" in caplog.text and r.h.gate.lock.held
+
+
+async def test_the_idle_releaser_runs_the_tick(fake, isolated_env, monkeypatch):
+    """Red when the loop does not call the tick."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + 1  # noqa: SLF001
+    monkeypatch.setattr(app, "IDLE_CHECK_S", 0.01)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(app._idle_releaser, r.h.gate)  # noqa: SLF001
+        with anyio.fail_after(10):
+            while r.h.gate.lock.held:
+                await anyio.sleep(0.01)
+        tasks.cancel_scope.cancel()
+    assert r.arms == [ON, OFF]
+
+
+async def test_a_slow_release_holds_back_and_latches_no_console(isolated_env, tmp_path, monkeypatch):
+    """Red when the release sits inside the fan's time bound."""
+    rig = Rig(tmp_path, ids=("n1", "n2"))
+    ended: list[str] = []
+    other_done = threading.Event()
+
+    def slow(budget_s: float) -> None:
+        other_done.wait(10)
+        threading.Event().wait(0.3)  # past the fan's bound
+        ended.append("n1")
+
+    def quick(budget_s: float) -> None:
+        ended.append("n2")
+        other_done.set()
+
+    for cid, disarm in (("n1", slow), ("n2", quick)):
+        gate = rig.gates[cid]
+        gate.console.guard.last_mode, gate.disarm = "unattended", disarm
+        assert gate.lock.acquire() is None
+    release_spec = rig.d.slots["n1"].registry.spec("n3ds_release")
+    monkeypatch.setattr(dispatch, "FAN_GRACE_S", 0.1 - release_spec.budget_for({}).deadline_s)  # the bound is 0.1 s
+    got = await rig.d.call(release_spec, {}, None, "u1")
+    assert got.cls.value == "OK" and ended == ["n2", "n1"], got.text
+    assert [rig.gates[c].latch_reason() for c in ("n1", "n2")] == [None, None]
+    assert not rig.gates["n1"].lock.held and not rig.gates["n2"].lock.held
+
+
+async def test_a_release_that_waits_for_a_worker_thread_latches_nothing(isolated_env, tmp_path, monkeypatch):
+    """Red when the release sits inside the fan's time bound: the wait for a thread can be cut, and the cut latches."""
+    rig = Rig(tmp_path, ids=("n1", "n2"))
+    for cid in ("n1", "n2"):
+        gate = rig.gates[cid]
+        gate.console.guard.last_mode, gate.disarm = "unattended", lambda budget_s: None
+        assert gate.lock.acquire() is None
+    release_spec = rig.d.slots["n1"].registry.spec("n3ds_release")
+    monkeypatch.setattr(dispatch, "FAN_GRACE_S", 0.1 - release_spec.budget_for({}).deadline_s)  # the bound is 0.1 s
+    threads, other, got = anyio.to_thread.current_default_thread_limiter(), object(), []
+    monkeypatch.setattr(threads, "total_tokens", 1)
+    await threads.acquire_on_behalf_of(other)  # every worker thread is taken
+
+    async def call() -> None:
+        got.append(await rig.d.call(release_spec, {}, None, "u1"))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(call)
+        await anyio.sleep(0.3)  # past the bound
+        threads.release_on_behalf_of(other)
+    assert got[0].cls.value == "OK", got[0].text
+    assert [rig.gates[c].latch_reason() for c in ("n1", "n2")] == [None, None]

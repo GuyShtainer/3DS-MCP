@@ -25,6 +25,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -171,7 +172,7 @@ class Wiring:
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.switches = self.switches  # the unattended policy's switches (None: refused while unattended)
         gate.oneway = self.oneway  # the one-way screens under a keeper (None: refused while unattended)
-        gate.disarm = self.shutdown_disarm  # a lock that is let go under a keeper leaves the console not armed
+        gate.disarm = partial(self.shutdown_disarm, at="release")  # a lock let go under a keeper leaves the console not armed
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
             self._configure_catch(gate)
@@ -244,30 +245,36 @@ class Wiring:
         self.job_latch(reason, cls="link_write")
         return reason
 
-    def shutdown_disarm(self, budget_s: float = 10.0) -> str | None:
+    def shutdown_disarm(self, budget_s: float = 10.0, at: str = "exit") -> str | None:
         """Server exit or a let-go lock with nobody at the window: stop what the link armed (never what a person switched on) on this console,
         within ``budget_s`` seconds. Returns what it did (or why it could not), None when there was nothing to do. An unproven
-        ``DISARM`` latches; a FAILED or REFUSED one is logged only. Blocking: call it in a worker thread."""
+        ``DISARM`` latches; a FAILED or REFUSED one is logged only. ``at`` names the caller in the texts. Blocking: call it in a worker thread."""
         runner = self.runner
         if runner is None:
             return None
         lk = runner.open_link()
         if lk is None:
             return None
+        proven = False
         try:
             lk.set_limit(lk.clock.now() + budget_s)  # the connect and both STATUS reads end with the budget too
             problem, stopped = release_link_armed_bits(lk, budget_s, arm_carried=runner.arm_carried)
+            proven = problem is None
         finally:
+            if proven:
+                runner.routes.note_status(lk.last_status)  # else a play soon after still reads "input is on" and sends no ARM
+            else:
+                runner.routes.forget_recent()  # the same, when no STATUS after the DISARM says what is on
             lk.close()
         if problem is None:
             return f"what the link armed was stopped (DISARM bits {stopped})" if stopped else None
         text = f"{problem.code}: {problem.message}"
         if problem.kind is ResultKind.UNKNOWN:
-            reason = f"exit: DISARM could not be proven: {text}"
+            reason = f"{at}: DISARM could not be proven: {text}"
             self.job_latch(reason)
             return reason
-        LOG.warning("console %s: exit DISARM %s: %s", self.console_id, problem.kind.name, text)
-        return f"exit DISARM not done: {text}"
+        LOG.warning("console %s: %s DISARM %s: %s", self.console_id, at, problem.kind.name, text)
+        return f"{at} DISARM not done: {text}"
 
     def in_flight(self) -> int:
         """The gate's count of console calls; raises ``LookupError`` before ``bind_gate`` (RunStore: PASS refused)."""
