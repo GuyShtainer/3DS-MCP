@@ -22,11 +22,24 @@ from typing import TextIO
 from threeds_mcp import consoles
 from threeds_mcp.config import ConfigError, console_state_dir, guard_socket_path, validate_console_id
 from threeds_mcp.guard import listener_mode, peer_pid
+from threeds_mcp.server.gate import module_update_latch
+from threeds_mcp.server.latchfiles import (
+    CATCH_STOPPED,
+    GUARD_LATCH_FILE,
+    PENDING_LATCH_FILE,
+    Entry,
+    latch_lock,
+    needs_person,
+    read_entries,
+)
 from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.unattended import policy as unattended_policy
 
 NOT_STARTED = "not_started"  # the job would not start; exit 2. Every other outcome exits 0
 LOCK_HELD = "lock_held"  # somebody uses the console; the keeper does not count it as a failed try
+NONE = "none"  # no latch waits
+FAIL = "fail"
+CANNOT_RUN = "cannot_run"
 
 
 @dataclass
@@ -122,9 +135,41 @@ def _run(console_id: str | None, neutral: bool | None, sources: Sources, report:
         lock.release()
 
 
+def _waiting(directory: Path) -> list[Entry]:
+    """Every waiting latch of both files, read under ``latch.lock``; an unreadable file is one entry without a serial."""
+    with latch_lock(directory):
+        return [entry for name in (GUARD_LATCH_FILE, PENDING_LATCH_FILE) for entry in read_entries(directory / name) or []]
+
+
+def _stopped_app(entry: Entry) -> bool:
+    return entry.cls == CATCH_STOPPED or entry.text.startswith(CATCH_STOPPED)
+
+
+def _persons_part(directory: Path, entries: list[Entry]) -> tuple[str, str]:
+    """(reason, park) when only a person may go on, else ("", ""). The module update is read here, before the console is
+    asked, so that it counts for a silent console too."""
+    update_open = module_update_latch(directory) is not None
+    if any(needs_person(entry) for entry in entries):
+        if any(_stopped_app(entry) for entry in entries):
+            return "needs_person", "debugger_stopped"
+        return "needs_person", "module_update_open" if update_open else ""
+    return ("module_update_open", "module_update_open") if update_open else ("", "")
+
+
 def _look(sources: Sources, report: Report) -> None:
     """Read what waits and judge it; the caller holds the console's lock."""
-    report.outcome, report.reason = NOT_STARTED, "not_built"
+    directory = sources.folder(report.console)
+    entries = _waiting(directory)
+    report.serials = sorted(entry.serial for entry in entries)
+    report.classes = sorted({entry.cls for entry in entries})
+    if not entries:
+        report.outcome = NONE
+        return
+    reason, park = _persons_part(directory, entries)
+    if reason:
+        report.outcome, report.reason, report.park = FAIL, reason, park
+        return
+    report.outcome, report.reason = CANNOT_RUN, "not_built"
 
 
 def recover_console(console_id: str | None, neutral: bool | None, sources: Sources) -> Report:

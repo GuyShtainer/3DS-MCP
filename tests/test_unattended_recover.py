@@ -17,6 +17,8 @@ import pytest
 from tests.test_guard_server import LiveGuard
 from tests.test_unattended_freeze import NO, Fake, status
 from threeds_mcp.cli import main
+from threeds_mcp.rosalina.ledger import LEDGER_FILE
+from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, write_pending
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import maint
 from threeds_mcp.unattended.policy import PolicyError
@@ -53,6 +55,13 @@ class Rig:
         report = maint.recover_console(self.console, neutral, self.sources)
         assert MachineLock(self.folder).unheld(), "the job kept the console's lock"
         return report
+
+
+def latch(rig: Rig, text: str = "guard: the input stalled", cls: str = "input", **kw: Any) -> str:
+    """Write one pending latch of the rig's console; returns its serial."""
+    write_pending(text, rig.folder, console_id=rig.console, cls=cls, **kw)
+    records = json.loads((rig.folder / PENDING_LATCH_FILE).read_text(encoding="utf-8"))["reasons"]
+    return next(record["serial"] for record in records if record["text"] == text)
 
 
 def untouched(rig: Rig) -> None:
@@ -126,6 +135,59 @@ def test_v11_a_console_that_is_in_use_is_left_alone(tmp_path):
     assert (report.outcome, report.reason, report.checks) == ("lock_held", "", [])
     untouched(rig)
     other.release()
+
+
+# ---- what waits --------------------------------------------------------------------------------------------------------
+def test_no_latch_is_the_outcome_none(tmp_path):
+    rig = Rig(tmp_path, status())
+    report = rig.run()
+    assert (report.outcome, report.serials, report.classes, report.checks) == ("none", [], [], [])
+    untouched(rig)
+
+
+@pytest.mark.parametrize(("text", "cls"), [
+    ("the server ended with the app stopped", "catch_lost_stopped"),
+    ("catch_lost_stopped: the server ended with the app stopped", "other"),
+], ids=["by-class", "an-old-record-by-its-text"])
+def test_v4_a_stopped_app_among_several_is_a_persons(tmp_path, text, cls):
+    """Red when only the first entry is looked at, or the class alone."""
+    rig = Rig(tmp_path, status(), console="o3")
+    serials = sorted([latch(rig), latch(rig, text, cls)])
+    report = rig.run()
+    assert (report.outcome, report.reason, report.park) == ("fail", "needs_person", "debugger_stopped")
+    assert report.serials == serials and report.checks == []
+    untouched(rig)
+
+
+def _no_serial(rig: Rig) -> None:
+    (rig.folder / GUARD_LATCH_FILE).write_text('{"reason": "guard: the input stalled", "class": "input"}', encoding="utf-8")
+
+
+def _unreadable(rig: Rig) -> None:
+    (rig.folder / GUARD_LATCH_FILE).write_text("{", encoding="utf-8")
+
+
+@pytest.mark.parametrize("record", [_no_serial, _unreadable], ids=["no-serial", "unreadable"])
+def test_v5_a_record_a_person_must_clear_sends_nothing(tmp_path, record):
+    """Red when that entry is skipped."""
+    rig = Rig(tmp_path, status())
+    latch(rig)  # a good one beside it
+    record(rig)
+    report = rig.run()
+    assert (report.outcome, report.reason, report.park, report.checks) == ("fail", "needs_person", "", [])
+    untouched(rig)
+
+
+@pytest.mark.parametrize("answer", [status(), None], ids=["answers", "silent"])
+def test_v6_an_open_module_update_is_read_before_the_console_is_asked(tmp_path, answer):
+    """Red when the read is left to ``freeze.py``."""
+    rig = Rig(tmp_path, answer)
+    latch(rig)
+    (rig.folder / LEDGER_FILE).write_text("{", encoding="utf-8")  # unreadable reads as open, as at the gate
+    report = rig.run()
+    assert (report.outcome, report.reason, report.park) == ("fail", "module_update_open", "module_update_open")
+    assert report.checks == []
+    untouched(rig)
 
 
 # ---- the command -------------------------------------------------------------------------------------------------------
