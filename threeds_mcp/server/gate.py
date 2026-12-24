@@ -1532,10 +1532,23 @@ class Gate:
     def release_lock(self) -> ToolResult:
         """``n3ds_release``: free the machine lock when idle. The latch is untouched."""
         if self.busy:
-            return self._finish(refused(Reason.BUSY, "a console tool is running"))
+            return self._busy_refusal()
+        return self._release_unless_pinned()
+
+    def _busy_refusal(self) -> ToolResult:
+        return self._finish(refused(Reason.BUSY, "a console tool is running"))
+
+    def _pin_refusal(self) -> ToolResult | None:
+        """The refusal of a release while the lock is pinned (it stays until the group's run_end or the console's return), or None."""
         pinned = self.pin()
-        if pinned is not None:  # the lock stays until the group's run_end or the console's return
-            return self._finish(refused(Reason.GROUP_OPEN if pinned[0] == "group_open" else Reason.RELEASED, pinned[1]))
+        if pinned is None:
+            return None
+        return self._finish(refused(Reason.GROUP_OPEN if pinned[0] == "group_open" else Reason.RELEASED, pinned[1]))
+
+    def _release_unless_pinned(self) -> ToolResult:
+        """``release_lock`` without its busy check, for a caller that holds the mutex itself."""
+        if (refusal := self._pin_refusal()) is not None:
+            return refusal
         if not self._lock.release():
             return ok("the lock was not held")
         return ok("machine lock released")
