@@ -10,12 +10,16 @@ import anyio
 import anyio.lowlevel
 import pytest
 
-from tests.server_helpers import build
+from tests.server_helpers import PRESS, Harness, build
 from tests.test_guard_engine import FakeClock
+from tests.test_mc1b2_groups import FileGuard
 from threeds_mcp.config import guard_socket_path, state_dir
 from threeds_mcp.guard import GuardEngine, GuardServer
 from threeds_mcp.server.asyncguard import AsyncGuard
+from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, read_entries
+from threeds_mcp.server.results import Reason, Unknown
+from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.unattended.rules import Peer
 
 pytestmark = pytest.mark.anyio
@@ -73,6 +77,60 @@ async def test_c2_a_job_thread_hands_the_class_over_the_event_loop(isolated_env)
     h.gate._token = anyio.lowlevel.current_token()  # noqa: SLF001 - what a gated call leaves behind
     await anyio.to_thread.run_sync(functools.partial(h.gate.latch_from_thread, "boom", cls="link_write"))
     assert pending_classes() == ["link_write"]
+
+
+def tool(name, body, budget=None, **kw) -> Harness:
+    """A harness with one console tool of that name, its guard a down one: every latch lands in the pending file."""
+    h = build(specs=[ToolSpec(name, body, Kind.CONSOLE, "", budget or ToolBudget.of(5.0), **kw)])
+    h.gate.console.guard = FileGuard()
+    return h
+
+
+async def marked_then_bug(session):
+    session.mark_effect_pending("it may have happened")
+    raise ZeroDivisionError
+
+
+@pytest.mark.parametrize(("name", "cls"), [
+    ("n3ds_title_install", "install"), ("n3ds_title_delete", "install"), ("n3ds_put", "link_write"), ("n3ds_rm", "link_write"),
+    ("n3ds_mkdir", "link_write"), ("n3ds_rename", "link_write"), ("n3ds_tree_put", "link_write"), ("n3ds_wireless_off", "wireless"),
+])  # fmt: skip
+async def test_c3_a_marked_tool_latches_with_its_own_class(isolated_env, name, cls):
+    """Red when that tool's line is dropped from the table."""
+    h = tool(name, marked_then_bug)
+    await h.text(name)
+    assert pending_classes() == [cls]
+
+
+async def test_c3_the_mark_counts_after_it_was_cleared(isolated_env):
+    """Red when the class reads the live mark and not the sticky one."""
+
+    async def body(session):
+        session.mark_effect_pending("it may have happened")
+        session.clear_effect_pending()
+        raise Unknown(Reason.INTERNAL, "the reply was not read")
+
+    await tool("n3ds_put", body).text("n3ds_put")
+    assert pending_classes() == ["link_write"]
+
+
+async def test_c4_a_marked_tool_without_a_line_latches_as_other(isolated_env):
+    """Red when the default is a lighter class."""
+    h = tool("n3ds_t_marked", marked_then_bug)
+    await h.text("n3ds_t_marked")
+    assert pending_classes() == ["other"]
+
+
+async def test_c6_input_and_a_write_together_are_a_persons(isolated_env):
+    """Red when the last of the two wins."""
+
+    async def body(session):
+        await session.play(PRESS)
+        await marked_then_bug(session)
+
+    h = tool("n3ds_put", body)
+    await h.text("n3ds_put")
+    assert h.gate.console.guard.plays and pending_classes() == ["other"]
 
 
 class DownGuard(AsyncGuard):

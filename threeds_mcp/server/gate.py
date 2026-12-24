@@ -45,7 +45,7 @@ from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
-from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch, stricter_class
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import LockHolder, MachineLock
 from threeds_mcp.server.results import (
@@ -75,6 +75,11 @@ LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"}) 
 LOOK_TOOLS = frozenset({"n3ds_screen", "n3ds_screenshot"})  # their pictures are what the agent was shown
 JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
+TOOL_CLASSES = {  # the latch class of a tool whose effect mark was out (``Gate._class_for``); a tool that is not here is ``other``
+    "n3ds_title_install": "install", "n3ds_title_delete": "install",
+    "n3ds_put": "link_write", "n3ds_rm": "link_write", "n3ds_mkdir": "link_write", "n3ds_rename": "link_write", "n3ds_tree_put": "link_write",
+    "n3ds_wireless_off": "wireless",
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -255,6 +260,7 @@ class GateSession:
     worst_child: ResultClass | None = None  # the worst class a step ended with (UNKNOWN > FAILED > REFUSED > OK)
     worst_reason: Reason | None = None  # ... and its reason
     unattended: bool | None = None  # what the last ``recheck`` of this session read from the guard; None: not asked yet
+    effect_seen: bool = False  # sticky: an effect mark was out in this call, cleared or not (the latch class reads it)
 
     def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget, call: CallInfo | None = None) -> None:
         self._gate = gate
@@ -290,6 +296,7 @@ class GateSession:
         reason is written first, because ``effect_pending`` is what the loop thread tests. Nothing here sends input, and
         no exit of a marked call goes through ``_stop_input``."""
         self.effect_reason = reason
+        self.effect_seen = True
         self.effect_pending = text or "an effect may be under way"
 
     def clear_effect_pending(self) -> None:
@@ -1396,7 +1403,7 @@ class Gate:
         with anyio.CancelScope(shield=True):
             sent = await self._direct_neutral("after the guard was lost")
             session.call.neutral = "direct" if sent else "failed"
-            self._write_pending(session, f"guard lost during {session.spec.name}: {detail}")
+            self._write_pending(session, f"guard lost during {session.spec.name}: {detail}", cls=self._class_for(session))
         self._note_run_latch(f"guard lost during {session.spec.name}: {detail}")
         session.latched = True
         session.latch_seen = f"guard lost during {session.spec.name}"
@@ -1459,20 +1466,30 @@ class Gate:
         except Exception:  # noqa: BLE001 - same: bookkeeping never hides the latch
             LOG.exception("context.defer failed")
 
-    async def _ensure_latched(self, session: GateSession, reason: str) -> None:
-        """Set the latch once: ask the guard; if it is gone, write the pending record."""
+    @staticmethod
+    def _class_for(session: GateSession) -> str:
+        """The latch class of what this call did: ``input`` while input is unsettled, the tool's class (``TOOL_CLASSES``) once
+        its effect mark was out, ``other`` when both or neither (two kinds of harm are a person's)."""
+        own = TOOL_CLASSES.get(session.spec.name, OTHER_CLASS) if session.effect_seen else None
+        if not session.unsettled:
+            return own or OTHER_CLASS
+        return "input" if own is None else stricter_class("input", own)
+
+    async def _ensure_latched(self, session: GateSession, reason: str, *, cls: str | None = None) -> None:
+        """Set the latch once: ask the guard; if it is gone, write the pending record. ``cls`` None: ``_class_for``."""
         self._invalidate_context()
         if session.latched:
             return
+        cls = self._class_for(session) if cls is None else cls
         with anyio.CancelScope(shield=True):
             done = False
             try:
                 with anyio.fail_after(CLEANUP_TIMEOUT_S):
-                    done = await self.console.guard.latch(self.console_id, reason)
+                    done = await self.console.guard.latch(self.console_id, reason, cls=cls)
             except (OSError, TimeoutError):
                 done = False
             if not done:
-                self._write_pending(session, reason)
+                self._write_pending(session, reason, cls=cls)
         self._note_run_latch(reason)
         self._mirror(reason)
         session.latched = True
