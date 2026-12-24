@@ -33,11 +33,13 @@ from threeds_mcp.server.latchfiles import (
     read_entries,
 )
 from threeds_mcp.server.machinelock import MachineLock
+from threeds_mcp.unattended import freeze, recover
 from threeds_mcp.unattended import policy as unattended_policy
 
 NOT_STARTED = "not_started"  # the job would not start; exit 2. Every other outcome exits 0
 LOCK_HELD = "lock_held"  # somebody uses the console; the keeper does not count it as a failed try
 NONE = "none"  # no latch waits
+PASS = "pass"
 FAIL = "fail"
 CANNOT_RUN = "cannot_run"
 
@@ -72,6 +74,7 @@ class Sources:
     mode: Callable[[], str | None]  # what the listener's status says of itself
     parent: Callable[[], int]
     folder: Callable[[str], Path]  # a console's state folder
+    parts: Callable[[Path, str], freeze.Parts]  # what a restart and a look use
     wall: Callable[[], float] = time.time
 
 
@@ -87,9 +90,12 @@ def _connect_guard() -> socket.socket:
 
 
 def default_sources() -> Sources:
-    return Sources(load=lambda: unattended_policy.load_installed(today=date.today()), enabled_ids=consoles.enabled_ids,
-                   connect=_connect_guard, mode=lambda: listener_mode(guard_socket_path()), parent=os.getppid,
-                   folder=console_state_dir)
+    def load() -> unattended_policy.Policy:
+        return unattended_policy.load_installed(today=date.today())
+
+    return Sources(load=load, enabled_ids=consoles.enabled_ids, connect=_connect_guard,
+                   mode=lambda: listener_mode(guard_socket_path()), parent=os.getppid, folder=console_state_dir,
+                   parts=lambda directory, console_id: freeze.Parts(directory, console_id, load=load))
 
 
 def _start_refusal(console_id: str | None, sources: Sources) -> str:
@@ -130,7 +136,7 @@ def _run(console_id: str | None, neutral: bool | None, sources: Sources, report:
         report.outcome = LOCK_HELD
         return
     try:
-        _look(sources, report)
+        _look(neutral, sources, report)
     finally:
         lock.release()
 
@@ -156,7 +162,17 @@ def _persons_part(directory: Path, entries: list[Entry]) -> tuple[str, str]:
     return ("module_update_open", "module_update_open") if update_open else ("", "")
 
 
-def _look(sources: Sources, report: Report) -> None:
+def _verdict(results: list[tuple[str, list[recover.Check]]]) -> str:
+    """The one place ``pass`` comes from: there are classes, each has checks, and every one of them is True."""
+    checks = [check for _cls, group in results for check in group]
+    if any(check.ok is False for check in checks):
+        return FAIL
+    if results and all(group for _cls, group in results) and all(check.ok is True for check in checks):
+        return PASS
+    return CANNOT_RUN
+
+
+def _look(neutral: bool | None, sources: Sources, report: Report) -> None:
     """Read what waits and judge it; the caller holds the console's lock."""
     directory = sources.folder(report.console)
     entries = _waiting(directory)
@@ -169,7 +185,11 @@ def _look(sources: Sources, report: Report) -> None:
     if reason:
         report.outcome, report.reason, report.park = FAIL, reason, park
         return
-    report.outcome, report.reason = CANNOT_RUN, "not_built"
+    run = recover.Run(sources.parts(directory, report.console), directory, report.console, neutral)
+    results = recover.run_checks(run, report.classes)
+    report.checks = [{"class": cls, **asdict(check)} for cls, group in results for check in group]
+    report.park = run.park
+    report.outcome = _verdict(results)
 
 
 def recover_console(console_id: str | None, neutral: bool | None, sources: Sources) -> Report:

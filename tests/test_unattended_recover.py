@@ -15,8 +15,11 @@ from typing import Any
 import pytest
 
 from tests.test_guard_server import LiveGuard
-from tests.test_unattended_freeze import NO, Fake, status
+from tests.test_unattended_freeze import LISTED, NO, OK, WALL, Fake, status
 from threeds_mcp.cli import main
+from threeds_mcp.gdb import catchrecord
+from threeds_mcp.link import client as link
+from threeds_mcp.server import radiorecord
 from threeds_mcp.rosalina.ledger import LEDGER_FILE
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, write_pending
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
@@ -44,7 +47,7 @@ class Rig:
         self.ends: list[socket.socket] = []
         self.sources = maint.Sources(load=lambda: NO, enabled_ids=lambda: CONSOLES, connect=self.connect,
                                      mode=lambda: "unattended", parent=os.getpid, folder=lambda ident: tmp_path / ident,
-                                     wall=self.fake.wall)
+                                     parts=lambda directory, ident: self.fake.parts, wall=self.fake.wall)
 
     def connect(self) -> socket.socket:
         near, far = socket.socketpair()
@@ -62,6 +65,22 @@ def latch(rig: Rig, text: str = "guard: the input stalled", cls: str = "input", 
     write_pending(text, rig.folder, console_id=rig.console, cls=cls, **kw)
     records = json.loads((rig.folder / PENDING_LATCH_FILE).read_text(encoding="utf-8"))["reasons"]
     return next(record["serial"] for record in records if record["text"] == text)
+
+
+def good(tmp_path: Path, console: str = "n1", **after: Any) -> Rig:
+    """Up 500 s, no app; after the restart the count is one higher. ``after`` changes what that second look says."""
+    second = status(boot=8)
+    for name, value in after.items():
+        setattr(second, name, value)
+    return Rig(tmp_path, status(), second, console=console)
+
+
+def checked(report: maint.Report, cls: str = "input") -> dict[str, tuple[Any, Any]]:
+    return {c["name"]: (c["value"], c["ok"]) for c in report.checks if c["class"] == cls}
+
+
+ALL_GOOD = {"neutral": ("yes", True), "no_debugger": ("none", True), "restart": ("restarted", True),
+            "boot_count": (8, True), "running_title": ("none", True), "input_arm": (0, True), "debugger_arm": (0, True)}
 
 
 def untouched(rig: Rig) -> None:
@@ -187,6 +206,120 @@ def test_v6_an_open_module_update_is_read_before_the_console_is_asked(tmp_path, 
     report = rig.run()
     assert (report.outcome, report.reason, report.park) == ("fail", "module_update_open", "module_update_open")
     assert report.checks == []
+    untouched(rig)
+
+
+# ---- V1, V2: the input class -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("console", CONSOLES)
+def test_v1_an_input_latch_passes_with_every_check_and_its_value(tmp_path, console):
+    rig = good(tmp_path, console)
+    serial = latch(rig)
+    report = rig.run()
+    assert (report.outcome, report.reason, report.park) == ("pass", "", "")
+    assert (report.console, report.serials, report.classes) == (console, [serial], ["input"])
+    assert checked(report) == ALL_GOOD
+    assert rig.fake.reboots == [(False, True)]
+
+
+def test_v2_catch_lost_is_checked_as_input_and_one_restart_serves_both(tmp_path):
+    """Red when each class restarts for itself."""
+    rig = good(tmp_path)
+    latch(rig)
+    latch(rig, "catch_lost: the app runs", "catch_lost")
+    report = rig.run()
+    assert report.outcome == "pass" and report.classes == ["catch_lost", "input"] and len(rig.fake.reboots) == 1
+    assert checked(report, "catch_lost") == checked(report, "input") == ALL_GOOD
+
+
+def _record(rig: Rig) -> None:
+    catchrecord.write(rig.console, 5, "running", directory=rig.folder)
+
+
+def _damaged_record(rig: Rig) -> None:
+    catchrecord.record_path(rig.console, rig.folder).write_text("{", encoding="utf-8")
+
+
+@pytest.mark.parametrize(("neutral", "setup", "name", "read"), [
+    (False, None, "neutral", ("no", False)),
+    (None, None, "neutral", ("not given", None)),
+    (True, _record, "no_debugger", ("present", False)),
+    (True, _damaged_record, "no_debugger", ("unreadable", False)),
+], ids=["neutral-no", "neutral-absent", "catch-record", "damaged-record"])
+def test_v2_a_part_before_the_restart_stops_it(tmp_path, neutral, setup, name, read):
+    """R1. Red when that part is dropped."""
+    rig = good(tmp_path)
+    latch(rig)
+    if setup:
+        setup(rig)
+    report = rig.run(neutral)
+    assert report.outcome == ("cannot_run" if read[1] is None else "fail")
+    assert checked(report)[name] == read and checked(report)["restart"] == ("not sent", None)
+    untouched(rig)
+
+
+@pytest.mark.parametrize(("after", "name", "read", "outcome"), [
+    ({"boot_count": 9}, "boot_count", (9, False), "fail"),
+    ({"running_title": LISTED}, "running_title", ("an app", False), "fail"),
+    ({"running_title": None}, "running_title", ("not reported", None), "cannot_run"),
+    ({"input_arm": 1}, "input_arm", (1, False), "fail"),
+    ({"input_arm": None}, "input_arm", ("not reported", None), "cannot_run"),
+    ({"debugger_arm": 2}, "debugger_arm", (2, False), "fail"),
+    ({"debugger_arm": None}, "debugger_arm", ("not reported", None), "cannot_run"),
+], ids=["boot-plus-2", "an-app-runs", "title-not-reported", "input-on", "input-unknown", "debugger-on", "debugger-unknown"])
+def test_v2_each_part_after_the_restart_alone_stops_a_pass(tmp_path, after, name, read, outcome):
+    """R1. Red when that part is dropped."""
+    rig = good(tmp_path, **after)
+    latch(rig)
+    report = rig.run()
+    assert report.outcome == outcome
+    assert {key: value for key, value in checked(report).items() if value[1] is not True} == {name: read}
+
+
+def test_v2_a_console_that_is_silent_after_the_restart_passes_nothing(tmp_path):
+    rig = Rig(tmp_path, status(), None)
+    latch(rig)
+    report = rig.run()
+    assert report.outcome == "cannot_run" and checked(report)["boot_count"] == ("not reported", None)
+
+
+def test_a_park_of_the_restart_fails_and_hands_on_its_key(tmp_path):
+    """Red when a park counts as a part that could not run."""
+    rig = Rig(tmp_path, status(title=LISTED))
+    latch(rig)
+    report = rig.run()
+    assert (report.outcome, report.park) == ("fail", "app_open") and rig.fake.reboots == []
+    assert checked(report)["restart"] == ("park: app_open", False)
+
+
+# ---- V7: no restart came of it -----------------------------------------------------------------------------------------
+def _off(rig: Rig) -> None:
+    radiorecord.write_record(rig.folder, radiorecord.Record(WALL + 3600, 3600, WALL, "0" * 32, 7, (0, 0)))
+
+
+@pytest.mark.parametrize(("settled", "setup", "value"), [
+    (link._unknown("no_reconnect", "x"), None, "silent"),
+    (OK, _off, "none"),
+    (link._failed("running_title", "console_reply", "x"), None, "failed"),
+], ids=["does-not-come-back", "off-on-purpose", "refused"])
+def test_v7_without_a_proven_restart_it_cannot_run(tmp_path, settled, setup, value):
+    """Red when one of the three counts as passed."""
+    rig = Rig(tmp_path, status(), status(boot=8), settled=settled)
+    latch(rig)
+    if setup:
+        setup(rig)
+    report = rig.run()
+    assert (report.outcome, report.park) == ("cannot_run", "")
+    assert checked(report)["restart"] == (value, None) and "boot_count" not in checked(report)
+
+
+# ---- V10: a class with no check ----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("cls", ["other", "link_write", "install", "network_fix"])
+def test_v10_a_class_with_no_check_cannot_run_and_restarts_nothing(tmp_path, cls):
+    """R3. Red when the input part alone passes it."""
+    rig = good(tmp_path)
+    latch(rig, "something else", cls)
+    report = rig.run()
+    assert report.outcome == "cannot_run" and checked(report, cls) == {"not_built": ("no check for this class yet", None)}
     untouched(rig)
 
 
