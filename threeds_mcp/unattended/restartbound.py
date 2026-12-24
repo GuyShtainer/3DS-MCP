@@ -11,7 +11,7 @@ import contextlib
 import json
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from threeds_mcp.link import client as link
@@ -80,24 +80,44 @@ def _counted(old: _Record | None, serials: list[str], boot_count: int, limit: in
     return _Record(serials, boot_count, old.count + 1 if ours else 1)  # type: ignore[union-attr]
 
 
+def last_counted(directory: Path) -> int | None:
+    """The ``boot`` of the record: the console's boot count before the restart counted last. None when there is no record or it
+    cannot be read. Never raises."""
+    try:
+        record = _read(directory / RECORD_FILE)
+    except (OSError, ValueError):
+        return None
+    return None if record is None else record.boot
+
+
 def bounded(parts: freeze.Parts, *, limit: int = 2) -> freeze.Parts:
     """Wrap ``parts.reboot`` and return ``parts``: at most ``limit`` restarts for one latch without a person's start of the
-    console between. Past it, and when the count cannot be read or written, the answer is REFUSED ``restart_bound`` and
-    nothing is sent. A send that comes back REFUSED changed nothing and is not counted."""
+    console between. Past it, when no latch waits, and when the count cannot be read or written, the answer is REFUSED
+    ``restart_bound`` and nothing is sent. A damaged record counts as "bound reached" for the latches that wait, so the next
+    start by a person gives the restarts back. When the restart counted last never came, the next start is a person's. A send
+    that comes back REFUSED or FAILED restarted nothing and is not counted; an UNKNOWN one stays counted."""
     send: Callable[[bool, int], link.Settled] = parts.reboot  # type: ignore[assignment]  # set by ``__post_init__``
     path = parts.directory / RECORD_FILE
 
     def reboot(force: bool, boot_count: int) -> link.Settled:
         try:
-            old = _read(path)
-            new = _counted(old, _waiting_serials(parts.directory), boot_count, limit)
+            serials = _waiting_serials(parts.directory)
+            if not serials:
+                return link._refused(REFUSAL, "no latch waits any more")  # noqa: SLF001
+            try:
+                old = _read(path)
+            except ValueError:  # damaged: as if the bound were reached for these latches, until the next start or latch
+                old = _Record(serials, boot_count, limit)
+            new = _counted(old, serials, boot_count, limit)
             if new is None:
+                if old is not None and old.boot >= boot_count:  # the restart counted last never came: the next start is a person's
+                    _write(path, replace(old, boot=boot_count - 1))
                 return link._refused(REFUSAL, "restarted for this latch already, as often as allowed")  # noqa: SLF001
             _write(path, new)
         except (OSError, ValueError):
             return link._refused(REFUSAL, f"{RECORD_FILE} cannot be read or written")  # noqa: SLF001
         settled = send(force, boot_count)
-        if settled.kind is link.ResultKind.REFUSED:
+        if settled.kind in (link.ResultKind.REFUSED, link.ResultKind.FAILED):
             with contextlib.suppress(OSError):  # not put back: one restart more is counted, never one less
                 _write(path, old)
         return settled
