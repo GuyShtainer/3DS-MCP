@@ -80,7 +80,7 @@ class FakeGuard:
             self.bound = True
         return True
 
-    def latch_pending(self, console_id: str, reason: str) -> None:
+    def latch_pending(self, console_id: str, reason: str, *, cls: str = "other") -> None:
         self.log.add("guard:latch_pending")
         self.pending.append((console_id, reason))
         self.latch = reason

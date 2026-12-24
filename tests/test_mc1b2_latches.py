@@ -75,16 +75,16 @@ def test_the_structural_test_sees_a_call_without_the_folder(tmp_path):
 class PendingGuard(FakeGuard):
     """A fake guard with a protocol-2 guard's latch rule (only n1 is latched in the guard) and the real pending writer."""
 
-    async def latch(self, console_id: str, reason: str) -> bool:
+    async def latch(self, console_id: str, reason: str, *, cls: str = "other") -> bool:
         self.latch_ids.append(console_id)
         if console_id != "n1" or not self.reachable:
             return False
         self.latch_reason = reason
         return True
 
-    def latch_pending(self, console_id: str, reason: str) -> None:
+    def latch_pending(self, console_id: str, reason: str, *, cls: str = "other") -> None:
         self.pending_ids.append(console_id)
-        AsyncGuard().latch_pending(console_id, reason)
+        AsyncGuard().latch_pending(console_id, reason, cls=cls)
 
 
 def slots(tmp_path: Path, ids=("n1", "n2", "n3")):
@@ -140,7 +140,7 @@ async def test_the_guard_latch_op_names_the_console(isolated_env, monkeypatch):
     before = len(sent)
     assert await guard.latch("n2", "r") is False and not any(r["op"] == "latch" for r in sent[before:])  # protocol 2 serves n1 alone: no latch op of any kind (id-less ones latch n1) is sent for n2
     guard.listed_ids = frozenset({"n1", "n2"})
-    assert await guard.latch("n2", "why") is True and sent[-1] == {"op": "latch", "id": "n2", "reason": "why"}
+    assert await guard.latch("n2", "why") is True and sent[-1] == {"op": "latch", "id": "n2", "reason": "why", "class": "other"}
     assert await guard.latch("n3", "x") is False and sent[-1]["id"] == "n2"  # an id the guard does not list: nothing new is sent
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import logging
 import math
@@ -44,7 +45,7 @@ from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
-from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, read_latch
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import LockHolder, MachineLock
 from threeds_mcp.server.results import (
@@ -764,19 +765,19 @@ class Gate:
             return status.latches.get(self._console_id)
         return status.latch if self._console_id == ONE_CONSOLE_ID else None
 
-    def latch_from_thread(self, reason: str) -> None:
+    def latch_from_thread(self, reason: str, *, cls: str = OTHER_CLASS) -> None:
         """Latch for a background job's UNKNOWN, from the job's thread: what ``_ensure_latched`` does for a foreground UNKNOWN
         (the guard's durable latch with a short timeout, else the pending record, then the run's note and the context). It runs
         on the server's event loop; with no loop to reach it writes the pending record and the run's note directly."""
         token = self._token
         if token is not None:
             try:
-                anyio.from_thread.run(self._latch_for_job, reason, token=token)
+                anyio.from_thread.run(functools.partial(self._latch_for_job, reason, cls=cls), token=token)
                 return
             except Exception as exc:  # noqa: BLE001 - a stopped loop, a cancelled task, a guard error: the latch must still land
                 LOG.error("job latch could not go through the event loop: %r", exc)
         self._invalidate_context()
-        self._write_pending(None, reason)
+        self._write_pending(None, reason, cls=cls)
         self._note_run_latch(reason)
 
     def peek_latch(self) -> str | None:
@@ -1401,27 +1402,27 @@ class Gate:
         session.latch_seen = f"guard lost during {session.spec.name}"
         self._invalidate_context()
 
-    async def latch_from_task(self, console_id: str, reason: Reason | str, text: str = "") -> None:
+    async def latch_from_task(self, console_id: str, reason: Reason | str, text: str = "", *, cls: str = OTHER_CLASS) -> None:
         """Latch ``console_id`` for a loss found outside a tool call (a catch session's reader, its idle end, the shutdown,
         the start-up read; KIT-PLAN R1.14): the guard's durable latch, else the pending record, then the run's note.
-        ``reason`` is the result reason (``catch_lost_stopped``) and ``text`` the line a human reads in the latch."""
+        ``reason`` is the result reason (``catch_lost_stopped``), ``text`` the line a human reads in the latch, ``cls`` its class."""
         if check_console_id(console_id) != self._console_id:
             raise ValueError(f"this gate serves {self._console_id!r}, not {console_id!r}")
         name = reason.value if isinstance(reason, Reason) else reason
-        await self._latch_for_job(f"{name}: {text}" if text else name)
+        await self._latch_for_job(f"{name}: {text}" if text else name, cls=cls)
 
-    async def _latch_for_job(self, reason: str) -> None:
+    async def _latch_for_job(self, reason: str, *, cls: str = OTHER_CLASS) -> None:
         self._invalidate_context()
         done = False
         with anyio.CancelScope(shield=True):
             try:
                 with anyio.fail_after(JOB_LATCH_TIMEOUT_S):
-                    done = await self.console.guard.latch(self.console_id, reason)
+                    done = await self.console.guard.latch(self.console_id, reason, cls=cls)
             except Exception as exc:  # noqa: BLE001 - S8: any failure of the durable write falls back to the pending record, then memory
                 LOG.error("latch write failed: %r", exc)
                 done = False
             if not done:
-                self._write_pending(None, reason)
+                self._write_pending(None, reason, cls=cls)
         self._note_run_latch(reason)
         self._mirror(reason)
 
@@ -1438,10 +1439,10 @@ class Gate:
 
         return pin_of(self._console_id, self.directory)
 
-    def _write_pending(self, session: GateSession | None, reason: str) -> None:
+    def _write_pending(self, session: GateSession | None, reason: str, *, cls: str = OTHER_CLASS) -> None:
         """Write latch-pending; if that fails the gate keeps the latch in memory (until restart)."""
         try:
-            self.console.guard.latch_pending(self.console_id, reason)
+            self.console.guard.latch_pending(self.console_id, reason, cls=cls)
         except Exception as exc:  # noqa: BLE001 - whatever the write raised, the server must stay latched
             LOG.error("latch-pending write failed: %r", exc)
             if session is not None:
@@ -1752,18 +1753,18 @@ class Gate:
         except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
             LOG.error("transcript record failed: %r", exc)
 
-    async def _latch_outside_session(self, reason: str) -> None:
+    async def _latch_outside_session(self, reason: str, *, cls: str = OTHER_CLASS) -> None:
         """Latch when no tool session is left (the transcript path): the guard, else latch-pending, else memory."""
         with anyio.CancelScope(shield=True):
             done = False
             try:
                 with anyio.fail_after(CLEANUP_TIMEOUT_S):
-                    done = await self.console.guard.latch(self.console_id, reason)
+                    done = await self.console.guard.latch(self.console_id, reason, cls=cls)
             except (OSError, TimeoutError):
                 done = False
             if not done:
                 try:
-                    self.console.guard.latch_pending(self.console_id, reason)
+                    self.console.guard.latch_pending(self.console_id, reason, cls=cls)
                 except Exception as exc:  # noqa: BLE001 - whatever the write raised, the server must stay latched
                     LOG.error("latch-pending write failed: %r", exc)
                     self.memory_latch = self.memory_latch or reason

@@ -46,11 +46,11 @@ class OrderedRun(FakeRun):
 class FileGuard(FakeGuard):
     """A guard that never takes the latch itself, so every latch lands in the console's pending record (what a down guard does)."""
 
-    async def latch(self, console_id, reason):
+    async def latch(self, console_id, reason, *, cls="other"):
         return False
 
-    def latch_pending(self, console_id, reason):
-        AsyncGuard().latch_pending(console_id, reason)
+    def latch_pending(self, console_id, reason, *, cls="other"):
+        AsyncGuard().latch_pending(console_id, reason, cls=cls)
 
 
 class Rig:

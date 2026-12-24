@@ -116,7 +116,7 @@ class FakeGuard:
         self.confirms.append((question, tool))
         return ConfirmResult(self.confirm_answer, "" if self.confirm_answer else "no")
 
-    async def latch(self, console_id: str, reason: str) -> bool:
+    async def latch(self, console_id: str, reason: str, *, cls: str = "other") -> bool:
         self.log.append("latch")
         self.latch_calls.append(reason)
         self.latch_ids.append(console_id)
@@ -125,7 +125,7 @@ class FakeGuard:
         self.latch_reason = reason
         return True
 
-    def latch_pending(self, console_id: str, reason: str) -> None:
+    def latch_pending(self, console_id: str, reason: str, *, cls: str = "other") -> None:
         self.log.append("latch_pending")
         self.pending.append(reason)
         self.pending_ids.append(console_id)
