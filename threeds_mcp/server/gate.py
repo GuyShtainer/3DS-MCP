@@ -75,6 +75,10 @@ LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"}) 
 LOOK_TOOLS = frozenset({"n3ds_screen", "n3ds_screenshot"})  # their pictures are what the agent was shown
 JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
+# Every lost catch is a person's. The lighter ``catch_lost`` would let a check restart the console, and a restart froze it once while the app
+# stood still. "running" in the session is no proof: a read halts the app too, and a late ``+`` can be another packet's. It costs little: a
+# link lost while the app runs is first put to the proof that the app still moves, and only a proof that fails latches.
+LOST_CATCH = frozenset({Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED})
 TOOL_CLASSES = {  # the latch class of a tool whose effect mark was out (``Gate._class_for``); a tool that is not here is ``other``
     "n3ds_title_install": "install", "n3ds_title_delete": "install",
     "n3ds_put": "link_write", "n3ds_rm": "link_write", "n3ds_mkdir": "link_write", "n3ds_rename": "link_write", "n3ds_tree_put": "link_write",
@@ -709,7 +713,7 @@ class Gate:
             fix = with_fix_line(reason, "", ResultClass.UNKNOWN)
             text = f"{reason.value}: the server that held this catch ended without closing it. {fix}"
             self._invalidate_context()
-            self._write_pending(None, text)
+            self._write_pending(None, text, cls=CATCH_STOPPED)  # both reasons: the file cannot know that the app ran (``LOST_CATCH``)
             self._note_run_latch(text)
             self.recovered_catches.append(text)
             if record.armed_bits:
@@ -1419,6 +1423,8 @@ class Gate:
         if check_console_id(console_id) != self._console_id:
             raise ValueError(f"this gate serves {self._console_id!r}, not {console_id!r}")
         name = reason.value if isinstance(reason, Reason) else reason
+        if name in LOST_CATCH:  # whoever latches it, and whatever class it asked for
+            cls = CATCH_STOPPED
         await self._latch_for_job(f"{name}: {text}" if text else name, cls=cls)
 
     async def _latch_for_job(self, reason: str, *, cls: str = OTHER_CLASS) -> None:
@@ -1479,9 +1485,11 @@ class Gate:
         return "input" if own is None else stricter_class("input", own)
 
     def _raised_class(self, session: GateSession, reason: Reason | None) -> str:
-        """The class of an UNKNOWN the tool itself raised or returned: the tool's own once its effect mark was out, else
-        ``other``. Unsettled input does not make it ``input``, and a lost catch is not classed here: both ``other``."""
-        if session.unsettled or reason in (Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED):
+        """The class of an UNKNOWN the tool itself raised or returned: a lost catch is a person's (``LOST_CATCH``); else the tool's
+        own once its effect mark was out, else ``other``. Unsettled input does not make it ``input``."""
+        if reason in LOST_CATCH:
+            return CATCH_STOPPED
+        if session.unsettled:
             return OTHER_CLASS
         return self._class_for(session)
 

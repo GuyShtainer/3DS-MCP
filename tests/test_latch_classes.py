@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from threeds_mcp.files.treejob import scan_tree
 from threeds_mcp.server import app
 from threeds_mcp.server import wiring as wiring_module
 from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.gdb import catchrecord
 from threeds_mcp.gdb.client import HaltExpired
 from threeds_mcp.guard import GuardEngine, GuardServer
 from threeds_mcp.link.client import ResultKind
@@ -221,20 +223,50 @@ async def test_c7_the_guard_lost_in_a_call_with_an_unconfirmed_halt_is_stopped(i
     assert pending_classes() == ["catch_lost_stopped"]
 
 
-@pytest.mark.parametrize("reason", [Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED])
+LOST = [Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED]
+
+
+@pytest.mark.parametrize("reason", LOST)
 @pytest.mark.parametrize("how", ["raised", "returned"])
-async def test_a_tool_that_says_the_catch_is_lost_latches_as_other(isolated_env, reason, how):
-    """Red when a lost catch takes the class of the tool."""
+@pytest.mark.parametrize("with_input", [False, True])
+async def test_c8_a_tool_that_says_the_catch_is_lost_is_a_persons(isolated_env, reason, how, with_input):
+    """Red when a lost catch takes the tool's class, or ``other`` (whose check may restart the console), also with input out."""
 
     async def body(session):
-        session.mark_effect_pending("it may have happened")
-        session.clear_effect_pending()
+        if with_input:
+            await session.play(PRESS)
+        else:
+            session.mark_effect_pending("it may have happened")
+            session.clear_effect_pending()
         if how == "raised":
             raise Unknown(reason, "lost")
         return unknown(reason, "lost")
 
-    await tool("n3ds_put", body).text("n3ds_put")
-    assert pending_classes() == ["other"]
+    name = "n3ds_t_press" if with_input else "n3ds_put"
+    await tool(name, body).text(name)
+    assert pending_classes() == ["catch_lost_stopped"]
+
+
+@pytest.mark.parametrize("reason", [*LOST, "catch_lost"])
+async def test_c8_a_catch_lost_outside_a_call_is_a_persons(isolated_env, reason):
+    """The session's reader, its idle end and the server's exit all come this way. Red when the caller's class is believed."""
+    h = build()
+    h.gate.console.guard = DownGuard()
+    await h.gate.latch_from_task("n1", reason, "the app may not be running", cls="catch_lost")
+    assert pending_classes() == ["catch_lost_stopped"]
+
+
+@pytest.mark.parametrize(("state", "any_z"), [("running", False), ("running", True), ("stopped", False)])
+def test_c9_a_catch_record_found_at_the_start_is_a_persons(isolated_env, state, any_z):
+    """Red when a record that says "running" gets a lighter class: the app may have been halted for a read when the server died."""
+    gate = build().gate
+    gate.console.guard = DownGuard()
+    child = subprocess.Popen(["/usr/bin/true"])
+    child.wait()
+    catchrecord.write("n1", 7, state, any_z=any_z, server_pid=child.pid)
+    gate.recover_catch_records()
+    assert len(gate.recovered_catches) == 1
+    assert pending_classes() == ["catch_lost_stopped"]
 
 
 @pytest.mark.parametrize("how", ["raised", "returned"])
