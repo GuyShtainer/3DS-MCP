@@ -16,10 +16,14 @@ from tests.fakes.guard import FakeGuard
 from tests.link.conftest import fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
 from tests.link.test_m5_1 import ArmRig, read_status
 from tests.test_guard_server import LiveGuard, raw_request
+from tests.test_mc1b2_groups import Rig
 from tests.test_unattended_gate import FREE, keeper_guard
 from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.input.tools import play_budget
+from threeds_mcp.server import dispatch
+from threeds_mcp.server.app import idle_release_tick
+from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.link import client as link
 from threeds_mcp.script import Step
 from threeds_mcp.server.asyncguard import AsyncGuard
@@ -414,3 +418,73 @@ async def test_a_disarm_at_a_release_does_not_say_exit(fake, isolated_env, caplo
         got = await r.h.gate.let_go()
     assert "release" in got.text and "exit: " not in got.text and "exit " not in got.text, got.text
     assert "exit" not in caplog.text and not any("exit" in why for why in r.h.rig.guard.latch_calls)
+
+
+# ---- the three ways a lock is let go ----------------------------------------------
+
+
+async def test_n3ds_release_under_a_keeper_disarms_and_a_press_arms_again(fake, isolated_env):
+    """Red when the tool calls ``release_lock``."""
+    r = await armed(fake, isolated_env)
+    assert (await r.text("n3ds_release")).startswith("OK")
+    assert r.arms == [ON, OFF] and r.byte("input") == 0 and not r.h.gate.lock.held
+    plays = len(r.h.rig.guard.plays)
+    assert (await r.text("n3ds_t_press5")).startswith("REFUSED health_due")  # an ARM sends no input: the check comes first
+    assert r.arms == [ON, OFF, ON] and r.byte("input") == 2 and len(r.h.rig.guard.plays) == plays
+
+
+@pytest.mark.parametrize(("past_s", "sent", "held"), [(1.0, [ON, OFF], False), (-30.0, [ON], True)], ids=["due", "not due"])
+async def test_the_idle_tick_lets_go_only_when_due(fake, isolated_env, caplog, past_s, sent, held):
+    """Red when the tick frees the lock without ``let_go``, or does not wait for the idle time."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + past_s  # noqa: SLF001
+    with caplog.at_level(logging.WARNING):
+        await idle_release_tick(r.h.gate)
+    assert r.arms == sent and r.h.gate.lock.held is held
+    assert ("min idle" in caplog.text) is not held
+
+
+async def test_a_refused_idle_release_is_not_logged_as_one(fake, isolated_env, caplog):
+    """Red when the tick logs without reading the answer."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + 1  # noqa: SLF001
+    answers = iter([None, "copy-1"])
+    r.h.gate.set_job_probe(lambda: next(answers))  # a folder copy begins as the mutex is taken
+    with caplog.at_level(logging.WARNING):
+        await idle_release_tick(r.h.gate)
+    assert r.h.gate.lock.held and "min idle" not in caplog.text
+
+
+async def test_a_bad_idle_tick_is_logged_and_the_loop_goes_on(fake, isolated_env, caplog):
+    """Red when the tick lets an exception out."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.pin = MagicMock(side_effect=RuntimeError("made up"))
+    await idle_release_tick(r.h.gate)
+    assert "idle release failed" in caplog.text and r.h.gate.lock.held
+
+
+async def test_a_slow_release_holds_back_and_latches_no_console(isolated_env, tmp_path, monkeypatch):
+    """Red when the release sits inside the fan's time bound."""
+    rig = Rig(tmp_path, ids=("n1", "n2"))
+    ended: list[str] = []
+    other_done = threading.Event()
+
+    def slow(budget_s: float) -> None:
+        other_done.wait(10)
+        threading.Event().wait(0.3)  # past the fan's bound
+        ended.append("n1")
+
+    def quick(budget_s: float) -> None:
+        ended.append("n2")
+        other_done.set()
+
+    for cid, disarm in (("n1", slow), ("n2", quick)):
+        gate = rig.gates[cid]
+        gate.console.guard.last_mode, gate.disarm = "unattended", disarm
+        assert gate.lock.acquire() is None
+    release_spec = rig.d.slots["n1"].registry.spec("n3ds_release")
+    monkeypatch.setattr(dispatch, "FAN_GRACE_S", 0.1 - release_spec.budget_for({}).deadline_s)  # the bound is 0.1 s
+    got = await rig.d.call(release_spec, {}, None, "u1")
+    assert got.cls.value == "OK" and ended == ["n2", "n1"], got.text
+    assert [rig.gates[c].latch_reason() for c in ("n1", "n2")] == [None, None]
+    assert not rig.gates["n1"].lock.held and not rig.gates["n2"].lock.held

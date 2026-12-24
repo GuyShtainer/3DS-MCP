@@ -33,7 +33,7 @@ from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, ServerIdentity
 from threeds_mcp.server.groupslots import group_spec
-from threeds_mcp.server.results import Reason
+from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.spec import ToolSpec
@@ -134,6 +134,17 @@ async def catch_idle_tick(gate: Gate, wiring: Wiring, now: float | None = None) 
         return await session.idle_check(time.monotonic() if now is None else now, LOCK_IDLE_RELEASE_S)
 
 
+async def idle_release_tick(gate: Gate) -> None:
+    """Let the machine lock go after ``LOCK_IDLE_RELEASE_S`` without a console tool (``Gate.let_go``). It never raises."""
+    try:
+        if gate.pin() is None and gate.lock.idle_due(gate.busy):  # S4, R2-N8: a pinned console keeps its lock
+            released = await gate.let_go()
+            if released.cls is ResultClass.OK:
+                LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
+    except Exception:  # noqa: BLE001 - one bad tick never stops the releaser
+        LOG.exception("idle release failed")
+
+
 async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
     while True:
         await anyio.sleep(IDLE_CHECK_S)
@@ -142,8 +153,7 @@ async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
                 await catch_idle_tick(gate, wiring)
             except Exception:  # noqa: BLE001 - the idle end never stops the releaser
                 LOG.exception("catch idle end failed")
-        if gate.pin() is None and gate.lock.release_if_idle(gate.busy):  # S4, R2-N8: a pinned console keeps its lock
-            LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
+        await idle_release_tick(gate)
 
 
 def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -> tuple[Registry, Gate]:

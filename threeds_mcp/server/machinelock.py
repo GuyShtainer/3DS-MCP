@@ -118,13 +118,13 @@ class MachineLock:
             self.generation += 1  # counted even if the unlock raised: the lock is no longer held either way
         return True
 
+    def idle_due(self, busy: bool) -> bool:
+        """True when the lock is held, no tool runs and ``LOCK_IDLE_RELEASE_S`` of idleness has passed."""
+        return self._fd is not None and not busy and self._clock() - self._last_used >= LOCK_IDLE_RELEASE_S
+
     def release_if_idle(self, busy: bool) -> bool:
         """Release after ``LOCK_IDLE_RELEASE_S`` of idleness (never while a tool runs)."""
-        if self._fd is None or busy:
-            return False
-        if self._clock() - self._last_used < LOCK_IDLE_RELEASE_S:
-            return False
-        return self.release()
+        return self.idle_due(busy) and self.release()
 
     def holder(self) -> LockHolder | None:
         """Return the current holder (this process included), or None when the lock is free."""
