@@ -303,7 +303,10 @@ static void tone_feed(uint64_t now) {
 }
 
 static void kit_tone(int starve) {
-	int i, loop = 0, nsamp = TONE_SAMPLES;
+	int i, nsamp = TONE_SAMPLES;
+#ifdef THREEDS_MCP_PROBE
+	int loop = 0;
+#endif
 	Result rc;
 	if (g_tone_on) {
 		return;
@@ -366,11 +369,13 @@ static void kit_tone(int starve) {
 	}
 #endif
 	tone_feed(kit_now_ms());
+#ifdef THREEDS_MCP_PROBE
 	if (loop) {
 		kit_log("tone_s started %d s", g_tone_loop_s);
-	} else {
-		kit_log(starve ? "starve started" : "tone started");
+		return;
 	}
+#endif
+	kit_log(starve ? "starve started" : "tone started");
 }
 
 // ---- svcbreak: a user break in a function the symbolizer can name

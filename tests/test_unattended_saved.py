@@ -137,6 +137,8 @@ def test_a_later_close_does_not_write_back_a_latch_a_person_cleared(saved):
     saved.latch("n1")
     saved.look()
     fd = saved.open_window()
+    # The socket goes before ``close`` has made its last write; a person needs two keys, this test must wait for the end.
+    assert wait_until(lambda: "stepped aside" in saved.log())
     (saved.world.folder("n1") / "latch.json").unlink()  # what the window's ``c`` then ``y`` removes
     assert saved.end() == 0
     assert saved.record("n1") is None
