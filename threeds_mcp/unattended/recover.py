@@ -328,8 +328,12 @@ def _cannot_pass(run: Run, cls: str) -> bool:
 
 def run_checks(run: Run, classes: list[str]) -> list[tuple[str, list[Check]]]:
     """(class, its checks) for every waiting class. The classes that restart go last: a restart sets ``radio_end`` to 0.
-    When one class cannot pass the latch stays whatever the others say, so nothing is restarted for them."""
+    When one class cannot pass, or a check of a class that does not restart is not good, the latch stays whatever the others
+    say, so nothing is restarted for them."""
     if any(_cannot_pass(run, cls) for cls in classes):
         run.input_checks = _input_parts(run, send=False)
-    done = {cls: _CHECKS.get(cls, check_not_built)(run) for cls in sorted(classes, key=_RESTARTING.__contains__)}
+    done = {cls: _CHECKS.get(cls, check_not_built)(run) for cls in classes if cls not in _RESTARTING}
+    if run.input_checks is None and any(check.ok is not True for checks in done.values() for check in checks):
+        run.input_checks = _input_parts(run, send=False)
+    done |= {cls: _CHECKS.get(cls, check_not_built)(run) for cls in classes if cls in _RESTARTING}
     return [(cls, done[cls]) for cls in classes]

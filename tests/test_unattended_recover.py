@@ -806,3 +806,16 @@ def test_g3_the_line_says_the_boot_count_of_the_last_look(tmp_path, setup, boot)
     report = rig.run()
     assert report.boot_count == boot
     assert json.loads(report.line())["boot_count"] == boot
+
+
+def test_g1_a_failing_check_of_another_class_holds_the_restart_back(tmp_path):
+    """Red when only a class that cannot pass holds it: the named member has a latch of its own, so nothing is restarted."""
+    rig = good(tmp_path)
+    latch(rig)
+    latch(rig, "group member o3 latched in group g-test-0001", "group", gid="g-test-0001")
+    (tmp_path / "o3").mkdir()
+    write_pending("guard: the input stalled", tmp_path / "o3", console_id="o3", cls="input")
+    report = rig.run()
+    assert checked(report, "group") == {"member_free": ("latched", False)}
+    assert report.outcome == "fail" and checked(report)["restart"] == ("not sent", None)
+    untouched(rig)
