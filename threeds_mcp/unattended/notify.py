@@ -24,7 +24,7 @@ TIMEOUT_S = 20
 _LOG = logging.getLogger(__name__)
 # Notices sent while the "told" mark could not be saved (a full disk): without this a caller that looks every few
 # minutes would send the same message all night. It lives as long as the process.
-_SENT_UNMARKED: set[tuple[str, str]] = set()
+_SENT_UNMARKED: set[tuple[str, str, float]] = set()
 
 
 def notice_text(console_id: str, record: ParkRecord) -> str:
@@ -63,7 +63,7 @@ def notify_once(
         if record is None or record.notified:
             return False
     marked = replace(record, notified=True)
-    key = (console_id, record.reason)
+    key = (console_id, record.reason, record.since)
     sent_before = key in _SENT_UNMARKED
     saved = failure is None
     if saved:

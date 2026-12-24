@@ -358,3 +358,23 @@ def test_a_lock_file_that_cannot_be_opened_counts_as_held(tmp_path):
     path = tmp_path / "window.lock"
     path.touch(mode=0o000)
     assert windowlock.held(path) is True
+
+
+# ---- a second latch after a message whose mark was lost -----------------------------
+
+
+def test_a_second_latch_is_told_though_the_first_ones_mark_was_lost(tmp_path, monkeypatch):
+    """Red when the key of a sent and unmarked notice has no ``since``."""
+    monkeypatch.setattr(notify, "_SENT_UNMARKED", set())
+    folder, sends = tmp_path / "n1", Sends()
+    write_park(folder, "latched_wait", clock=lambda: 1000.0)
+
+    def full_disk(directory, record):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(notify, "save_park", full_disk)
+        assert notify.notify_once(folder, "n1", [PHONE], run=sends)
+    clear_park(folder)
+    write_park(folder, "latched_wait", clock=lambda: 2000.0)
+    assert notify.notify_once(folder, "n1", [PHONE], run=sends) and len(sends.phone) == 2
