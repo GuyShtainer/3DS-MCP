@@ -1,5 +1,7 @@
 """One message on the owner's phone and one silent banner on the Mac per park (UNATTENDED-PLAN §4.3).
 
+A phone message that failed may be sent again (``retry_notice``); a delivered one never is.
+
 The text is fixed: console id, reason, hand step. The park's ``detail`` is never part of it.
 """
 
@@ -42,7 +44,9 @@ def notify_once(
 
     ``notify_argv`` is the phone command (the text is added as its last argument); empty means no phone message, and a
     command that is not an absolute path is not run and counts as a failure. The mark is saved before anything is sent.
-    A failed send is recorded as ``notify_failed`` and not retried. False when not parked or already told.
+    ``notify_failed`` records that the phone was not reached (with no phone command: the banner was not shown); this
+    call does not try again, ``retry_notice`` does. A failed banner beside a delivered phone message is only logged.
+    False when not parked or already told.
     """
     validate_console_id(console_id)
     record: ParkRecord | None = None
@@ -72,7 +76,7 @@ def notify_once(
         _LOG.warning("park mark of console %s not saved: %s", console_id, failure)
         _SENT_UNMARKED.add(key)
 
-    if _send(notice_text(console_id, record), notify_argv, run) or not saved:
+    if send_message(notice_text(console_id, record), notify_argv, run=run) or not saved:
         return True
     # Sending takes a while: a park that was cleared or replaced meanwhile must not be written back.
     try:
@@ -84,15 +88,62 @@ def notify_once(
     return True
 
 
-def _send(text: str, notify_argv: list[str], run: Callable[..., Any]) -> bool:
-    """Phone command, then banner; False when either failed. The banner is tried whatever the phone did."""
+def retry_notice(
+    directory: Path,
+    console_id: str,
+    notify_argv: list[str],
+    *,
+    run: Callable[..., Any] = subprocess.run,
+) -> bool:
+    """Send the message of a park marked ``notify_failed`` once more; True when this call delivered it.
+
+    Only the phone command runs; with no phone command only the banner does. The park is read under its lock before the
+    send, and ``notify_failed`` is taken back after it only if the same park still stands, so a cleared park is never
+    written back. False when there is nothing to send, the lock cannot be taken, or the send failed.
+    """
+    validate_console_id(console_id)
+    try:
+        with park_lock(directory):
+            record = read_park(directory)
+    except OSError as exc:
+        _LOG.warning("notice of console %s not tried again: %s", console_id, exc)
+        return False
+    if record is None or not (record.notified and record.notify_failed):
+        return False
+    if not send_message(notice_text(console_id, record), notify_argv, banner=False, run=run):
+        return False
+    try:
+        with park_lock(directory):
+            if read_park(directory) == record:
+                save_park(directory, replace(record, notify_failed=False))
+    except OSError as exc:
+        _LOG.warning("delivered notice of console %s not recorded: %s", console_id, exc)
+    return True
+
+
+def send_message(
+    text: str,
+    notify_argv: list[str],
+    *,
+    banner: bool = True,
+    run: Callable[..., Any] = subprocess.run,
+) -> bool:
+    """Phone command, then the Mac banner; True when the owner was reached.
+
+    With a phone command that is what the answer is about, and a failed banner is only logged; with none it is about the
+    banner. ``banner=False`` leaves the banner out beside a phone command (a later try of the same message).
+    """
     phone_ok = True
     if notify_argv:
         phone_ok = os.path.isabs(notify_argv[0]) and _command_ok([*notify_argv, text], run)
+        if not banner:
+            return phone_ok
     quoted = text.replace("\\", "\\\\").replace('"', '\\"')
     script = f'display notification "{quoted}" with title "3ds-mcp"'
     banner_ok = _command_ok([OSASCRIPT, "-e", script], run)
-    return phone_ok and banner_ok
+    if not banner_ok:
+        _LOG.warning("the banner was not shown")
+    return phone_ok if notify_argv else banner_ok
 
 
 def _command_ok(argv: list[str], run: Callable[..., Any]) -> bool:
