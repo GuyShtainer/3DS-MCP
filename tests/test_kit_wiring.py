@@ -193,3 +193,22 @@ async def test_without_a_kit_client_there_are_no_run_deps(isolated_env, monkeypa
 
     app.assemble_wiring(build_wiring(neutral=no_neutral), identity=ServerIdentity(4711, "test", "KQZT"))
     assert seen == {"kit": None, "deps": None}
+
+
+async def test_the_kit_client_and_the_run_tools_name_the_same_console(isolated_env, monkeypatch):
+    """Red when either half keeps the default ``n1``: a save copy the kit made on ``o3`` would be noted for ``n1`` and never found."""
+    from threeds_mcp.config import using_console  # noqa: PLC0415
+
+    seen: dict[str, object] = {}
+    real_client, real_build = wiring_module._kit_client, wiring_module.build_kit_tools  # noqa: SLF001
+    monkeypatch.setattr(wiring_module, "load_reviewed", lambda: frozenset({"a" * 64}))
+    monkeypatch.setattr(wiring_module, "_kit_client", lambda client, manifests, *a, **kw: real_client(client, Manifests(KIT_MANIFEST), *a, **kw))
+    monkeypatch.setattr(wiring_module, "build_kit_tools", lambda kit, deps=None: seen.update(kit=kit, deps=deps) or real_build(kit, deps))
+    with using_console("o3"):
+        write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+
+    async def no_neutral() -> int:
+        raise AssertionError("not used")
+
+    app.assemble_wiring(build_wiring(neutral=no_neutral, console_id="o3"), identity=ServerIdentity(4711, "test", "KQZT"))
+    assert seen["kit"].console_id == seen["deps"].console_id == "o3"  # type: ignore[attr-defined]

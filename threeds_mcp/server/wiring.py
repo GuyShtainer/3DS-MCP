@@ -456,7 +456,7 @@ def build_wiring(
     wiring.extras.append(effects.status_section)
     wiring.effects_left = lambda: effects.left_on(console_id)
     debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir, load_boot=client.read_boot)  # K6: the caught app's ELF and its build-record check
-    kit_client = _kit_client(client, manifests, runner, arming, effects, link_files=link_files, wiring=wiring)
+    kit_client = _kit_client(client, manifests, runner, arming, effects, link_files=link_files, wiring=wiring, console_id=console_id)
     hbldr = _hbldr_route(kit_client, client, manifests, arming, run_id_of, link_files, wiring)  # K4b: None (route not_built) without the kit client
     wiring.specs = [
         *inputs,
@@ -537,7 +537,7 @@ def _hb_stage_dir() -> Path:
 
 
 def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunner, arming: Any, effects: EffectLedger, *,
-                link_files: LinkFiles | None = None, wiring: Any = None) -> KitClient | None:
+                link_files: LinkFiles | None = None, wiring: Any = None, console_id: str = ONE_CONSOLE_ID) -> KitClient | None:
     """K10: the real kit client, or None (every kit tool is then REFUSED ``kit_absent``) unless the kit manifest (title ``KIT_TITLE_ID``)
     is registered and ``REVIEWED-HASHES.txt`` holds at least one reviewed hash."""
     from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
@@ -551,7 +551,7 @@ def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunn
     if link_files is not None and wiring is not None:  # K11: the plugin and mod files go through the hbldr route's put seam, with the kit's own name wall
         put = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=wiring.job_latch,
                           allowed=PUT_PATH, where="the kit's plugins/ and mods/ folders", tool="kit")
-    return KitClient(ONE_CONSOLE_ID, state_dir(), LinkKitFiles(runner, put), processes=client.processes, arming=arming, manifest=kit,
+    return KitClient(console_id, state_dir(), LinkKitFiles(runner, put), processes=client.processes, arming=arming, manifest=kit,
                      effects=effects, catch_live=lambda: catch_guard(client) is not None)
 
 
