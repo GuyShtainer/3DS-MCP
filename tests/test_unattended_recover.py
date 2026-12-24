@@ -23,7 +23,7 @@ from tests.link.conftest import _no_real_build_folder, fake, fakeconsole  # noqa
 from tests.link.test_m6c import open_link
 from tests.link.waitclock import WaitClock
 from tests.test_guard_server import LiveGuard
-from tests.test_unattended_freeze import LISTED, NO, OK, WALL, Fake, status
+from tests.test_unattended_freeze import LISTED, NO, OK, UNLISTED, WALL, YES, Fake, status
 from threeds_mcp.cli import main
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link.fsops import FsOps
@@ -819,3 +819,31 @@ def test_g1_a_failing_check_of_another_class_holds_the_restart_back(tmp_path):
     assert checked(report, "group") == {"member_free": ("latched", False)}
     assert report.outcome == "fail" and checked(report)["restart"] == ("not sent", None)
     untouched(rig)
+
+
+@pytest.mark.parametrize(("title", "arm", "kind", "sent"), [
+    (UNLISTED, 0, "changed", []), (LISTED, 1, "changed", []), (LISTED, 0, "restarted", [True]),
+], ids=["another-app", "debugger-on", "the-same-app"])
+def test_g2_a_forced_restart_looks_again_at_all_it_was_allowed_for(tmp_path, console, monkeypatch, title, arm, kind, sent):
+    """Red when the title, or the debugger, is not asked again on the sending login. The look saw a listed app."""
+    console()
+    reboots: list[bool] = []
+
+    class Spy(link.Link):
+        def read_only(self, role: int, call: Any) -> link.Settled:
+            settled = super().read_only(role, call)
+            return replace(settled, value=replace(settled.value, boot_count=7, uptime_s=500, running_title=title,
+                                                  debugger_arm=arm))
+
+        def reboot(self, force: bool = False, budget_s: float | None = None) -> link.Settled:
+            reboots.append(force)
+            return OK
+
+    monkeypatch.setattr(freeze, "default_link_factory", lambda target: Spy(target, clock=WaitClock(5.0), io_timeout=10.0))
+    rig = Rig(tmp_path, status(title=LISTED), status(boot=8))
+    rig.fake.policy = YES
+    rig.fake.parts.reboot = rig.fake.parts._real_reboot  # noqa: SLF001 - the real send, behind the faked looks
+    latch(rig)
+    report = rig.run()
+    assert (checked(report)["restart"][0], reboots) == (kind, sent)
+    assert report.outcome == ("pass" if sent else "cannot_run")

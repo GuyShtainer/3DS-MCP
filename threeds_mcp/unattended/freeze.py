@@ -229,7 +229,8 @@ class Parts:
         return target is not None and radiorecord.connect_only(target.host, target.port, link.CONNECT_TIMEOUT_S)
 
     def _real_reboot(self, force: bool, boot_count: int) -> link.Settled:
-        """STATUS and REBOOT on one login: a console that started again since the look is left alone."""
+        """STATUS and REBOOT on one login: a console that started again since the look is left alone. A forced restart also
+        asks again, of that STATUS and the policy as it is now, for everything it was allowed for."""
         if (target := self._target()) is None:
             return link.Settled(link.ResultKind.REFUSED, "not_paired", "no link key is stored")
         with default_link_factory(target) as lk:
@@ -239,6 +240,8 @@ class Parts:
             status: frames.Status = settled.value  # type: ignore[assignment]
             if status.boot_count != boot_count or status.uptime_s < MIN_UPTIME_S:
                 return link._refused(_CHANGED, "another start of the console than the one looked at")  # noqa: SLF001
+            if force and not (_may_force(_policy_or_none(self), self.console_id, status.running_title) and status.debugger_arm == 0):
+                return link._refused(_CHANGED, "what allowed a forced restart no longer holds")  # noqa: SLF001
             return lk.reboot(force)
 
 
