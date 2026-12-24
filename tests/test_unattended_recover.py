@@ -5,6 +5,7 @@ socket pair stands for the guard's parent. Each test names the change that must 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -16,10 +17,18 @@ from typing import Any
 
 import pytest
 
+from tests.fakes.cia import sd_title
+from tests.link._shared import KEY as FAKE_KEY
+from tests.link.conftest import _no_real_build_folder, fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
+from tests.link.test_m6c import open_link
+from tests.link.waitclock import WaitClock
 from tests.test_guard_server import LiveGuard
 from tests.test_unattended_freeze import LISTED, NO, OK, WALL, Fake, status
 from threeds_mcp.cli import main
 from threeds_mcp.gdb import catchrecord
+from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.server import lastwrite
+from threeds_mcp.unattended import recover
 from threeds_mcp.link import client as link
 from threeds_mcp.server import radiorecord
 from threeds_mcp.run.unknowns import UnknownLedger
@@ -408,9 +417,9 @@ def test_v13_a_latch_without_a_time_claims_no_call(tmp_path):
 
 
 # ---- V10: a class with no check ----------------------------------------------------------------------------------------
-@pytest.mark.parametrize("cls", ["other", "link_write", "install", "network_fix"])
+@pytest.mark.parametrize("cls", ["network_fix"])
 def test_v10_a_class_with_no_check_cannot_run_and_restarts_nothing(tmp_path, cls):
-    """R3. Red when the input part alone passes it."""
+    """Red when the input part passes it."""
     rig = good(tmp_path)
     latch(rig, "something else", cls)
     report = rig.run()
@@ -501,3 +510,171 @@ def test_the_command_is_not_listed_in_the_help(capsys):
         pass
     listed = [line.split()[0] for line in capsys.readouterr().out.splitlines() if line.startswith("    ") and line.split()]
     assert "guard" in listed and "maint" not in listed
+
+
+# ---- W1 to W6: the writes, read from the note of the last write (brief UN-U3c-1b) --------------------------------------
+TID = sd_title(0x5000)
+FILE = "/3ds-mcp/w.bin"
+DATA = b"made-up bytes " * 40
+
+
+@pytest.fixture
+def console(fake, monkeypatch):
+    """The real fake console; the checks reach it as they reach a console, through the stored target."""
+
+    def start(*options: str) -> Any:
+        item = fake("--titles", *options)
+        monkeypatch.setattr(link, "default_link_target", lambda console_id: link.LinkTarget("127.0.0.1", FAKE_KEY, item.port))
+        monkeypatch.setattr(recover, "default_link_factory", lambda target: link.Link(target, clock=WaitClock(5.0), io_timeout=10.0))
+        return item
+
+    return start
+
+
+def put_on(item: Any, data: bytes, path: str = FILE) -> None:
+    lk = open_link(item)
+    assert FsOps(lk).write(path, data).kind is link.ResultKind.OK
+    lk.close()
+
+
+def note_put(rig: Rig, data: bytes = DATA, path: str = FILE) -> None:
+    lastwrite.note_put(rig.folder, path, hashlib.sha256(data).hexdigest(), len(data))
+
+
+@pytest.mark.parametrize(("there", "outcome", "read"), [
+    (DATA, "pass", ("whole", True)),
+    (None, "pass", ("absent", True)),
+    (DATA[:100], "fail", (f"not whole; part file: {FILE}.mcp-part", False)),
+    (DATA[::-1], "fail", (f"not whole; part file: {FILE}.mcp-part", False)),
+], ids=["whole", "absent", "cut-off", "same-size"])
+def test_w1_a_put_passes_when_the_file_is_whole_or_absent(tmp_path, console, there, outcome, read):
+    """R2. Red when any answer passes, or only the size is compared."""
+    item = console()
+    if there is not None:
+        put_on(item, there)
+    rig = good(tmp_path)
+    note_put(rig)
+    latch(rig, "a put was not answered", "link_write")
+    report = rig.run()
+    assert (report.outcome, checked(report, "link_write")) == (outcome, {"file": read})
+    assert rig.fake.reboots == []
+
+
+def _unknown_note(rig: Rig) -> None:
+    note_put(rig)
+    lastwrite.note_unknown(rig.folder, lastwrite.FILE_SLOT, "a write over FTP")
+
+
+def _damaged_note(rig: Rig) -> None:
+    (rig.folder / lastwrite.LAST_WRITE_FILE).write_text("{", encoding="utf-8")
+
+
+@pytest.mark.parametrize(("note", "after", "why"), [
+    (_unknown_note, None, "not known"),
+    (lambda rig: lastwrite.begin(rig.folder), None, "no write noted"),
+    (_damaged_note, None, "no note"),
+    (None, note_put, "younger than the latch"),
+], ids=["unknown", "none-yet", "damaged", "younger"])
+def test_w2_a_note_that_does_not_fit_cannot_run(tmp_path, console, note, after, why):
+    """R2. Red when that one condition is dropped. The file is whole, so a read would pass."""
+    put_on(console(), DATA)
+    rig = good(tmp_path)
+    if note is not None:
+        note(rig)
+    latch(rig, "a put was not answered", "link_write")
+    if after is not None:
+        time.sleep(0.01)
+        after(rig)
+    report = rig.run()
+    assert (report.outcome, checked(report, "link_write")) == ("cannot_run", {"file": (why, None)})
+
+
+@pytest.mark.parametrize(("cls", "slot"), [("link_write", "file"), ("install", "title")])
+def test_w2_without_a_note_nothing_is_read(tmp_path, cls, slot):
+    """Red when a check with no note opens the link."""
+    rig = good(tmp_path)
+    latch(rig, "a write was not answered", cls)
+    report = rig.run()
+    assert (report.outcome, checked(report, cls)) == ("cannot_run", {slot: ("no note", None)})
+    untouched(rig)
+
+
+CUT = ("--title-fill", "600", "--am-scan-cap", "512")
+
+
+def _title(version: int, owned: str = ":o") -> tuple[str, str]:
+    return ("--title", f"{TID:016X}:{version}:5000{owned}")
+
+
+@pytest.mark.parametrize(("options", "outcome", "read"), [
+    (_title(3), "pass", ("new version", True)),
+    (_title(2), "pass", ("old version", True)),
+    (_title(7), "fail", ("another version", False)),
+    (_title(3, ""), "fail", ("not ours", False)),
+    ((), "cannot_run", ("absent", None)),
+    (CUT, "cannot_run", ("not in a list that is cut short", None)),
+], ids=["new", "old", "another", "not-ours", "absent", "cut-list"])
+def test_w3_an_install_passes_on_ours_at_the_new_or_the_old_version(tmp_path, console, options, outcome, read):
+    """R2. Red when absent passes, or ``truncated`` is not read."""
+    console(*options)
+    rig = good(tmp_path)
+    lastwrite.note_title(rig.folder, lastwrite.INSTALL, TID, 2, 3)
+    latch(rig, "an install was not answered", "install")
+    report = rig.run()
+    assert (report.outcome, checked(report, "install")) == (outcome, {"title": read})
+    assert rig.fake.reboots == [] and f"{TID:016X}" not in report.line().upper()
+
+
+@pytest.mark.parametrize(("options", "outcome", "read"), [
+    ((), "pass", ("absent", True)),
+    (_title(2), "pass", ("old version", True)),
+    (_title(7), "fail", ("another version", False)),
+    (CUT, "cannot_run", ("not in a list that is cut short", None)),
+], ids=["absent", "still-there", "another", "cut-list"])
+def test_w4_a_delete_passes_on_absent_or_the_old_copy(tmp_path, console, options, outcome, read):
+    """Red when it is judged as an install, or a cut list counts as absent."""
+    console(*options)
+    rig = good(tmp_path)
+    lastwrite.note_title(rig.folder, lastwrite.DELETE, TID, 2, None)
+    latch(rig, "a delete was not answered", "install")
+    report = rig.run()
+    assert (report.outcome, checked(report, "install")) == (outcome, {"title": read})
+
+
+@pytest.mark.parametrize(("bad", "outcome"), [
+    ("", "pass"), ("input", "fail"), ("title", "fail"), ("file", "fail"), ("unknown-title", "cannot_run"), ("unknown-file", "cannot_run"),
+])
+def test_w5_other_needs_the_input_the_title_and_the_file(tmp_path, console, bad, outcome):
+    """R3. Red when the input part alone passes it."""
+    put_on(console(*(_title(7) if bad == "title" else ())), DATA)
+    rig = good(tmp_path, **({"running_title": 5} if bad == "input" else {}))
+    note_put(rig, DATA[::-1] if bad == "file" else DATA)
+    lastwrite.note_title(rig.folder, lastwrite.DELETE, TID, 2, None)
+    if bad.startswith("unknown"):
+        lastwrite.note_unknown(rig.folder, bad.split("-")[1], "a write over FTP")
+    latch(rig, "something else", "other")
+    report = rig.run()
+    assert report.outcome == outcome, report.checks
+    assert len(rig.fake.reboots) == 1
+    assert {"neutral", "restart", "title", "file"} <= set(checked(report, "other"))
+
+
+def test_w5_other_passes_when_nothing_was_written_since_notes_exist(tmp_path):
+    """Red when "none yet" is not true for its part."""
+    rig = good(tmp_path)
+    lastwrite.begin(rig.folder)
+    latch(rig, "something else", "other")
+    report = rig.run()
+    assert report.outcome == "pass" and checked(report, "other")["title"] == checked(report, "other")["file"] == ("none yet", True)
+
+
+def test_w6_one_good_class_is_not_enough(tmp_path, console):
+    """Red when one passing class passes the run."""
+    put_on(console(), DATA)
+    rig = good(tmp_path, running_title=5)
+    note_put(rig)
+    latch(rig, "a put was not answered", "link_write")
+    latch(rig)
+    report = rig.run()
+    assert report.outcome == "fail" and checked(report, "link_write") == {"file": ("whole", True)}
+    assert len(rig.fake.reboots) == 1

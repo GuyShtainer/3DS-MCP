@@ -1,7 +1,8 @@
 """The automatic check of each latch class (UNATTENDED-PLAN revision 4, 3.7; ``maint`` runs them).
 
 Each check returns a list of ``Check``. A class passes only when every part is True; None means a part could not run. Nothing
-here clears a latch, parks or writes evidence. No value holds an address, a title id or a latch text.
+here clears a latch, parks or writes evidence. No value holds an address, a title id or a latch text; a path is named only for a part file a put left.
+The writes of the classes ``link_write``, ``install`` and ``other`` are read from the note of the last write (``server/lastwrite``).
 """
 
 from __future__ import annotations
@@ -12,12 +13,22 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from threeds_mcp.config import ConfigError, validate_console_id
+from threeds_mcp.files.policy import WALL_PART_SUFFIX
 from threeds_mcp.gdb import catchrecord
+from threeds_mcp.install.link_install import LinkTitles
+from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
+from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, Entry, latch_lock, read_entries
+from threeds_mcp.server.linkrun import default_link_factory
 from threeds_mcp.unattended import freeze
+
+HASH_BUDGET_S = 120.0  # the console reads the whole file back
+LIST_BUDGET_S = 30.0
 
 # the one text ``GroupBook.mirror`` writes into the other members' records
 _MIRRORED = re.compile(r"group member ([a-z0-9]+) latched in group ([a-z0-9-]+)")
@@ -42,6 +53,7 @@ class Run:
     folder_of: Callable[[str], Path]  # another console's folder
     park: str = ""  # a key of ``park.HAND_STEPS``, set by a check
     input_checks: list[Check] | None = None  # made once: one restart serves every class of the run
+    open_link: Callable[[], Any] | None = None  # a new link to this console; None: the stored key and address
 
 
 # --------------------------------------------------------------------------------------------------- input, catch_lost
@@ -158,13 +170,112 @@ def check_group(run: Run) -> list[Check]:
     return [_member_free(run, entry) for entry in run.entries if entry.cls == "group"]
 
 
+# ------------------------------------------------------------------------------------------- link_write, install, other
+def _opened(run: Run) -> Any:
+    """A new link to this console, or None when no key is stored."""
+    if run.open_link is not None:
+        return run.open_link()
+    target = link.default_link_target(run.console_id)
+    return None if target is None else default_link_factory(target)
+
+
+def _noted(run: Run, cls: str, slot: str) -> tuple[dict[str, Any] | None, str]:
+    """The slot of the note when it can speak for the latch of ``cls``, else why it cannot. It must be there, say what the
+    write was (or that there was none yet) and be no younger than the earliest latch of the class."""
+    try:
+        noted = lastwrite.read(run.directory)[slot]
+    except (OSError, ValueError):
+        return None, "no note"
+    if noted["what"] == lastwrite.UNKNOWN_WRITE:
+        return None, "not known"
+    times = [entry.time for entry in run.entries if entry.cls == cls]
+    if not times or min(times) <= 0 or not noted["t"] <= min(times):
+        return None, "younger than the latch"
+    return noted, ""
+
+
+def _file_read(run: Run, noted: dict[str, Any]) -> Check:
+    """Hash the path again. No answer from the console is a part that could not run."""
+    path, wanted = noted.get("path"), (noted.get("sha256"), noted.get("size"))
+    if not isinstance(path, str) or not isinstance(wanted[0], str) or not isinstance(wanted[1], int):
+        return Check("file", "no note", None)
+    opened = _opened(run)
+    if opened is None:
+        return Check("file", "no link", None)
+    with opened as lk:
+        got = FsOps(lk).hash(path, HASH_BUDGET_S)
+    if got.kind is link.ResultKind.OK and tuple(got.value) == wanted:  # type: ignore[arg-type]
+        return Check("file", "whole", True)
+    if got.kind is link.ResultKind.FAILED and got.code == "not_found":
+        return Check("file", "absent", True)
+    if got.kind not in (link.ResultKind.OK, link.ResultKind.FAILED):
+        return Check("file", "not read", None)
+    return Check("file", f"not whole; part file: {path}{WALL_PART_SUFFIX}", False)
+
+
+def _title_read(run: Run, noted: dict[str, Any]) -> Check:
+    """The title list again. An install that is absent proves nothing: the console does not say whether one is still pending."""
+    kind, title_id, old = noted["what"], noted.get("title_id"), noted.get("old")
+    if kind not in (lastwrite.INSTALL, lastwrite.DELETE) or not isinstance(title_id, int):
+        return Check("title", "no note", None)
+    opened = _opened(run)
+    if opened is None:
+        return Check("title", "no link", None)
+    with opened as lk:
+        got = LinkTitles(lk).list(LIST_BUDGET_S)
+    if got.kind is not link.ResultKind.OK:
+        return Check("title", "not read", None)
+    listing: Any = got.value
+    entry = listing.find(title_id)
+    if entry is None:
+        if listing.truncated:
+            return Check("title", "not in a list that is cut short", None)
+        return Check("title", "absent", True if kind == lastwrite.DELETE else None)
+    if not entry.owned:
+        return Check("title", "not ours", False)
+    if kind == lastwrite.INSTALL and entry.version == noted.get("new"):
+        return Check("title", "new version", True)
+    if old is not None and entry.version == old:
+        return Check("title", "old version", True)
+    return Check("title", "another version", False)
+
+
+def check_link_write(run: Run) -> list[Check]:
+    noted, why = _noted(run, "link_write", lastwrite.FILE_SLOT)
+    if noted is None or noted["what"] != lastwrite.PUT:
+        return [Check("file", why or "no write noted", None)]
+    return [_file_read(run, noted)]
+
+
+def check_install(run: Run) -> list[Check]:
+    noted, why = _noted(run, "install", lastwrite.TITLE_SLOT)
+    if noted is None:
+        return [Check("title", why, None)]
+    return [_title_read(run, noted)]
+
+
+def _part(run: Run, slot: str, read: Callable[[Run, dict[str, Any]], Check]) -> Check:
+    noted, why = _noted(run, "other", slot)
+    if noted is None:
+        return Check(slot, why, None)
+    if noted["what"] == lastwrite.NONE_YET:
+        return Check(slot, "none yet", True)
+    return read(run, noted)
+
+
+def check_other(run: Run) -> list[Check]:
+    """A write nobody classed: the input check (with its one restart), then both slots of the note."""
+    return [*check_input(run), _part(run, lastwrite.TITLE_SLOT, _title_read), _part(run, lastwrite.FILE_SLOT, _file_read)]
+
+
 # -------------------------------------------------------------------------------------------------------------- others
 def check_not_built(run: Run) -> list[Check]:
     return [Check("not_built", "no check for this class yet", None)]
 
 
-_RESTARTING = ("input", "catch_lost")
-_CHECKS = {"input": check_input, "catch_lost": check_input, "wireless": check_wireless, "group": check_group}
+_RESTARTING = ("input", "catch_lost", "other")
+_CHECKS = {"input": check_input, "catch_lost": check_input, "wireless": check_wireless, "group": check_group,
+           "link_write": check_link_write, "install": check_install, "other": check_other}
 
 
 def run_checks(run: Run, classes: list[str]) -> list[tuple[str, list[Check]]]:
