@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import os
 import socket
 from dataclasses import replace
@@ -312,6 +313,98 @@ def test_v7_without_a_proven_restart_it_cannot_run(tmp_path, settled, setup, val
     report = rig.run()
     assert (report.outcome, report.park) == ("cannot_run", "")
     assert checked(report)["restart"] == (value, None) and "boot_count" not in checked(report)
+
+
+# ---- V8: wireless ------------------------------------------------------------------------------------------------------
+def answer(radio_end: int | None, **kw: Any) -> Any:
+    one = status(**kw)
+    one.radio_end = radio_end
+    return one
+
+
+@pytest.mark.parametrize(("seen", "outcome", "read"), [
+    (answer(1), "pass", (1, True)),
+    (answer(0), "fail", (0, False)),
+    (answer(4), "fail", (4, False)),
+    (answer(None), "cannot_run", ("not reported", None)),
+    (None, "cannot_run", ("not reported", None)),
+], ids=["ended", "none-this-boot", "not-confirmed", "not-reported", "no-login"])
+def test_v8_wireless_passes_on_a_login_and_a_confirmed_end_only(tmp_path, seen, outcome, read):
+    rig = Rig(tmp_path, seen)
+    latch(rig, "wireless: the off was not confirmed", "wireless")
+    report = rig.run(None)  # no neutral packet is part of this class
+    assert report.outcome == outcome and checked(report, "wireless")["radio_end"] == read
+    assert rig.fake.reboots == []
+
+
+def test_v8_wireless_is_read_before_the_restart_of_another_class(tmp_path):
+    """Red when the classes run in their listed order: a restart sets ``radio_end`` to 0."""
+    rig = Rig(tmp_path, answer(1), status(), answer(0, boot=8))
+    latch(rig)
+    latch(rig, "wireless: the off was not confirmed", "wireless")
+    report = rig.run()
+    assert (report.outcome, report.classes) == ("pass", ["input", "wireless"])
+
+
+# ---- V9: group ---------------------------------------------------------------------------------------------------------
+MIRRORED = "group member o3 latched in group g-pair"
+
+
+@pytest.mark.parametrize(("own", "text", "outcome", "read"), [
+    (None, MIRRORED, "pass", ("free", True)),
+    ("input", MIRRORED, "fail", ("latched", False)),
+    ("group", MIRRORED, "pass", ("free", True)),
+    (None, "group member o3 is away", "cannot_run", ("no member named", None)),
+    (None, "group member n1 latched in group g-pair", "cannot_run", ("no member named", None)),
+    (None, "group member o3 latched in group g-else", "cannot_run", ("no member named", None)),
+    ("damaged", MIRRORED, "cannot_run", ("unreadable", None)),
+    ("no-folder", MIRRORED, "cannot_run", ("unreadable", None)),
+], ids=["free", "own-latch", "only-a-group-one", "names-no-member", "names-itself", "another-group", "damaged", "no-folder"])
+def test_v9_group_passes_when_the_named_member_holds_no_latch_of_its_own(tmp_path, own, text, outcome, read):
+    rig = Rig(tmp_path, status())
+    member = tmp_path / "o3"
+    if own != "no-folder":
+        member.mkdir()
+    if own == "damaged":
+        (member / "latch.json").write_text("{", encoding="utf-8")
+    elif own in ("input", "group"):
+        write_pending("something of its own", member, console_id="n1", gid="g-pair", cls=own)
+    latch(rig, text, "group", gid="g-pair")
+    report = rig.run(None)
+    assert report.outcome == outcome and checked(report, "group") == {"member_free": read}
+    assert rig.fake.reboots == []
+
+
+# ---- V13: the unknown list ---------------------------------------------------------------------------------------------
+def test_v13_the_ids_listed_since_the_earliest_latch(tmp_path):
+    rig = good(tmp_path)
+    latch(rig)
+    ledger = UnknownLedger(rig.folder)
+    now = time.time()
+    ledger.add("old_tool", "run1", now - 3600)
+    ledger.add("new_tool", "run1", now + 2)
+    old, new = [row["id"] for row in ledger.state().entries]
+    report = rig.run()
+    assert (report.ledger, report.ledger_ids) == ("ok", [new]) and old != new
+
+
+def test_v13_a_damaged_list_gives_no_ids_and_says_so(tmp_path):
+    rig = good(tmp_path)
+    latch(rig)
+    path = UnknownLedger(rig.folder).path
+    path.write_text("{", encoding="utf-8")
+    path.chmod(0o600)
+    report = rig.run()
+    assert (report.ledger, report.ledger_ids) == ("corrupt", [])
+
+
+def test_v13_a_latch_without_a_time_claims_no_call(tmp_path):
+    rig = good(tmp_path)
+    rig.folder.mkdir(exist_ok=True)
+    (rig.folder / "latch.json").write_text(json.dumps({"reason": "x", "serial": "s1", "class": "input"}), encoding="utf-8")
+    UnknownLedger(rig.folder).add("a_tool", "run1", time.time())
+    report = rig.run()
+    assert (report.ledger, report.ledger_ids) == ("ok", [])
 
 
 # ---- V10: a class with no check ----------------------------------------------------------------------------------------

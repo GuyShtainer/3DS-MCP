@@ -7,8 +7,10 @@ writes no evidence: the keeper does the three, with the line in hand. No address
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import json
+import math
 import os
 import socket
 import sys
@@ -35,6 +37,7 @@ from threeds_mcp.server.latchfiles import (
 from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.unattended import freeze, recover
 from threeds_mcp.unattended import policy as unattended_policy
+from threeds_mcp.run.unknowns import UnknownLedger
 
 NOT_STARTED = "not_started"  # the job would not start; exit 2. Every other outcome exits 0
 LOCK_HELD = "lock_held"  # somebody uses the console; the keeper does not count it as a failed try
@@ -172,6 +175,26 @@ def _verdict(results: list[tuple[str, list[recover.Check]]]) -> str:
     return CANNOT_RUN
 
 
+def _since(directory: Path, entries: list[Entry]) -> tuple[str, list[str]]:
+    """("ok" | "corrupt", the ids of the unknown calls listed since the earliest waiting latch). The list's times are cut
+    to the second, so the latch's time is cut too. A latch without a time says nothing about which calls are its own."""
+    state = UnknownLedger(directory).state()
+    if state.corrupt:
+        return "corrupt", []
+    earliest = min(entry.time for entry in entries)
+    if earliest <= 0:
+        return "ok", []
+    ids = []
+    for row in state.entries:
+        try:
+            when = calendar.timegm(time.strptime(row["t"], "%Y-%m-%dT%H:%M:%SZ"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if isinstance(row.get("id"), str) and when >= math.floor(earliest):
+            ids.append(row["id"])
+    return "ok", ids
+
+
 def _look(neutral: bool | None, sources: Sources, report: Report) -> None:
     """Read what waits and judge it; the caller holds the console's lock."""
     directory = sources.folder(report.console)
@@ -181,11 +204,12 @@ def _look(neutral: bool | None, sources: Sources, report: Report) -> None:
     if not entries:
         report.outcome = NONE
         return
+    report.ledger, report.ledger_ids = _since(directory, entries)
     reason, park = _persons_part(directory, entries)
     if reason:
         report.outcome, report.reason, report.park = FAIL, reason, park
         return
-    run = recover.Run(sources.parts(directory, report.console), directory, report.console, neutral)
+    run = recover.Run(sources.parts(directory, report.console), directory, report.console, neutral, entries, sources.folder)
     results = recover.run_checks(run, report.classes)
     report.checks = [{"class": cls, **asdict(check)} for cls, group in results for check in group]
     report.park = run.park
