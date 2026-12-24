@@ -549,7 +549,7 @@ class GateSession:
         await self._gate.ensure_input_armed(self)
         link = self._gate.link
         if link.due and self.spec.name not in HEALTH_TOOLS:
-            raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_ir_health (test app) or n3ds_screenshot first")
+            raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_screenshot first (n3ds_ir_health settles it too, but only in the test app with the debugger on or a person at the window)")
         await self.recheck(lease_required_s)
         place = await self._gate.check_one_way(self, steps)  # under a keeper a touch or an A needs a look; before any input
         listed = getattr(self._gate.console.guard, "lists_console", None)

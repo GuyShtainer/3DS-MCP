@@ -1,0 +1,43 @@
+# An example policy for the unattended guard. Copy it out of the repo, edit the copy, then: 3ds-mcp policy check <your copy>
+# As it stands it is refused ("expired"): the end date below has passed on purpose.
+enabled = true
+expires = 2026-12-01                 # the last day it counts; at most 90 days from the day you install it
+consoles = "every-paired"            # or a list of console ids: ["n1", "o3"]
+projects = ["/path/to/your/project"] # full paths: only a session started in one of these folders is served
+notify_command = []                  # your phone message: ["/full/path/of/program", "argument"]; the text is added at the end
+
+[titles."my-app"]                    # the app's name in its accepted manifest; one table per app
+title_ids = ["000400000F3DE7E0"]     # made up: put your own app's title id
+save_folder = ""                     # its folder on the SD card, for example "sdmc:/3ds/my-app"; "" for none
+scan_ok = []                         # what the safety scan may find; `policy check` prints the line to paste
+
+[tools]                              # ten switches, true or false
+input = true
+screens = true
+files_own = true
+install_own = false                  # true: a listed app is installed with no question, from a committed build only
+sound = false
+stereo = false
+debugger_own = false                 # stays false until its rows have passed and stand in [proofs.rows]
+wireless_off = false                 # the same
+room_mic = false
+stimuli = false
+
+[quiet_hours]
+start = "23:00"
+end = "08:00"
+
+[network]
+private_only = true
+gateway_salt = ""                    # leave both empty: `policy check` fills them in its copy
+gateway_hash = ""
+
+[latch]
+mode = "human"                       # "recover" lets the guard restart the console after an unclear result
+max_recoveries_per_day = 6
+reboot_open_app = false              # stays false until its row has passed
+
+[proofs]
+consoles = []
+
+[proofs.rows]

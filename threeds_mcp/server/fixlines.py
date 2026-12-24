@@ -192,7 +192,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.NO_STREAM: ("No stream is running; start one with n3ds_stream_start.", R_ONLY),
     Reason.START_IN_PROGRESS: ("A stream start is still connecting, so the stop sent nothing; wait a moment, then ask again.", R_ONLY),
     Reason.SCREEN_ABSENT: ("That screen is not in the stream or the record; ask for a screen it holds, or start the stream with that screen.", R_ONLY),
-    Reason.HEALTH_DUE: ("The console link was lost; run n3ds_ir_health (test app) or n3ds_screenshot first, then ask again.", R_ONLY),
+    Reason.HEALTH_DUE: ("The console link was lost; run n3ds_screenshot first, then ask again. In the test app n3ds_ir_health works too (debugger on, or a person at the window).", R_ONLY),
     # Install and send.
     Reason.TEMPLATE_MISMATCH: ("The screen does not match the saved template; look at the console, then take a new template or ask again.", R_ONLY),  # no raise site today
     Reason.CLOCK_STALE: ("The console clock is stale; let it settle or set it, then ask again.", R_ONLY),  # no raise site today

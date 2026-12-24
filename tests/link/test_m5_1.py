@@ -32,9 +32,11 @@ from threeds_mcp.link.detect import CAP_ARM
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.server.deadlines import read_budget
 from threeds_mcp.server.facade import LumaCheck
+from threeds_mcp.server.fixlines import FIX_LINES
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.linkarm import ARM_STEP_S, ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
+from threeds_mcp.server.results import Reason
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -347,6 +349,8 @@ async def test_input_off_means_arm_bit_1_and_a_health_check_is_due_and_no_input_
     r = arm_rig()
     text = await r.text("n3ds_t_press5")
     assert text.startswith("REFUSED health_due") and "n3ds_ir_health" in text, text
+    for line in (text, FIX_LINES[Reason.HEALTH_DUE][0]):  # H1: the picture first, it needs no app
+        assert line.index("n3ds_screenshot") < line.index("n3ds_ir_health"), line
     assert r.arms == [(1, False)] and r.h.rig.guard.plays == []
     assert r.byte("input") == 2
     assert r.h.gate.link.due  # the health check is owed

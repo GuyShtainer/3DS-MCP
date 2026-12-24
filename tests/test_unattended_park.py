@@ -16,6 +16,13 @@ import pytest
 from threeds_mcp.unattended import notify, park
 
 NOW = 1_800_000_000.0
+# Pressing A on a running link turns it off, so each step that sends a person to the page says which button the page shows.
+TURN_ON = "If the page says A: start the link or A: turn on, press A. If it says A: turn off, press B."
+BOOT_PAUSED = f"Open the Rosalina menu, choose MCP. {TURN_ON}"
+CONSOLE_SILENT = (
+    "The console does not answer: check that it is on, charging, and that wireless is on in the HOME menu. If it is on "
+    f"and wireless works: open the Rosalina menu, choose MCP. {TURN_ON} If it is frozen, hold POWER, then turn it on."
+)
 
 
 @pytest.fixture(autouse=True)
@@ -148,7 +155,7 @@ def test_the_notice_goes_once_phone_then_banner(tmp_path):
     run = FakeRun()
     assert notify.notify_once(tmp_path, "n1", PHONE, run=run) is True
     assert notify.notify_once(tmp_path, "n1", PHONE, run=run) is False
-    text = "3ds-mcp: console n1 parked (boot_paused). Open the Rosalina menu, choose MCP, press A."
+    text = f"3ds-mcp: console n1 parked (boot_paused). {BOOT_PAUSED}"
     assert run.calls == [
         [*PHONE, text],
         ["/usr/bin/osascript", "-e", f'display notification "{text}" with title "3ds-mcp"'],
@@ -230,3 +237,14 @@ def test_nothing_private_reaches_a_message_or_a_summary(tmp_path):
         assert not any(private in text for text in shown)
     assert "console n1 " in shown[3] and "o3" not in " ".join(shown)
     assert park.status_summary(None)["parked"] is False
+
+
+def test_no_hand_step_turns_a_running_link_off():
+    """H2. Red when: a step tells a person to press A without naming what the page shows, or holds a character that
+    breaks the osascript string of the banner."""
+    assert park.HAND_STEPS["boot_paused"] == BOOT_PAUSED
+    assert park.HAND_STEPS["console_silent"] == CONSOLE_SILENT
+    for reason, step in park.HAND_STEPS.items():
+        if "choose MCP" in step:
+            assert "If it says A: turn off, press B" in step, reason
+        assert not set(step) & set('"`\\'), reason
