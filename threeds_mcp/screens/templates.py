@@ -90,3 +90,12 @@ class TemplateStore:
         if not self.directory.is_dir():
             return []
         return sorted(p.stem for p in self.directory.glob("*.json") if NAME_RE.fullmatch(p.stem))
+
+    def strays(self) -> list[str]:
+        """The ``.json`` and ``.png`` files that are no whole template: a name ``names`` skips, or one half of the pair alone.
+        Hidden files (a leading dot) are left out."""
+        if not self.directory.is_dir():
+            return []
+        other = {".json": ".png", ".png": ".json"}
+        return sorted(p.name for p in self.directory.iterdir() if p.suffix in other and not p.name.startswith(".")
+                      and not (NAME_RE.fullmatch(p.stem) and p.with_suffix(other[p.suffix]).is_file()))

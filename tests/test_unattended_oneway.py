@@ -430,3 +430,45 @@ def test_the_built_server_holds_a_record_of_the_one_way_screens():
     wiring = build_wiring(neutral=no_neutral)
     _, gate = app.assemble_wiring(wiring, identity=IDENT)
     assert isinstance(gate.oneway, OneWay) and gate.oneway is wiring.oneway
+
+
+@pytest.mark.parametrize(("files", "pressed"), [
+    (("update notice.json", "update notice.png"), False),
+    (("system-update.png",), False),
+    ((".DS_Store", "._update-notice.json"), True),
+], ids=["a name with a space", "a picture alone", "hidden files"])  # fmt: skip
+async def test_a_stray_screen_file_stops_every_press(files, pressed):
+    """Red when the strays are not asked for: a screen a person saved badly is then pressed like any other."""
+    b = bench()
+    for name in files:
+        (b.saved / name).write_bytes(b"made up")
+    for count in (1, 2):
+        await b.show()
+        reply = await b.press()
+        if pressed:
+            assert reply.startswith("OK") and b.plays == count, reply
+        else:
+            assert reply.startswith("REFUSED") and "cannot be used" in reply and b.plays == 0, reply
+
+
+def one_block_off(base: Pixels, extra: int) -> Pixels:
+    """``base`` with one whole block 12 brighter in every value, and its first value ``extra`` more than that."""
+    rows = bytearray(base.rgb)
+    for y in range(40, 60):
+        start = (y * base.width + 40) * 3
+        rows[start : start + 60] = bytes(value + 12 for value in rows[start : start + 60])
+    rows[(40 * base.width + 40) * 3] += extra
+    return Pixels(base.width, base.height, bytes(rows))
+
+
+@pytest.mark.parametrize(("extra", "same"), [(-1, True), (1, False)], ids=["just under 12", "just over 12"])
+async def test_the_shown_screen_is_the_same_screen_up_to_the_limit_in_its_worst_block(extra, same):
+    """Red when the limit moves, or when a mean over the whole screen stands in for the worst block."""
+    b = bench()
+    await b.show()
+    b.console.lower = one_block_off(X, extra)
+    reply = await b.press()
+    if same:
+        assert reply.startswith("OK") and b.plays == 1, reply
+    else:
+        assert look_first(reply) and "changed since it was shown" in reply and b.plays == 0, reply

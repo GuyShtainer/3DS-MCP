@@ -149,6 +149,9 @@ class OneWay:
 
     def _saved(self) -> tuple[list[tuple[str, Pixels]], str | None]:
         """The saved one-way screens, and why they cannot be used (None when they can). A damaged one is never skipped."""
+        strays = self._store.strays()
+        if strays:
+            return [], f"{len(strays)} one-way screen file(s) cannot be used: a person saves it again (sitting row OW-1)"
         names = self._store.names()
         if not names:
             return [], "no one-way screen is saved for this console: a person saves them (sitting row OW-1)"
