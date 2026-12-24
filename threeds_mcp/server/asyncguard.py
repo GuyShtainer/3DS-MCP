@@ -108,6 +108,7 @@ class AsyncGuard:
         self.hosts: Mapping[str, str] = {}  # id -> host the server's slot uses; only ever turned into digests (B1), never printed
         self.expected_ids: tuple[str, ...] = ()  # the enabled ids this server serves; a protocol-2 guard fits only ("n1",)
         self._last_mode: str | None = None
+        self._hello_count = 0
         self._guard_digests: dict[str, object] = {}  # what the guard's last status said per id; ``repr=False`` is on GuardStatus, not here: nothing prints this
 
     @property
@@ -193,6 +194,12 @@ class AsyncGuard:
         return self._last_mode
 
     @property
+    def hello_count(self) -> int:
+        """The hellos the guard has accepted so far, 0 at first. A gate that sees another number knows a guard took this server
+        anew since its last call. No network."""
+        return self._hello_count
+
+    @property
     def needs_protocol_3(self) -> bool:
         """True unless the one enabled console is ``n1``: a protocol-2 guard serves that alone (B1)."""
         return tuple(self.expected_ids) not in ((), (ONE_CONSOLE_ID,))
@@ -273,6 +280,7 @@ class AsyncGuard:
             return False
         self._hello_stream = stream
         self._token = token
+        self._hello_count += 1
         return True
 
     async def confirm(self, question: str, tool: str, timeout_s: float | None = None) -> ConfirmResult:

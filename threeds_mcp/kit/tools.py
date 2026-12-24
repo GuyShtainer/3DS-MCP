@@ -22,6 +22,7 @@ from threeds_mcp.install import scan
 from threeds_mcp.kit.client import SAVE_OPS, Arming, KitClient, KitReply
 from threeds_mcp.run.effects import CODE_IPS, KIT_EFFECTS, PLUGIN, ROMFS_MOD, EffectLedger, local_file_arg
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.screens.consent import guard_words
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, ok
@@ -103,7 +104,7 @@ async def _ask_code_ips(session: Any, d: RunDeps, name: str, data: bytes) -> Non
         try:
             answer = await guard.confirm(question, "n3ds_mod_run")
             yes = getattr(answer, "yes", None) is True
-            said = "yes" if yes else (getattr(answer, "reason", "") or "no")
+            said = "yes" if yes else (guard_words(getattr(answer, "reason", "")) or "no")
         except OSError:
             said = "the guard did not answer"
     try:

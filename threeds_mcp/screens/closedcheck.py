@@ -22,6 +22,7 @@ from typing import Protocol
 
 import anyio
 
+from threeds_mcp.screens.consent import guard_words
 from threeds_mcp.screens.timing import CONFIRM_MARGIN_S, G_FRAME_GAP_MS, GDB_CALL_TIMEOUT_S
 from threeds_mcp.server.answers import NOBODY, is_unattended
 from threeds_mcp.server.facade import GdbFacade, GuardFacade
@@ -125,7 +126,7 @@ class ConfirmCheck:
             raise Refused(Reason.NEEDS_HUMAN, f"{NOBODY}, so the question cannot be answered: {self._question}")
         if answer.yes:
             return CheckResult(Verdict.YES, self.name, "confirmed by the user")
-        return CheckResult(Verdict.NO, self.name, answer.reason or "not confirmed")
+        return CheckResult(Verdict.NO, self.name, guard_words(answer.reason) or "not confirmed")
 
 
 class CameraCheck:

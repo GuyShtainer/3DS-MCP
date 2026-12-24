@@ -5,8 +5,10 @@ Each test names the change that must turn it red. Every id, path and picture her
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -14,24 +16,29 @@ import pytest
 
 from tests.fakes.guard import FakeGuard
 from tests.link.conftest import fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
-from tests.link.test_m5_1 import ArmRig, read_status
+from tests.link.test_m5_1 import ArmRig, new_link, read_status
 from tests.test_guard_server import LiveGuard, raw_request
 from tests.test_mc1b2_groups import Rig
 from tests.test_unattended_gate import FREE, keeper_guard
 from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
 from threeds_mcp.config import guard_socket_path
+from threeds_mcp.install import scan
+from threeds_mcp.kit import tools as kit_tools
+from threeds_mcp.recipes import session as recipe_session
+from threeds_mcp.screens.closedcheck import ConfirmCheck, Verdict
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.server import app, dispatch
+from threeds_mcp.server.answers import UNATTENDED_REASON
 from threeds_mcp.server.app import idle_release_tick
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.link import client as link
 from threeds_mcp.script import Step
 from threeds_mcp.server.asyncguard import AsyncGuard
-from threeds_mcp.server.facade import PlayOutcome
+from threeds_mcp.server.facade import ConfirmResult, PlayOutcome
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.machinelock import MachineLock
-from threeds_mcp.server.results import ToolResult, ok
+from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.wiring import Wiring
 
@@ -252,7 +259,7 @@ async def test_a_latch_stands_then_nothing_is_sent_and_the_lock_is_freed(fake, i
 async def test_under_a_window_nothing_is_sent(fake, isolated_env):
     """Red when the mode is not looked at."""
     r = await armed(fake, isolated_env)
-    r.h.rig.guard.last_mode = "window"
+    r.h.rig.guard.mode = "window"
     assert (await r.h.gate.let_go()).text == "machine lock released"
     assert r.arms == [ON] and not r.h.gate.lock.held
 
@@ -494,7 +501,7 @@ async def test_a_slow_release_holds_back_and_latches_no_console(isolated_env, tm
 
     for cid, disarm in (("n1", slow), ("n2", quick)):
         gate = rig.gates[cid]
-        gate.console.guard.last_mode, gate.disarm = "unattended", disarm
+        gate.console.guard.mode, gate.disarm = "unattended", disarm
         assert gate.lock.acquire() is None
     release_spec = rig.d.slots["n1"].registry.spec("n3ds_release")
     monkeypatch.setattr(dispatch, "FAN_GRACE_S", 0.1 - release_spec.budget_for({}).deadline_s)  # the bound is 0.1 s
@@ -509,7 +516,7 @@ async def test_a_release_that_waits_for_a_worker_thread_latches_nothing(isolated
     rig = Rig(tmp_path, ids=("n1", "n2"))
     for cid in ("n1", "n2"):
         gate = rig.gates[cid]
-        gate.console.guard.last_mode, gate.disarm = "unattended", lambda budget_s: None
+        gate.console.guard.mode, gate.disarm = "unattended", lambda budget_s: None
         assert gate.lock.acquire() is None
     release_spec = rig.d.slots["n1"].registry.spec("n3ds_release")
     monkeypatch.setattr(dispatch, "FAN_GRACE_S", 0.1 - release_spec.budget_for({}).deadline_s)  # the bound is 0.1 s
@@ -526,3 +533,155 @@ async def test_a_release_that_waits_for_a_worker_thread_latches_nothing(isolated
         threads.release_on_behalf_of(other)
     assert got[0].cls.value == "OK", got[0].text
     assert [rig.gates[c].latch_reason() for c in ("n1", "n2")] == [None, None]
+
+
+# ---- who is there at a release ------------------------------------------------------
+
+
+def last_mode_follows(guard: FakeGuard) -> None:
+    """As ``AsyncGuard``: ``last_mode`` is what the last answered status said."""
+    real = guard.status
+
+    async def status():
+        said_now = await real()
+        if said_now.reachable:
+            guard.last_mode = said_now.mode
+        return said_now
+
+    guard.status = status
+
+
+async def armed_under(fake, isolated_env, mode: str) -> ArmRig:
+    """``armed`` under ``mode``, with a guard whose ``last_mode`` is that mode after the press."""
+    r = keeper_rig(fake, isolated_env)
+    guard = r.h.rig.guard
+    guard.mode, guard.lease_s = mode, 3600.0
+    last_mode_follows(guard)
+    await r.text("n3ds_t_press5")
+    assert r.arms == [ON] and r.byte("input") == 2 and guard.last_mode == mode
+    return r
+
+
+async def at_exit(r: ArmRig) -> None:
+    slot = SimpleNamespace(gate=r.h.gate, console_id="n1", wiring=SimpleNamespace(shutdown_disarm=r.h.gate.disarm))
+    await app._disarm_at_exit(r.h.rig.guard, slot, app.EXIT_DISARM_EACH_S)  # noqa: SLF001
+
+
+async def by_tool(r: ArmRig) -> None:
+    assert (await r.text("n3ds_release")).startswith("OK")
+
+
+async def by_idle_tick(r: ArmRig) -> None:
+    r.h.gate.lock._last_used -= LOCK_IDLE_RELEASE_S + 1  # noqa: SLF001
+    await idle_release_tick(r.h.gate)
+
+
+RELEASES = pytest.mark.parametrize("release_by", [by_tool, by_idle_tick, at_exit])
+
+
+@RELEASES
+async def test_a_window_closed_before_the_release_still_disarms(fake, isolated_env, release_by):
+    """Red when ``last_mode`` is read in place of the guard's answer."""
+    r = await armed_under(fake, isolated_env, "window")
+    r.h.rig.guard.mode = "unattended"
+    await release_by(r)
+    assert r.arms == [ON, OFF] and r.byte("input") == 0
+
+
+@RELEASES
+async def test_a_window_opened_before_the_release_is_sent_nothing(fake, isolated_env, release_by):
+    """The keeper gave way. Red when ``last_mode`` is read in place of the guard's answer."""
+    r = await armed_under(fake, isolated_env, "unattended")
+    r.h.rig.guard.mode = "window"
+    await release_by(r)
+    assert r.arms == [ON] and r.byte("input") == 2
+
+
+async def test_a_guard_that_is_gone_is_taken_by_its_last_mode(fake, isolated_env):
+    """Red when an unreachable guard reads as a window."""
+    r = await armed_under(fake, isolated_env, "unattended")
+    r.h.rig.guard.reachable = False
+    await by_tool(r)
+    assert r.arms == [ON, OFF] and r.byte("input") == 0
+
+
+@pytest.mark.parametrize(("when", "release_by"), [("status", by_tool), ("mutex", by_tool), ("status", at_exit)])
+async def test_a_lock_that_went_during_the_question_is_sent_nothing(fake, isolated_env, when, release_by):
+    """Red when the lock is not looked at again: after the status (``status``), or once the mutex is held (``mutex``)."""
+    r = await armed_under(fake, isolated_env, "unattended")
+    guard, gate = r.h.rig.guard, r.h.gate
+    real_status, real_mutex = guard.status, gate.idle_catch_guard
+
+    async def status_then_free():
+        answer = await real_status()
+        gate.lock.release()
+        return answer
+
+    @contextlib.asynccontextmanager
+    async def free_then_mutex():
+        async with real_mutex() as free:
+            gate.lock.release()
+            yield free
+
+    if when == "status":
+        guard.status = status_then_free
+    else:
+        gate.idle_catch_guard = free_then_mutex
+    await release_by(r)
+    assert r.arms == [ON] and not gate.lock.held
+
+
+async def test_a_press_after_another_session_reads_status_and_arms_anew(fake, isolated_env):
+    """Red when a new lock leaves the remembered STATUS: the press would count on an input byte another session cleared."""
+    r = await armed_under(fake, isolated_env, "window")
+    r.runner.routes.note_status(read_status(r.fake))
+    assert r.runner.routes.recent_input_arm() == 2
+    await by_tool(r)
+    with new_link(r.fake, neutral=r.neutral) as other:  # the other session's DISARM: nothing of it reaches this server's memory
+        other.arm(1, disarm=True, budget_s=5.0)
+    assert r.arms == [ON] and r.byte("input") == 0
+    await r.text("n3ds_t_press5")
+    assert r.arms == [ON, ON] and r.byte("input") == 2
+
+
+# ---- a guard that failed is not a person's no ----------------------------------------
+
+
+async def kit_words(guard) -> str:
+    logged: list[tuple] = []
+    deps = SimpleNamespace(guard_of=lambda session: guard, log=SimpleNamespace(append=lambda *line: logged.append(line)))
+    with pytest.raises(Refused) as caught:
+        await kit_tools._ask_code_ips(None, deps, "app", b"made up")  # noqa: SLF001
+    assert caught.value.reason is Reason.KIT_REFUSED
+    return f"{caught.value} | {logged[0][-1]}"
+
+
+async def scan_words(guard) -> str:
+    logged: list[tuple] = []
+    log = SimpleNamespace(append=lambda *line: logged.append(line))
+    assert await scan.approve([scan.Hit("service", "am:u", "made up")], "a.3dsx", guard, log=log) is False
+    return logged[0][-1]
+
+
+async def recipe_words(guard) -> str:
+    yes, why = await recipe_session.make_asker(guard)("made up?", 5.0)
+    assert yes is False
+    return why
+
+
+async def closed_words(guard) -> str:
+    got = await ConfirmCheck(guard, in_macro=True).check("t")  # outside the macro nobody asked is a refusal
+    assert got.verdict is Verdict.NO
+    return got.detail
+
+
+@pytest.mark.parametrize("words", [kit_words, scan_words, recipe_words, closed_words])
+async def test_a_guard_that_failed_is_not_worded_as_a_no(words):
+    """Red when the text of this place does not ask ``guard_error``, or words the keeper's answer as a failure."""
+    failed_guard = SimpleNamespace(confirm=AsyncMock(return_value=ConfirmResult(False, "guard unreachable: made up")))
+    person = SimpleNamespace(confirm=AsyncMock(return_value=ConfirmResult(False, "no")))
+    assert "the guard did not answer" in await words(failed_guard)
+    said_no = await words(person)
+    assert "no" in said_no and "did not answer" not in said_no
+    keeper = SimpleNamespace(confirm=AsyncMock(return_value=ConfirmResult(False, UNATTENDED_REASON)))
+    assert "did not answer" not in await words(keeper)

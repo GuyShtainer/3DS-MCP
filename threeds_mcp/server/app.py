@@ -31,7 +31,7 @@ from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.server.facade import Console
-from threeds_mcp.server.gate import Gate, ServerIdentity
+from threeds_mcp.server.gate import Gate, ServerIdentity, keeper_now
 from threeds_mcp.server.groupslots import group_spec
 from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.linkwatch import LinkWatch
@@ -201,9 +201,19 @@ async def _prepare_slot(slot: Any) -> None:
 
 async def _disarm_at_exit(guard: AsyncGuard, slot: Any, budget_s: float) -> None:
     """With nobody at the window, stop what the link armed on a console this server holds the lock of. At a latch nothing is
-    sent: what stands there is evidence, and an app may be standing still."""
-    if guard.last_mode != "unattended" or not slot.gate.lock.held or slot.gate.latch_reason() is not None:
+    sent: what stands there is evidence, and an app may be standing still. The guard is asked who is there now, and the time
+    that takes counts against ``budget_s``."""
+
+    def ours() -> bool:
+        return slot.gate.lock.held and slot.gate.latch_reason() is None
+
+    if not ours():
         return
+    if budget_s > 0:
+        asked = time.monotonic()
+        if not await keeper_now(guard) or not ours():  # ``ours`` again: the idle tick may have let go meanwhile
+            return
+        budget_s -= time.monotonic() - asked
     if budget_s <= 0:
         LOG.warning("console %s: exit DISARM skipped, the time for it is used up", slot.console_id)
         return

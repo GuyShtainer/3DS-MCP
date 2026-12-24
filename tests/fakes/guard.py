@@ -36,6 +36,7 @@ class FakeGuard:
         self.aborts = 0                     # probe_fakes: `aborts`
         self.hellos: list[tuple[int, str, str]] = []
         self.hello_binds = True             # does a hello bind this client?
+        self.hello_count = 0                # the accepted hellos, as AsyncGuard counts them (``hellos`` lists every try)
         self.latch_calls: list[str] = []
         self.pending: list[str] = []
         self.latch_ids: list[str] = []
@@ -65,6 +66,7 @@ class FakeGuard:
             return False
         if self.hello_binds:
             self.bound = True
+            self.hello_count += 1
         return self.hello_binds
 
     async def play(self, script: Sequence[Step]) -> PlayOutcome:

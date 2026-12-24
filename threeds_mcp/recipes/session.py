@@ -46,6 +46,7 @@ from threeds_mcp.reset_to import ProfileError, load_profile
 from threeds_mcp.run import evidence as run_evidence
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.run.results import ResultsContext
+from threeds_mcp.screens.consent import guard_words
 from threeds_mcp.screens.templates import TemplateStore
 from threeds_mcp.server.facade import Console, GuardFacade
 from threeds_mcp.server.results import Reason
@@ -106,7 +107,7 @@ def make_asker(guard: GuardFacade) -> Callable[[str, float], Any]:
 
     async def ask(question: str, timeout_s: float) -> tuple[bool, str]:
         answer = await guard.confirm(question, "n3ds_recipe_next", timeout_s=timeout_s)
-        return answer.yes, answer.reason
+        return answer.yes, guard_words(answer.reason)
 
     return ask
 

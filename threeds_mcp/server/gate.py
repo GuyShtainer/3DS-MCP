@@ -230,6 +230,15 @@ class CallInfo:
         self.sent_ms.extend(round(shift + ms, 1) for ms in outcome.sent_ms)
 
 
+async def keeper_now(guard: Any) -> bool:
+    """True when nobody is at the window now: the guard is asked. Only one that does not answer is taken by the mode it said
+    last, so a guard that is gone does not read as a window."""
+    status = await guard.status()
+    if status.reachable:
+        return status.unattended
+    return getattr(guard, "last_mode", None) == "unattended"
+
+
 def _lock_held_text(holder: LockHolder) -> str:
     """Who holds the machine lock and, when the holder's last use is known, about when it frees by itself."""
     text = f"held by pid {holder.pid} in {holder.session_dir}"
@@ -473,6 +482,7 @@ class GateSession:
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
                 raise Refused(Reason.GUARD_NOT_BOUND, f"press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
+        self._gate._after_new_hello()  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
         self.unattended = status.unattended
         if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
             return status
@@ -673,6 +683,7 @@ class Gate:
         self._not_registered_hint = not_registered_hint  # step 1: why a tool is missing (the tool group), or None
         self._lock = lock or MachineLock(self.directory)
         self._lock_generation = self._lock.generation  # another value later: the lock was away (``_after_new_lock``)
+        self._hello_count = 0  # the guard's ``hello_count`` this gate saw last (``_after_new_hello``)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
         self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
@@ -1093,6 +1104,17 @@ class Gate:
                 return self._finish(refused(Reason.INTERNAL, text))
         self._lock_generation = generation
         return None
+
+    def _after_new_hello(self) -> None:
+        """Run with the status bound, before the call's one-way check. A hello since this gate last looked means the guard took
+        this server anew: a keeper came back, so a person may have been at the window (and pressed HOME): what this server saw
+        on the console no longer counts. A guard without a count (a stand-in) counts as 0."""
+        count = getattr(self.console.guard, "hello_count", 0)
+        if count == self._hello_count:
+            return
+        self._hello_count = count
+        if self.oneway is not None:
+            self.oneway.forget()
 
     async def _guarded(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.
@@ -1650,10 +1672,13 @@ class Gate:
         return ok("machine lock released")
 
     async def let_go(self) -> ToolResult:
-        """Free the machine lock the one way: with nobody at the window (the guard's last mode is ``unattended``), first stop what
+        """Free the machine lock the one way: with nobody at the window (``keeper_now``: the guard is asked), first stop what
         the link armed, so a console this server leaves does not listen on. Answers as ``release_lock`` does; it is OK also when
         the DISARM failed (its text joins the answer). With a latch nothing is sent. It never waits for a tool."""
-        if self.busy or self.pin() is not None or self.disarm is None or not self._keeper() or not self._lock.held:
+        keeper = False
+        if self.disarm is not None and self._lock.held:  # asked first: nothing awaited lies between the checks below and the guard
+            keeper = await keeper_now(self.console.guard)
+        if self.busy or self.pin() is not None or self.disarm is None or not keeper or not self._lock.held:
             return self.release_lock()
         async with self.idle_catch_guard() as free:
             if not free:
@@ -1662,6 +1687,8 @@ class Gate:
                 return self._busy_refusal()
             if (refusal := self._pin_refusal()) is not None:
                 return refusal
+            if not self._lock.held:  # gone while the mutex was taken: no DISARM for a console that is no longer ours
+                return self._release_unless_pinned()
             did = await self._disarm_before_release(self.disarm)
             released = self._release_unless_pinned()
         if did is None or released.cls is not ResultClass.OK:

@@ -114,7 +114,7 @@ class Bench:
         return len(self.h.rig.guard.plays)
 
 
-def bench(guard: FakeGuard | None = None, *, save: bool = True, load=None) -> Bench:
+def bench(guard: FakeGuard | None = None, *, save: bool = True, load=None, console_id: str = "n1") -> Bench:
     """The real gate and a real ``OneWay``; the tools carry our bodies, the switch table lets everything pass."""
     script: list[Step] = []
     console, now = FakeConsole(), [1000.0]
@@ -138,14 +138,15 @@ def bench(guard: FakeGuard | None = None, *, save: bool = True, load=None) -> Be
 
     for name, body in (("n3ds_t_script", t_script), ("n3ds_screen", screen), ("n3ds_launch", launch), ("n3ds_recipe_next", recipe_next)):
         specs[name] = ToolSpec(name, body, Kind.CONSOLE, f"test {name}", play_budget([100]))
-    directory = state_dir()
+    directory = state_dir() if console_id == "n1" else state_dir() / "consoles" / console_id
+    directory.mkdir(parents=True, exist_ok=True)
     saved = directory / "oneway"
     if save:
         TemplateStore(saved).save("update-notice", "bottom", Region(0, 0, 320, 240), ONE_WAY)
     rig = make_rig(loaded(directory, CALIBRATED), fence_allow_all=True)
     rig.console.guard = rig.guard = guard or keeper_guard()
     registry, gate = assemble(rig.console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=list(specs.values()),
-                              directory=directory, console_id="n1")  # fmt: skip
+                              directory=directory, console_id=console_id)  # fmt: skip
     gate.bind_validator(registry.validate_args)
     passes = {"check.return_value": None, "check_switch.return_value": None}
     gate.switches = MagicMock(first_setup=AsyncMock(return_value=None), check_combo=AsyncMock(return_value=None), **passes)
@@ -472,3 +473,50 @@ async def test_the_shown_screen_is_the_same_screen_up_to_the_limit_in_its_worst_
         assert reply.startswith("OK") and b.plays == 1, reply
     else:
         assert look_first(reply) and "changed since it was shown" in reply and b.plays == 0, reply
+
+
+# ---- a person was at the window (a new hello) ---------------------------------------
+
+
+def window_came_and_went(guard: FakeGuard) -> None:
+    """The window took over and closed again, with no call in between: the keeper that returns knows no client."""
+    guard.mode = "window"
+    guard.mode, guard.bound = "unattended", False
+
+
+async def test_a_window_that_came_and_went_ends_what_was_seen():
+    """Red when a new hello does not make ``oneway`` forget."""
+    b = bench()
+    await arrive(b)
+    assert (await b.press()).startswith("OK") and b.plays == 1
+    window_came_and_went(b.h.rig.guard)
+    b.console.lower = ONE_WAY
+    reply = await b.press(TOUCH)
+    assert reply.startswith("REFUSED one_way_screen") and b.plays == 1, reply
+
+
+async def test_a_hello_made_for_one_console_ends_what_the_other_saw():
+    """One guard, two consoles. Red when the forget stands at the hello: ``n1`` makes it, and ``o3`` still believes its app."""
+    guard = keeper_guard(refused={"n1": "", "o3": ""})
+    guard.parks["o3"] = dict(guard.parks["n1"])
+    n1, o3 = bench(guard), bench(guard, console_id="o3")
+    await arrive(o3)
+    assert (await o3.press()).startswith("OK") and o3.plays == 1
+    window_came_and_went(guard)
+    await n1.show()
+    assert guard.bound and guard.hello_count == 1
+    o3.console.lower = ONE_WAY
+    reply = await o3.press(TOUCH)
+    assert reply.startswith("REFUSED one_way_screen") and o3.plays == 1, reply
+
+
+async def test_a_look_after_the_window_serves_the_press():
+    """Red when every call forgets: it throws away the picture the agent was just shown."""
+    b = bench()
+    await arrive(b)
+    assert (await b.press()).startswith("OK")
+    window_came_and_went(b.h.rig.guard)
+    b.console.title = 0  # no app is proven in front: only the look can serve the press
+    await b.show()
+    reply = await b.press()
+    assert reply.startswith("OK") and b.plays == 2, reply

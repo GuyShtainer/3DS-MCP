@@ -17,7 +17,7 @@ from typing import Any
 
 from threeds_mcp.config import state_dir
 from threeds_mcp.run.transcript import RecordError
-from threeds_mcp.server.answers import NOBODY, is_unattended
+from threeds_mcp.server.answers import NOBODY, UNATTENDED_REASON, is_unattended
 from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.unattended.policy import Policy, PolicyError, allows, in_quiet_hours, load_installed
@@ -108,6 +108,14 @@ HUMAN_REASONS = ("", "no", "timeout", "client gone")  # the guard's own words fo
 def guard_error(reason: str) -> bool:
     """True when ``reason`` is a failure of the guard (a socket error, an unbound client) and not a person's answer."""
     return reason not in HUMAN_REASONS and not reason.startswith("key ")
+
+
+def guard_words(reason: str) -> str:
+    """``reason`` for a refusal's text: a failure of the guard is named as one, so nobody reads it as a person's no. A
+    person's answer and ``unattended`` (nobody was asked) come back as they are."""
+    if reason == UNATTENDED_REASON or not guard_error(reason):
+        return reason
+    return f"the guard did not answer ({reason})"
 
 
 # ---- under a keeper the policy stands in for the person's yes ----------------------------------------------------------
