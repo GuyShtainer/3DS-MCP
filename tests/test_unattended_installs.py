@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,11 +34,13 @@ from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.link import client as link
 from threeds_mcp.link.detect import CAP_ARM
 from threeds_mcp.server.facade import ConfirmResult
+from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.standing.log import StandingLog
 from threeds_mcp.unattended import installs
 from threeds_mcp.unattended import policy as pol
+from threeds_mcp.unattended.toolswitch import SwitchBoard
 
 pytestmark = pytest.mark.anyio
 
@@ -411,6 +414,77 @@ async def test_win_with_a_window_the_question_and_its_words_are_as_before(make, 
     [(question, tool)] = t.rig.guard.confirms
     assert tool == "n3ds_title_install" and question.startswith(f"Install app1 ({TID_TEXT}) through the link?")
     assert question.endswith("Install? y/N") and t.confirms.has("link", "digest-app1", TID) and t.lines() == []
+
+
+# ---- the real check: the switch board and the delete setting read over the link -----------------------------------------------
+@pytest.fixture
+def real_check(make, monkeypatch):
+    """A rig whose gate asks a real ``SwitchBoard``, which reads the delete setting through the real reader."""
+    module = sys.modules[__name__]
+    runners: list[LinkRunner] = []
+    reads: list[str | None] = []  # one entry per STATUS asked for by the reader
+    inside: list[bool] = []
+    real_tools, real_setting, real_status = build_link_title_tools, ArmLink.delete_setting, link.LinkClient.status_info
+
+    def tools(runner, *args, **kw):
+        runners.append(runner)
+        return real_tools(runner, *args, **kw)
+
+    def status_info(client, *args, **kw):
+        got = real_status(client, *args, **kw)
+        if inside:
+            reads.append(got.delete_setting)
+        return got
+
+    async def delete_setting(arm, session):
+        inside.append(True)
+        try:
+            return await real_setting(arm, session)
+        finally:
+            inside.clear()
+
+    monkeypatch.setattr(module, "build_link_title_tools", tools)
+    monkeypatch.setattr(module, "CAP_ARM", 60)  # the rig leaves ARM out of the capabilities; the reader needs it
+    monkeypatch.setattr(link.LinkClient, "status_info", status_info)
+    monkeypatch.setattr(ArmLink, "delete_setting", delete_setting)
+
+    def build(*options) -> Rig:
+        t = make("--arm", *options)
+        gate = t.rig.harness.gate
+        gate.switches = SwitchBoard(lambda: t.policy, {"app1": TID_TEXT}.get)
+        gate.arm_link = ArmLink(runners[-1])
+        return t
+
+    return SimpleNamespace(build=build, reads=reads)
+
+
+async def test_c1r_the_real_check_reads_the_setting_once_and_installs(real_check, sent):
+    """Red when the reader answers without asking the console."""
+    t = real_check.build("--delete-setting", "1")
+    text = await t.install(t.build())
+    assert text.startswith("OK"), text
+    assert real_check.reads == ["own"] and sent.calls == [("install", 1)]
+
+
+@pytest.mark.parametrize("tool", ["install", "delete"])
+@pytest.mark.parametrize("setting", ["0", "1", "2", "unreadable"])
+async def test_first_setup_only_the_delete_setting_own_lets_an_install_or_a_delete_go_on(real_check, sent, monkeypatch, tool, setting):
+    """Red when another value counts as own, or a setting that cannot be read lets the call go on."""
+    held = () if tool == "install" else ("--title", OWNED)
+    t = real_check.build("--delete-setting", "1" if setting == "unreadable" else setting, *held)
+    if setting == "unreadable":
+
+        async def nothing(session):
+            return None
+
+        monkeypatch.setattr(t.rig.harness.gate.arm_link, "delete_setting", nothing)
+    text = await (t.install(t.build()) if tool == "install" else t.delete())
+    if setting == "1":
+        assert text.startswith("OK") and [name for name, _ in sent.calls] == [tool], text
+    else:
+        assert refused(text, "first_setup_missing") and "delete setting" in text, text
+        assert sent.calls == [] and t.lines() == []
+        assert (t.installed() is None) == (tool == "install")
 
 
 # ---- the wiring -------------------------------------------------------------------------------------------------------------
