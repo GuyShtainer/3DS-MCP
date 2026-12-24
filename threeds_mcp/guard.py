@@ -102,6 +102,9 @@ TAKEOVER_S = 3.0  # how long a window waits for the keeper to free the socket
 LEASE_MIN_MINUTES = 1
 LEASE_MAX_MINUTES = 120
 MAX_REQUEST_BYTES = 1 << 20
+NOT_SENT_REASON = "a packet could not be sent"
+ACCEPT_RETRY_S = 0.1  # after an accept that failed
+SECOND_REASON_WAIT_S = 0.05  # of latch.lock, held while the engine lock is: more would stop every console's ticks
 _EPS = 1e-9
 
 PROTOCOL = 3  # 3: one engine per console, ops that name an id, the host digest (MULTI-CONSOLE 2.6); 2 had one console
@@ -149,6 +152,8 @@ class _Play:
     finished: threading.Event = field(default_factory=threading.Event)
     console_id: str = ONE_CONSOLE_ID
     owner: int | None = None  # keeper mode: the token of the client that asked for it
+    step_left: bool = False  # a packet of the current step left the Mac
+    failing_since: float | None = None  # engine clock of the first of the failed sends in a row
 
 
 @dataclass(frozen=True)
@@ -317,6 +322,8 @@ class GuardEngine:
         self._latch_serial = ""  # of the guard's own record
         self._latch_cls = OTHER_CLASS
         self._unrecorded = False  # an event did not reach the disk: what is there is not all that happened
+        self._own_unwritten = False  # the last write of latch.json failed
+        self._owed: dict[str, str] = {}  # {second reason: class} that did not reach latch-pending.json
         self._hello: dict[int, Client] = {}
         self._bound: Client | None = None
         self._enforcing = False  # phase0 only, sticky: set by the first hello
@@ -366,14 +373,17 @@ class GuardEngine:
     def _note(self, text: str) -> None:
         self.actions.append(text)
 
-    def _send(self, packet: bytes) -> None:
+    def _send(self, packet: bytes) -> bool:
+        """Send one packet; return whether it left."""
         try:
             self._send_raw(packet)
             self.packets_sent += 1
+            return True
         except OSError as exc:  # never silent: shown in status and in the action log
             self.send_errors += 1
             hint = HOST_UNREACHABLE_HINT if exc.errno == errno.EHOSTUNREACH else ""
             self._note(f"SEND ERROR: {exc}{hint}")
+            return False
 
     def _start_tail(self) -> None:
         self._tail_left = TAIL_PACKETS
@@ -424,9 +434,44 @@ class GuardEngine:
                 os.fsync(handle.fileno())
             os.replace(temp, self.state / LATCH_FILE)
         except OSError as exc:
+            self._own_unwritten = True
             self._note(f"LATCH NOT PERSISTED: {exc}")
             return False
+        self._own_unwritten = False
         return True
+
+    def _own_owed(self) -> bool:
+        """Latched, and latch.json does not hold the record of memory."""
+        return self._latched and (self._own_unwritten or not os.path.lexists(self.state / LATCH_FILE))
+
+    def _write_second(self, text: str, cls: str) -> bool:
+        """Append a second reason to latch-pending.json without waiting long (the caller holds the engine lock); one that did
+        not get there is owed."""
+        try:
+            write_pending(text, self.state, console_id=self.console_id, cls=cls, lock_wait_s=SECOND_REASON_WAIT_S)
+        except OSError as exc:
+            self._unrecorded = True
+            self._owed[text] = stricter_class(self._owed.get(text, cls), cls)
+            self._note(f"LATCH REASON NOT PERSISTED: {exc}")
+            return False
+        self._owed.pop(text, None)
+        return True
+
+    def save_latch(self) -> bool:
+        """Write again what of this console's latch is not on disk; True when nothing is owed. The record keeps its serial and
+        class: a retry is not a new event."""
+        with self._lock:
+            if self._own_owed():
+                self._persist_latch()
+            for text, cls in list(self._owed.items()):
+                self._write_second(text, cls)
+            return not (self._own_owed() or self._owed)
+
+    def owed_reasons(self) -> list[tuple[str, str]]:
+        """``(reason, class)`` of each reason that is not on disk, the guard's own record first."""
+        with self._lock:
+            own = [(self._latch_reason, self._latch_cls)] if self._own_owed() else []
+            return own + list(self._owed.items())
 
     def set_latch(self, reason: str, cls: str = OTHER_CLASS) -> bool:
         """Latch and persist; return whether the reason reached the disk. ``cls`` is the latch class (``latchfiles.CLASSES``).
@@ -449,11 +494,7 @@ class GuardEngine:
                 self._latch_cls = stricter_class(self._latch_cls, cls)
                 return self._persist_event()
             persisted = self._persist_latch()
-            try:
-                write_pending(text, self.state, console_id=self.console_id, cls=cls)
-            except OSError as exc:
-                self._unrecorded = True
-                self._note(f"LATCH REASON NOT PERSISTED: {exc}")
+            if not self._write_second(text, cls):
                 return False
             self._note(f"LATCHED (another reason): {text}")
             return persisted
@@ -513,7 +554,8 @@ class GuardEngine:
         if self._latched:
             self._note("latch NOT fully cleared: a reason arrived after the list was shown")
             return False
-        self._unrecorded = False
+        self._unrecorded = self._own_unwritten = False
+        self._owed.clear()
         self._note("latch cleared")
         return True
 
@@ -1037,15 +1079,21 @@ class GuardEngine:
             return True
 
     def abort_and_latch(self, reason: str) -> list[str]:
-        """In one locked section: abort every script that is playing, send neutral, and latch exactly those consoles;
-        return their ids. A console with no script is left alone."""
+        """In one locked section: abort every script that is playing, send neutral, and latch those of which a packet was
+        sent or tried; return the latched ids. A console with no script is left alone."""
         with self._lock:
             playing = [engine for engine in self.all_engines() if engine._play is not None]
-            for engine in playing:
-                engine._abort_own(reason)
-            for engine in playing:
-                engine.set_latch(reason, cls="input")
-            return [engine.console_id for engine in playing]
+            return [engine.console_id for engine in playing if engine._abort_latch_own(reason)]
+
+    def _abort_latch_own(self, reason: str) -> bool:
+        """Abort this console's play and latch it (class ``input``); no latch for a play of which no packet was tried."""
+        with self._lock:
+            play = self._play
+            self._abort_own(reason)
+            if play is None or play.next_tick == 0:
+                return False
+            self.set_latch(reason, cls="input")
+            return True
 
     def close_if_idle(self) -> bool:
         """In one locked section: mark every console's engine closing and return True when none plays; else return False
@@ -1160,8 +1208,11 @@ class GuardEngine:
                     play.sent_ms.append(now * 1000.0)
                 if self._closed or self._play is not play:  # a handler ran in the meantime
                     return
-                self._send(play.packets[play.next_tick])
+                sent = self._send(play.packets[play.next_tick])
                 play.next_tick += 1
+                if self._play is play and self._not_sent(play, sent, now):
+                    self._end_unsent()
+                    return
                 if play.next_tick >= len(play.packets):
                     self._finish(play, "done")
                     self._start_tail()  # neutral on the next tick, then every 250 ms
@@ -1174,6 +1225,29 @@ class GuardEngine:
                     self._tail_next_at = now + TAIL_INTERVAL_S
                 else:  # keep the cadence, but never burst to catch up after a stall
                     self._tail_next_at = max(self._tail_next_at + TAIL_INTERVAL_S, now)
+
+    @staticmethod
+    def _not_sent(play: _Play, sent: bool, now: float) -> bool:
+        """Whether the console may not have seen the script, after the send of packet ``next_tick - 1``: a step got no packet
+        out, the sends have failed for ``STALL_S``, or the script's last packet failed. One lost packet inside a step is not
+        that: the same state goes out again."""
+        if sent:
+            play.step_left, play.failing_since = True, None
+        elif play.failing_since is None:
+            play.failing_since = now
+        last = play.next_tick >= len(play.packets)
+        step_over = last or play.next_tick in play.step_starts
+        lost = step_over and not play.step_left
+        if step_over:
+            play.step_left = False
+        return not sent and (lost or last or now - play.failing_since >= STALL_S - _EPS)
+
+    def _end_unsent(self) -> None:
+        """Abort this console's play; with no person at the keeper it is latched too, as after a sleep in a play."""
+        if self.root.rules is None:
+            self._abort_own(NOT_SENT_REASON)
+        else:
+            self._abort_latch_own(NOT_SENT_REASON)
 
     # -- status ------------------------------------------------------------------
     def status(self, peer: int | None = None) -> dict[str, Any]:
@@ -1778,6 +1852,10 @@ class GuardServer:
         self._thread = threading.Thread(target=self._serve, name="guard-socket", daemon=True)
         self._thread.start()
 
+    def listening(self) -> bool:
+        """True while the socket thread lives."""
+        return self._thread is not None and self._thread.is_alive()
+
     def close(self) -> None:
         """Stop serving, close every open client connection (a client must not think it is still bound), and
         remove the socket file."""
@@ -1809,8 +1887,9 @@ class GuardServer:
                 conn, _ = self._sock.accept()
             except TimeoutError:
                 continue
-            except OSError:
-                return
+            except OSError:  # out of descriptors, or the like: go on, or nobody could reach the guard again
+                self._closing.wait(ACCEPT_RETRY_S)
+                continue
             with self._conns_lock:
                 self._conns.add(conn)
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()

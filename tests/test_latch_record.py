@@ -343,6 +343,7 @@ def test_an_abort_latches_class_input(keeper):
     client = keeper.engine.register_hello(100, "3ds-mcp serve", "KQZT", Peer(100, os.getuid(), "/"))
     play, error = keeper.engine.play_for(100, client.secret, press("A"), "o3", host_digest("o3", HOSTS["o3"]))
     assert play is not None, error
+    keeper.engine.tick()  # a play of which nothing was sent is aborted but not latched
     assert keeper.engine.abort_and_latch("slept") == ["o3"]
     assert record(keeper.o3)["class"] == "input"
 

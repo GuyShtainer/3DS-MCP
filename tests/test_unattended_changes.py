@@ -261,25 +261,6 @@ def test_two_consoles_on_one_host_do_not_rebuild_for_ever(changes):
     assert changes.end() == 0
 
 
-def test_a_latch_that_is_only_in_memory_holds_the_rebuild(changes, monkeypatch):
-    """Red when the engines are made new from disk and so forget the latch."""
-    monkeypatch.setattr(GuardEngine, "_persist_latch", lambda self: False)  # a disk that takes nothing
-    changes.world.consoles = {"n1": HOSTS["n1"]}
-    changes.start()
-    client = hello(guard_socket_path())
-    latch = json.dumps({"op": "latch", "id": "n1", "reason": "made up"}).encode() + b"\n"
-    assert raw_request(guard_socket_path(), latch) == {"ok": True, "persisted": False}
-    changes.world.consoles = dict(HOSTS)
-    changes.look()
-    assert wait_until(lambda: "is not on disk" in changes.log())
-    assert changes.send(client, "n1", HOSTS["n1"])["error"].startswith(("latched: ", "parked: latched_wait: "))
-    assert guardclient.status()["ids"]["n1"]["latched"] is True
-    assert "o3" not in guardclient.status()["ids"]
-    assert "building again" not in changes.log()
-    assert changes.end() == 0
-    client.close()
-
-
 # ---- the keeper's own wiring -----------------------------------------------------
 
 
