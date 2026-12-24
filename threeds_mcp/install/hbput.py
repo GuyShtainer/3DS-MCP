@@ -10,6 +10,7 @@ effect is marked pending, so a deadline or a cancel in the wait ends UNKNOWN and
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import tempfile
@@ -25,6 +26,7 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.kit.client import HB_FOLDER
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, render
 from threeds_mcp.server.results import Failed, Reason, Refused, ResultClass, ToolResult, Unknown, failed, ok, refused
 
@@ -109,7 +111,8 @@ class LinkHbFiles:
             return render(settled, f"put {path}")
 
         result = await files.runner.run(session, self._tool, f"put {path}", call, decision=decision, render_with=done,
-                                        margin_s=FILE_MARGIN_S, effect=f"put {path} may be under way on the console")
+                                        margin_s=FILE_MARGIN_S, effect=f"put {path} may be under way on the console",
+                                        wrote=lambda: lastwrite.note_put(lastwrite.here(), path, hashlib.sha256(data).hexdigest(), len(data)))
         raise_for(result)
 
     # ---- a bulk job -------------------------------------------------------------------------------------------------
@@ -156,6 +159,12 @@ class LinkHbFiles:
                 ops = LinkTreeOps(job_lk, plan.root)
                 job = TreeJob(self._jobs.new_id(), plan, folder, ops, wall=wall, grants=runner.grants.folders,
                               on_unknown=self._on_unknown, latched=self._latched)
+                try:  # until the job notes its first file, a latch must not read the write before this one
+                    lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, "a folder copy is starting")
+                except OSError:
+                    ops.close()
+                    return failed(Reason.STATE_DIR_UNUSABLE, f"put {path}: the note of the last write could not be kept on this Mac, so no file was sent"
+                                  + ("; before that the link's input or debugger was stopped (DISARM) and is off now" if disarmed and disarmed[0] else ""))
                 session.mark_state_sent()  # bytes may reach the card from the job's start on (M1)
                 session.mark_effect_pending(f"bulk put {path} ({job.job_id}) may be under way on the console", Reason.LINK_UNSETTLED)  # H1
                 try:

@@ -89,6 +89,7 @@ from threeds_mcp.files.service import _PROBE_NAMES, PROBE_DELETE_CAP_S, FilesFai
 from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.screens.image import ImageError, Pixels, encode_png
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.facade import CalibrationFacade, Manifest, ManifestsFacade, ProcessInfo, RunFacade
 from threeds_mcp.server.results import Reason, Refused, Unknown
 
@@ -373,10 +374,19 @@ class ProbeService:
             raise Refused(Reason.PROBE_CLOCK, state.clock_fault)
         return Ctx(manifest, state)
 
+    @staticmethod
+    def _note_request() -> None:
+        """A request file is about to be written: the card's last write is not one a check can look for."""
+        try:
+            lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, "a request file in the app's probe folder")
+        except OSError as error:
+            raise Refused(Reason.STATE_DIR_UNUSABLE, "the note of the last write could not be kept on this Mac, so no request was written") from error
+
     async def _exchange(self, ctx: Ctx, effect: Effect, cmd: int, **kwargs: Any) -> Answer:
         """One exchange; when the masked expiry came out as 0 (nothing was sent) the fit is dropped, a hello rebuilds it and
         the exchange is tried once more."""
         for attempt in (1, 2):
+            self._note_request()
             try:
                 return await self.transport.exchange(ctx.link, cmd, effect=effect, **kwargs)
             except NeedHello:
@@ -409,6 +419,7 @@ class ProbeService:
         self._observe(ctx, answer)
 
     async def _hello(self, ctx: Ctx, effect: Effect) -> Pub:
+        self._note_request()
         answer = await self.transport.exchange(ctx.link, CMD_HELLO, effect=effect, answer_bytes=HELLO_FILE_BYTES)
         try:
             pub = parse_hello_payload(answer.response)

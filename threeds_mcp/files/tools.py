@@ -44,6 +44,7 @@ from threeds_mcp.files.vfile import tail_status
 from threeds_mcp.gdb.symbolize import Symbolizer
 from threeds_mcp.input._rules import hold_cap_ms
 from threeds_mcp.input.tools import MAX_GAP_MS, press_steps
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, ToolBudget, transfer_budget
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
@@ -354,7 +355,8 @@ class LinkFiles:
             return refusal if refusal is not None else act(FsOps(lk), budget_s)
 
         return await self.runner.run(session, tool, what, call, decision=decision, render_with=lambda settled: render(settled, what),
-                                     margin_s=FILE_MARGIN_S, effect=f"{what} may be under way on the console")
+                                     margin_s=FILE_MARGIN_S, effect=f"{what} may be under way on the console",
+                                     wrote=lambda: lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, what))
 
 
 ERRF_BUDGET = ToolBudget.of(180.0)  # a shot, the press and its 5 s wait, then a forced reboot (up to 120 s) and a read
@@ -817,7 +819,8 @@ def build_link_file_tools(
             return ok(f"error screen: {what}; recovered by reboot{press_note}", route="link", saved_to=shot_kept, shot_saved_to=shot_kept, pressed_a=pressed)
 
         return await runner.run(session, "n3ds_errf_check", "errf check", recover_call, decision=decision, render_with=finish,
-                                margin_s=FILE_MARGIN_S, effect="errf check may be restarting the console")
+                                margin_s=FILE_MARGIN_S, effect="errf check may be restarting the console",
+                                wrote=lastwrite.NOT_A_WRITE)
 
     budgets = {"n3ds_mkdir": LINK_BUDGET, "n3ds_rename": LINK_BUDGET, "n3ds_hash": LINK_BUDGET,
                "n3ds_crash_list": LINK_BUDGET, "n3ds_find": FIND_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
@@ -843,10 +846,22 @@ def build_file_tools(
         return Path(info.folder) if info and Path(info.folder).is_dir() else None
 
     async def _link_run(session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled],
-                        decision: Any, done: Callable[[link.Settled], ToolResult], *, effect: bool = False) -> ToolResult:
+                        decision: Any, done: Callable[[link.Settled], ToolResult], *, effect: bool = False,
+                        wrote: lastwrite.Wrote | None = None) -> ToolResult:
         assert link_files is not None  # noqa: S101
         return await link_files.runner.run(session, tool, what, call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S,
-                                           effect=f"{what} may be under way on the console" if effect else None)
+                                           effect=f"{what} may be under way on the console" if effect else None, wrote=wrote)
+
+    def _removes(what: str) -> Callable[[], None]:
+        return lambda: lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, what)
+
+    def _unnoted(what: str) -> ToolResult | None:
+        """The stock road marks no effect, so its note is written here, before anything of the write is sent."""
+        try:
+            _removes(what)()
+        except OSError:
+            return failed(Reason.STATE_DIR_UNUSABLE, f"{what}: the note of the last write could not be kept on this Mac, so nothing was sent")
+        return None
 
     def _read_call(op: Callable[[FsOps, str, float], link.Settled], target: str, kind: str) -> Callable[[link.Link, float], link.Settled]:
         def call(lk: link.Link, budget_s: float) -> link.Settled:
@@ -927,7 +942,8 @@ def build_file_tools(
                           size=v["size"], sha256=v["sha256"], resumes=v["resumes"], route="link")
             return render(settled, f"put {target}")
 
-        return await _link_run(session, "n3ds_put", f"put {target}", call, decision, done, effect=True)
+        return await _link_run(session, "n3ds_put", f"put {target}", call, decision, done, effect=True,
+                               wrote=lambda: lastwrite.note_put(lastwrite.here(), target, hashlib.sha256(data).hexdigest(), len(data)))
 
     async def _link_rm(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
@@ -944,7 +960,7 @@ def build_file_tools(
                 return ok(f"deleted {path}", deleted=True, route="link")
             return render(settled, f"rm {path}")
 
-        return await _link_run(session, "n3ds_rm", f"rm {path}", call, decision, done, effect=True)
+        return await _link_run(session, "n3ds_rm", f"rm {path}", call, decision, done, effect=True, wrote=_removes(f"rm {path}"))
 
     async def _link_rm_tree(session: GateSession, path: str, decision: Any) -> ToolResult:
         """``n3ds_rm recursive``: the Mac walks the folder and sends one delete per entry, deepest first (PLAN 6.6). Nothing is
@@ -963,7 +979,7 @@ def build_file_tools(
                 return ok(f"deleted {path} and the {settled.value} entries below it", deleted=True, entries=settled.value, route="link")
             return render(settled, f"rm -r {path}")
 
-        return await _link_run(session, "n3ds_rm", f"rm -r {path}", call, decision, done, effect=True)
+        return await _link_run(session, "n3ds_rm", f"rm -r {path}", call, decision, done, effect=True, wrote=_removes(f"rm -r {path}"))
 
     async def _link_ls(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
@@ -1236,6 +1252,8 @@ def build_file_tools(
             data = await anyio.to_thread.run_sync(
                 partial(_check_local, local, files.cap_bytes, run_folder=run_folder(), sources=put_sources(), one_pass=False)
             )
+            if (stopped := _unnoted("a put over the debugger's file road")) is not None:
+                return stopped
             try:
                 info = await files.put(path, data)
             except FilesFailed as exc:
@@ -1292,6 +1310,8 @@ def build_file_tools(
             if recursive:
                 return refused(Reason.PATH_POLICY, "recursive rm needs the Rosalina link or ftpd; the stock route deletes one file this server created")
             await session.require_gdb()
+            if (stopped := _unnoted("a delete over the debugger's file road")) is not None:
+                return stopped
             try:
                 gone = await files.rm(path)
             except FilesFailed as exc:

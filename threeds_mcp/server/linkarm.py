@@ -23,6 +23,7 @@ from threeds_mcp.link.armstate import started_by_link, with_low_memory
 from threeds_mcp.link.detect import CAP_ARM
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.gate import ArmOutcome, GateSession, Look
+from threeds_mcp.server.lastwrite import NOT_A_WRITE
 from threeds_mcp.server.linkrun import LinkRunner
 from threeds_mcp.server.results import ok
 from threeds_mcp.unattended.toolswitch import CONFIG_CAP, LUMA_CONFIG
@@ -79,7 +80,7 @@ class ArmLink:
 
         async with session.extra_time(ARM_STEP_S):
             await self._runner.run(session, tool, tool, with_box, decision=decision, render_with=lambda _s: ok(""),
-                                   own_budget_s=ARM_STEP_S, effect=effect, notices=False)
+                                   own_budget_s=ARM_STEP_S, effect=effect, notices=False, wrote=NOT_A_WRITE)
         return box[0] if box else None
 
     async def arm_debugger(self, session: GateSession) -> ArmOutcome:

@@ -27,6 +27,7 @@ from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.link.detect import CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
 from threeds_mcp.link.frames import TITLE_SCAN_MAX, TitleEntry
 from threeds_mcp.screens.consent import guard_error
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
@@ -304,7 +305,9 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
                     await anyio.to_thread.run_sync(policy.write_line, "install_own", facts.sha256, tool, current_console_id())  # type: ignore[union-attr]
                 except InstallRefused as exc:
                     return refused(exc.reason, exc.text)
-            return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what)
+            old = None if entry is None else entry.version
+            return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what,
+                                    wrote=lambda: lastwrite.note_title(lastwrite.here(), lastwrite.INSTALL, facts.title_id, old, facts.version))
 
     async def n3ds_title_delete(session: GateSession, title_id: str, also_ticket: bool = False) -> ToolResult:
         """Delete an installed SD title through the link (title_id: 16 hex digits; also_ticket removes its ticket too). A title the
@@ -362,7 +365,9 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
                 await anyio.to_thread.run_sync(policy.write_line, "delete_own", digest, tool, current_console_id())  # type: ignore[union-attr]
             except InstallRefused as exc:
                 return refused(exc.reason, exc.text)
-        return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what)
+        old = None if entry is None else entry.version
+        return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what,
+                                wrote=lambda: lastwrite.note_title(lastwrite.here(), lastwrite.DELETE, tid, old, None))
 
     return [
         ToolSpec("n3ds_title_list", n3ds_title_list, Kind.CONSOLE, n3ds_title_list.__doc__ or "", LIST_BUDGET),

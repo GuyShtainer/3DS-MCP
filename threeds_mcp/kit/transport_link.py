@@ -40,6 +40,7 @@ from threeds_mcp.link import frames
 from threeds_mcp.kit.client import bad_segment
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link.frames import FsEntry
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.linkrun import LOST_CODES, LinkRunner
 from threeds_mcp.server.results import Reason, Refused, Unknown
 
@@ -133,6 +134,10 @@ class LinkKitFiles:
             raise Refused(Reason.BAD_ARGUMENT, "an empty request is never written")
         final = f"{INBOX}/req-{n}.txt"
         await self._road()
+        try:  # a request can end UNKNOWN, and the kit then changes the card: no check may read the write before it
+            lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, "a request to the kit")
+        except OSError as exc:
+            raise Refused(Reason.STATE_DIR_UNUSABLE, "the note of the last write could not be kept on this Mac, so no request was written") from exc
         try:
             async with self._lock:
                 await anyio.to_thread.run_sync(self._put_sync, final, final + TMP_SUFFIX, data)

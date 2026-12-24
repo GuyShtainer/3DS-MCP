@@ -39,6 +39,7 @@ from threeds_mcp.link.armstate import low_memory_notice
 from threeds_mcp.link.client import SYSTEM_CLOCK, ResultKind, Settled
 from threeds_mcp.link.fsops import RESUMABLE, FileSource, FsOps, SourceChanged
 from threeds_mcp.server.linkrun import GrantView
+from threeds_mcp.server import lastwrite
 
 LOG = logging.getLogger(__name__)
 PAUSE_S = link.RECONNECT_FOLDER_COPY_S  # 10 minutes of reconnecting, then "paused, link lost"
@@ -371,6 +372,7 @@ class TreeJob:
                  pause_s: float = PAUSE_S, poll_s: float = POLL_S, latched: Callable[[], str | None] | None = None,
                  on_end: Callable[[], None] | None = None) -> None:
         self.job_id, self.plan, self.sd_folder, self.ops = job_id, plan, sd_folder, ops
+        self._notes = lastwrite.here()  # read here: the job's own thread does not carry the console's id
         self.wall, self.grants, self.clock, self.on_unknown = wall, list(grants), clock, on_unknown
         self.report_dir, self.pause_s, self.poll_s = report_dir, pause_s, poll_s
         self.on_end = on_end  # called once when the job thread ends, whatever happened (the bulk lock is given back there)
@@ -484,11 +486,21 @@ class TreeJob:
             refusal = self.wall("mkdir", path, self.grants)
             if refusal is not None:
                 return self._end("failed", refusal.code, f"{path}: {refusal.message}")
+            if not self._noted(lambda: lastwrite.note_unknown(self._notes, lastwrite.FILE_SLOT, "a folder is being made")):
+                return False
             made = self._retry(lambda p=path: self.ops.mkdir(p), changing=path)  # type: ignore[misc]
             if made is None:
                 return False
             if made.kind is not ResultKind.OK and not (made.kind is ResultKind.FAILED and made.code == "exists"):
                 return self._fail_from(made, path)
+        return True
+
+    def _noted(self, note: Callable[[], None]) -> bool:
+        """Write the note of the next write. False ends the job: nothing is sent that no note describes."""
+        try:
+            note()
+        except OSError:
+            return self._end("failed", "state_dir_unusable", "the note of the last write could not be kept on this Mac, so nothing more was sent")
         return True
 
     def _files(self) -> bool:
@@ -534,6 +546,8 @@ class TreeJob:
             if self._halt():  # a latch or cancel that landed during the stat or hash: no FS_WRITE_BEGIN goes out
                 return self._stopped()
             self._last_pos = None
+            if not self._noted(lambda: lastwrite.note_put(self._notes, dest, item.sha256, item.size)):
+                return False
             with self._lock:
                 self.in_flight = dest
             written = self.ops.write(dest, item, self._halt_piece, self._progress)

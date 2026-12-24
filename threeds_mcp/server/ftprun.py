@@ -30,6 +30,7 @@ from typing import Any
 import anyio.to_thread
 
 from threeds_mcp.files.ftpconn import Fault, FtpConn, Result
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ToolResult, failed, refused
 from threeds_mcp.server.routing import FtpLook, RouteTable, ftp_standing
@@ -70,12 +71,17 @@ def fault_result(fault: Fault, what: str, **data: Any) -> ToolResult:
     return with_route(failed(Reason.FTP_ERROR, text), **extra, **data)
 
 
+class NoteUnwritten(Exception):
+    """The note of the last write could not be kept: raised before the first change of a real name."""
+
+
 class FtpMarks:
     """The gate marks of 4.4, handed to the work. Plain attribute writes on the session, so the worker thread may call them."""
 
     def __init__(self, session: GateSession) -> None:
         self._session = session
         self.effect_set = False
+        self._folder, self._noted = lastwrite.here(), False  # read here, on the call's own side
 
     def state_sent(self) -> None:
         """Before the first command that may change the card: from here a stop is at least FAILED."""
@@ -83,6 +89,12 @@ class FtpMarks:
 
     def effect(self, text: str) -> None:
         """Just before a command that changes a real name: from here the call can only end UNKNOWN until ``settled``."""
+        if not self._noted:  # once: nothing else writes while this call holds the console
+            try:
+                lastwrite.note_unknown(self._folder, lastwrite.FILE_SLOT, "a write over FTP")
+            except OSError as error:
+                raise NoteUnwritten from error
+            self._noted = True
         self._session.mark_effect_pending(text, reason=Reason.FTP_UNSETTLED)
         self.effect_set = True
 
@@ -158,7 +170,11 @@ class FtpRunner:
                     return with_route(refused(Reason.DEADLINE, f"{what} {OVER_FTP}: too little time is left after the look")), None
                 if change and not standing.changes:
                     return with_route(refused(Reason.FTP_NOT_PROVEN, f"{what} {OVER_FTP}: {standing.why}")), None
-                return work(conn, marks), None
+                try:
+                    return work(conn, marks), None
+                except NoteUnwritten:  # raised before the first change of a real name: nothing was renamed or deleted
+                    return with_route(failed(Reason.STATE_DIR_UNUSABLE, f"{what} {OVER_FTP}: the note of the last write could not be kept on this Mac, "
+                                             "so no file was renamed or deleted")), None
             finally:
                 conn.close()
 

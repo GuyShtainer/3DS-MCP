@@ -31,6 +31,7 @@ from threeds_mcp.link.armstate import started_by_link as _started_by_link
 from threeds_mcp.link.armstate import with_low_memory
 from threeds_mcp.link.detect import CAP_APP_LAUNCH, CAP_ARM, CAP_TITLE_LIST
 from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.lastwrite import NOT_A_WRITE
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
 from threeds_mcp.server.results import CLOSE_FROM_HOME_TEXT, MODULE_CLOSE_OFF_TEXT, Failed, Reason, Refused, Unknown, ok
 
@@ -70,7 +71,7 @@ def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHook
             return got
 
         await runner.run(session, tool, tool, with_box, decision=decision, render_with=lambda _s: ok(""), margin_s=FILE_MARGIN_S,
-                         effect=effect, notices=False)
+                         effect=effect, notices=False, wrote=NOT_A_WRITE)
         return box[0] if box else None
 
     async def owned(session: GateSession, title_id_hex: str) -> bool:

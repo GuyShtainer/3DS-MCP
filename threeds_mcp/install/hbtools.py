@@ -34,6 +34,7 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.screens.image import ImageError, decode_png
 from threeds_mcp.screens.templates import DEFAULT_TOLERANCE, TemplateError, TemplateStore, matches
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.deadlines import SHOT_GFRAME_DEADLINE_S, ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
@@ -415,6 +416,10 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             return tl.send_file(host, sent_name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append,
                                 on_file_start=lambda: session.mark_effect_pending(FILE_PENDING))  # a plain attribute write: safe from the worker
 
+        try:  # before the send: a file the loader half wrote is not the write noted before it
+            lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, "a file sent through the network loader")
+        except OSError:
+            return failed(Reason.STATE_DIR_UNUSABLE, "the note of the last write could not be kept on this Mac, so no file was sent")
         try:
             sent = await anyio.to_thread.run_sync(send)
             await anyio.lowlevel.checkpoint()  # a gate cut that came during the send lands here, and the mark stays: UNKNOWN + latch
