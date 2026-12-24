@@ -151,7 +151,7 @@ def test_k6_a_stranger_may_not_play(harness, case):
     client = hello(guard_socket_path(), name=name)
     assert client.reply["ok"] is False and client.reply["error"].startswith(f"{case}: ")
     client.reply["token"] = "0" * 32
-    assert harness.play(client, "n1") == {"ok": False, "error": NO_CLIENT}
+    assert harness.play(client, "n1") == {"ok": False, "error": NO_CLIENT, "started": False}
     client.close()
     assert harness.end() == 0
     for receiver in harness.rx.values():
@@ -347,7 +347,7 @@ def test_a_latch_on_disk_is_read_at_the_start(harness):
     (folder / "latch.json").write_text(json.dumps({"reason": "made up"}), encoding="utf-8")
     harness.start()
     client = hello(guard_socket_path())
-    assert harness.play(client, "o3") == {"ok": False, "error": "latched: made up"}
+    assert harness.play(client, "o3") == {"ok": False, "error": "latched: made up", "started": False}
     assert harness.play(client, "n1")["status"] == "done"
     assert harness.end() == 0
     client.close()

@@ -145,7 +145,7 @@ def build_small_tools(
 
     async def n3ds_release() -> ToolResult:
         """Release the machine-wide console lock (only when no console tool is running; the latch is untouched)."""
-        return gate.release_lock()
+        return await gate.let_go()
 
     return [
         ToolSpec("n3ds_status", n3ds_status, Kind.LOCAL, n3ds_status.__doc__ or "", inert_ok=True),

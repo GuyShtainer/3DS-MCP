@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from threeds_mcp.unattended.oneway import OneWay  # it imports this module
 
 LOG = logging.getLogger("threeds_mcp.gate")
+LET_GO_DISARM_S = 5.0  # the time ``let_go`` gives the DISARM before the lock is freed
 
 JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long before the pending record is written
 LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"})  # an OK one opened an app (``OneWay``)
@@ -541,6 +542,9 @@ class GateSession:
             raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_ir_health (test app) or n3ds_screenshot first")
         await self.recheck(lease_required_s)
         place = await self._gate.check_one_way(self, steps)  # under a keeper a touch or an A needs a look; before any input
+        listed = getattr(self._gate.console.guard, "lists_console", None)
+        if listed is not None and not listed(self._gate.console_id):  # R2-N10/§2.2: a console the guard does not list fails closed
+            raise Refused(Reason.GUARD_NO_CONSOLE, f"the guard does not list {self._gate.console_id}")  # before ``played``: nothing was sent
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
@@ -550,9 +554,6 @@ class GateSession:
         self.played = True
         self.settled = False
         self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
-        listed = getattr(self._gate.console.guard, "lists_console", None)
-        if listed is not None and not listed(self._gate.console_id):  # R2-N10/§2.2: a console the guard does not list fails closed
-            raise Refused(Reason.GUARD_NO_CONSOLE, f"the guard does not list {self._gate.console_id}")
         if place is not None:  # noted before the send: a call cut in the middle of its script still has it
             self.call.places.append(place)
         if listed is not None:  # the real guard client names the console; a protocol-2 guard ignores the id
@@ -564,6 +565,11 @@ class GateSession:
             if place is not None:
                 self.call.places.pop()  # this script ran nowhere
             raise Refused(Reason.GUARD_UNREACHABLE, outcome.error)
+        if not outcome.started and self.unattended:  # the keeper refused the script: it ran nowhere, and its words say why
+            self.played, self.settled = was_played, was_settled
+            if place is not None:
+                self.call.places.pop()
+            raise Refused(Reason.POLICY_REFUSED, outcome.error)
         self.call.note_sends(outcome)
         if outcome.lost:
             await self._gate.guard_lost(self, outcome.error)
@@ -656,6 +662,7 @@ class Gate:
         self._registered = registered
         self._not_registered_hint = not_registered_hint  # step 1: why a tool is missing (the tool group), or None
         self._lock = lock or MachineLock(self.directory)
+        self._lock_generation = self._lock.generation  # another value later: the lock was away (``_after_new_lock``)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
         self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
@@ -668,6 +675,7 @@ class Gate:
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.switches: SwitchBoard | None = None  # the unattended policy's switches, set by the wiring; None refuses every listed tool
         self.oneway: OneWay | None = None  # the look before a press under a keeper, set by the wiring; None refuses like ``switches``
+        self.disarm: Callable[[float], str | None] | None = None  # ``let_go``'s DISARM of what the link armed (blocking); None: none wired
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
         self._observers: list[Observer] = []
@@ -712,7 +720,7 @@ class Gate:
     @property
     def busy(self) -> bool:
         """True while a console tool holds the mutex or a background job (a folder copy) runs or a catch session is live: the machine lock is never
-        released under one (``release_if_idle``, ``n3ds_release``)."""
+        released under one (the idle release, ``n3ds_release``)."""
         return self._mutex.locked() or self._job_probe() is not None or self._catch_probe()
 
     @asynccontextmanager
@@ -987,13 +995,12 @@ class Gate:
         if spec.kind is Kind.SAFETY:
             call.session = GateSession(self, spec, budget, call)
             return await self._guarded(call.session, body, args, checks=False)
-        try:
-            holder = self._lock.acquire()
-        except OSError as exc:
-            return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
-        if holder is not None:
-            return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
+        if (turned_away := self._take_lock()) is not None:
+            return turned_away
         async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
+            if (turned_away := self._take_lock()) is not None:  # a ``let_go`` ahead of this call in the queue has freed it
+                return turned_away
+            self._after_new_lock()
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
@@ -1011,6 +1018,25 @@ class Gate:
                         self._current_token = None  # cleared before the mutex is released
             finally:
                 self._lock.touch()
+
+    def _take_lock(self) -> ToolResult | None:
+        """Take the machine lock, or refresh it when it is held. None on success, else the refusal."""
+        try:
+            holder = self._lock.acquire()
+        except OSError as exc:
+            return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
+        if holder is not None:
+            return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
+        return None
+
+    def _after_new_lock(self) -> None:
+        """Run with the lock and the mutex held, before anything else. A release since the last call means another session may
+        have held the console in between (it may have pressed HOME): what this server saw on it no longer counts."""
+        if self._lock.generation == self._lock_generation:
+            return
+        self._lock_generation = self._lock.generation
+        if self.oneway is not None:
+            self.oneway.forget()
 
     async def _guarded(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.
@@ -1516,13 +1542,57 @@ class Gate:
     def release_lock(self) -> ToolResult:
         """``n3ds_release``: free the machine lock when idle. The latch is untouched."""
         if self.busy:
-            return self._finish(refused(Reason.BUSY, "a console tool is running"))
+            return self._busy_refusal()
+        return self._release_unless_pinned()
+
+    def _busy_refusal(self) -> ToolResult:
+        return self._finish(refused(Reason.BUSY, "a console tool is running"))
+
+    def _pin_refusal(self) -> ToolResult | None:
+        """The refusal of a release while the lock is pinned (it stays until the group's run_end or the console's return), or None."""
         pinned = self.pin()
-        if pinned is not None:  # the lock stays until the group's run_end or the console's return
-            return self._finish(refused(Reason.GROUP_OPEN if pinned[0] == "group_open" else Reason.RELEASED, pinned[1]))
+        if pinned is None:
+            return None
+        return self._finish(refused(Reason.GROUP_OPEN if pinned[0] == "group_open" else Reason.RELEASED, pinned[1]))
+
+    def _release_unless_pinned(self) -> ToolResult:
+        """``release_lock`` without its busy check, for a caller that holds the mutex itself."""
+        if (refusal := self._pin_refusal()) is not None:
+            return refusal
         if not self._lock.release():
             return ok("the lock was not held")
         return ok("machine lock released")
+
+    async def let_go(self) -> ToolResult:
+        """Free the machine lock the one way: with nobody at the window (the guard's last mode is ``unattended``), first stop what
+        the link armed, so a console this server leaves does not listen on. Answers as ``release_lock`` does; it is OK also when
+        the DISARM failed (its text joins the answer). With a latch nothing is sent. It never waits for a tool."""
+        keeper = getattr(self.console.guard, "last_mode", None) == "unattended"
+        if self.busy or self.pin() is not None or self.disarm is None or not keeper or not self._lock.held:
+            return self.release_lock()
+        async with self.idle_catch_guard() as free:
+            if not free:
+                return self._busy_refusal()
+            if self._job_probe() is not None or self._catch_probe():  # not ``busy``: it counts the mutex held right here
+                return self._busy_refusal()
+            if (refusal := self._pin_refusal()) is not None:
+                return refusal
+            did = await self._disarm_before_release(self.disarm)
+            released = self._release_unless_pinned()
+        if did is None or released.cls is not ResultClass.OK:
+            return released
+        return ok(f"{released.text}; {did}")
+
+    async def _disarm_before_release(self, disarm: Callable[[float], str | None]) -> str | None:
+        """What the DISARM did (None: nothing to do). At a latch nothing is sent: what stands there is evidence. A DISARM that
+        raises is logged, and the lock is still freed."""
+        if self.latch_reason() is not None:
+            return None
+        try:
+            return await anyio.to_thread.run_sync(disarm, LET_GO_DISARM_S)
+        except Exception as exc:  # noqa: BLE001 - a console that cannot be switched off must not keep the lock from others
+            LOG.error("console %s: DISARM before the lock was freed raised: %r", self.console_id, exc)
+            return f"DISARM not done ({type(exc).__name__})"
 
     def _finish(self, result: ToolResult, session: GateSession | None = None) -> ToolResult:
         """Name the latch first on every non-OK result when it is set."""

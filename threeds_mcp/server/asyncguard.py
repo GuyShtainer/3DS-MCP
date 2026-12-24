@@ -229,6 +229,7 @@ class AsyncGuard:
                 sent_ms=[float(v) for v in reply.get("sent_ms", [])],
                 anchor_wall=float(reply.get("anchor_wall", 0.0)),
                 anchor_mono=float(reply.get("anchor_mono", 0.0)),
+                started=reply.get("started") is not False,  # only an exact false: an older guard sends no such key
             )
         except (TypeError, ValueError):
             return PlayOutcome(False, "guard sent an unusable reply", lost=True)

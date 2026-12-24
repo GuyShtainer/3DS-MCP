@@ -55,6 +55,7 @@ RETRY_FAST = frozenset({"unreachable", "no_route", "lost", "busy", "local_networ
 RETRY_SLOW = frozenset({"not_paired", "bad_key", "protocol"})
 REDETECT_FAST_S = 10.0
 REDETECT_SLOW_S = 30.0
+RECENT_S = 5.0  # how old a STATUS may be and still stand for what the console holds now
 # FTP-PLAN 3.1: before FTP is chosen, an "inert" or "refused" detection this old is detected again (the sets above do not change:
 # the tidy watchers read them too).
 FTP_REDETECT_S = 30.0
@@ -317,6 +318,12 @@ class RouteTable:
             for hook in self._status_hooks:
                 hook(status)
 
+    def forget_recent(self) -> None:
+        """What the console holds is no longer known (a ``DISARM`` not proven by the STATUS after it): make the remembered STATUS
+        too old for ``recent_input_arm`` and ``recent_title``, so the next call reads its own. It stays for ``describe`` and
+        ``last_boot_count``."""
+        self._status_at = min(self._status_at, self._now() - RECENT_S - 1.0)
+
     def take_notice(self) -> str | None:
         """The arm notice once: the first tool result after a loss carries it (PLAN 4.4, S3); ``n3ds_status`` shows it for as long
         as the service stays on. ``None`` when there is none or a result has carried it already."""
@@ -325,7 +332,7 @@ class RouteTable:
         self._notice_unshown = False
         return self.arm_notice
 
-    def recent_input_arm(self, max_age_s: float = 5.0) -> int | None:
+    def recent_input_arm(self, max_age_s: float = RECENT_S) -> int | None:
         """STATUS byte 110 from a read at most ``max_age_s`` old, but only a reading that says input is on (1 or 2): a 0, a byte that
         is not carried or no recent read gives ``None`` and the caller reads STATUS itself."""
         if self._status is None or self._now() - self._status_at > max_age_s:
@@ -333,7 +340,7 @@ class RouteTable:
         byte = self._status.input_arm
         return byte if byte in (1, 2) else None
 
-    def recent_title(self, max_age_s: float = 5.0) -> int | None:
+    def recent_title(self, max_age_s: float = RECENT_S) -> int | None:
         """The running title of a STATUS read at most ``max_age_s`` old: 0 is none; None is no recent read or a build that does
         not say. For the transcript's ``place`` note only: the id never reaches the AI."""
         if self._status is None or self._now() - self._status_at > max_age_s:

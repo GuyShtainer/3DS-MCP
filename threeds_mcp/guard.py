@@ -2079,17 +2079,17 @@ class GuardServer:
         try:
             script = script_from_json(raw_script)
         except ScriptError as exc:
-            return self._reply(conn, {"ok": False, "error": f"invalid script: {exc}"})
+            return self._reply(conn, {"ok": False, "error": f"invalid script: {exc}", "started": False})
         if self._client_gone(conn):  # e.g. it timed out while we were stopped (Ctrl-Z)
             if self.engine.root.rules is None:  # a keeper's other clients go on; drop_client stops this one's own plays
                 self.engine.abort("client gone before play", ident if isinstance(ident, str) else None)  # neutral, no input
             return False
         if ident is not None and not isinstance(ident, str):
-            return self._reply(conn, {"ok": False, "error": "play: id must be a string"})
+            return self._reply(conn, {"ok": False, "error": "play: id must be a string", "started": False})
         # the caller check and the start are one critical section: no unbind can land between them
         play, error = self.engine.play_for(self._peer_pid_of(conn), token, script, ident, digest)
         if play is None:
-            return self._reply(conn, {"ok": False, "error": error})
+            return self._reply(conn, {"ok": False, "error": error, "started": False})
         while not play.finished.wait(0.005):
             if self._waiting_now(conn):
                 try:

@@ -289,11 +289,11 @@ class Dispatcher:
         async def one(cid: str) -> None:
             slot = self.slots[cid]
             try:
-                with anyio.fail_after(bound):
-                    if plan.summary == "release":
-                        with using_console(cid):
-                            results[cid] = slot.gate.release_lock()
-                    else:
+                if plan.summary == "release":  # no bound here: ``let_go`` bounds its own DISARM, and a slow one latches nothing
+                    with using_console(cid):
+                        results[cid] = await slot.gate.let_go()
+                else:
+                    with anyio.fail_after(bound):
                         results[cid] = await self._run_on(slot, spec, kwargs, tool_use_id, token)
             except TimeoutError:
                 text = f"{spec.name} did not settle within {bound:.0f} s on {cid}"
