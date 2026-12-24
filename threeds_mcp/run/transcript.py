@@ -37,6 +37,7 @@ from threeds_mcp.run import redact
 from threeds_mcp.run.redact import MAX_LINE_BYTES, RESERVED, canonical  # noqa: F401 - MAX_LINE_BYTES is re-exported
 from threeds_mcp.run.unknowns import LedgerError, UnknownLedger
 from threeds_mcp.server.facade import ClockFacade, RunInfo, Verdict
+from threeds_mcp.server.latchfiles import LAST_LATCH_FILE, new_serial, read_last_latch, write_last_latch
 from threeds_mcp.server.latchlog import HistoryUnreadable, read_history
 
 SCHEMA = "v1"
@@ -246,6 +247,7 @@ class RunStore:
         self._root = base / "runs"
         self._base = base  # the console's state folder: its latch history lives here
         self._history_at_start: int | None = None  # its lines when the run started; None: unreadable then
+        self._last_latch_at_start: str | None = None  # the serial in last-latch.json then; None: unreadable then
         self._clock = clock
         self._inflight = inflight
         self._digest = calibration_digest
@@ -328,6 +330,7 @@ class RunStore:
                 self._calls, self._console_calls, self._classes, self._unknown = 0, 0, {}, 0
                 self._latch_history, self._last_latch, self._first_latch = [], "", ""
                 self._history_at_start = self._history_lines()
+                self._last_latch_at_start = self._open_last_latch()
                 self._emit(sink, {
                     "event": "header", "schema": SCHEMA, "server_version": self._server_version,
                     "started_utc": self._info.started_utc, "label": clean, "pid": self._pid,
@@ -479,6 +482,9 @@ class RunStore:
         if (events := self._latch_events()) != 0:
             seen = "cannot be read" if events < 0 else f"grew by {events} line(s)"
             raise RunRefused("latched_earlier", f"PASS refused: the console's latch history {seen} during this run")
+        if self._last_latch_at_start is None or read_last_latch(self._base) != self._last_latch_at_start:
+            raise RunRefused("latched_earlier", "PASS refused: the console's last-latch record changed, or cannot be read, "
+                                                "during this run")
         pending = self._ledger.state()
         if pending.blocks:
             raise RunRefused("unknown_pending", pending.describe())
@@ -503,6 +509,16 @@ class RunStore:
             return len(read_history(self._base))
         except HistoryUnreadable:
             return None
+
+    def _open_last_latch(self) -> str | None:
+        """The serial of the console's last latch as the run starts. No file yet: one is made with a random serial, so that
+        "no file" at the end can only mean a latch whose serial could not be written."""
+        if not os.path.lexists(self._base / LAST_LATCH_FILE):
+            try:
+                write_last_latch(self._base, new_serial(), only_if_absent=True)
+            except OSError:
+                return None
+        return read_last_latch(self._base)
 
     def _latch_events(self) -> int:
         """Lines added to the latch history since the run started; -1 when not known (unreadable at either end, or shorter).

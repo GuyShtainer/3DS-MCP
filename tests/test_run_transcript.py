@@ -16,6 +16,7 @@ from tests.fakes.clock import FakeClock
 from tests.fakes.run import crash
 from threeds_mcp.run import RecordError, RunRefused, RunStore, sanitise_label
 from threeds_mcp.run import transcript as tr
+from threeds_mcp.server import latchfiles
 from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, clear_entries, read_entries, write_pending
 from threeds_mcp.server.latchlog import HISTORY_FILE, append_event
 
@@ -484,3 +485,67 @@ def test_p4_lines_are_counted_whatever_time_they_carry(tmp_path):
     append_event(tmp_path, {"event": "latch", "t": 1.0})
     refused_pass(store)
     assert store.end("UNPROVEN").verdict == "UNPROVEN"
+
+
+# ---- PASS sees a latch the line count misses (brief UN-U3c-2, N1 to N3; review UN-REVIEW-C N4) -----------------------------
+
+
+def test_n1_a_history_that_grew_back_to_the_same_count_refuses_pass(tmp_path):
+    """Red when only lines are counted."""
+    latch_and_clear(tmp_path)
+    store = passing(tmp_path)
+    (tmp_path / HISTORY_FILE).unlink()
+    latch_and_clear(tmp_path)  # as many lines as before
+    refused_pass(store)
+    store.end("UNPROVEN")
+
+
+def test_n2_a_latch_whose_writes_all_failed_refuses_pass(tmp_path, monkeypatch):
+    """Red when the old serial stays in place. No latch ever on this console; the disk is full at the latch, and the latch
+    is then gone as after a person's clear whose line was lost too."""
+    store = passing(tmp_path)
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(latchfiles, "append_event", full)
+        patch.setattr(latchfiles, "write_last_latch", full)
+        write_pending("lost a play", tmp_path, console_id="n1")
+    assert clear_entries(tmp_path, read_entries(tmp_path / PENDING_LATCH_FILE))
+    assert not (tmp_path / PENDING_LATCH_FILE).exists() and not (tmp_path / HISTORY_FILE).exists()
+    refused_pass(store)
+    store.end("UNPROVEN")
+
+
+def test_n3_two_runs_without_a_latch_both_pass(tmp_path):
+    """Red when every run writes a new serial, or when no file at the start refuses."""
+    seen = []
+    for label in ("one", "two"):
+        store = passing(tmp_path, label)
+        assert store.end("PASS").verdict == "PASS"
+        seen.append((tmp_path / latchfiles.LAST_LATCH_FILE).read_bytes())
+    assert seen[0] == seen[1]
+    assert stat.S_IMODE((tmp_path / latchfiles.LAST_LATCH_FILE).stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("when", ["at the start", "at the end"])
+def test_n3b_a_record_that_cannot_be_read_refuses_pass(tmp_path, when):
+    """Red when "cannot be read" at both ends counts as the same."""
+    record = tmp_path / latchfiles.LAST_LATCH_FILE
+    if when == "at the start":
+        record.write_text("{", encoding="utf-8")
+    store = passing(tmp_path)
+    record.write_text("{", encoding="utf-8")
+    refused_pass(store)
+    store.end("UNPROVEN")
+
+
+def test_n3c_a_latch_on_a_record_without_a_serial_is_still_a_new_event(tmp_path):
+    """Red when the empty serial is written: two such events would look like none."""
+    old = {"reason": "lost a play", "reasons": [{"id": "n1", "gid": None, "text": "lost a play", "time": 1.0}]}
+    (tmp_path / PENDING_LATCH_FILE).write_text(json.dumps(old), encoding="utf-8")
+    write_pending("lost a play", tmp_path, console_id="n1")
+    first = latchfiles.read_last_latch(tmp_path)
+    write_pending("lost a play", tmp_path, console_id="n1")
+    assert first and latchfiles.read_last_latch(tmp_path) not in (None, first)

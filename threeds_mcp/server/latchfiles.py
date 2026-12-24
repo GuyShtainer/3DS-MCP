@@ -34,6 +34,7 @@ from threeds_mcp.server.latchlog import append_event
 ONE_CONSOLE_ID = "n1"  # the one console's id until MULTI-CONSOLE's slots land (KIT-PLAN R1.14)
 GUARD_LATCH_FILE = "latch.json"
 PENDING_LATCH_FILE = "latch-pending.json"
+LAST_LATCH_FILE = "last-latch.json"  # the serial of the last latch event; not a latch, a run reads it (``run/transcript``)
 
 
 LATCH_LOCK_FILE = "latch.lock"
@@ -234,8 +235,46 @@ def write_pending(reason: str, directory: Path | None = None, *, console_id: str
         return target
 
 
+def write_last_latch(directory: Path, serial: str, *, only_if_absent: bool = False) -> None:
+    """Write ``last-latch.json`` whole (mode 0600, a temp name, fsync, rename). With ``only_if_absent`` a file that is there
+    stays as it is. Raises ``OSError``."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = directory / LAST_LATCH_FILE
+    temp = directory / f"{LAST_LATCH_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"serial": serial}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if only_if_absent:
+            with contextlib.suppress(FileExistsError):
+                os.link(temp, target)  # exclusive, and the file appears whole
+        else:
+            os.replace(temp, target)
+    finally:
+        with contextlib.suppress(OSError):
+            temp.unlink()  # gone already after a rename
+
+
+def read_last_latch(directory: Path) -> str | None:
+    """The serial in ``last-latch.json``; None when there is no file or it cannot be read."""
+    try:
+        data = json.loads((directory / LAST_LATCH_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    serial = data.get("serial") if isinstance(data, dict) else None
+    return serial if isinstance(serial, str) else None
+
+
 def log_latch(directory: Path, console_id: str, entry: Entry) -> None:
-    """One ``latch`` line in the history. A history that cannot be written never stops or undoes a latch."""
+    """The event's serial in ``last-latch.json``, then one ``latch`` line in the history. Neither write stops or undoes a
+    latch. A serial that cannot be written takes the old file with it: no file, no PASS for the runs open now."""
+    try:
+        write_last_latch(directory, entry.serial or new_serial())  # a record without a serial is still a new event
+    except OSError:
+        with contextlib.suppress(OSError):
+            (directory / LAST_LATCH_FILE).unlink(missing_ok=True)
     with contextlib.suppress(OSError):
         append_event(directory, {"event": "latch", "console": console_id, "serial": entry.serial, "class": entry.cls,
                                  "text": entry.text, "gid": entry.gid})
