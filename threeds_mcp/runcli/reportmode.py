@@ -158,7 +158,8 @@ def _unknown_step(doc: dict[str, Any]) -> int:
 def _latched(folder: Path) -> tuple[bool, str] | None:
     """The transcript end line's state: ``(latched, verdict)``. ``latched`` is true when its summary shows a latch
     (``unknown > 0``, a set ``first_latch`` or ``latch_at_end``, a non-empty ``latch_history``, or ``in_flight_at_end``
-    other than 0: a console call was still running when the run closed, B1''); every run closes through
+    other than 0: a console call was still running when the run closed, B1'', or ``latch_events`` other than 0: the
+    console's latch history grew or is not known); every run closes through
     ``RunStore.end``, so this sees a latch no step row shows (B1'). A key an older end line lacks is not judged.
     ``verdict`` is the end line's own verdict word. ``None`` when the end line is missing or unreadable: the run is not
     finished and is never a pass."""
@@ -189,13 +190,14 @@ def _latched(folder: Path) -> tuple[bool, str] | None:
     count = summary.get("unknown")
     verdict = str(end.get("verdict"))
     flying = summary.get("in_flight_at_end", 0)
+    events = summary.get("latch_events", 0)
     # m-k: an end line written before B1'' has neither key; unless it says PASS (which passed the old checks), what was in
     # flight or latched at its end cannot be known, so it reads as latched.
     legacy = ("in_flight_at_end" not in summary or "latch_at_end" not in summary) and verdict != Verdict.PASS.value
     latched = bool(
         (isinstance(count, int) and count > 0) or summary.get("first_latch") or summary.get("latch_history")
         or summary.get("latch_at_end") or isinstance(flying, bool) or not isinstance(flying, int) or flying != 0
-        or legacy
+        or type(events) is not int or events != 0 or legacy
     )  # fmt: skip
     return latched, verdict
 

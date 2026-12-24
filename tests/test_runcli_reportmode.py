@@ -224,3 +224,16 @@ def test_a_symlinked_results_file_is_not_followed(root: Path, tmp_path: Path) ->
     (folder / "results.json").unlink()
     os.symlink(target, folder / "results.json")
     assert report_runs(["20261215-link"], root, FakeLoader(ROWS))[0].verdict is Verdict.NOT_RUN
+
+
+@pytest.mark.parametrize(
+    ("events", "latched"),
+    [(0, False), (1, True), (-1, True), (True, True), (None, False)],
+    ids=["0", "1", "not known", "a bool", "an older line"],
+)
+def test_p5_only_a_latch_history_that_did_not_grow_is_not_latched(root: Path, events: object, latched: bool) -> None:
+    """Red when the key is not read (1, -1), a bool passes for a number (True), or an older line is judged."""
+    end = {"in_flight_at_end": 0, "latch_at_end": "", **({} if events is None else {"latch_events": events})}
+    _run(root, "20261215-look", sha=_sha("testapp", "look"), steps=(("s1", "OK"),), end=end)
+    got = report_runs(["20261215-look"], root, FakeLoader(ROWS))
+    assert (got[0].verdict != Verdict.PASS) is latched, got
