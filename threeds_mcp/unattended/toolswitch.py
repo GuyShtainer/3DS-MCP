@@ -35,11 +35,11 @@ TOOL_SWITCH: Mapping[str, str] = _table({
                "errf_check",
     "sound": "audio_capture",  # ``input="room"`` needs ``room_mic`` instead
     "files_own": "exists ls get put rm mkdir rename hash find tree_put grants grant_folder grant_revoke crash_list "
-                 "crash_get save_copy",
+                 "crash_get save_copy probe_record probe_record_get probe_ring",  # these three write and delete on the card
     "install_own": "title_install title_delete title_list manifest_accept",
     "wireless_off": "wireless_off",
     COVERED: "context preflight group recipe_next quiet processes "
-             "probe_status probe_counters probe_log probe_hush probe_frame probe_mem probe_record probe_record_get probe_ring "
+             "probe_status probe_counters probe_log probe_hush probe_frame probe_mem "
              "launch kill restart read peek wait_value wait_for_global clock_refresh hang_check catch_attach catch_end "
              "catch_log regs threads backtrace memmap var break watchpoint continue step_over_break",
     # ``reset_to`` reboots, installs, copies and deletes by calling those tools' bodies inside its own call, where no switch
@@ -47,8 +47,12 @@ TOOL_SWITCH: Mapping[str, str] = _table({
     PERSON: "3dsx_run net_release module_update reboot reset_to plugin_run mod_run kit_status kit_save kit_locale",
 })  # fmt: skip
 
-# The tools that open an app: it must be a manifest the policy lists. The console does not report its own launch setting.
-APP_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back", "n3ds_hold", "n3ds_catch_attach", "n3ds_audio_capture"})
+# The tools that open an app or act in a named app's probe folder: it must be a manifest the policy lists. The console does not
+# report its own launch setting.
+APP_TOOLS = frozenset(f"n3ds_{name}" for name in (
+    "launch restart home_and_back hold catch_attach audio_capture "
+    "probe_status probe_counters probe_log probe_frame probe_mem probe_hush probe_override probe_override_clear probe_script "
+    "probe_record probe_record_get probe_ring").split())  # fmt: skip
 FIRST_SETUP_TOOLS = frozenset({"n3ds_title_install", "n3ds_title_delete"})
 
 LUMA_CONFIG = "/luma/config.ini"
