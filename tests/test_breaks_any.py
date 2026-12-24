@@ -222,7 +222,11 @@ async def test_any_step_over_stop_mid_map_read_propagates_failed(isolated_env, t
         await caught(rig, specs)
         rig.g.stub.memory[0x1F0000] = bytes(0x11000)
         await specs["n3ds_break"](None, f"{CODE + 4:#x}")
+        collected = rig.g.client.catch_session.stops_collected
         await _stopped(rig, CODE + 4)
+        with anyio.fail_after(3):  # the stop's own collect also sends ``q`` packets: one of them could take the one-shot reply below
+            while rig.g.client.catch_session.stops_collected == collected:
+                await anyio.sleep(0.02)
         rig.g.client.catch_session._regions = None  # noqa: SLF001 - the cached map would answer without a packet
         reply_once(rig.g.stub, b"q", fault_reply(rig.g.stub.attached.pid))  # the first q the map read sends
         with pytest.raises(Failed) as exc:
