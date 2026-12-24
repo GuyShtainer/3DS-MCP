@@ -175,6 +175,17 @@ class Wiring:
         gate.switches = self.switches  # the unattended policy's switches (None: refused while unattended)
         gate.oneway = self.oneway  # the one-way screens under a keeper (None: refused while unattended)
         gate.disarm = partial(self.shutdown_disarm, at="release")  # a lock let go under a keeper leaves the console not armed
+
+        def renew() -> None:
+            """What was kept of the console while another session may have restarted it."""
+            if self.routes is not None:
+                self.routes.renew()  # the STATUS, the grant view, the probe's link
+            if self.client is not None:
+                self.client.renew()  # the debugger's connection, at its next use
+            if self.files is not None:
+                self.files.close()  # the vFile connection; the next call connects again
+
+        gate.renew = renew
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
             self._configure_catch(gate)

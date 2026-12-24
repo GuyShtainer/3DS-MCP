@@ -37,6 +37,7 @@ from threeds_mcp.run import redact
 from threeds_mcp.run.redact import MAX_LINE_BYTES, RESERVED, canonical  # noqa: F401 - MAX_LINE_BYTES is re-exported
 from threeds_mcp.run.unknowns import LedgerError, UnknownLedger
 from threeds_mcp.server.facade import ClockFacade, RunInfo, Verdict
+from threeds_mcp.server.latchlog import HistoryUnreadable, read_history
 
 SCHEMA = "v1"
 LABEL_MAX = 40
@@ -243,6 +244,8 @@ class RunStore:
             raise ValueError(f"pid {pid!r} must be a positive integer")
         base = Path(state_dir) if state_dir is not None else default_state_dir()
         self._root = base / "runs"
+        self._base = base  # the console's state folder: its latch history lives here
+        self._history_at_start: int | None = None  # its lines when the run started; None: unreadable then
         self._clock = clock
         self._inflight = inflight
         self._digest = calibration_digest
@@ -324,6 +327,7 @@ class RunStore:
                 self._info = RunInfo(str(folder), clean, _utc(now), owner=str(owner))
                 self._calls, self._console_calls, self._classes, self._unknown = 0, 0, {}, 0
                 self._latch_history, self._last_latch, self._first_latch = [], "", ""
+                self._history_at_start = self._history_lines()
                 self._emit(sink, {
                     "event": "header", "schema": SCHEMA, "server_version": self._server_version,
                     "started_utc": self._info.started_utc, "label": clean, "pid": self._pid,
@@ -339,13 +343,15 @@ class RunStore:
             return self._info
 
     def end(self, verdict: Verdict, note: str = "", *, latched: str | None = None, owner: str = "") -> RunInfo:
-        """Write the end line (with its summary) and close the run.
+        """Write the end line (with its summary) and close the run. The summary's ``latch_events`` is the number of lines the
+        console's latch history grew by during the run, -1 when that is not known.
 
         ``owner`` must equal the open run's owner tag (``""`` for a plain run); otherwise ``RunRefused("recipe_owned")``
         and nothing changes (a plain caller cannot close a recipe's run, and a recipe cannot close a plain one).
 
         PASS is refused when ``latched`` is a reason (the caller passes the live latch), when any latch was seen
-        during the run (``note_latch`` or a recorded ``latch``), when a call in this run or any earlier one is an
+        during the run (``note_latch`` or a recorded ``latch``), when the console's latch history grew or cannot be read (a latch
+        or a clear by anyone, also one already cleared again), when a call in this run or any earlier one is an
         unresolved UNKNOWN, while the in-flight provider says a call is running (or fails), when the run made no
         console call, and when the transcript is broken. FAIL and UNPROVEN are always allowed.
         """
@@ -367,6 +373,7 @@ class RunStore:
                 "calls": self._calls, "console_calls": self._console_calls, "classes": dict(self._classes),
                 "unknown": self._unknown, "latch_history": list(self._latch_history), "lines": self._sink.seq,
                 "first_latch": self._first_latch, "in_flight_at_end": running, "latch_at_end": str(latched or "")[:200],
+                "latch_events": self._latch_events(),
             }  # fmt: skip
             try:
                 self._emit(self._sink, {"event": "end", "verdict": verdict, "note": str(note), "summary": summary})
@@ -469,6 +476,9 @@ class RunStore:
             raise RunRefused("unknown_calls", f"PASS refused: {self._unknown} call(s) in this run were UNKNOWN")
         if self._first_latch:
             raise RunRefused("latched_earlier", f"PASS refused: a latch was set during this run ({self._first_latch})")
+        if (events := self._latch_events()) != 0:
+            seen = "cannot be read" if events < 0 else f"grew by {events} line(s)"
+            raise RunRefused("latched_earlier", f"PASS refused: the console's latch history {seen} during this run")
         pending = self._ledger.state()
         if pending.blocks:
             raise RunRefused("unknown_pending", pending.describe())
@@ -486,6 +496,21 @@ class RunStore:
         scan = self._scan(self._sink) if self._sink is not None else None
         if scan is not None and scan.broken:
             raise RunRefused("broken", f"PASS refused: {self._why(scan)}")
+
+    def _history_lines(self) -> int | None:
+        """The number of lines of the console's latch history, None when it cannot be read."""
+        try:
+            return len(read_history(self._base))
+        except HistoryUnreadable:
+            return None
+
+    def _latch_events(self) -> int:
+        """Lines added to the latch history since the run started; -1 when not known (unreadable at either end, or shorter).
+        Lines are counted and no time is compared: a clock step must not hide one."""
+        now = self._history_lines()
+        if now is None or self._history_at_start is None or now < self._history_at_start:
+            return -1
+        return now - self._history_at_start
 
     # ---- the run folder, the lock, recovery ------------------------------------------------
     def _make_root(self) -> None:

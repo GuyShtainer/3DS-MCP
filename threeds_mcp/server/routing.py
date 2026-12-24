@@ -292,6 +292,15 @@ class RouteTable:
         for hook in self._lost_hooks:
             hook()
 
+    def renew(self) -> None:
+        """The machine lock was away: another session may have used or restarted the console. Detect again before the next call,
+        drop the kept STATUS and run the lost hooks. Nothing was lost, so unlike ``mark_lost`` no STATUS is checked for a service
+        left on and no notice is made."""
+        self._stale, self._lost_why = True, "the machine lock was away"
+        self._status, self._status_at = None, 0.0
+        for hook in self._lost_hooks:
+            hook()
+
     def add_lost_hook(self, hook: Callable[[], None]) -> None:
         """Call ``hook`` whenever ``mark_lost`` runs (the grant view empties itself: PLAN 6.3a)."""
         self._lost_hooks.append(hook)

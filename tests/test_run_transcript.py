@@ -16,6 +16,8 @@ from tests.fakes.clock import FakeClock
 from tests.fakes.run import crash
 from threeds_mcp.run import RecordError, RunRefused, RunStore, sanitise_label
 from threeds_mcp.run import transcript as tr
+from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, clear_entries, read_entries, write_pending
+from threeds_mcp.server.latchlog import HISTORY_FILE, append_event
 
 
 def make(tmp_path: Path, clock: FakeClock | None = None, **kw) -> RunStore:
@@ -402,3 +404,83 @@ def test_start_failure_leaves_no_open_run(tmp_path):
         store.start("nope")
     assert store.current() is None
     assert store.start("again").label == "again"
+
+
+# ---- no PASS across a latch or a clear (brief UN-U3a-2b, R5) ----------------------------------
+
+
+def passing(tmp_path: Path, label: str = "r") -> RunStore:
+    """A run with one good console call: nothing else refuses its PASS."""
+    store = make(tmp_path)
+    store.start(label)
+    store.record({"tool": "a", "class": "OK"})
+    return store
+
+
+def latch_and_clear(directory: Path) -> None:
+    """A latch and the machine's own clear: the live latch is gone again, two lines of the history stay."""
+    write_pending("lost a play", directory, console_id="n1")
+    assert clear_entries(directory, read_entries(directory / PENDING_LATCH_FILE))
+    append_event(directory, {"event": "clear"})
+    assert not (directory / PENDING_LATCH_FILE).exists()
+
+
+def refused_pass(store: RunStore) -> None:
+    with pytest.raises(RunRefused) as err:
+        store.end("PASS")
+    assert err.value.code == "latched_earlier" and store.current() is not None
+
+
+def last_summary(folder: str) -> dict:
+    return json.loads((Path(folder) / "transcript.jsonl").read_text().splitlines()[-1])["summary"]
+
+
+def test_p1_a_latch_that_was_cleared_again_still_refuses_pass(tmp_path):
+    """Red when only the live latch is read."""
+    store = passing(tmp_path)
+    folder = store.current().folder
+    latch_and_clear(tmp_path)
+    refused_pass(store)
+    store.end("UNPROVEN")
+    assert last_summary(folder)["latch_events"] == 2
+
+
+def test_p2_another_servers_latch_and_clear_refuse_pass_and_the_next_run_passes(tmp_path):
+    """Red when the count is not compared."""
+    other = tmp_path / "b"
+    store = make(other)
+    store.start("b")
+    store.record({"tool": "a", "class": "OK"})
+    latch_and_clear(other)  # what another server on the same state folder writes
+    refused_pass(store)
+    store.end("UNPROVEN")
+    store.start("after")
+    store.record({"tool": "a", "class": "OK"})
+    folder = store.current().folder
+    assert store.end("PASS").verdict == "PASS"
+    assert last_summary(folder)["latch_events"] == 0
+
+
+@pytest.mark.parametrize("torn", ["at the start", "at the end"])
+def test_p3_a_history_that_cannot_be_read_refuses_pass(tmp_path, torn):
+    """Red when the error counts as 0."""
+    history = tmp_path / HISTORY_FILE
+    if torn == "at the start":
+        history.write_bytes(b'{"event": "latch"')
+    store = passing(tmp_path)
+    folder = store.current().folder
+    if torn == "at the start":
+        history.unlink()  # readable again, and empty: what it held at the start is still not known
+    else:
+        history.write_bytes(b'{"event": "latch"')
+    refused_pass(store)
+    store.end("FAIL")
+    assert last_summary(folder)["latch_events"] == -1
+
+
+def test_p4_lines_are_counted_whatever_time_they_carry(tmp_path):
+    """Red when times are compared: a clock step must not hide a latch."""
+    store = passing(tmp_path)
+    append_event(tmp_path, {"event": "latch", "t": 1.0})
+    refused_pass(store)
+    assert store.end("UNPROVEN").verdict == "UNPROVEN"

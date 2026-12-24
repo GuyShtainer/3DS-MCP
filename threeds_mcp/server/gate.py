@@ -457,9 +457,7 @@ class GateSession:
         guard = self._gate.console.guard
         if self._gate.memory_latch is not None:
             self.latch_seen = self._gate.memory_latch
-            keeper = (await guard.status()).unattended
-            after = "a person clears the latch" if keeper else "c in the guard"
-            raise Refused(Reason.LATCH_SET, f"the durable latch could not be written; restart the server after {after}")
+            raise Refused(Reason.LATCH_SET, self._gate.latch_how((await guard.status()).unattended))
         status = await guard.status()
         self._check_status(status)
         if not status.bound:
@@ -493,8 +491,7 @@ class GateSession:
         latch = self._gate.status_latch(status) or read_latch(self._gate.directory) or self._gate.group_latch_reason()
         if latch is not None:
             self.latch_seen = latch
-            how = "open 3ds-mcp guard, look at the console, press c" if status.unattended else "clear it with c in the guard window"
-            raise Refused(Reason.LATCH_SET, how)
+            raise Refused(Reason.LATCH_SET, self._gate.latch_how(status.unattended))
         update = module_update_latch(self._gate.directory)
         if update is not None:
             self.latch_seen = update
@@ -689,6 +686,7 @@ class Gate:
         self.switches: SwitchBoard | None = None  # the unattended policy's switches, set by the wiring; None refuses every listed tool
         self.oneway: OneWay | None = None  # the look before a press under a keeper, set by the wiring; None refuses like ``switches``
         self.disarm: Callable[[float], str | None] | None = None  # ``let_go``'s DISARM of what the link armed (blocking); None: none wired
+        self.renew: Callable[[], None] | None = None  # drop what was kept of the console after the lock was away, set by the wiring
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
         self._observers: list[Observer] = []
@@ -796,6 +794,33 @@ class Gate:
         """The on-disk latch reason (no network), an open module update included; used to name the latch on early refusals."""
         return read_latch(self.directory) or module_update_latch(self.directory)
 
+    def latch_how(self, unattended: bool) -> str:
+        """The words of a ``latch_set`` refusal: what a person does about it. A latch that missed the disk needs a restart too."""
+        if self.memory_latch is not None:
+            after = "a person clears the latch" if unattended else "c in the guard"
+            return f"the durable latch could not be written; restart the server after {after}"
+        return "open 3ds-mcp guard, look at the console, press c" if unattended else "clear it with c in the guard window"
+
+    def _keeper(self) -> bool:
+        """True when the guard's last mode is ``unattended``: nobody is at the window. It asks nothing."""
+        return getattr(self.console.guard, "last_mode", None) == "unattended"
+
+    def _standing_latch(self) -> bool:
+        """True while this console's own latch stands. An open module update is not a latch (so not ``peek_latch``)."""
+        return self.memory_latch is not None or read_latch(self.directory) is not None
+
+    def _free_if_latched(self) -> None:
+        """Under a keeper a latched console's lock goes to whoever checks it, also when the console is pinned. It never takes the
+        lock from a call, a folder copy or a live catch, and it sends nothing: what stands on the console is evidence. It has no
+        ``await``, so nothing slips in between the look and the release."""
+        if not self._keeper() or not self._standing_latch() or self.in_flight or self.busy or not self._lock.held:
+            return
+        try:
+            self._lock.release()
+        except OSError as exc:  # the descriptor is closed either way; the call's own result must not be lost to it
+            LOG.error("console %s: the lock of the latched console was not unlocked cleanly: %r", self.console_id, exc)
+        LOG.warning("console %s: latched, the machine lock is free for its check", self.console_id)
+
     # ---- the entry points ---------------------------------------------------------------
     async def fence_check(self, spec: ToolSpec, tool_use_id: str | None) -> FenceToken | ToolResult:
         """Gate step 2 on its own: consume this call's hook record. Returns the one-call ``FenceToken`` when it allows, else the
@@ -826,6 +851,7 @@ class Gate:
         finally:
             _HELD.reset(mark)
             self._mutex.release()
+            self._free_if_latched()
 
     async def run(
         self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None = None,
@@ -852,6 +878,7 @@ class Gate:
         finally:
             if counted:
                 self.in_flight -= 1
+            self._free_if_latched()
 
     # ---- observers and the step entry (Phase 4, lane K7-2a) --------------------------------
     def add_observer(self, fn: Observer) -> Callable[[], None]:
@@ -1013,7 +1040,8 @@ class Gate:
         async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
             if (turned_away := self._take_lock()) is not None:  # a ``let_go`` ahead of this call in the queue has freed it
                 return turned_away
-            self._after_new_lock()
+            if (turned_away := self._after_new_lock()) is not None:
+                return turned_away
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
@@ -1033,7 +1061,10 @@ class Gate:
                 self._lock.touch()
 
     def _take_lock(self) -> ToolResult | None:
-        """Take the machine lock, or refresh it when it is held. None on success, else the refusal."""
+        """Take the machine lock, or refresh it when it is held. None on success, else the refusal. Under a keeper a latched
+        console's lock is not taken again: it stays free for the check."""
+        if not self._lock.held and self._keeper() and self._standing_latch():
+            return self._finish(refused(Reason.LATCH_SET, self.latch_how(True)))
         try:
             holder = self._lock.acquire()
         except OSError as exc:
@@ -1042,14 +1073,26 @@ class Gate:
             return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
         return None
 
-    def _after_new_lock(self) -> None:
+    def _after_new_lock(self) -> ToolResult | None:
         """Run with the lock and the mutex held, before anything else. A release since the last call means another session may
-        have held the console in between (it may have pressed HOME): what this server saw on it no longer counts."""
-        if self._lock.generation == self._lock_generation:
-            return
-        self._lock_generation = self._lock.generation
+        have held the console in between (it may have pressed HOME, or restarted it): what this server saw on it no longer
+        counts and its kept logins are dropped. The plan says "pings its open logins"; there is one kept login (the probe's),
+        and closing it gives the same, as the next use connects and logs in again: no ping is sent. None on success, else the
+        refusal: a half renewal must not press, so it is tried again at the next call."""
+        generation = self._lock.generation
+        if generation == self._lock_generation:
+            return None
         if self.oneway is not None:
             self.oneway.forget()
+        if self.renew is not None:
+            try:
+                self.renew()
+            except Exception as exc:  # noqa: BLE001 - whatever it raised, nothing may go out on a connection of before
+                LOG.exception("console %s: the kept connections could not be renewed", self.console_id)
+                text = f"the kept connections could not be renewed after the lock was away ({type(exc).__name__}); nothing was sent"
+                return self._finish(refused(Reason.INTERNAL, text))
+        self._lock_generation = generation
+        return None
 
     async def _guarded(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.
@@ -1610,8 +1653,7 @@ class Gate:
         """Free the machine lock the one way: with nobody at the window (the guard's last mode is ``unattended``), first stop what
         the link armed, so a console this server leaves does not listen on. Answers as ``release_lock`` does; it is OK also when
         the DISARM failed (its text joins the answer). With a latch nothing is sent. It never waits for a tool."""
-        keeper = getattr(self.console.guard, "last_mode", None) == "unattended"
-        if self.busy or self.pin() is not None or self.disarm is None or not keeper or not self._lock.held:
+        if self.busy or self.pin() is not None or self.disarm is None or not self._keeper() or not self._lock.held:
             return self.release_lock()
         async with self.idle_catch_guard() as free:
             if not free:

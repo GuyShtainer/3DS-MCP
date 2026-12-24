@@ -272,6 +272,7 @@ class GdbClient:
         self._lock = anyio.Lock()
         self._conn: RspStream | None = None
         self._check: LumaCheck | None = None
+        self._renew_due = False  # set by ``renew``: the kept connection is dropped before its next use
         self._luma: LumaInfo | None = None
         self._attached: Attached | None = None
         self._owned: set[str] = set()
@@ -372,9 +373,20 @@ class GdbClient:
         conn, self._conn = self._conn, None
         self._check = None
         self._attached = None
+        self._renew_due = False
         if conn is not None:
             await conn.aclose()
             self._closed_at = anyio.current_time()
+
+    def renew(self) -> None:
+        """The machine lock was away: the next use of the control connection drops it (and what was attached) and opens anew.
+        It sends nothing and may be called without the client's lock."""
+        self._renew_due = True
+
+    async def _renew_if_due(self) -> None:
+        """Called under ``_lock`` before anything looks at or uses the kept connection."""
+        if self._renew_due:
+            await self._drop()
 
     @staticmethod
     async def _status_ok(conn: RspStream, timeout: float) -> bool:
@@ -446,6 +458,7 @@ class GdbClient:
     async def _ensure(self) -> RspStream:
         """The checked control connection, opening one (and checking Luma) when there is none."""
         self._conn_for("handing out the control connection")
+        await self._renew_if_due()
         check = self._check if self._conn is not None and self._check is not None else await self._open()
         self._require(check)
         assert self._conn is not None  # a passing check always has a connection  # noqa: S101
@@ -459,6 +472,7 @@ class GdbClient:
                 found = [ProcessInfo(pid, name) for pid, name in parse_processes(await session.osdata())]
                 self._note_processes(found)
                 return session.stream, found
+            await self._renew_if_due()  # before ``reused``: a renewed connection is no lost link
             reused = self._conn is not None
             conn = await self._ensure()
             try:
@@ -493,6 +507,7 @@ class GdbClient:
         async with self._lock:
             if self._live_catch() is not None and self._check is not None:
                 return self._check  # the reader owns the socket: a session's check is its cached one (a loss is the session's)
+            await self._renew_if_due()
             if self._conn is not None and self._check is not None:
                 if not await self._conn.peer_closed(EDGE_PROBE_S):
                     return self._check
@@ -682,6 +697,7 @@ class GdbClient:
             return await self._catch_read(session, manifest, address, length, build)
         running_mode = self._calibration.flag("gdb_read_running")
         name = manifest.process_name
+        await self._renew_if_due()  # a continued process is read over the kept connection, past ``_ensure`` and ``_list``
         if self._attached is not None and not (running_mode and normalise(self._attached.name) == normalise(name)):
             await self._drop()
         if self._attached is not None:
@@ -1411,6 +1427,7 @@ class GdbClient:
     async def _end_attached_checked(self) -> None:
         """R1.4 (g): a session never starts beside ``_attached``; that attachment is ended with a checked ``D`` first (an
         unconfirmed one is UNKNOWN and no session starts)."""
+        await self._renew_if_due()  # an attachment of before the lock was away gets no ``D``
         conn = self._raw_conn("ending the attachment")
         if self._attached is None or conn is None:
             return
