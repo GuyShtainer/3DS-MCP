@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from threeds_mcp.unattended.oneway import OneWay  # it imports this module
 
 LOG = logging.getLogger("threeds_mcp.gate")
+LET_GO_DISARM_S = 5.0  # the time ``let_go`` gives the DISARM before the lock is freed
 
 JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long before the pending record is written
 LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"})  # an OK one opened an app (``OneWay``)
@@ -674,6 +675,7 @@ class Gate:
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.switches: SwitchBoard | None = None  # the unattended policy's switches, set by the wiring; None refuses every listed tool
         self.oneway: OneWay | None = None  # the look before a press under a keeper, set by the wiring; None refuses like ``switches``
+        self.disarm: Callable[[float], str | None] | None = None  # ``let_go``'s DISARM of what the link armed (blocking); None: none wired
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
         self._observers: list[Observer] = []
@@ -718,7 +720,7 @@ class Gate:
     @property
     def busy(self) -> bool:
         """True while a console tool holds the mutex or a background job (a folder copy) runs or a catch session is live: the machine lock is never
-        released under one (``release_if_idle``, ``n3ds_release``)."""
+        released under one (the idle release, ``n3ds_release``)."""
         return self._mutex.locked() or self._job_probe() is not None or self._catch_probe()
 
     @asynccontextmanager
@@ -1560,6 +1562,37 @@ class Gate:
         if not self._lock.release():
             return ok("the lock was not held")
         return ok("machine lock released")
+
+    async def let_go(self) -> ToolResult:
+        """Free the machine lock the one way: with nobody at the window (the guard's last mode is ``unattended``), first stop what
+        the link armed, so a console this server leaves does not listen on. Answers as ``release_lock`` does; it is OK also when
+        the DISARM failed (its text joins the answer). With a latch nothing is sent. It never waits for a tool."""
+        keeper = getattr(self.console.guard, "last_mode", None) == "unattended"
+        if self.busy or self.pin() is not None or self.disarm is None or not keeper or not self._lock.held:
+            return self.release_lock()
+        async with self.idle_catch_guard() as free:
+            if not free:
+                return self._busy_refusal()
+            if self._job_probe() is not None or self._catch_probe():  # not ``busy``: it counts the mutex held right here
+                return self._busy_refusal()
+            if (refusal := self._pin_refusal()) is not None:
+                return refusal
+            did = await self._disarm_before_release(self.disarm)
+            released = self._release_unless_pinned()
+        if did is None or released.cls is not ResultClass.OK:
+            return released
+        return ok(f"{released.text}; {did}")
+
+    async def _disarm_before_release(self, disarm: Callable[[float], str | None]) -> str | None:
+        """What the DISARM did (None: nothing to do). At a latch nothing is sent: what stands there is evidence. A DISARM that
+        raises is logged, and the lock is still freed."""
+        if self.latch_reason() is not None:
+            return None
+        try:
+            return await anyio.to_thread.run_sync(disarm, LET_GO_DISARM_S)
+        except Exception as exc:  # noqa: BLE001 - a console that cannot be switched off must not keep the lock from others
+            LOG.error("console %s: DISARM before the lock was freed raised: %r", self.console_id, exc)
+            return f"DISARM not done ({type(exc).__name__})"
 
     def _finish(self, result: ToolResult, session: GateSession | None = None) -> ToolResult:
         """Name the latch first on every non-OK result when it is set."""

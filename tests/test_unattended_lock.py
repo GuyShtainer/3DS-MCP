@@ -5,20 +5,31 @@ Each test names the change that must turn it red. Every id, path and picture her
 
 from __future__ import annotations
 
+import logging
+import threading
+from unittest.mock import AsyncMock, MagicMock
+
+import anyio
 import pytest
 
 from tests.fakes.guard import FakeGuard
+from tests.link.conftest import fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
+from tests.link.test_m5_1 import ArmRig
 from tests.test_guard_server import LiveGuard, raw_request
-from tests.test_unattended_gate import FREE
+from tests.test_unattended_gate import FREE, keeper_guard
 from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.input.tools import play_budget
+from threeds_mcp.link import client as link
 from threeds_mcp.script import Step
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import PlayOutcome
 from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.linkarm import ArmLink
+from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.server.results import ToolResult, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.server.wiring import Wiring
 
 pytestmark = pytest.mark.anyio
 PRESS_B = [Step(("B",), 100)]  # needs no look
@@ -166,3 +177,174 @@ async def test_the_real_guard_says_that_nothing_started(udp_receiver):
                    (b'{"op":"play","script":"not one"}\n', b'{"op":"play","script":[{"buttons":["A"],"ms":100}],"id":7}\n',
                     b'{"op":"play","script":[{"buttons":["A"],"ms":100}]}\n')]  # fmt: skip
     assert [(r["ok"], r.get("started")) for r in replies] == [(False, False)] * 3, replies
+
+
+# ---- B-2: a lock that is let go -----------------------------------------------------
+
+ON, OFF = (1, False), (1, True)  # the ARM of input and its DISARM, as ``ArmRig`` counts them
+
+
+def keeper_rig(fake, isolated_env) -> ArmRig:
+    """The real gate and link over a fake console, under a keeper, bound by the real ``Wiring.bind_gate``."""
+    r = ArmRig(fake, isolated_env)
+    guard = keeper_guard()
+    guard.last_mode = "unattended"
+    r.h.rig.console.guard = r.h.rig.guard = guard
+    passes = {"check.return_value": None, "check_switch.return_value": None}
+    switches = MagicMock(first_setup=AsyncMock(return_value=None), check_combo=AsyncMock(return_value=None), **passes)
+    Wiring(console=r.h.rig.console, link=r.h.gate.link, routes=r.runner.routes, runner=r.runner, arm_link=ArmLink(r.runner),
+           switches=switches, oneway=MagicMock(before_play=AsyncMock(return_value=None))).bind_gate(r.h.gate)  # fmt: skip
+    return r
+
+
+async def armed(fake, isolated_env) -> ArmRig:
+    """A rig where one press has made the link arm input."""
+    r = keeper_rig(fake, isolated_env)
+    await r.text("n3ds_t_press5")
+    assert r.arms == [ON] and r.byte("input") == 2 and r.h.gate.lock.held
+    return r
+
+
+def slow_disarm(r: ArmRig) -> tuple[threading.Event, threading.Event]:
+    """Hold the DISARM until the second event is set; the first says that it has begun."""
+    real, begun, go = r.h.gate.disarm, threading.Event(), threading.Event()
+
+    def held_back(budget_s: float):
+        begun.set()
+        go.wait(10)
+        return real(budget_s)
+
+    r.h.gate.disarm = held_back
+    return begun, go
+
+
+async def press_behind_a_let_go(r: ArmRig) -> str:
+    """A press that waits for the mutex while a ``let_go`` is at its DISARM; returns the press's reply."""
+    begun, go = slow_disarm(r)
+    replies: list[str] = []
+
+    async def press() -> None:
+        replies.append(await r.text("n3ds_t_press5"))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(r.h.gate.let_go)
+        await anyio.to_thread.run_sync(begun.wait, 10)
+        tasks.start_soon(press)
+        with anyio.fail_after(10):
+            while r.h.gate._mutex.statistics().tasks_waiting == 0:  # noqa: SLF001 - no other sign that it is queued
+                await anyio.sleep(0.01)
+        go.set()
+    return replies[0]
+
+
+async def test_a_latch_stands_then_nothing_is_sent_and_the_lock_is_freed(fake, isolated_env):
+    """Red when the latch is not looked at."""
+    r = await armed(fake, isolated_env)
+    r.h.gate.memory_latch = "lost a play"
+    assert (await r.h.gate.let_go()).cls.value == "OK"
+    assert r.arms == [ON] and r.byte("input") == 2 and not r.h.gate.lock.held
+
+
+async def test_under_a_window_nothing_is_sent(fake, isolated_env):
+    """Red when the mode is not looked at."""
+    r = await armed(fake, isolated_env)
+    r.h.rig.guard.last_mode = "window"
+    assert (await r.h.gate.let_go()).text == "machine lock released"
+    assert r.arms == [ON] and not r.h.gate.lock.held
+
+
+def disarm_ends(r: ArmRig, kind: link.ResultKind) -> None:
+    """Every link from now on answers a DISARM with ``kind`` and sends nothing."""
+    made = r.runner._factory  # noqa: SLF001
+
+    def factory(target):
+        lk = made(target)
+        real = lk.arm
+
+        def arm(bits, *, disarm=False, budget_s=None):
+            return link.Settled(kind, "cut", "none", "made up") if disarm else real(bits, budget_s=budget_s)
+
+        lk.arm = arm
+        return lk
+
+    r.runner._factory = factory  # noqa: SLF001
+
+
+@pytest.mark.parametrize("how", ["fails", "raises"])
+async def test_a_disarm_that_does_not_go_still_frees_the_lock(fake, isolated_env, caplog, how):
+    """Red when the lock waits for a good DISARM, or the exception is not caught."""
+    r = await armed(fake, isolated_env)
+    if how == "fails":
+        disarm_ends(r, link.ResultKind.FAILED)
+    else:
+        r.h.gate.disarm = MagicMock(side_effect=RuntimeError("made up"))
+    with caplog.at_level(logging.WARNING):
+        got = await r.h.gate.let_go()
+    assert got.cls.value == "OK" and got.text.startswith("machine lock released; ") and "DISARM not done" in got.text, got.text
+    assert "DISARM" in caplog.text and not r.h.gate.lock.held
+    assert r.h.gate.latch_reason() is None and r.h.rig.guard.latch_calls == []
+
+
+async def test_a_disarm_whose_answer_is_lost_latches(fake, isolated_env):
+    """Red when the latch is swallowed."""
+    r = await armed(fake, isolated_env)
+    disarm_ends(r, link.ResultKind.UNKNOWN)
+    got = await r.h.gate.let_go()
+    latched = r.h.rig.guard.latch_calls
+    assert len(latched) == 1 and "DISARM could not be proven" in latched[0] and "DISARM could not be proven" in got.text
+    assert not r.h.gate.lock.held
+
+
+async def test_a_queued_call_runs_with_the_lock_and_looks_again(fake, isolated_env):
+    """Red when a queued call does not take the lock again."""
+    r = await armed(fake, isolated_env)
+    await press_behind_a_let_go(r)
+    assert r.h.gate.lock.held and r.arms[:2] == [ON, OFF]
+    r.h.gate.oneway.forget.assert_called()
+
+
+async def test_a_queued_call_is_refused_when_another_process_took_the_lock(fake, isolated_env):
+    """Red when a queued call does not take the lock again."""
+    r = await armed(fake, isolated_env)
+    gate, other = r.h.gate, MachineLock(r.h.gate.lock.path.parent)
+    free = gate.lock.release
+
+    def free_and_lose() -> bool:
+        done = free()
+        assert other.acquire() is None
+        return done
+
+    gate.lock.release = free_and_lose
+    plays = len(r.h.rig.guard.plays)
+    reply = await press_behind_a_let_go(r)
+    assert reply.startswith("REFUSED lock_held") and len(r.h.rig.guard.plays) == plays and r.arms == [ON, OFF], reply
+    other.release()
+
+
+@pytest.mark.parametrize("which", ["set_job_probe", "set_catch_probe"], ids=["a folder copy", "a live catch"])
+async def test_a_job_or_a_catch_refuses_the_let_go_with_nothing_sent(fake, isolated_env, which):
+    """Red when ``let_go`` looks at neither ``busy`` nor the probe."""
+    r = await armed(fake, isolated_env)
+    getattr(r.h.gate, which)(lambda: "copy-1")
+    got = await r.h.gate.let_go()
+    assert got.reason.value == "busy" and r.arms == [ON] and r.h.gate.lock.held, got.text
+
+
+@pytest.mark.parametrize("which", ["set_job_probe", "set_catch_probe"], ids=["a folder copy", "a live catch"])
+async def test_one_that_begins_as_the_mutex_is_taken_is_seen(fake, isolated_env, which):
+    """Red when the probes are not looked at again inside the guard."""
+    r = await armed(fake, isolated_env)
+    answers = iter([None, "copy-1"])
+    getattr(r.h.gate, which)(lambda: next(answers))
+    got = await r.h.gate.let_go()
+    assert got.reason.value == "busy" and r.arms == [ON] and r.h.gate.lock.held, got.text
+
+
+@pytest.mark.parametrize(("seen_free", "sent"), [(1, [ON]), (2, [ON, OFF])], ids=["before the DISARM", "during the DISARM"])
+async def test_a_pin_that_appears_keeps_the_lock(fake, isolated_env, seen_free, sent):
+    """Red when the pin is not looked at inside the guard (first case) or after the DISARM (second)."""
+    r = await armed(fake, isolated_env)
+    answers = iter([None] * seen_free)
+    r.h.gate.pin = lambda: next(answers, ("group_open", "a group is open"))
+    got = await r.h.gate.let_go()
+    assert got.reason.value == "group_open" and r.arms == sent and r.h.gate.lock.held, got.text
