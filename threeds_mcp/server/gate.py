@@ -564,6 +564,11 @@ class GateSession:
             if place is not None:
                 self.call.places.pop()  # this script ran nowhere
             raise Refused(Reason.GUARD_UNREACHABLE, outcome.error)
+        if not outcome.started and self.unattended:  # the keeper refused the script: it ran nowhere, and its words say why
+            self.played, self.settled = was_played, was_settled
+            if place is not None:
+                self.call.places.pop()
+            raise Refused(Reason.POLICY_REFUSED, outcome.error)
         self.call.note_sends(outcome)
         if outcome.lost:
             await self._gate.guard_lost(self, outcome.error)

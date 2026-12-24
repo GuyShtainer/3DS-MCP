@@ -8,10 +8,13 @@ from __future__ import annotations
 import pytest
 
 from tests.fakes.guard import FakeGuard
+from tests.test_guard_server import LiveGuard, raw_request
 from tests.test_unattended_gate import FREE
 from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
+from threeds_mcp.config import guard_socket_path
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.script import Step
+from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import PlayOutcome
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import ToolResult, ok
@@ -63,10 +66,21 @@ async def test_the_first_look_after_a_release_serves_the_press():
 # ---- B-6, B-8: nothing was sent ----------------------------------------------------
 
 
+def said(reply: dict) -> AsyncGuard:
+    """The server's real guard client, with ``reply`` as the guard's answer to everything."""
+    guard = AsyncGuard()
+
+    async def exchange(request, timeout):
+        return reply
+
+    guard._exchange = exchange  # noqa: SLF001
+    return guard
+
+
 class Guard(FakeGuard):
     """A keeper's guard for ``n1``. From the play numbered ``at``: ``unlisted`` drops the console, ``reply`` answers in its place."""
 
-    def __init__(self, *, unlisted: bool = False, reply: PlayOutcome | None = None, at: int = 1, mode: str = "unattended") -> None:
+    def __init__(self, *, unlisted: bool = False, reply: dict | None = None, at: int = 1, mode: str = "unattended") -> None:
         lease = None if mode == "unattended" else 3600.0
         super().__init__(mode=mode, lease_s=lease, refused={"n1": ""}, parks={"n1": dict(FREE)})
         self.unlisted, self.reply, self.at, self.asked = unlisted, reply, at, 0
@@ -77,7 +91,7 @@ class Guard(FakeGuard):
     async def play(self, script, console_id=None) -> PlayOutcome:
         self.asked += 1
         if self.reply is not None and self.asked >= self.at:
-            return self.reply
+            return await said(self.reply).play(script)
         return await super().play(script)
 
 
@@ -112,3 +126,43 @@ async def test_a_console_dropped_after_a_play_of_the_call_latches():
     b = bench(Guard(unlisted=True, at=2))
     reply = await once_or_twice(b, 2)
     assert "UNKNOWN guard_no_console" in reply and b.plays == 1 and len(latches(b)) == 1, reply
+
+
+KEEPER_NO = {"ok": False, "error": REFUSAL, "started": False}
+
+
+async def test_a_play_the_keeper_refuses_is_a_refusal_in_its_own_words():
+    """Red when ``started`` is ignored."""
+    b = bench(Guard(reply=KEEPER_NO))
+    reply = await once_or_twice(b, 1)
+    assert reply.startswith("REFUSED policy_refused") and REFUSAL in reply and latches(b) == [], reply
+    assert "place" not in b.h.rig.run.entries[-1]
+
+
+async def test_a_refusal_after_a_play_of_the_call_latches():
+    """Red when the refusal forgets the earlier play, or ``started`` is ignored."""
+    b = bench(Guard(reply=KEEPER_NO, at=2))
+    reply = await once_or_twice(b, 2)
+    assert "UNKNOWN policy_refused" in reply and b.plays == 1 and len(latches(b)) == 1, reply
+    assert len(b.h.rig.run.entries[-1]["place"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "mode"),
+    [({"ok": False, "error": REFUSAL}, "unattended"), (KEEPER_NO, "window")],
+    ids=["an older guard under a keeper", "a guard window"],
+)
+async def test_any_other_failed_play_is_still_a_failed_play(reply, mode):
+    """Red when a missing key is read as False (first case), or the mode is not looked at (second)."""
+    b = bench(Guard(reply=reply, mode=mode))
+    got = await b.press(PRESS_B)  # this tool reports a play that did not play out
+    assert got.startswith("FAILED play_failed") and REFUSAL in got and latches(b) == [], got
+
+
+async def test_the_real_guard_says_that_nothing_started(udp_receiver):
+    """Red when the key is missing from a refusal."""
+    with LiveGuard(udp_receiver, guard_socket_path()) as live:
+        replies = [raw_request(live.server.path, line) for line in
+                   (b'{"op":"play","script":"not one"}\n', b'{"op":"play","script":[{"buttons":["A"],"ms":100}],"id":7}\n',
+                    b'{"op":"play","script":[{"buttons":["A"],"ms":100}]}\n')]  # fmt: skip
+    assert [(r["ok"], r.get("started")) for r in replies] == [(False, False)] * 3, replies
