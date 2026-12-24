@@ -62,7 +62,8 @@ class PlayOutcome:
 
     ``reached`` is False when nothing was sent (the guard could not be connected); ``lost`` is
     True when the request went out but the answer never came (the guard or the link died, or
-    the reply timed out): the console's input state is then unknown.
+    the reply timed out): the console's input state is then unknown. ``started`` is False only when the
+    guard said that it refused the script before it played any of it.
     """
 
     ok: bool
@@ -72,6 +73,7 @@ class PlayOutcome:
     anchor_mono: float = 0.0
     reached: bool = True
     lost: bool = False
+    started: bool = True
 
 
 @dataclass(frozen=True)

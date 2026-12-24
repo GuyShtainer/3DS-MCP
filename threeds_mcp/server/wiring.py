@@ -170,6 +170,7 @@ class Wiring:
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.switches = self.switches  # the unattended policy's switches (None: refused while unattended)
         gate.oneway = self.oneway  # the one-way screens under a keeper (None: refused while unattended)
+        gate.disarm = self.shutdown_disarm  # a lock that is let go under a keeper leaves the console not armed
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
             self._configure_catch(gate)
@@ -243,7 +244,7 @@ class Wiring:
         return reason
 
     def shutdown_disarm(self, budget_s: float = 10.0) -> str | None:
-        """Server exit with nobody at the window: stop what the link armed (never what a person switched on) on this console,
+        """Server exit or a let-go lock with nobody at the window: stop what the link armed (never what a person switched on) on this console,
         within ``budget_s`` seconds. Returns what it did (or why it could not), None when there was nothing to do. An unproven
         ``DISARM`` latches; a FAILED or REFUSED one is logged only. Blocking: call it in a worker thread."""
         runner = self.runner
