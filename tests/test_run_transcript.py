@@ -566,3 +566,29 @@ def test_n4_a_latch_that_could_not_be_written_refuses_pass(tmp_path, monkeypatch
         refused_pass(store)
         store.end("UNPROVEN")
     assert not (tmp_path / HISTORY_FILE).exists()
+
+
+@pytest.mark.parametrize("damage", ["text", "dead link"])
+def test_n5_an_unreadable_last_latch_is_replaced_at_the_start(tmp_path, damage):
+    """Red when a file that is there is left as it is."""
+    record = tmp_path / latchfiles.LAST_LATCH_FILE
+    if damage == "text":
+        record.write_text("{", encoding="utf-8")
+    else:
+        record.symlink_to(tmp_path / "nowhere")
+    store = passing(tmp_path)
+    assert store.end("PASS").verdict == "PASS"
+    assert latchfiles.read_last_latch(tmp_path)
+
+
+def test_n6_a_latch_that_lands_before_the_first_serial_keeps_its_own(tmp_path, monkeypatch):
+    """Red when ``only_if_absent`` is ignored."""
+    real = tr.write_last_latch
+
+    def raced(directory, serial, **kwargs):
+        real(directory, "of-another-latch")
+        real(directory, serial, **kwargs)
+
+    monkeypatch.setattr(tr, "write_last_latch", raced)
+    passing(tmp_path)
+    assert latchfiles.read_last_latch(tmp_path) == "of-another-latch"

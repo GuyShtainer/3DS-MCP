@@ -512,13 +512,16 @@ class RunStore:
 
     def _open_last_latch(self) -> str | None:
         """The serial of the console's last latch as the run starts. No file yet: one is made with a random serial, so that
-        "no file" at the end can only mean a latch whose serial could not be written."""
-        if not os.path.lexists(self._base / LAST_LATCH_FILE):
+        "no file" at the end can only mean a latch whose serial could not be written. A file that cannot be read, or a dead
+        link, is replaced the same way. None when it cannot be written."""
+        seen = read_last_latch(self._base)
+        if seen is None:
             try:
-                write_last_latch(self._base, new_serial(), only_if_absent=True)
+                write_last_latch(self._base, new_serial(), only_if_absent=not os.path.lexists(self._base / LAST_LATCH_FILE))
             except OSError:
                 return None
-        return read_last_latch(self._base)
+            seen = read_last_latch(self._base)
+        return seen
 
     def _latch_events(self) -> int:
         """Lines added to the latch history since the run started; -1 when not known (unreadable at either end, or shorter).
