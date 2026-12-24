@@ -656,6 +656,7 @@ class Gate:
         self._registered = registered
         self._not_registered_hint = not_registered_hint  # step 1: why a tool is missing (the tool group), or None
         self._lock = lock or MachineLock(self.directory)
+        self._lock_generation = self._lock.generation  # another value later: the lock was away (``_after_new_lock``)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
         self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
@@ -994,6 +995,7 @@ class Gate:
         if holder is not None:
             return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
         async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
+            self._after_new_lock()
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
@@ -1011,6 +1013,15 @@ class Gate:
                         self._current_token = None  # cleared before the mutex is released
             finally:
                 self._lock.touch()
+
+    def _after_new_lock(self) -> None:
+        """Run with the lock and the mutex held, before anything else. A release since the last call means another session may
+        have held the console in between (it may have pressed HOME): what this server saw on it no longer counts."""
+        if self._lock.generation == self._lock_generation:
+            return
+        self._lock_generation = self._lock.generation
+        if self.oneway is not None:
+            self.oneway.forget()
 
     async def _guarded(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.
