@@ -389,7 +389,8 @@ def build_wiring(
     )  # fmt: skip
     console_ref.append(console)
     wiring.console = console
-    wiring.switches = SwitchBoard(lambda: load_installed(today=date.today()), manifests.names)
+    wiring.switches = SwitchBoard(lambda: load_installed(today=date.today()),
+                                  lambda app: manifest.title_id if (manifest := manifests.get(app)) is not None else None)  # fmt: skip
     wiring.oneway = OneWay(lambda: load_installed(today=date.today()), TemplateStore(where / STORE_FOLDER),
                            recent_title=routes.recent_title)  # fmt: skip
     screens.bind(console)

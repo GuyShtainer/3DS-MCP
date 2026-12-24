@@ -10,6 +10,7 @@ import pytest
 from tests.fakes.crashfiles import errdisp_text
 from tests.fakes.errflink import ERRDISP, NORMAL, Rig
 from tests.link.test_routing import anyio_backend, det  # noqa: F401 - fixture
+from tests.test_unattended_policy import TITLE_ID
 from tests.test_unattended_switches import MANIFESTS, Loader, policy
 from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.tools import LinkFiles
@@ -193,7 +194,7 @@ async def test_the_template_is_needed(monkeypatch, tmp_path):
 def _nobody_there(rig) -> None:
     """A keeper's guard and the policy's switch board, every switch on: the gate lets the tool start."""
     rig.rig.guard.mode, rig.rig.guard.refused, rig.rig.guard.parks = "unattended", {"n1": ""}, {}
-    rig.rig.harness.gate.switches = SwitchBoard(Loader(policy()), lambda: MANIFESTS)
+    rig.rig.harness.gate.switches = SwitchBoard(Loader(policy()), dict.fromkeys(MANIFESTS, TITLE_ID).get)
 
 
 async def test_nobody_there_and_the_screen_is_up_means_no_press_and_no_reboot(rig):

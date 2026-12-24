@@ -12,7 +12,7 @@ from tests.fakes.guard import FakeGuard
 from tests.link import test_m6b
 from tests.link.conftest import _no_real_build_folder, fake, fakeconsole  # noqa: F401 - fixtures of the link tests
 from tests.link.test_m6b import WORDS, anyio_backend, rig_for  # noqa: F401 - fixtures
-from tests.test_unattended_policy import FIXTURE, TODAY
+from tests.test_unattended_policy import FIXTURE, TITLE_ID, TODAY
 from tests.test_unattended_questions import KeeperGuard, switch_to
 from tests.test_unattended_switches import FakeArm
 from threeds_mcp.config import ConsoleConfig, config_dir, console_config_dir, using_console, write_console_config
@@ -41,7 +41,7 @@ def rig_with(rig_for, monkeypatch):  # noqa: F811
         monkeypatch.setattr(test_m6b, "build_grant_tools", partial(grants.build_grant_tools, load=load))
         rig = rig_for()
         switch_to(rig.rig.guard, mode)
-        rig.rig.harness.gate.switches = SwitchBoard(example_policy, lambda: ("fake-app",))  # the real server's switch table
+        rig.rig.harness.gate.switches = SwitchBoard(example_policy, {"fake-app": TITLE_ID}.get)  # the real server's switch table
         rig.rig.harness.gate.arm_link = FakeArm()
         return rig
 

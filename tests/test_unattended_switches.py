@@ -20,7 +20,7 @@ from tests.server_helpers import CALIBRATED, PRESS, Harness, build
 from tests.test_gate_run_step import tag
 from tests.test_tool_groups import wired
 from tests.test_unattended_gate import keeper_guard
-from tests.test_unattended_policy import FIXTURE, TODAY, edit
+from tests.test_unattended_policy import FIXTURE, TITLE_ID, TODAY, edit
 from threeds_mcp.config import ConsoleConfig, state_dir, write_console_config
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.link import client as link
@@ -147,7 +147,7 @@ def bench(guard: FakeGuard | None = None, *, value: pol.Policy | pol.PolicyError
                               directory=directory, console_id=console_id)  # fmt: skip
     gate.bind_validator(registry.validate_args)  # what ``run_step`` needs; the wiring does it in the real server
     load, arm = Loader(value if value is not None else policy()), FakeArm()
-    gate.switches = SwitchBoard(load, lambda: MANIFESTS)
+    gate.switches = SwitchBoard(load, dict.fromkeys(MANIFESTS, TITLE_ID).get)
     gate.arm_link = arm
     gate.oneway = MagicMock(before_play=AsyncMock())  # every press passes
     return Bench(Harness(rig, registry, gate, registry.build_mcp()), load, arm, ran)

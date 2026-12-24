@@ -21,6 +21,7 @@ from tests.test_recipe_runner import FakeExec
 from tests.test_recipe_runner_ask import ASK, FIN_CLOSE, Rig as AskRig
 from tests.test_sitting_consent import rig as consent_rig
 from tests.test_stimuli import Console, Runner as PlayRunner, Ticker, which_of
+from tests.test_unattended_policy import TITLE_ID
 from tests.test_unattended_switches import FakeArm
 from threeds_mcp.files.grants import build_grant_tools
 from threeds_mcp.manifests.tools import build_manifest_tools
@@ -129,7 +130,7 @@ def test_who_is_at_the_window():
 # ---- C5: a question nobody can answer -------------------------------------------------------------------------------------------
 async def screen_rig(isolated_env, mode):
     rig = make_screen_rig(state_dir(), flags=("gdb_attach", "home_navigation"))
-    rig.harness.gate.switches = SwitchBoard(policy_with(), lambda: ("fake-app",))  # the real server's switch table
+    rig.harness.gate.switches = SwitchBoard(policy_with(), {"fake-app": TITLE_ID}.get)  # the real server's switch table
     rig.harness.gate.arm_link = FakeArm()
     return rig
 

@@ -6,6 +6,7 @@ Each test names the change that must turn it red. Every id, path and address her
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,7 @@ from tests.fakes.console import make_rig
 from tests.server_helpers import CALIBRATED, Harness
 from tests.test_tool_groups import wired
 from tests.test_unattended_gate import keeper_guard
+from tests.test_unattended_policy import TITLE_ID
 from tests.test_unattended_switches import MANIFESTS, FakeArm, Loader, policy
 from threeds_mcp.config import state_dir
 from threeds_mcp.input.tools import play_budget
@@ -78,9 +80,10 @@ class Bench:
         return not (self.ran or self.harness.rig.guard.plays or self.arm.arms or self.arm.setting_reads or self.arm.config_reads)
 
 
-def board(value: pol.Policy | None = None) -> SwitchBoard:
-    """A board over the example policy, which lists ``fake-app`` only; both manifests are accepted."""
-    return SwitchBoard(Loader(value or policy()), lambda: MANIFESTS)
+def board(value: pol.Policy | None = None, title_ids: dict[str, str] | None = None) -> SwitchBoard:
+    """A board over the example policy, which lists ``fake-app`` only; by default both app files hold its title id."""
+    ids = dict.fromkeys(MANIFESTS, TITLE_ID) if title_ids is None else title_ids
+    return SwitchBoard(Loader(value or policy()), ids.get)
 
 
 @pytest.mark.parametrize("tool", EVERY_APP_TOOL)
@@ -109,3 +112,46 @@ async def test_a_probe_tool_that_writes_to_the_card_needs_files_own(isolated_env
     reply = await bench.text("fake-app")
     assert reply.startswith("REFUSED switched_off") and "files_own" in reply, reply
     assert bench.untouched()
+
+
+OTHER_ID = "000400000F3DE701"
+NOT_THE_LISTED = "the accepted app file of this name is not the title the policy lists"
+
+
+@pytest.mark.parametrize(
+    ("title_ids", "said"),
+    [
+        ({"fake-app": TITLE_ID}, None),
+        ({"fake-app": TITLE_ID.lower()}, None),
+        ({"fake-app": OTHER_ID}, NOT_THE_LISTED),
+        ({"fake-app": ""}, NOT_THE_LISTED),
+        ({}, "not in the policy"),
+    ],
+    ids=["the listed id", "in lower case", "another id", "no title id", "no accepted app file"],
+)
+async def test_an_app_file_must_hold_a_title_id_the_policy_lists(isolated_env, title_ids, said):
+    """Red when the compare is dropped, or an app file without a title id (or none at all) passes."""
+    bench = Bench("n3ds_launch", board(title_ids=title_ids))
+    reply = await bench.text("fake-app")
+    if said is None:
+        assert reply.startswith("OK") and bench.ran == ["fake-app"], reply
+        return
+    assert reply.startswith("REFUSED needs_human") and said in reply, reply
+    assert TITLE_ID not in reply and OTHER_ID not in reply and bench.untouched()
+
+
+def test_the_built_server_reads_the_title_id_from_the_accepted_app_file(isolated_env, monkeypatch):
+    """Red when the wiring hands the board anything but the app file's own title id."""
+    from tests.test_tool_groups import IDENT, no_neutral  # noqa: PLC0415
+    from threeds_mcp.config import ConsoleConfig, write_console_config  # noqa: PLC0415
+    from threeds_mcp.manifests.registry import ManifestRegistry  # noqa: PLC0415
+    from threeds_mcp.server import app  # noqa: PLC0415
+    from threeds_mcp.server.wiring import build_wiring  # noqa: PLC0415
+
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Y", tools=None))
+    wiring = build_wiring(neutral=no_neutral)
+    app.assemble_wiring(wiring, identity=IDENT)
+    accepted = {"fake-app": SimpleNamespace(title_id=OTHER_ID)}
+    monkeypatch.setattr(ManifestRegistry, "get", lambda self, name: accepted.get(name))
+    read = wiring.switches._title_id_of  # noqa: SLF001 - the seam itself: a policy file would have to be installed
+    assert read("fake-app") == OTHER_ID and read("no-such-app") is None

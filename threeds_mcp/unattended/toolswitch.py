@@ -8,7 +8,7 @@ console comes through a ``read`` callable the gate hands over.
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -77,10 +77,10 @@ def _console_combo(console_id: str) -> str:
 class SwitchBoard:
     """The installed policy, asked at every use, and the two things a console is asked about before it is trusted."""
 
-    def __init__(self, load: Callable[[], Policy], manifest_names: Callable[[], Collection[str]], *,
+    def __init__(self, load: Callable[[], Policy], title_id_of: Callable[[str], str | None], *,
                  combo: Callable[[str], str] = _console_combo) -> None:  # fmt: skip
         self._load = load
-        self._manifest_names = manifest_names
+        self._title_id_of = title_id_of  # the title id of the accepted app file of a name; None: no such file
         self._combo = combo
         self._own_until: dict[str, float] = {}  # console id -> monotonic time the delete setting "own" is believed until
         self._combo_until: dict[str, float] = {}  # the same for an equal menu combo
@@ -114,9 +114,13 @@ class SwitchBoard:
         app = args.get("app") or (TEST_APP_NAME if tool == "n3ds_launch" else "")
         if tool == "n3ds_audio_capture" and not app and args.get("input") != "link":
             return None  # a capture through the Mac's own input opens nothing
-        if app in policy.titles and app in self._manifest_names():
-            return None
-        return Refusal(Reason.NEEDS_HUMAN, "this app is not in the policy")
+        title = policy.titles.get(app)
+        title_id = None if title is None else self._title_id_of(app)
+        if title is None or title_id is None:
+            return Refusal(Reason.NEEDS_HUMAN, "this app is not in the policy")
+        if title_id.upper() not in title.title_ids:  # a name alone would open whatever app an app file of that name holds
+            return Refusal(Reason.NEEDS_HUMAN, "the accepted app file of this name is not the title the policy lists")
+        return None
 
     async def first_setup(self, console_id: str, tool: str, read: Read, now: float) -> Refusal | None:
         """An install or a title delete needs the console's delete setting to be ``own``; ``read`` gives the setting."""
