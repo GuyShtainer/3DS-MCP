@@ -541,6 +541,9 @@ class GateSession:
             raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_ir_health (test app) or n3ds_screenshot first")
         await self.recheck(lease_required_s)
         place = await self._gate.check_one_way(self, steps)  # under a keeper a touch or an A needs a look; before any input
+        listed = getattr(self._gate.console.guard, "lists_console", None)
+        if listed is not None and not listed(self._gate.console_id):  # R2-N10/§2.2: a console the guard does not list fails closed
+            raise Refused(Reason.GUARD_NO_CONSOLE, f"the guard does not list {self._gate.console_id}")  # before ``played``: nothing was sent
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
@@ -550,9 +553,6 @@ class GateSession:
         self.played = True
         self.settled = False
         self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
-        listed = getattr(self._gate.console.guard, "lists_console", None)
-        if listed is not None and not listed(self._gate.console_id):  # R2-N10/§2.2: a console the guard does not list fails closed
-            raise Refused(Reason.GUARD_NO_CONSOLE, f"the guard does not list {self._gate.console_id}")
         if place is not None:  # noted before the send: a call cut in the middle of its script still has it
             self.call.places.append(place)
         if listed is not None:  # the real guard client names the console; a protocol-2 guard ignores the id

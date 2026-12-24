@@ -7,9 +7,19 @@ from __future__ import annotations
 
 import pytest
 
-from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, arrive, bench, look_first
+from tests.fakes.guard import FakeGuard
+from tests.test_unattended_gate import FREE
+from tests.test_unattended_oneway import HOME, LISTED, ONE_WAY, TOUCH, Bench, arrive, bench, look_first
+from threeds_mcp.input.tools import play_budget
+from threeds_mcp.script import Step
+from threeds_mcp.server.facade import PlayOutcome
+from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.results import ToolResult, ok
+from threeds_mcp.server.spec import Kind, ToolSpec
 
 pytestmark = pytest.mark.anyio
+PRESS_B = [Step(("B",), 100)]  # needs no look
+NO_CONSOLE, REFUSAL = "REFUSED guard_no_console", "expired: expires: that day has passed"
 
 
 @pytest.fixture
@@ -48,3 +58,57 @@ async def test_the_first_look_after_a_release_serves_the_press():
     await b.show()
     reply = await b.press()
     assert reply.startswith("OK") and (b.plays, b.console.pictures) == (1, 1), reply
+
+
+# ---- B-6, B-8: nothing was sent ----------------------------------------------------
+
+
+class Guard(FakeGuard):
+    """A keeper's guard for ``n1``. From the play numbered ``at``: ``unlisted`` drops the console, ``reply`` answers in its place."""
+
+    def __init__(self, *, unlisted: bool = False, reply: PlayOutcome | None = None, at: int = 1, mode: str = "unattended") -> None:
+        lease = None if mode == "unattended" else 3600.0
+        super().__init__(mode=mode, lease_s=lease, refused={"n1": ""}, parks={"n1": dict(FREE)})
+        self.unlisted, self.reply, self.at, self.asked = unlisted, reply, at, 0
+
+    def lists_console(self, console_id: str) -> bool:
+        return not (self.unlisted and self.asked >= self.at - 1)
+
+    async def play(self, script, console_id=None) -> PlayOutcome:
+        self.asked += 1
+        if self.reply is not None and self.asked >= self.at:
+            return self.reply
+        return await super().play(script)
+
+
+def latches(b: Bench) -> list[str]:
+    """What the server latched: at the guard, or on disk and in memory when the guard is gone."""
+    own = b.h.gate.latch_reason()
+    return b.h.rig.guard.latch_calls + ([] if own is None else [own])
+
+
+async def once_or_twice(b: Bench, count: int) -> str:
+    """One call that plays ``count`` scripts."""
+
+    async def plays(session: GateSession) -> ToolResult:
+        for _ in range(count):
+            await session.play(PRESS_B)
+        return ok("pressed")
+
+    b.h.registry.add(ToolSpec("n3ds_t_plays", plays, Kind.CONSOLE, "test plays", play_budget([100, 100])))
+    b.h.mcp = b.h.registry.build_mcp()
+    return await b.h.text("n3ds_t_plays")
+
+
+async def test_a_console_the_guard_does_not_list_is_refused_with_nothing_sent():
+    """Red when the check stays below ``played = True``."""
+    b = bench(Guard(unlisted=True))
+    reply = await once_or_twice(b, 1)
+    assert reply.startswith(NO_CONSOLE) and b.plays == 0 and latches(b) == [], reply
+
+
+async def test_a_console_dropped_after_a_play_of_the_call_latches():
+    """Red when the refusal forgets the earlier play."""
+    b = bench(Guard(unlisted=True, at=2))
+    reply = await once_or_twice(b, 2)
+    assert "UNKNOWN guard_no_console" in reply and b.plays == 1 and len(latches(b)) == 1, reply
