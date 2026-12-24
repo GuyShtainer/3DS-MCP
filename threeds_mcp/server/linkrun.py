@@ -132,13 +132,15 @@ class LinkRunner:
 
     async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
-                  margin_s: float = SETTLE_MARGIN_S, effect: str | None = None, own_budget_s: float | None = None, notices: bool = True, wrote: lastwrite.Wrote | None = None) -> ToolResult:
+                  margin_s: float = SETTLE_MARGIN_S, effect: str | None = None, own_budget_s: float | None = None, notices: bool = True, wrote: lastwrite.Wrote | None = None,
+                  look: Callable[[link.Link, float], None] | None = None) -> ToolResult:
         """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``.
         ``effect`` (a text) marks the call as state-changing: the gate's effect-pending mark is set in the worker thread once the
         grant list is read (before ``call`` and its wall) and cleared on the async side once the thread has returned, so a gate cut
         or an exception after that can only end UNKNOWN (PLAN 3.4). A failure of the read-only grant list sends nothing and is not marked.
         ``wrote`` writes the note of the write (``lastwrite``) directly before the mark, or says ``NOT_A_WRITE``; with ``effect``
         and no ``wrote`` both slots are noted as not known. A note that cannot be written ends the call FAILED, nothing sent.
+        ``look(link, budget_s)`` runs directly before the note, for what the note must read first; it changes nothing.
         ``own_budget_s`` gives the call its own time instead of the gate's time left minus ``margin_s`` (the arming step of the gate,
         which the caller has made room for in the gate's deadline). The first result after a loss carries the arm notice, and a
         call that ends short of OK with the console low on memory says so and how to fix it (PLAN 4.4, S3); ``notices=False`` for a
@@ -167,6 +169,8 @@ class LinkRunner:
                 lk.set_limit(lk.clock.now() + left)  # every wait of this call, the connect and the grant list included, ends with its budget
                 if has_grants:
                     self.grants.refresh(lk)  # read-only: nothing changes on the console, so no mark yet (M6b re-check 2 S2)
+                if look is not None:
+                    look(lk, max(budget_s - (time.monotonic() - t0), 0.0))
                 note = wrote
                 if note is None and effect:  # a caller that says nothing about its write: no check may read the write before it
                     note = lambda: lastwrite.note_both_unknown(lastwrite.here(), effect)  # noqa: E731

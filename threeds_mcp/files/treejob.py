@@ -515,12 +515,14 @@ class TreeJob:
         dest = f"{self.sd_folder}/{item.rel}"
         self._set(current=item.rel, cur_bytes=0)
         attempts = 0
+        stood = False  # a file was seen here on any try: a failed try may have deleted it, the note must still say so
         while True:
             if self._halt():
                 return self._stopped()
             found = self._retry(lambda: self.ops.stat(dest))
             if found is None:
                 return False
+            stood = stood or found.kind is ResultKind.OK
             if found.kind is ResultKind.OK:
                 if found.value.is_dir:  # type: ignore[union-attr]
                     return self._end("failed", "is_dir", f"{dest} is a folder on the card")
@@ -546,7 +548,8 @@ class TreeJob:
             if self._halt():  # a latch or cancel that landed during the stat or hash: no FS_WRITE_BEGIN goes out
                 return self._stopped()
             self._last_pos = None
-            if not self._noted(lambda: lastwrite.note_put(self._notes, dest, item.sha256, item.size)):
+            before = lastwrite.BEFORE_YES if stood else lastwrite.before_word(found)
+            if not self._noted(lambda: lastwrite.note_put(self._notes, dest, item.sha256, item.size, before)):
                 return False
             with self._lock:
                 self.in_flight = dest

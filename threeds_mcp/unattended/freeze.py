@@ -37,6 +37,7 @@ LOGIN_WAIT_S = 10.0  # after a connect that passes: the time for one more login
 MIN_UPTIME_S = 130  # no restart sooner after a start than the boot marker lives
 CALL_CAP_S = 600.0
 _STOPPED = Reason.CATCH_LOST_STOPPED.value
+_CHANGED = "changed"
 
 
 # --------------------------------------------------------------------------------------------------------- the note
@@ -202,7 +203,8 @@ class Parts:
     load: Callable[[], unattended_policy.Policy] = _load_policy
     look: Callable[[], frames.Status | None] | None = None  # one STATUS; None: silent
     connect: Callable[[], bool] | None = None  # one TCP connect, nothing sent
-    reboot: Callable[[bool], link.Settled] | None = None  # argument: force
+    # arguments: force, and the boot count that was looked at; FAILED or REFUSED ``changed``: it is not sent
+    reboot: Callable[[bool, int], link.Settled] | None = None
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     wall: Callable[[], float] = time.time
@@ -226,16 +228,25 @@ class Parts:
         target = self._target()
         return target is not None and radiorecord.connect_only(target.host, target.port, link.CONNECT_TIMEOUT_S)
 
-    def _real_reboot(self, force: bool) -> link.Settled:
+    def _real_reboot(self, force: bool, boot_count: int) -> link.Settled:
+        """STATUS and REBOOT on one login: a console that started again since the look is left alone."""
         if (target := self._target()) is None:
             return link.Settled(link.ResultKind.REFUSED, "not_paired", "no link key is stored")
         with default_link_factory(target) as lk:
+            settled = lk.read_only(frames.ROLE_CONTROL, lambda client: client.status_info())
+            if settled.kind is not link.ResultKind.OK:
+                return settled  # not looked at, so nothing is sent (and no second login is opened for it)
+            status: frames.Status = settled.value  # type: ignore[assignment]
+            if status.boot_count != boot_count or status.uptime_s < MIN_UPTIME_S:
+                return link._refused(_CHANGED, "another start of the console than the one looked at")  # noqa: SLF001
             return lk.reboot(force)
 
 
 @dataclass(frozen=True)
 class Outcome:
-    kind: str  # "none", "park", "restarted", "failed" or "silent" (sent, and the console has not come back)
+    # "none", "park", "restarted", "failed", "changed" (another start than looked at, nothing sent) or "silent" (sent, and the
+    # console has not come back)
+    kind: str
     park: str = ""
     detail: str = ""  # of "failed": the code or the words
     boot_before: int | None = None
@@ -255,13 +266,15 @@ def _restart(parts: Parts, *, force: bool, status: frames.Status) -> Outcome:
         write_note(parts.directory, RestartNote(parts.wall(), before))
     except OSError:
         return Outcome("failed", detail="the restart note could not be written")
-    settled = parts.reboot(force)
+    settled = parts.reboot(force, before)
     if settled.kind is link.ResultKind.UNKNOWN:
         return Outcome("silent", boot_before=before)
     with contextlib.suppress(OSError):  # a note left over is dropped by the next answer
         drop_note(parts.directory)
     if settled.kind is link.ResultKind.OK:  # OK means the count is one higher (``Link.reboot``)
         return Outcome("restarted", boot_before=before, boot_after=before + 1)
+    if settled.code == _CHANGED:
+        return Outcome("changed", boot_before=before)
     return Outcome("failed", detail=settled.code, boot_before=before)
 
 

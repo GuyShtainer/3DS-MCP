@@ -20,6 +20,7 @@ from threeds_mcp.kit import transport_link as tl
 from threeds_mcp.kit.transport_link import PUT_PATH, LinkKitFiles
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.linkrun import LinkRunner
 from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
 
@@ -70,6 +71,28 @@ async def test_a_small_put_lands_at_the_hash_name_and_marks_the_effect(rig, tmp_
     await build(r, tmp_path).put(seat, HB, DATA)
     assert r.peek(HB).value == DATA
     assert seat.events == ["mark", "clear"]
+
+
+async def test_a_small_put_notes_what_stood_at_the_name(rig, tmp_path, monkeypatch):
+    """Brief UN-FC4, F1. Red when the seam writes no word, or a failed stat of the target stops the write."""
+    r = rig()
+
+    def word() -> str:
+        return lastwrite.read(lastwrite.here())[lastwrite.FILE_SLOT]["before"]
+
+    await build(r, tmp_path).put(Seat(), HB, DATA)
+    assert word() == "no"
+    await build(r, tmp_path).put(Seat(), HB, DATA)
+    assert word() == "yes"
+    real = FsOps.stat
+
+    def stat(self, path, budget_s=None):  # noqa: ANN001, ANN202
+        return settled(link.ResultKind.FAILED, "link_lost") if path == HB else real(self, path, budget_s)
+
+    monkeypatch.setattr(FsOps, "stat", stat)
+    seat = Seat()
+    await build(r, tmp_path).put(seat, HB, DATA)
+    assert word() == "unknown" and seat.events == ["mark", "clear"]
 
 
 @pytest.mark.parametrize(("kind", "code", "cls"), [

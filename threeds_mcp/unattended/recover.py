@@ -102,10 +102,10 @@ def _after_restart(status: frames.Status | None, outcome: freeze.Outcome) -> lis
             _switch("debugger_arm", None if status is None else status.debugger_arm)]
 
 
-def _input_parts(run: Run) -> list[Check]:
+def _input_parts(run: Run, *, send: bool = True) -> list[Check]:
     before = [_neutral(run.neutral), _no_debugger(run)]
-    if not all(check.ok is True for check in before):
-        return [*before, Check("restart", "not sent", None)]  # a part failed already: the console is left as it is
+    if not send or not all(check.ok is True for check in before):
+        return [*before, Check("restart", "not sent", None)]  # this run cannot pass: the console is left as it is
     restart, outcome = _restart(run)
     if restart.ok is not True:
         return [*before, restart]
@@ -194,6 +194,26 @@ def _noted(run: Run, cls: str, slot: str) -> tuple[dict[str, Any] | None, str]:
     return noted, ""
 
 
+def _says_what(slot: str, noted: dict[str, Any]) -> bool:
+    """The note names a write that can be read back."""
+    if slot == lastwrite.TITLE_SLOT:
+        return noted["what"] in (lastwrite.INSTALL, lastwrite.DELETE) and isinstance(noted.get("title_id"), int)
+    return (noted["what"] == lastwrite.PUT and isinstance(noted.get("path"), str) and isinstance(noted.get("sha256"), str)
+            and isinstance(noted.get("size"), int))
+
+
+def _silent_slots(run: Run, cls: str) -> dict[str, str]:
+    """The slots ``cls`` needs that cannot speak for its latch, each with why. Read from this Mac alone."""
+    silent = {}
+    for slot in _SLOTS_OF.get(cls, ()):
+        noted, why = _noted(run, cls, slot)
+        if noted is not None and not (cls == "other" and noted["what"] == lastwrite.NONE_YET) and not _says_what(slot, noted):
+            why = "no write noted"
+        if why:
+            silent[slot] = why
+    return silent
+
+
 def _file_read(run: Run, noted: dict[str, Any]) -> Check:
     """Hash the path again. No answer from the console is a part that could not run."""
     path, wanted = noted.get("path"), (noted.get("sha256"), noted.get("size"))
@@ -207,7 +227,12 @@ def _file_read(run: Run, noted: dict[str, Any]) -> Check:
     if got.kind is link.ResultKind.OK and tuple(got.value) == wanted:  # type: ignore[arg-type]
         return Check("file", "whole", True)
     if got.kind is link.ResultKind.FAILED and got.code == "not_found":
-        return Check("file", "absent", True)
+        before = noted.get("before")  # a replace deletes the old file first: absent is good only where none stood
+        if before == lastwrite.BEFORE_NO:
+            return Check("file", "absent", True)
+        if before == lastwrite.BEFORE_YES:
+            return Check("file", "the old file is gone", False)
+        return Check("file", "absent; not known whether a file stood there", None)
     if got.kind not in (link.ResultKind.OK, link.ResultKind.FAILED):
         return Check("file", "not read", None)
     return Check("file", f"not whole; part file: {path}{WALL_PART_SUFFIX}", False)
@@ -263,8 +288,24 @@ def _part(run: Run, slot: str, read: Callable[[Run, dict[str, Any]], Check]) -> 
     return read(run, noted)
 
 
+def _unread(run: Run, slot: str, silent: dict[str, str]) -> Check:
+    """A slot's part when nothing is sent for it."""
+    if slot in silent:
+        return Check(slot, silent[slot], None)
+    noted, _ = _noted(run, "other", slot)
+    if noted is not None and noted["what"] == lastwrite.NONE_YET:
+        return Check(slot, "none yet", True)
+    return Check(slot, "not read", None)
+
+
 def check_other(run: Run) -> list[Check]:
-    """A write nobody classed: the input check (with its one restart), then both slots of the note."""
+    """A write nobody classed: the input check (with its one restart), then both slots of the note. When a slot cannot speak
+    for the latch the class cannot pass, and nothing is sent: no restart, no read (``run_checks`` holds the restart back)."""
+    silent = _silent_slots(run, "other")
+    if silent:
+        if run.input_checks is None:
+            run.input_checks = _input_parts(run, send=False)
+        return [*check_input(run), *(_unread(run, slot, silent) for slot in _SLOTS_OF["other"])]
     return [*check_input(run), _part(run, lastwrite.TITLE_SLOT, _title_read), _part(run, lastwrite.FILE_SLOT, _file_read)]
 
 
@@ -276,9 +317,19 @@ def check_not_built(run: Run) -> list[Check]:
 _RESTARTING = ("input", "catch_lost", "other")
 _CHECKS = {"input": check_input, "catch_lost": check_input, "wireless": check_wireless, "group": check_group,
            "link_write": check_link_write, "install": check_install, "other": check_other}
+_SLOTS_OF = {"link_write": (lastwrite.FILE_SLOT,), "install": (lastwrite.TITLE_SLOT,),
+             "other": (lastwrite.TITLE_SLOT, lastwrite.FILE_SLOT)}
+
+
+def _cannot_pass(run: Run, cls: str) -> bool:
+    """Known before anything is sent: the class has no check, or a slot it needs cannot speak."""
+    return cls not in _CHECKS or bool(_silent_slots(run, cls))
 
 
 def run_checks(run: Run, classes: list[str]) -> list[tuple[str, list[Check]]]:
-    """(class, its checks) for every waiting class. The classes that restart go last: a restart sets ``radio_end`` to 0."""
+    """(class, its checks) for every waiting class. The classes that restart go last: a restart sets ``radio_end`` to 0.
+    When one class cannot pass the latch stays whatever the others say, so nothing is restarted for them."""
+    if any(_cannot_pass(run, cls) for cls in classes):
+        run.input_checks = _input_parts(run, send=False)
     done = {cls: _CHECKS.get(cls, check_not_built)(run) for cls in sorted(classes, key=_RESTARTING.__contains__)}
     return [(cls, done[cls]) for cls in classes]

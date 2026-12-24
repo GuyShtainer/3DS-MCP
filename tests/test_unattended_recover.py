@@ -28,7 +28,7 @@ from threeds_mcp.cli import main
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server import lastwrite
-from threeds_mcp.unattended import recover
+from threeds_mcp.unattended import freeze, recover
 from threeds_mcp.link import client as link
 from threeds_mcp.server import radiorecord
 from threeds_mcp.run.unknowns import UnknownLedger
@@ -537,8 +537,8 @@ def put_on(item: Any, data: bytes, path: str = FILE) -> None:
     lk.close()
 
 
-def note_put(rig: Rig, data: bytes = DATA, path: str = FILE) -> None:
-    lastwrite.note_put(rig.folder, path, hashlib.sha256(data).hexdigest(), len(data))
+def note_put(rig: Rig, data: bytes = DATA, path: str = FILE, before: str = lastwrite.BEFORE_NO) -> None:
+    lastwrite.note_put(rig.folder, path, hashlib.sha256(data).hexdigest(), len(data), before)
 
 
 @pytest.mark.parametrize(("there", "outcome", "read"), [
@@ -655,7 +655,7 @@ def test_w5_other_needs_the_input_the_title_and_the_file(tmp_path, console, bad,
     latch(rig, "something else", "other")
     report = rig.run()
     assert report.outcome == outcome, report.checks
-    assert len(rig.fake.reboots) == 1
+    assert len(rig.fake.reboots) == (0 if bad.startswith("unknown") else 1)  # a slot that cannot speak: no restart (F2)
     assert {"neutral", "restart", "title", "file"} <= set(checked(report, "other"))
 
 
@@ -678,3 +678,116 @@ def test_w6_one_good_class_is_not_enough(tmp_path, console):
     report = rig.run()
     assert report.outcome == "fail" and checked(report, "link_write") == {"file": ("whole", True)}
     assert len(rig.fake.reboots) == 1
+
+
+# ---- the review's fixes (brief UN-FC4; review UN-REVIEW-C F1, F2, N1, N5) ------------------------------------------------
+def test_f1_a_put_that_lost_the_old_file_does_not_pass(tmp_path, console):
+    """Red when "absent" passes whatever stood there."""
+    item = console()
+    put_on(item, b"the old file")
+    rig = good(tmp_path)
+    note_put(rig, before=lastwrite.BEFORE_YES)
+    lk = open_link(item)
+    assert FsOps(lk).delete(FILE).kind is link.ResultKind.OK
+    lk.close()
+    latch(rig, "a put was not answered", "link_write")
+    report = rig.run()
+    assert (report.outcome, checked(report, "link_write")) == ("fail", {"file": ("the old file is gone", False)})
+
+
+def _not_known(rig: Rig) -> None:
+    note_put(rig, before=lastwrite.BEFORE_UNKNOWN)
+
+
+def _old_note(rig: Rig) -> None:
+    """A note written before this field existed."""
+    note_put(rig)
+    path = rig.folder / lastwrite.LAST_WRITE_FILE
+    slots = json.loads(path.read_text(encoding="utf-8"))
+    del slots[lastwrite.FILE_SLOT]["before"]
+    path.write_text(json.dumps(slots), encoding="utf-8")
+
+
+@pytest.mark.parametrize("note", [_not_known, _old_note], ids=["not-known", "old-note"])
+def test_f1_absent_after_a_put_that_says_nothing_of_the_old_file_cannot_run(tmp_path, console, note):
+    """Red when only "yes" is barred."""
+    console()
+    rig = good(tmp_path)
+    note(rig)
+    latch(rig, "a put was not answered", "link_write")
+    report = rig.run()
+    assert (report.outcome, checked(report, "link_write")) == ("cannot_run", {"file": ("absent; not known whether a file stood there", None)})
+
+
+def _no_path(rig: Rig) -> None:
+    lastwrite._note(rig.folder, {lastwrite.FILE_SLOT: lastwrite._slot(lastwrite.PUT)})  # noqa: SLF001 - a note no code writes today
+
+
+def test_f2_a_slot_that_names_nothing_to_read_holds_the_restart_back(tmp_path):
+    """Red when only a missing, younger or unknown slot counts."""
+    rig = good(tmp_path)
+    lastwrite.begin(rig.folder)
+    _no_path(rig)
+    latch(rig, "something else", "other")
+    report = rig.run()
+    assert report.outcome == "cannot_run" and checked(report, "other")["file"] == ("no write noted", None)
+    untouched(rig)
+
+
+@pytest.mark.parametrize(("cls", "text"), [("network_fix", "a listener was not proven stopped"),
+                                           ("link_write", "a put was not answered"), ("install", "an install was not answered"),
+                                           ("other", "something else")])
+def test_f2_no_restart_beside_a_class_that_cannot_pass(tmp_path, cls, text):
+    """Red when the input class restarts although another class is bound to keep the latch."""
+    rig = good(tmp_path)
+    latch(rig)
+    latch(rig, text, cls)
+    report = rig.run()
+    assert report.outcome == "cannot_run" and checked(report)["restart"] == ("not sent", None)
+    untouched(rig)
+
+
+@pytest.mark.parametrize("code", ["io", "policy"])
+def test_n1_only_not_found_is_absent(tmp_path, console, monkeypatch, code):
+    """Red when any FAILED hash counts as absent."""
+    console()
+    monkeypatch.setattr(FsOps, "hash", lambda self, path, budget_s=None: link._failed(code, "console_reply", "made up"))  # noqa: SLF001
+    rig = good(tmp_path)
+    note_put(rig)
+    latch(rig, "a put was not answered", "link_write")
+    report = rig.run()
+    assert (report.outcome, checked(report, "link_write")["file"][1]) == ("fail", False)
+
+
+@pytest.mark.parametrize(("moved", "up", "kind", "sent"), [(1, 500, "changed", []), (0, 129, "changed", []), (0, 130, "restarted", [False])],
+                         ids=["another-boot", "just-started", "the-one-looked-at"])
+def test_n5_the_restart_is_sent_only_to_the_start_that_was_looked_at(tmp_path, console, monkeypatch, moved, up, kind, sent):
+    """Red when the send does not read STATUS itself, or reads it on another login. The look saw boot 7; at the send the
+    console says ``7 + moved``. The STATUS is the fake console's own with these two numbers put in; no REBOOT reaches it."""
+    console()
+    reboots: list[bool] = []
+    logins: list[Any] = []
+    read_on: list[Any] = []
+
+    class Spy(link.Link):
+        def read_only(self, role: int, call: Any) -> link.Settled:
+            settled = super().read_only(role, call)
+            read_on.append(self.client(role))
+            return replace(settled, value=replace(settled.value, boot_count=7 + moved, uptime_s=up))
+
+        def reboot(self, force: bool = False, budget_s: float | None = None) -> link.Settled:
+            assert self.client() is read_on[-1], "another login than the one the STATUS was read on"
+            reboots.append(force)
+            return OK
+
+    def factory(target: Any) -> Spy:
+        logins.append(Spy(target, clock=WaitClock(5.0), io_timeout=10.0))
+        return logins[-1]
+
+    monkeypatch.setattr(freeze, "default_link_factory", factory)
+    rig = good(tmp_path)
+    rig.fake.parts.reboot = rig.fake.parts._real_reboot  # noqa: SLF001 - the real send, behind the faked looks
+    latch(rig)
+    report = rig.run()
+    assert (checked(report)["restart"][0], reboots, len(logins)) == (kind, sent, 1)
+    assert report.outcome == ("pass" if sent else "cannot_run") and freeze.read_note(rig.folder) is None

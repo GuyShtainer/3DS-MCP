@@ -2,7 +2,8 @@
 
 One file per console folder, two slots: ``file`` (the card) and ``title`` (installed programs). It is written before the write it
 describes, so a write that ends UNKNOWN is described whatever happened to it. A write that cannot be described is noted as not
-known, never left as the write before it. The file never goes into a tool's answer.
+known, never left as the write before it. A put's note also says whether a file stood at the target before it: a replace
+deletes the old file first, so "absent" afterwards is good only for a new name. The file never goes into a tool's answer.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import json
+import logging
 import os
 import threading
 import time
@@ -18,11 +20,15 @@ from pathlib import Path
 from typing import Any, Final
 
 from threeds_mcp.config import console_state_dir, current_console_id
+from threeds_mcp.link import client as link
 
 LAST_WRITE_FILE = "last-write.json"
 FILE_SLOT, TITLE_SLOT = "file", "title"
 SLOTS = (FILE_SLOT, TITLE_SLOT)
 NONE_YET, UNKNOWN_WRITE, PUT, INSTALL, DELETE = "none", "unknown", "put", "install", "delete"
+BEFORE_YES, BEFORE_NO, BEFORE_UNKNOWN = "yes", "no", "unknown"  # whether a file stood at a put's target before it
+LOOK_BUDGET_S = 10.0  # the most a put gives the one stat before its note
+LOG = logging.getLogger(__name__)
 
 
 class NotAWrite(enum.Enum):
@@ -91,9 +97,28 @@ def _note(folder: Path, changed: dict[str, dict[str, Any]]) -> None:
         _replace(folder, {**slots, **changed})
 
 
-def note_put(folder: Path, path: str, sha256: str, size: int) -> None:
-    """The file at ``path`` (the console's form) is about to get these bytes."""
-    _note(folder, {FILE_SLOT: _slot(PUT, path=path, sha256=sha256, size=size)})
+def before_word(found: link.Settled) -> str:
+    """What a stat of a put's target says: only the console's ``not_found`` is "no", anything that is no answer is not known."""
+    if found.kind is link.ResultKind.OK:
+        return BEFORE_YES
+    if found.kind is link.ResultKind.FAILED and found.code == "not_found":
+        return BEFORE_NO
+    return BEFORE_UNKNOWN
+
+
+def look_before(stat: Callable[[], link.Settled]) -> str:
+    """``before_word`` of one stat. A stat that raises is not known: the look never stops the write."""
+    try:
+        return before_word(stat())
+    except Exception as error:  # noqa: BLE001 - nothing was changed by a stat; the put's own steps report what is wrong
+        LOG.warning("the look before a put failed: %s", type(error).__name__)
+        return BEFORE_UNKNOWN
+
+
+def note_put(folder: Path, path: str, sha256: str, size: int, before: str = BEFORE_UNKNOWN) -> None:
+    """The file at ``path`` (the console's form) is about to get these bytes; ``before`` (``BEFORE_*``) says whether a file
+    stands there now."""
+    _note(folder, {FILE_SLOT: _slot(PUT, path=path, sha256=sha256, size=size, before=before)})
 
 
 def note_title(folder: Path, kind: str, title_id: int, old: int | None, new: int | None) -> None:
@@ -121,5 +146,5 @@ def begin(folder: Path) -> None:
         _replace(folder, {name: _slot(NONE_YET) for name in SLOTS})
 
 
-__all__ = ["DELETE", "FILE_SLOT", "INSTALL", "LAST_WRITE_FILE", "NONE_YET", "NOT_A_WRITE", "PUT", "SLOTS", "TITLE_SLOT", "UNKNOWN_WRITE",
-           "NotAWrite", "Wrote", "begin", "here", "note_both_unknown", "note_put", "note_title", "note_unknown", "read"]
+__all__ = ["BEFORE_NO", "BEFORE_UNKNOWN", "BEFORE_YES", "DELETE", "FILE_SLOT", "INSTALL", "LAST_WRITE_FILE", "NONE_YET", "NOT_A_WRITE", "PUT", "SLOTS", "TITLE_SLOT", "UNKNOWN_WRITE",
+           "NotAWrite", "Wrote", "before_word", "begin", "here", "look_before", "note_both_unknown", "note_put", "note_title", "note_unknown", "read"]

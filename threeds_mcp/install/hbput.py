@@ -85,6 +85,11 @@ class LinkHbFiles:
     # ---- one link write ---------------------------------------------------------------------------------------------
     async def _small(self, session: Any, path: str, data: bytes, decision: Any) -> None:
         files = self._files
+        stood = [lastwrite.BEFORE_UNKNOWN]
+
+        def look(lk: link.Link, budget_s: float) -> None:
+            if files.wall("write", path, None, files.runner.grants.folders, kit_own=self._kit_own) is None:
+                stood[0] = lastwrite.look_before(lambda: FsOps(lk).stat(path, min(budget_s, lastwrite.LOOK_BUDGET_S)))
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             ops = FsOps(lk)
@@ -111,8 +116,8 @@ class LinkHbFiles:
             return render(settled, f"put {path}")
 
         result = await files.runner.run(session, self._tool, f"put {path}", call, decision=decision, render_with=done,
-                                        margin_s=FILE_MARGIN_S, effect=f"put {path} may be under way on the console",
-                                        wrote=lambda: lastwrite.note_put(lastwrite.here(), path, hashlib.sha256(data).hexdigest(), len(data)))
+                                        margin_s=FILE_MARGIN_S, effect=f"put {path} may be under way on the console", look=look,
+                                        wrote=lambda: lastwrite.note_put(lastwrite.here(), path, hashlib.sha256(data).hexdigest(), len(data), stood[0]))
         raise_for(result)
 
     # ---- a bulk job -------------------------------------------------------------------------------------------------

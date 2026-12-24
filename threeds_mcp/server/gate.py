@@ -1095,6 +1095,8 @@ class Gate:
             return None
         if self.oneway is not None:
             self.oneway.forget()
+        if self._keeper():  # with a person's window open nothing changes: it is what the person sees
+            self._invalidate_context()
         if self.renew is not None:
             try:
                 self.renew()

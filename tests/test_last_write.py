@@ -319,3 +319,60 @@ async def test_n7_a_put_to_o3_is_noted_in_the_folder_of_o3(isolated_env, tmp_pat
     noted = slots(console_state_dir("o3"))["file"]
     assert noted["path"].startswith("/3ds/") and not (state_dir() / lastwrite.LAST_WRITE_FILE).exists()
     assert json.loads((console_state_dir("o3") / lastwrite.LAST_WRITE_FILE).read_text())["file"] == noted
+
+
+# ---- the word on what stood there (brief UN-FC4, F1) ----------------------------------------------------------------------
+def _stat_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(FsOps, "stat", lambda self, path, budget_s=None: link.Settled(link.ResultKind.FAILED, "link_lost", "read_only"))
+
+
+def _stat_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    def stat_(self: FsOps, path: str, budget_s: float | None = None) -> link.Settled:
+        raise RuntimeError("made up")
+
+    monkeypatch.setattr(FsOps, "stat", stat_)
+
+
+@pytest.mark.parametrize(("there", "broken", "word"), [
+    (True, None, "yes"), (False, None, "no"), (True, _stat_fails, "unknown"), (True, _stat_raises, "unknown"),
+], ids=["over-a-file", "a-new-name", "the-stat-fails", "the-stat-raises"])
+async def test_f1_a_put_says_what_stood_there_and_writes_in_every_case(fake, isolated_env, tmp_path, monkeypatch, there, broken, word):
+    """Red when the word is not taken from the console, or a failed stat stops the write."""
+    t = Rig(fake, isolated_env, tmp_path)
+    if there:
+        ops = t.ops()
+        assert ops.write("/3ds-mcp/a.bin", b"the old file").kind is link.ResultKind.OK
+        ops.link.close()
+    (tmp_path / "a.bin").write_bytes(DATA)
+    if broken:
+        broken(monkeypatch)
+    text = await t.text("n3ds_put", local=str(tmp_path / "a.bin"), path="/3ds-mcp/a.bin", route="link")
+    assert text.startswith("OK") and slots()["file"]["before"] == word, text
+    monkeypatch.undo()
+    assert t.ops().hash("/3ds-mcp/a.bin").value == (hashlib.sha256(DATA).hexdigest(), len(DATA))
+
+
+@pytest.mark.parametrize("deleted_by_the_failed_try", [False, True], ids=["plain", "a-failed-try-took-the-old-file"])
+def test_f1_a_folder_copy_says_what_stood_at_each_file(isolated_env, tmp_path, deleted_by_the_failed_try):
+    """Red when the folder copy writes no word, or a later try forgets the file an earlier one saw."""
+    plan = _plan(tmp_path)
+    clock = SimpleNamespace(now=lambda: 0.0, sleep=lambda s: None)
+    words: dict[str, list[str]] = collections.defaultdict(list)
+    old: list[str] = []
+
+    class Sd(FakeSd):
+        def write(self, dest: str, item: Any, halt: Any, progress: Any) -> link.Settled:
+            words[dest].append(slots()["file"]["before"])
+            if deleted_by_the_failed_try and dest == old[0] and len(words[dest]) == 1:
+                del self.files[dest]  # the replace deleted the old file, and the try did not end well
+                return link.Settled(link.ResultKind.FAILED, "not_received", "console_reply")
+            return super().write(dest, item, halt, progress)
+
+    sd = Sd(clock)  # type: ignore[arg-type]
+    job = new_job(plan, sd, clock)
+    old.append(f"{job.sd_folder}/{plan.files[0].rel}")
+    sd.files[old[0]] = b"the old file"
+    job.run()
+    assert job.state == "done", job.message
+    assert words.pop(old[0]) == ["yes"] * (2 if deleted_by_the_failed_try else 1)
+    assert list(words.values()) == [["no"]] * (len(plan.files) - 1)

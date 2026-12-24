@@ -69,7 +69,7 @@ class Fake:
         self.connect_calls += 1
         return self.connect_answer
 
-    def reboot(self, force: bool) -> link.Settled:
+    def reboot(self, force: bool, boot_count: int) -> link.Settled:
         self.reboots.append((force, freeze.read_note(self.directory) is not None))
         return self.settled
 

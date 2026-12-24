@@ -847,10 +847,10 @@ def build_file_tools(
 
     async def _link_run(session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled],
                         decision: Any, done: Callable[[link.Settled], ToolResult], *, effect: bool = False,
-                        wrote: lastwrite.Wrote | None = None) -> ToolResult:
+                        wrote: lastwrite.Wrote | None = None, look: Callable[[link.Link, float], None] | None = None) -> ToolResult:
         assert link_files is not None  # noqa: S101
         return await link_files.runner.run(session, tool, what, call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S,
-                                           effect=f"{what} may be under way on the console" if effect else None, wrote=wrote)
+                                           effect=f"{what} may be under way on the console" if effect else None, wrote=wrote, look=look)
 
     def _removes(what: str) -> Callable[[], None]:
         return lambda: lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, what)
@@ -930,6 +930,11 @@ def build_file_tools(
     async def _link_put(session: GateSession, data: bytes, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
         await link_files.check_saves(session, "save-file put", target)  # type: ignore[union-attr]
+        stood = [lastwrite.BEFORE_UNKNOWN]
+
+        def look(lk: link.Link, budget_s: float) -> None:
+            if link_files.wall("write", target, None, link_files.runner.grants.folders) is None:  # type: ignore[union-attr]
+                stood[0] = lastwrite.look_before(lambda: FsOps(lk).stat(target, min(budget_s, lastwrite.LOOK_BUDGET_S)))
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             refusal = link_files.wall("write", target, None, link_files.runner.grants.folders)  # type: ignore[union-attr]
@@ -942,8 +947,8 @@ def build_file_tools(
                           size=v["size"], sha256=v["sha256"], resumes=v["resumes"], route="link")
             return render(settled, f"put {target}")
 
-        return await _link_run(session, "n3ds_put", f"put {target}", call, decision, done, effect=True,
-                               wrote=lambda: lastwrite.note_put(lastwrite.here(), target, hashlib.sha256(data).hexdigest(), len(data)))
+        return await _link_run(session, "n3ds_put", f"put {target}", call, decision, done, effect=True, look=look,
+                               wrote=lambda: lastwrite.note_put(lastwrite.here(), target, hashlib.sha256(data).hexdigest(), len(data), stood[0]))
 
     async def _link_rm(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]

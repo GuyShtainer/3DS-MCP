@@ -85,6 +85,20 @@ async def test_the_first_look_after_a_release_serves_the_press():
     assert reply.startswith("OK") and (b.plays, b.console.pictures) == (1, 1), reply
 
 
+@pytest.mark.parametrize("mode", ["unattended", "window"])
+async def test_the_screen_context_after_a_new_lock(mode):
+    """Brief UN-FC4, N3. Red when a keeper keeps the context, or a person's window loses it."""
+    b = bench(Guard(mode=mode))
+    b.h.rig.guard.last_mode = mode
+    await b.show()
+    context = b.h.rig.console.context
+    context.expect("test_app")
+    release(b)
+    assert (await b.h.text("n3ds_launch")).startswith("OK")
+    kept = ("unknown", "deferred") if mode == "unattended" else ("test_app", "closed")
+    assert (context.current().name, context.menu().state) == kept
+
+
 # ---- B-6, B-8: nothing was sent ----------------------------------------------------
 
 
