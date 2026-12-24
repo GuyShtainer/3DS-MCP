@@ -25,6 +25,7 @@ from threeds_mcp.install.cia import CiaError, read_regular
 from threeds_mcp.manifests.elf import ElfError
 from threeds_mcp.manifests.registry import ManifestRegistry, default_recipes_dir
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
+from threeds_mcp.testapp import source_folder
 from threeds_mcp.unattended import policy as pol
 
 MAX_DRAFT_BYTES = 64 * 1024
@@ -94,9 +95,10 @@ def _app_lines(name: str, title: pol.Title, registry: ManifestRegistry,
     lines = [f"App {name}: manifest accepted"]
     if manifest.title_id.upper() not in title.title_ids:  # no id is printed: it may be on the local denylist
         lines.append(f"  {name}: the manifest's title id is not in the draft's title_ids; installs will be refused")
-    if not manifest.repo:
+    folder = source_folder(manifest.title_id, manifest.repo)
+    if not folder:
         return [*lines, "  its manifest has no repo line; not scanned"]
-    repo = Path(manifest.repo)
+    repo = Path(folder)
     repo = repo if repo.is_absolute() else config.config_dir() / repo
     lines.append(f"  repo: {repo}")
     try:

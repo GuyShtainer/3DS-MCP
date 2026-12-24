@@ -120,6 +120,7 @@ from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
 from threeds_mcp.screens.templates import TemplateStore
 from threeds_mcp.standing.log import StandingLog
+from threeds_mcp.testapp import source_folder
 from threeds_mcp.unattended.installs import InstallPolicy
 from threeds_mcp.unattended.oneway import STORE_FOLDER, OneWay
 from threeds_mcp.unattended.policy import load_installed
@@ -809,7 +810,7 @@ def _title_manifest(manifests: ManifestRegistry, app: str) -> TitleManifest | No
     tid, manifest, digest = _title_id_of(manifests, app), manifests.get(app), manifests.widening_digest(app)
     if tid is None or manifest is None or digest is None:
         return None
-    return TitleManifest(app, tid, manifest.install_proof, digest, manifest.save_size, manifest.repo)
+    return TitleManifest(app, tid, manifest.install_proof, digest, manifest.save_size, source_folder(manifest.title_id, manifest.repo))
 
 
 def _vfile_connect(host: str, *, nodelay: bool = False) -> Callable[[str, int, float], socket.socket] | None:

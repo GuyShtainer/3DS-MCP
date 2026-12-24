@@ -38,6 +38,7 @@ from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.standing.log import StandingLog
+from threeds_mcp.testapp import TEST_APP_TITLE_ID, own_checkout
 from threeds_mcp.unattended import installs
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended.toolswitch import SwitchBoard
@@ -503,3 +504,12 @@ def test_wiring_hands_in_the_policy_the_log_and_the_repo_line(isolated_env, monk
     manifest = SimpleNamespace(title_id=TID_TEXT, install_proof="title_list", save_size=0, repo="/made/up")
     manifests = SimpleNamespace(get=lambda app: manifest, widening_digest=lambda app: "d")
     assert wiring._title_manifest(manifests, "app1").repo == "/made/up"  # noqa: SLF001
+
+
+def test_wiring_gives_the_test_app_without_a_repo_line_the_checkout():
+    """UN-FC2 R2. Red when the wiring passes ``manifest.repo``: every keeper install of the test app is then refused."""
+    from threeds_mcp.server import wiring
+
+    manifest = SimpleNamespace(title_id=TEST_APP_TITLE_ID, install_proof="title_list", save_size=0, repo="")
+    manifests = SimpleNamespace(get=lambda app: manifest, widening_digest=lambda app: "d")
+    assert wiring._title_manifest(manifests, "app1").repo == str(own_checkout())  # noqa: SLF001
