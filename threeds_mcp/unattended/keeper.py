@@ -37,10 +37,10 @@ from threeds_mcp.guard import (
     GuardServer,
     Ticker,
     _host_key,
+    is_neutral,
     listener_mode,
     make_udp_sender,
 )
-from threeds_mcp.ir import neutral_packet
 from threeds_mcp.unattended import windowlock
 from threeds_mcp.unattended.notify import notify_once, retry_notice, send_message
 from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, unpark_due, write_park
@@ -187,7 +187,7 @@ class _WatchedSend:
         except OSError as exc:
             self.error, self.failed_at = exc.errno, self._sleep_clock()
             raise
-        self.failed_at, self.held = None, packet != neutral_packet()
+        self.failed_at, self.held = None, not is_neutral(packet)
 
 
 class KeeperTicker(Ticker):
