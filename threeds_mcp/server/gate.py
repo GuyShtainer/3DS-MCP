@@ -1110,13 +1110,18 @@ class Gate:
     def _after_new_hello(self) -> None:
         """Run with the status bound, before the call's one-way check. A hello since this gate last looked means the guard took
         this server anew: a keeper came back, so a person may have been at the window (and pressed HOME): what this server saw
-        on the console no longer counts. A guard without a count (a stand-in) counts as 0."""
+        on the console no longer counts, the screen context neither (``last_mode``, which ``_after_new_lock`` trusts, may still
+        have been that of the person's window there; here it is fresh). The first hello drops no context. A guard without a
+        count (a stand-in) counts as 0."""
         count = getattr(self.console.guard, "hello_count", 0)
         if count == self._hello_count:
             return
+        came_back = self._hello_count != 0
         self._hello_count = count
         if self.oneway is not None:
             self.oneway.forget()
+        if came_back and self._keeper():
+            self._invalidate_context()
 
     async def _guarded(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.

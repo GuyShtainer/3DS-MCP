@@ -5,7 +5,7 @@
   entry has its source id, its group id (if any), its words and its time. An old one-reason file reads as a list of one.
 
 The server READS the first and APPENDS to the second; it never deletes either. Only the guard clears them: its ``c`` key (then ``y``),
-or a keeper's ``clear_checked`` (by serial, evidence first; nothing calls it yet). A person's clear removes only the entries shown. Every append and every clear holds one ``flock`` on
+or a keeper's ``clear_checked`` (by serial, evidence first; called by the keeper's recovery only). A person's clear removes only the entries shown. Every append and every clear holds one ``flock`` on
 ``latch.lock`` in the same folder (R2-S2), so the server, the guard and the fan-out's threads never lose a reason. An unreadable
 record counts as latched. Server code names the folder of the console it works for on every call (R2-S1): a test fails a call
 without it. Lane K owns the record format; the server needs only existence plus a best-effort ``reason``.

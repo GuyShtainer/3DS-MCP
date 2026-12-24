@@ -405,3 +405,25 @@ async def test_k12_a_renewal_that_fails_sends_nothing_and_is_tried_again(isolate
         assert reply.startswith("REFUSED internal") and len(b.guard.plays) == 1, reply
     works[0] = True
     assert (await b.text("n3ds_t_press")).startswith("OK") and len(b.guard.plays) == 2
+
+
+# ---- a keeper that came back (brief UN-U3c-2, H1) ------------------------------------
+
+
+async def test_h1_a_new_hello_drops_the_context_under_a_keeper_only(isolated_env, monkeypatch):
+    """Red when the call is missing, or when the first hello drops too."""
+    b = Bench(isolated_env)
+    dropped: list[int] = []
+    monkeypatch.setattr(b.gate, "_invalidate_context", lambda: dropped.append(b.guard.hello_count))
+
+    def hello(count: int, mode: str = "unattended") -> None:
+        b.guard.hello_count, b.guard.last_mode = count, mode
+        b.gate._after_new_hello()  # noqa: SLF001 - what the wiring calls with the status bound
+
+    hello(1)
+    assert dropped == []  # the first hello of a server drops nothing
+    hello(2)
+    hello(2)
+    assert dropped == [2]
+    hello(3, "lease")  # a person's window: what is on the screen is what the person sees
+    assert dropped == [2]
