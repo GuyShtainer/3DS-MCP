@@ -16,14 +16,17 @@ import time
 from collections.abc import Callable, Collection
 from dataclasses import asdict, dataclass, field
 from datetime import date
+from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp import consoles
-from threeds_mcp.config import ConfigError, guard_socket_path, validate_console_id
+from threeds_mcp.config import ConfigError, console_state_dir, guard_socket_path, validate_console_id
 from threeds_mcp.guard import listener_mode, peer_pid
+from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.unattended import policy as unattended_policy
 
 NOT_STARTED = "not_started"  # the job would not start; exit 2. Every other outcome exits 0
+LOCK_HELD = "lock_held"  # somebody uses the console; the keeper does not count it as a failed try
 
 
 @dataclass
@@ -55,6 +58,7 @@ class Sources:
     connect: Callable[[], socket.socket]  # to the guard's socket; raises OSError when nobody listens
     mode: Callable[[], str | None]  # what the listener's status says of itself
     parent: Callable[[], int]
+    folder: Callable[[str], Path]  # a console's state folder
     wall: Callable[[], float] = time.time
 
 
@@ -71,7 +75,8 @@ def _connect_guard() -> socket.socket:
 
 def default_sources() -> Sources:
     return Sources(load=lambda: unattended_policy.load_installed(today=date.today()), enabled_ids=consoles.enabled_ids,
-                   connect=_connect_guard, mode=lambda: listener_mode(guard_socket_path()), parent=os.getppid)
+                   connect=_connect_guard, mode=lambda: listener_mode(guard_socket_path()), parent=os.getppid,
+                   folder=console_state_dir)
 
 
 def _start_refusal(console_id: str | None, sources: Sources) -> str:
@@ -107,6 +112,18 @@ def _run(console_id: str | None, neutral: bool | None, sources: Sources, report:
         report.outcome, report.reason = NOT_STARTED, refusal
         return
     report.console = console_id  # type: ignore[assignment]  # checked: not None and of the id form
+    lock = MachineLock(sources.folder(report.console))
+    if lock.acquire() is not None:
+        report.outcome = LOCK_HELD
+        return
+    try:
+        _look(sources, report)
+    finally:
+        lock.release()
+
+
+def _look(sources: Sources, report: Report) -> None:
+    """Read what waits and judge it; the caller holds the console's lock."""
     report.outcome, report.reason = NOT_STARTED, "not_built"
 
 

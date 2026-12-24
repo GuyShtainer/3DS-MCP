@@ -17,7 +17,7 @@ import pytest
 from tests.test_guard_server import LiveGuard
 from tests.test_unattended_freeze import NO, Fake, status
 from threeds_mcp.cli import main
-from threeds_mcp.server.machinelock import LOCK_FILE
+from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import maint
 from threeds_mcp.unattended.policy import PolicyError
 
@@ -41,7 +41,8 @@ class Rig:
         self.fake = Fake(self.folder, *answers, console=console, policy=NO, **fake)
         self.ends: list[socket.socket] = []
         self.sources = maint.Sources(load=lambda: NO, enabled_ids=lambda: CONSOLES, connect=self.connect,
-                                     mode=lambda: "unattended", parent=os.getpid, wall=self.fake.wall)
+                                     mode=lambda: "unattended", parent=os.getpid, folder=lambda ident: tmp_path / ident,
+                                     wall=self.fake.wall)
 
     def connect(self) -> socket.socket:
         near, far = socket.socketpair()
@@ -49,7 +50,9 @@ class Rig:
         return near
 
     def run(self, neutral: bool | None = True) -> maint.Report:
-        return maint.recover_console(self.console, neutral, self.sources)
+        report = maint.recover_console(self.console, neutral, self.sources)
+        assert MachineLock(self.folder).unheld(), "the job kept the console's lock"
+        return report
 
 
 def untouched(rig: Rig) -> None:
@@ -111,6 +114,18 @@ def test_v12_without_a_console_the_command_still_gives_its_line(capsys, monkeypa
     assert main(["maint", "recover"]) == 2
     line = one_line(capsys.readouterr().out)
     assert (line["outcome"], line["reason"]) == ("not_started", "no_console_id")
+
+
+# ---- V11: the console's lock ---------------------------------------------------------------------------------------------
+def test_v11_a_console_that_is_in_use_is_left_alone(tmp_path):
+    """Red when the lock is not taken."""
+    rig = Rig(tmp_path, status())
+    other = MachineLock(rig.folder)  # its own open file: the kernel lock excludes it as it would another process
+    assert other.acquire() is None
+    report = maint.recover_console("n1", True, rig.sources)
+    assert (report.outcome, report.reason, report.checks) == ("lock_held", "", [])
+    untouched(rig)
+    other.release()
 
 
 # ---- the command -------------------------------------------------------------------------------------------------------
