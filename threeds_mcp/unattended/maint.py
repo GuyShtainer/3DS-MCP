@@ -1,0 +1,240 @@
+"""``maint recover --console ID [--neutral yes|no]``: look at one latched console and say what was found (UNATTENDED-PLAN
+revision 4, 3.7).
+
+The keeper starts it. It prints one JSON line on stdout and ends; words go to stderr. It clears nothing, parks nothing and
+writes no evidence: the keeper does the three, with the line in hand. No address, title id or latch text goes into the line.
+"""
+
+from __future__ import annotations
+
+import calendar
+import contextlib
+import json
+import math
+import os
+import socket
+import sys
+import time
+from collections.abc import Callable, Collection
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import TextIO
+
+from threeds_mcp import consoles
+from threeds_mcp.config import ConfigError, console_state_dir, guard_socket_path, validate_console_id
+from threeds_mcp.guard import listener_mode, peer_pid
+from threeds_mcp.server.gate import module_update_latch
+from threeds_mcp.server.latchfiles import (
+    CATCH_STOPPED,
+    GUARD_LATCH_FILE,
+    PENDING_LATCH_FILE,
+    Entry,
+    latch_lock,
+    needs_person,
+    read_entries,
+)
+from threeds_mcp.server.machinelock import MachineLock
+from threeds_mcp.unattended import freeze, recover
+from threeds_mcp.unattended import policy as unattended_policy
+from threeds_mcp.run.unknowns import UnknownLedger
+
+NOT_STARTED = "not_started"  # the job would not start; exit 2. Every other outcome exits 0
+LOCK_HELD = "lock_held"  # somebody uses the console; the keeper does not count it as a failed try
+NONE = "none"  # no latch waits
+PASS = "pass"
+FAIL = "fail"
+CANNOT_RUN = "cannot_run"
+
+
+@dataclass
+class Report:
+    """The one line. ``outcome``: not_started, lock_held, none, pass, fail or cannot_run."""
+
+    console: str = ""
+    outcome: str = ""
+    park: str = ""  # a key of ``park.HAND_STEPS``
+    reason: str = ""
+    serials: list[str] = field(default_factory=list)  # of the latches that waited when the checks began
+    ledger_ids: list[str] = field(default_factory=list)
+    ledger: str = "not_read"  # "not_read", "ok" or "corrupt"
+    classes: list[str] = field(default_factory=list)
+    checks: list[dict[str, object]] = field(default_factory=list)
+    started: float = 0.0  # Mac wall seconds
+    ended: float = 0.0
+
+    def line(self) -> str:
+        return json.dumps({"job": "recover", **asdict(self)})
+
+
+@dataclass
+class Sources:
+    """What the job reads and does; a test passes its own."""
+
+    load: Callable[[], unattended_policy.Policy]  # the installed policy; raises PolicyError
+    enabled_ids: Callable[[], Collection[str]]
+    connect: Callable[[], socket.socket]  # to the guard's socket; raises OSError when nobody listens
+    mode: Callable[[], str | None]  # what the listener's status says of itself
+    parent: Callable[[], int]
+    folder: Callable[[str], Path]  # a console's state folder
+    parts: Callable[[Path, str], freeze.Parts]  # what a restart and a look use
+    wall: Callable[[], float] = time.time
+
+
+def _connect_guard() -> socket.socket:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(1.0)
+        sock.connect(str(guard_socket_path()))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def default_sources() -> Sources:
+    def load() -> unattended_policy.Policy:
+        return unattended_policy.load_installed(today=date.today())
+
+    return Sources(load=load, enabled_ids=consoles.enabled_ids, connect=_connect_guard,
+                   mode=lambda: listener_mode(guard_socket_path()), parent=os.getppid, folder=console_state_dir,
+                   parts=lambda directory, console_id: freeze.Parts(directory, console_id, load=load))
+
+
+def _start_refusal(console_id: str | None, sources: Sources) -> str:
+    """"" when the job may start, else a short reason. Only the keeper may start it: the policy says recover for this
+    console, and the process at the guard's socket is our parent and calls itself unattended."""
+    if console_id is None:
+        return "no_console_id"
+    try:
+        validate_console_id(console_id)
+    except ConfigError:
+        return "bad_console_id"
+    try:
+        policy = sources.load()
+    except unattended_policy.PolicyError as exc:
+        return f"policy_{exc.code}"
+    if policy.latch.mode != "recover":
+        return "latch_mode"
+    if not unattended_policy.covers(policy, console_id, sources.enabled_ids()):
+        return "not_covered"
+    try:
+        with sources.connect() as sock:
+            peer = peer_pid(sock)
+    except OSError:
+        return "no_guard"
+    if peer is None or peer != sources.parent():
+        return "not_the_parent"
+    return "" if sources.mode() == "unattended" else "not_a_keeper"
+
+
+def _run(console_id: str | None, neutral: bool | None, sources: Sources, report: Report) -> None:
+    refusal = _start_refusal(console_id, sources)
+    if refusal:
+        report.outcome, report.reason = NOT_STARTED, refusal
+        return
+    report.console = console_id  # type: ignore[assignment]  # checked: not None and of the id form
+    lock = MachineLock(sources.folder(report.console))
+    if lock.acquire() is not None:
+        report.outcome = LOCK_HELD
+        return
+    try:
+        _look(neutral, sources, report)
+    finally:
+        lock.release()
+
+
+def _waiting(directory: Path) -> list[Entry]:
+    """Every waiting latch of both files, read under ``latch.lock``; an unreadable file is one entry without a serial."""
+    with latch_lock(directory):
+        return [entry for name in (GUARD_LATCH_FILE, PENDING_LATCH_FILE) for entry in read_entries(directory / name) or []]
+
+
+def _stopped_app(entry: Entry) -> bool:
+    return entry.cls == CATCH_STOPPED or entry.text.startswith(CATCH_STOPPED)
+
+
+def _persons_part(directory: Path, entries: list[Entry]) -> tuple[str, str]:
+    """(reason, park) when only a person may go on, else ("", ""). The module update is read here, before the console is
+    asked, so that it counts for a silent console too."""
+    update_open = module_update_latch(directory) is not None
+    if any(needs_person(entry) for entry in entries):
+        if any(_stopped_app(entry) for entry in entries):
+            return "needs_person", "debugger_stopped"
+        return "needs_person", "module_update_open" if update_open else ""
+    return ("module_update_open", "module_update_open") if update_open else ("", "")
+
+
+def _verdict(results: list[tuple[str, list[recover.Check]]]) -> str:
+    """The one place ``pass`` comes from: there are classes, each has checks, and every one of them is True."""
+    checks = [check for _cls, group in results for check in group]
+    if any(check.ok is False for check in checks):
+        return FAIL
+    if results and all(group for _cls, group in results) and all(check.ok is True for check in checks):
+        return PASS
+    return CANNOT_RUN
+
+
+def _since(directory: Path, entries: list[Entry]) -> tuple[str, list[str]]:
+    """("ok" | "corrupt", the ids of the unknown calls listed since the earliest waiting latch). The list's times are cut
+    to the second, so the latch's time is cut too. A latch without a time says nothing about which calls are its own."""
+    state = UnknownLedger(directory).state()
+    if state.corrupt:
+        return "corrupt", []
+    earliest = min(entry.time for entry in entries)
+    if earliest <= 0:
+        return "ok", []
+    ids = []
+    for row in state.entries:
+        try:
+            when = calendar.timegm(time.strptime(row["t"], "%Y-%m-%dT%H:%M:%SZ"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if isinstance(row.get("id"), str) and when >= math.floor(earliest):
+            ids.append(row["id"])
+    return "ok", ids
+
+
+def _look(neutral: bool | None, sources: Sources, report: Report) -> None:
+    """Read what waits and judge it; the caller holds the console's lock."""
+    directory = sources.folder(report.console)
+    entries = _waiting(directory)
+    report.serials = sorted(entry.serial for entry in entries)
+    report.classes = sorted({entry.cls for entry in entries})
+    if not entries:
+        report.outcome = NONE
+        return
+    report.ledger, report.ledger_ids = _since(directory, entries)
+    reason, park = _persons_part(directory, entries)
+    if reason:
+        report.outcome, report.reason, report.park = FAIL, reason, park
+        return
+    run = recover.Run(sources.parts(directory, report.console), directory, report.console, neutral, entries, sources.folder)
+    results = recover.run_checks(run, report.classes)
+    report.checks = [{"class": cls, **asdict(check)} for cls, group in results for check in group]
+    report.park = run.park
+    if sorted(entry.serial for entry in _waiting(directory)) != report.serials:  # one came or went while we looked
+        report.outcome, report.reason = FAIL, "changed"
+        return
+    report.outcome = _verdict(results)
+
+
+def recover_console(console_id: str | None, neutral: bool | None, sources: Sources) -> Report:
+    """One run of the job. ``neutral`` is what the keeper saw of its neutral packet; None: it did not say."""
+    report = Report(started=sources.wall())
+    try:
+        _run(console_id, neutral, sources, report)
+    except Exception as exc:  # any way out of a check is "cannot run", never a pass; the name alone, it holds no text
+        report.outcome, report.reason = CANNOT_RUN, type(exc).__name__
+        print(f"maint recover: {type(exc).__name__}", file=sys.stderr)
+    report.ended = sources.wall()
+    return report
+
+
+def run_command(console_id: str | None, neutral: str | None, out: TextIO) -> int:
+    """The command: one line on ``out`` and nothing else (a stray print of the work goes to stderr); exit 2 when not started."""
+    sources = default_sources()
+    with contextlib.redirect_stdout(sys.stderr):
+        report = recover_console(console_id, {"yes": True, "no": False, None: None}[neutral], sources)
+    print(report.line(), file=out, flush=True)
+    return 2 if report.outcome == NOT_STARTED else 0
