@@ -28,6 +28,7 @@ from threeds_mcp.recipes import session as recipe_session
 from threeds_mcp.screens.closedcheck import ConfirmCheck, Verdict
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.server import app, dispatch
+from threeds_mcp.server.answers import UNATTENDED_REASON
 from threeds_mcp.server.app import idle_release_tick
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.link import client as link
@@ -669,16 +670,18 @@ async def recipe_words(guard) -> str:
 
 
 async def closed_words(guard) -> str:
-    got = await ConfirmCheck(guard).check("t")
+    got = await ConfirmCheck(guard, in_macro=True).check("t")  # outside the macro nobody asked is a refusal
     assert got.verdict is Verdict.NO
     return got.detail
 
 
 @pytest.mark.parametrize("words", [kit_words, scan_words, recipe_words, closed_words])
 async def test_a_guard_that_failed_is_not_worded_as_a_no(words):
-    """Red when the text of this place does not ask ``guard_error``."""
+    """Red when the text of this place does not ask ``guard_error``, or words the keeper's answer as a failure."""
     failed_guard = SimpleNamespace(confirm=AsyncMock(return_value=ConfirmResult(False, "guard unreachable: made up")))
     person = SimpleNamespace(confirm=AsyncMock(return_value=ConfirmResult(False, "no")))
     assert "the guard did not answer" in await words(failed_guard)
     said_no = await words(person)
     assert "no" in said_no and "did not answer" not in said_no
+    keeper = SimpleNamespace(confirm=AsyncMock(return_value=ConfirmResult(False, UNATTENDED_REASON)))
+    assert "did not answer" not in await words(keeper)
