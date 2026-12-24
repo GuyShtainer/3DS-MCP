@@ -1260,7 +1260,7 @@ class Gate:
             pending = session.effect_pending
             await self._ensure_latched(session, f"{reason}; with an effect pending: {pending}", cls=OTHER_CLASS)
             return self._finish(self._unknown(session, session.effect_reason, f"{reason}; {pending}"), session)
-        await self._ensure_latched(session, reason, cls=OTHER_CLASS)  # missing evidence is a person's, whatever the tool
+        await self._ensure_latched(session, reason, cls=OTHER_CLASS)  # missing evidence: the strictest check, whatever the tool
         if name == "n3ds_put":
             known = "the file was written; its record was not, so the server latched"
         else:
@@ -1478,7 +1478,7 @@ class Gate:
     @staticmethod
     def _class_for(session: GateSession) -> str:
         """The latch class of what this call did: ``input`` while input is unsettled, the tool's class (``TOOL_CLASSES``) once
-        its effect mark was out, ``other`` when both or neither (two kinds of harm are a person's)."""
+        its effect mark was out, ``other`` when both or neither (two kinds of harm get the strictest check)."""
         own = TOOL_CLASSES.get(session.spec.name, OTHER_CLASS) if session.effect_seen else None
         if not session.unsettled:
             return own or OTHER_CLASS
