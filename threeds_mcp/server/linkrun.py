@@ -21,8 +21,9 @@ from threeds_mcp.link import frames
 from threeds_mcp.link.armstate import low_memory_notice
 from threeds_mcp.link.detect import CAP_ARM, CAP_FILES, CAP_GRANTS
 from threeds_mcp.link.neutral import udp_neutral_step
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, ToolResult, refused
+from threeds_mcp.server.results import Reason, ToolResult, failed, refused
 from threeds_mcp.server.routing import RouteDecision, RouteTable, settled_result
 
 SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
@@ -37,6 +38,10 @@ def default_link_factory(target: link.LinkTarget) -> link.Link:
     """The real ``Link``: with the neutral step to the console's input port, run before an input ``DISARM``, ``NET_RELEASE`` and
     ``REBOOT`` (PLAN 4.3). A test passes its own factory."""
     return link.Link(target, neutral_step=udp_neutral_step(target.host))
+
+
+class _NoNote(Exception):
+    """The note of the write could not be written, so nothing of the call was sent."""
 
 
 class GrantView:
@@ -127,11 +132,13 @@ class LinkRunner:
 
     async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
-                  margin_s: float = SETTLE_MARGIN_S, effect: str | None = None, own_budget_s: float | None = None, notices: bool = True) -> ToolResult:
+                  margin_s: float = SETTLE_MARGIN_S, effect: str | None = None, own_budget_s: float | None = None, notices: bool = True, wrote: lastwrite.Wrote | None = None) -> ToolResult:
         """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``.
         ``effect`` (a text) marks the call as state-changing: the gate's effect-pending mark is set in the worker thread once the
         grant list is read (before ``call`` and its wall) and cleared on the async side once the thread has returned, so a gate cut
         or an exception after that can only end UNKNOWN (PLAN 3.4). A failure of the read-only grant list sends nothing and is not marked.
+        ``wrote`` writes the note of the write (``lastwrite``) directly before the mark, or says ``NOT_A_WRITE``; with ``effect``
+        and no ``wrote`` both slots are noted as not known. A note that cannot be written ends the call FAILED, nothing sent.
         ``own_budget_s`` gives the call its own time instead of the gate's time left minus ``margin_s`` (the arming step of the gate,
         which the caller has made room for in the gate's deadline). The first result after a loss carries the arm notice, and a
         call that ends short of OK with the console low on memory says so and how to fix it (PLAN 4.4, S3); ``notices=False`` for a
@@ -160,6 +167,14 @@ class LinkRunner:
                 lk.set_limit(lk.clock.now() + left)  # every wait of this call, the connect and the grant list included, ends with its budget
                 if has_grants:
                     self.grants.refresh(lk)  # read-only: nothing changes on the console, so no mark yet (M6b re-check 2 S2)
+                note = wrote
+                if note is None and effect:  # a caller that says nothing about its write: no check may read the write before it
+                    note = lambda: lastwrite.note_both_unknown(lastwrite.here(), effect)  # noqa: E731
+                if callable(note):
+                    try:
+                        note()
+                    except OSError as error:
+                        raise _NoNote from error
                 if effect:
                     session.mark_effect_pending(effect)  # a plain attribute write: from here a frame may go out
                 settled = call(lk, max(budget_s - (time.monotonic() - t0), 0.0))
@@ -167,7 +182,10 @@ class LinkRunner:
                 last_status.append(lk.last_status)
                 return settled
 
-        settled = await anyio.to_thread.run_sync(work)  # an exception here leaves a set mark in place: the gate ends it UNKNOWN
+        try:
+            settled = await anyio.to_thread.run_sync(work)  # an exception here leaves a set mark in place: the gate ends it UNKNOWN
+        except _NoNote:
+            return failed(Reason.STATE_DIR_UNUSABLE, f"{what}: the note of the last write could not be kept on this Mac, so nothing was sent")
         if effect:
             session.clear_effect_pending()  # the thread returned a verdict; an UNKNOWN verdict is latched by the gate itself
         if settled.kind is link.ResultKind.UNKNOWN or settled.code in LOST_CODES:

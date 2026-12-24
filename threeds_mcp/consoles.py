@@ -21,11 +21,12 @@ from pathlib import Path
 
 from threeds_mcp import config
 from threeds_mcp.config import ConfigError, ONE_CONSOLE_ID
+from threeds_mcp.server.lastwrite import LAST_WRITE_FILE
 from threeds_mcp.server.latchlog import HISTORY_FILE
 from threeds_mcp.server.results import Reason
 
 STATE_RECORDS = ("latch.json", "latch-pending.json", "unknown-pending.json", "release-pending.json", "radio-off.json",
-                 "radio-off.json.bad", HISTORY_FILE)
+                 "radio-off.json.bad", HISTORY_FILE, LAST_WRITE_FILE)
 LEDGER_RECORD = "unknown-pending.json"
 GROUPS_FOLDER = "groups"
 UNREADABLE = "state file unreadable"
@@ -156,7 +157,7 @@ def union_denylist() -> str:
 
 def _record_state(path: Path, console_id: str | None) -> StateRecord:
     name = path.name
-    if name == HISTORY_FILE:  # what happened, not something unresolved: it never latches
+    if name in (HISTORY_FILE, LAST_WRITE_FILE):  # what happened, not something unresolved: it never latches
         return StateRecord(console_id, name, False, "")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

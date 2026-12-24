@@ -17,6 +17,7 @@ Fail-closed choices (WIRING-NOTES, "Wiring decisions"):
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import os
@@ -77,6 +78,7 @@ from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
 from threeds_mcp.input.holds import build_hold_tools, link_picture
 from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.server import lastwrite
 from threeds_mcp.server.ftprun import FtpRunner
 from threeds_mcp.gdb.hostfence import HostFence, is_host
 from threeds_mcp.install.hbldr_route import HbldrRoute, HostRunState
@@ -411,6 +413,8 @@ def build_wiring(
     bind = getattr(neutral, "bind", None)
     if bind is not None:
         bind(host)  # SR-6: the direct neutral targets the host resolved here, like GDB, vFile and FTP
+    with contextlib.suppress(OSError):  # no note: the recovery checks of this console cannot run, which is the safe side
+        lastwrite.begin(console_state_dir(console_id))
     grant_view = GrantView()  # the console's GRANT_LIST folders, read at every link connect (PLAN 6.3a)
     runner = LinkRunner(routes, grant_view, link_target=lambda: default_link_target(console_id))
     wiring.arm_link = ArmLink(runner)
