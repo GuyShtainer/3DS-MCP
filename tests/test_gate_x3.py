@@ -316,9 +316,9 @@ async def cancelled_call(how: str, *, latch_checkpoint: bool = False) -> tuple[A
     guard = h.rig.guard
     real_latch = guard.latch
 
-    async def latch_with_a_checkpoint(*args: Any) -> bool:
+    async def latch_with_a_checkpoint(*args: Any, **kw: Any) -> bool:
         await anyio.sleep(0.01)  # would raise Cancelled here if the latch write were not shielded
-        return await real_latch(*args)
+        return await real_latch(*args, **kw)
 
     if latch_checkpoint:
         guard.latch = latch_with_a_checkpoint  # type: ignore[method-assign]

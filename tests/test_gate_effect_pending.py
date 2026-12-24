@@ -147,9 +147,9 @@ async def test_a_cancel_with_a_mark_latches_in_a_shield_and_stops_no_input(isola
     guard = h.rig.guard
     real_latch = guard.latch
 
-    async def latch_with_a_checkpoint(console_id, reason):
+    async def latch_with_a_checkpoint(console_id, reason, **kw):
         await anyio.sleep(0.01)  # would raise Cancelled here if the write were not shielded
-        return await real_latch(console_id, reason)
+        return await real_latch(console_id, reason, **kw)
 
     guard.latch = latch_with_a_checkpoint  # type: ignore[method-assign]
     async with anyio.create_task_group() as tg:

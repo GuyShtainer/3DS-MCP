@@ -54,7 +54,7 @@ async def test_any_guard_exception_falls_back_to_pending_then_memory(isolated_en
     keeps the latch in memory."""
     h = build()
 
-    async def boom(console_id, reason):
+    async def boom(console_id, reason, **_):
         raise RuntimeError("guard blew up")
 
     h.rig.guard.latch = boom  # type: ignore[method-assign]

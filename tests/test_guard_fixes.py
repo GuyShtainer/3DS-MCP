@@ -265,7 +265,7 @@ async def test_P8_a_latch_the_guard_could_not_persist_makes_the_gate_write_latch
     guard = h.rig.guard
     guard.hang = anyio.Event()
 
-    async def not_persisted(console_id: str, reason: str) -> bool:
+    async def not_persisted(console_id: str, reason: str, **_: object) -> bool:
         guard.latch_calls.append(reason)
         return False
 

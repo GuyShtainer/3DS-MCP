@@ -1635,7 +1635,7 @@ async def test_a_childs_worst_shielded_cleanup_fits_the_derived_bound(isolated_e
     deadline = 0.15
     timings: list[float] = []
 
-    async def hang_forever(*_: Any) -> Any:
+    async def hang_forever(*_: Any, **__: Any) -> Any:
         await anyio.sleep_forever()
 
     async def body(r: Rigged, s: GateSession) -> ToolResult:
