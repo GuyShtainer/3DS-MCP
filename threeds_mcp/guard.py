@@ -2114,6 +2114,11 @@ class GuardServer:
 # --- wiring ----------------------------------------------------------------------
 
 
+def is_neutral(packet: bytes) -> bool:
+    """Whether ``packet`` holds no input. For a caller that only compares: it may not import the packet builder."""
+    return packet == neutral_packet()
+
+
 def make_udp_sender(host: str, port: int) -> tuple[Callable[[bytes], None], socket.socket]:
     """Return ``(send, socket)`` for datagrams to ``host:port``."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
