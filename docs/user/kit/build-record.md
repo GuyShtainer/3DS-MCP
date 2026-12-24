@@ -31,7 +31,9 @@ The record says `"dirty": true` when the tree has changed or untracked files, or
 `make` line (the record then holds the id the compiler wrote into `build/build_id.c`, the one the ELF carries, not your
 override); the server refuses a dirty build. `build/build_id.c` is the generated source that defines `g_build_id`:
 change the path if your build writes it elsewhere.
-`elf` is the ELF's path from the repo root. A `.cia` project uses the same shape with the file its build makes.
+`elf` is the ELF's path from the repo root. A `.cia` project uses the same shape with the SHA-256 of the `.cia`: write
+the record after the `.cia` is packed. There is one record: the last file recorded is the one the server accepts.
+This repo's test app does it with the pack-testapp-cia script in the tools folder.
 
 Check it without building: `make -n build-record` prints the commands and runs none of them.
 
