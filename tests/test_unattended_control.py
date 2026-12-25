@@ -714,3 +714,29 @@ def test_off_waits_for_a_keeper_that_does_not_answer_yet():
     assert controlcmd.off(made) == 0
     assert clock.now == 2
     assert said(made) == ["the keeper has stopped", "delete the policy file to forbid it for good"]
+
+
+def test_the_command_line_reaches_each_command(monkeypatch, capsys):
+    """Red when a branch of ``main`` calls the wrong command. The loader is replaced; there is no way, so nothing starts."""
+    monkeypatch.setattr(keeper, "installed_policy", refuses("absent"))
+    monkeypatch.setattr(os, "isatty", lambda fd: False)
+    for argv, code, first in (
+        (["unattended", "status"], 0, "the keeper does not run (not wanted)"),
+        (["unattended", "on"], 1, "the policy file cannot be used (absent): made up text"),
+        (["unattended", "off"], 0, "the keeper does not run"),
+        (["unpark"], 2, "unpark needs a terminal: a person answers it"),
+    ):
+        assert cli.main(argv) == code, argv
+        assert capsys.readouterr().out.splitlines()[0] == first
+    assert cli.main(["unpark", "--console", "Not An Id"]) == 2
+    assert capsys.readouterr().err.startswith("3ds-mcp: a console id is")
+
+
+def test_ps_is_asked_for_one_process_in_the_c_locale(monkeypatch):
+    """Red when the locale, the closed stdin or the time limit goes."""
+    seen = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)))
+    controlcmd._ps_start_time(4242)
+    argv, kw = seen[0]
+    assert argv == ["/bin/ps", "-o", "lstart=", "-p", "4242"]
+    assert kw["env"]["LC_ALL"] == "C" and kw["stdin"] == subprocess.DEVNULL and kw["timeout"] == 5
