@@ -2211,7 +2211,7 @@ const char mcp_tag_probe_setsense[] = "SS"; /* read by every probe of this group
 #define SS_LOOK_MS 60000u
 #define SS_STEP_MS 5000u
 #define SS_CODEC_REG(page, reg) (((u32)(page) << 8) | (u32)(reg))
-#define SS_PENDING 8u /* at most 5 writes and one rewrite come between two result lines */
+#define SS_PENDING 12u /* between two result lines: at most a phase's 5 writes, the one rewrite and the 5 restores */
 
 typedef struct
 {

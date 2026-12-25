@@ -129,7 +129,7 @@ The verdict lines of a probe also end in `phase=` (0 first). Its other lines:
 | `menu` | `override` | `loudness` only: the menu's saved volume (-1: none). Read, never written |
 | `open` | `res` | the probe's own cdc:CHK session; a failure ends the probe |
 | `restored` | `reg orig now ok` | after the restore, on every way out |
-| `end` | `stopped write_failed rewrites` | `stopped=1`: the module was told to end |
+| `end` | `stopped write_failed rewrites` | `stopped=1`: the module was told to end; that phase has no verdict lines |
 
 The probes and their rows: `slider` and `headset` N5, `loudness` and `route` N6.
 

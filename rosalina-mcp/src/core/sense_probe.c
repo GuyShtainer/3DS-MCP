@@ -594,6 +594,8 @@ static void hold_phase(void *ctx, const SenseHoldPlan *p, uint32_t k, HoldEnd *e
         if (ms >= ph->look_ms)
             break;
     }
+    if (end->stopped != 0u)
+        return; /* told to end: the restore comes before any more lines are written */
     for (r = 0; r < p->regs && r < SENSE_HOLD_REGS; r++) {
         sense_held_line(&l, buf, sizeof buf, p->row, p->name, &held[r], p->reg_id[r], ph->val[r]);
         sense_line_dec(&l, "phase", k);
