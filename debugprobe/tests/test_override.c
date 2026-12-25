@@ -627,8 +627,38 @@ static void test_ovr_script_range_value_is_capacity(void)
 	rig_free(&r);
 }
 
+/* ABI 1.5: what cmd 14 accepts. Three it takes and three it refuses, one for each rule. */
+static void test_ovr_sense_argument_rules(void)
+{
+	static const struct {
+		uint32_t arg;
+		int ok;
+	} rows[] = {
+		{1u | 10u << 8, 1},             /* lid closed, 10 s */
+		{2u | 120u << 8, 1},            /* closed with sleep, the longest */
+		{2u << 2, 1},                   /* headset in, alone */
+		{0u, 0},                        /* changes nothing */
+		{1u, 0},                        /* a closed lid needs seconds */
+		{1u | 10u << 8 | 0x10000u, 0},  /* an unknown bit */
+	};
+	size_t i;
+	for (i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+		mcpprobe_req q, got;
+		uint8_t buf[MCPPROBE_REQ_BYTES];
+		memset(&q, 0, sizeof q);
+		q.cmd = MCPPROBE_CMD_SENSE;
+		q.session = S1;
+		q.seq = 2;
+		q.nonce = 5;
+		q.arg = rows[i].arg;
+		mcpprobe_req_build(buf, &q);
+		CHECK_EQ(mcpprobe_req_parse(buf, sizeof buf, &got), rows[i].ok ? MCPPROBE_REQ_OK : MCPPROBE_REQ_E_FIELD);
+	}
+}
+
 void run_override(void)
 {
+	RUN(test_ovr_sense_argument_rules);
 	RUN(test_ovr_fields_bounds);
 	RUN(test_ovr_request_and_names);
 	RUN(test_ovr_override_and_clear);

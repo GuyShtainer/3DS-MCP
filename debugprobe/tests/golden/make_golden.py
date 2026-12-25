@@ -100,6 +100,7 @@ files = {
     "snd-chunk-v1.hex": snd_chunk(), "snd-answer-v1.hex": snd_answer(),
     "header.hex": hd, "counters.hex": ct, "pub.hex": pub(hd, ct),
     "request-hello.hex": hello, "request-hush.hex": hush,
+    "request-sense.hex": request(14, NONCE, SESS, 4, 2 | 2 << 2 | 10 << 8),  # 1.5: lid closed with sleep for 10 s, headset in
     "marker-names.hex": marker(hello, SESS, 1, 0) + marker(hush, SESS, 2, 0x0001E3A0),
     "response-hush.hex": response(3, 5, NONCE, SESS, 2, struct.pack("<II", 123456 + 30000, 0), 123460),
     "response-reset.hex": response(4, 0, NONCE, SESS, 3, struct.pack("<I", 1), 123900),

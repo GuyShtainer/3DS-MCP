@@ -12,6 +12,7 @@ void run_v2(void);
 void run_override(void);
 void run_fring(void);
 void run_snd(void);
+void run_sense(void);
 
 int main(void)
 {
@@ -26,6 +27,7 @@ int main(void)
 	run_override();
 	run_fring();
 	run_snd();
+	run_sense();
 	printf("\n%d checks, %d failures\n", g_checks, g_fails);
 	return g_fails == 0 ? 0 : 1;
 }

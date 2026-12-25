@@ -6,6 +6,7 @@
 #include "mcpprobe_abi.h"
 #include "mcpprobe_crc.h"
 #include "mcpprobe_override.h"
+#include "mcpprobe_sense.h"
 
 uint32_t mcpprobe_get_u32(const uint8_t *p)
 {
@@ -178,7 +179,7 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	if (buf[4] != 1) {
 		return MCPPROBE_REQ_E_VERSION;
 	}
-	if (buf[5] > MCPPROBE_CMD_SOUND) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2, 10 to 12 ABI 1.3, 13 ABI 1.4; an older app (and a server that checks the hello's minor) never sees them */
+	if (buf[5] > MCPPROBE_CMD_SENSE) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2, 10 to 12 ABI 1.3, 13 ABI 1.4, 14 ABI 1.5; an older app (and a server that checks the hello's minor) never sees them */
 		return MCPPROBE_REQ_E_CMD;
 	}
 	for (i = 0x18; i < 0x3C; i++) {
@@ -225,6 +226,10 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 		}
 	} else if (r.cmd == MCPPROBE_CMD_HASH_SCREENS) {
 		if (r.arg > 1) {
+			return MCPPROBE_REQ_E_FIELD;
+		}
+	} else if (r.cmd == MCPPROBE_CMD_SENSE) {
+		if (!mcpprobe_sense_arg_ok(r.arg)) {
 			return MCPPROBE_REQ_E_FIELD;
 		}
 	} else if (r.cmd == MCPPROBE_CMD_SOUND) {

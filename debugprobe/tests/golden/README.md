@@ -11,6 +11,7 @@ round-trip every file byte for byte. Each file is plain hex text in the `xxd -p`
 | `pub.hex` | §4.4 pub snapshot (0x920) of the two files above, with pub_begin = pub_done = 42 (a stable copy) |
 | `request-hello.hex` | §4.7 `hello` (cmd 0): nonce 0, session `a1b2c3d4`, seq 1 |
 | `request-hush.hex` | §4.7 `hush` (cmd 3): nonce `5eed1234`, seq 2, 30 s |
+| `request-sense.hex` | (1.5) `sense` (cmd 14): nonce `5eed1234`, seq 4, lid closed with sleep for 10 s and headset in (arg `0x00000a0a`) |
 | `marker-names.hex` | §4.7 marker names, one per line: the `hello`'s (`<exp>` = 0) and the `hush`'s, each ending in its request's CRC |
 | `response-hush.hex` | §4.8 answer to the `hush`: result 5 HUSH_SET, payload `{hush_until_ms, clock_epoch}` |
 | `response-reset.hex` | §4.8 answer to a `reset` (cmd 4, seq 3): result 0 OK, payload `{max_epoch = 1}` |

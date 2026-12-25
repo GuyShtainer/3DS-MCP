@@ -316,6 +316,9 @@ int mcpprobe_core_init(mcpprobe_core *c, const mcpprobe_params *p)
 	c->p = *p;
 	c->wh = -1;
 	mcpprobe_ovr_init(&c->ovr, p->script_buf, p->script_frames, p->rec_buf, p->rec_frames);
+	if (p->sense != NULL) {
+		mcpprobe_sense_reset(p->sense);
+	}
 	good = p->mailbox != NULL && p->mailbox_bytes >= MCPPROBE_HEADER_BYTES && (((uintptr_t)p->mailbox) & 7u) == 0u;
 	if (!good) {
 		return -1;
@@ -754,6 +757,9 @@ void mcpprobe_core_stop(mcpprobe_core *c)
 	if (c->ok) {
 		MP_ST_REL(&c->stop, 1u);
 		mcpprobe_ovr_exit(&c->ovr); /* B1: an override or a script never outlives the probe */
+		if (c->p.sense != NULL) {
+			mcpprobe_sense_exit(c->p.sense);
+		}
 	}
 }
 
@@ -761,6 +767,9 @@ void mcpprobe_core_finish(mcpprobe_core *c)
 {
 	if (c->ok) {
 		mcpprobe_ovr_exit(&c->ovr); /* the probe thread is gone: a request it was applying when stop came is undone too */
+		if (c->p.sense != NULL) {
+			mcpprobe_sense_exit(c->p.sense);
+		}
 		mcpprobe_i_publish(c);      /* S-R1: single-threaded here, so the mailbox now reads no override (the tick no longer publishes) */
 	}
 	if (c->ok && c->wh_open) {
@@ -893,6 +902,9 @@ uint32_t mcpprobe_core_tick(mcpprobe_core *c)
 		}
 	}
 	mcpprobe_i_ovr_tick(c);
+	if (c->p.sense != NULL && MP_LD_ACQ(&c->p.sense->full) != 0u && c->p.sense->full_logged == 0u) {
+		c->p.sense->full_logged = mcpprobe_core_log(c, "sense: more app hooks than the copy holds, lid sleep is refused") == 0;
+	}
 	mcpprobe_i_snd_pump(c); /* ABI 1.4: a finished sound chunk goes to the card before the next request is looked at */
 	mcpprobe_i_poll(c);
 	if (c->wait.active) {

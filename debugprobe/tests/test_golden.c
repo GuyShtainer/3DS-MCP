@@ -234,6 +234,22 @@ static void test_requests_markers(void)
 	free(names);
 }
 
+/* 1.5: the one new record; the older files stay as they were */
+static void test_sense_request_golden(void)
+{
+	size_t n;
+	uint8_t *gold = read_hex("request-sense.hex", &n), buf[64];
+	mcpprobe_req rq;
+	CHECK_EQ(n, 64);
+	CHECK_EQ(mcpprobe_req_parse(gold, n, &rq), MCPPROBE_REQ_OK);
+	CHECK_EQ(rq.cmd, MCPPROBE_CMD_SENSE);
+	CHECK_EQ(rq.seq, 4);
+	CHECK_EQ(rq.arg, 0x0A0A);
+	mcpprobe_req_build(buf, &rq);
+	CHECK(memcmp(buf, gold, 64) == 0);
+	free(gold);
+}
+
 static void test_responses_built(void)
 {
 	size_t n;
@@ -554,6 +570,7 @@ void run_golden(void)
 	RUN(test_row_major_rgba8_golden_is_read_not_made);
 	RUN(test_layout_and_header_counters_pub);
 	RUN(test_requests_markers);
+	RUN(test_sense_request_golden);
 	RUN(test_responses_built);
 	RUN(test_core_makes_golden_answers);
 }
