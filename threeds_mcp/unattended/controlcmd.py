@@ -6,12 +6,14 @@ What starts the keeper is behind ``StartWay``; there is none yet (``real_way``),
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import termios
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -20,7 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from threeds_mcp import consoles, guardclient
-from threeds_mcp.config import console_state_dir, guard_socket_path
+from threeds_mcp.config import console_state_dir, guard_socket_path, state_dir
 from threeds_mcp.guard import (
     EXIT_ALREADY_RUNNING,
     LATCH_FILE,
@@ -34,7 +36,7 @@ from threeds_mcp.stress.fence import NoTty, require_tty
 from threeds_mcp.unattended import keeper, windowlock
 from threeds_mcp.unattended.park import HAND_STEPS, clear_park, read_park, status_summary
 from threeds_mcp.unattended.policy import Policy, PolicyError, days_left
-from threeds_mcp.unattended.refused import clear_refusal, note_refusal, read_refusal
+from threeds_mcp.unattended.refused import REFUSED_FILE, clear_refusal, note_refusal, read_refusal
 
 KEEPER_LOCK = "keeper.lock"  # beside the guard socket, held for the keeper's whole life
 PS_TIMEOUT_S = 5.0
@@ -48,6 +50,7 @@ ON_WAIT_S = 30.0  # from the start of `on` to the keeper's first answer
 OFF_WAIT_S = 60.0
 POLL_S = 0.5
 ASK_AGAIN_S = 1.0  # `off` asks this often while no signal was sent
+ASK_AGAIN_S = 1.0  # `off` asks this often while no signal was sent
 EXAMPLE = "docs/user/unattended-policy.example.toml"
 NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
 FORBID_LINE = "delete the policy file to forbid it for good"
@@ -56,6 +59,7 @@ LATCH_HINT = "open 3ds-mcp guard and press c"
 NOT_ANSWERING = (
     "a keeper process is there but does not answer: it is starting, stopping, or waits for a console or a guard window"
 )
+NOT_UNDERSTOOD = "something answers on the guard's socket that is not understood"
 CLOSE_THEN_OFF = "close the guard window, then run off again"
 OFF_AGAIN = "run 3ds-mcp unattended off again"
 
@@ -97,8 +101,13 @@ class Answer:
 
     @property
     def is_keeper(self) -> bool:
-        """True for a keeper; False for a guard window."""
+        """True for a keeper."""
         return self.reply.get("mode") == "unattended"
+
+    @property
+    def is_window(self) -> bool:
+        """True for a guard window. A reply that is neither this nor a keeper's (an error, another version) says nothing."""
+        return self.reply.get("ok") is True and "mode" not in self.reply
 
 
 def ask(sock_path: Path) -> Answer | None:
@@ -128,6 +137,12 @@ def _ps_start_time(pid: int) -> subprocess.CompletedProcess[bytes]:
                           check=False)  # fmt: skip
 
 
+def _drop_typed(fd: int) -> None:
+    """Throw away what was typed on terminal ``fd`` and not read yet, so a key pressed early is not an answer."""
+    if os.isatty(fd):
+        termios.tcflush(fd, termios.TCIFLUSH)
+
+
 @dataclass(frozen=True)
 class Parts:
     """Every source and effect of the commands; the defaults are the real ones."""
@@ -146,6 +161,7 @@ class Parts:
     fds: tuple[int, int] = (0, 1)  # stdin and stdout, both of which must be a terminal for `unpark`
     isatty: Callable[[int], bool] = field(default_factory=lambda: os.isatty)
     read_line: Callable[[], str] = field(default_factory=lambda: sys.stdin.readline)
+    drop_typed: Callable[[int], None] = field(default_factory=lambda: _drop_typed)
 
     def say(self, line: str) -> None:
         print(line, file=self.out, flush=True)
@@ -188,14 +204,15 @@ def status(parts: Parts) -> int:
     if answer is not None and answer.is_keeper:
         return _status_running(parts, sock, answer)
     wanted = parts.wanted()
+    window = answer is not None and answer.is_window
     if answer is not None:
-        parts.say("a guard window is open")
+        parts.say("a guard window is open" if window else NOT_UNDERSTOOD)
     elif windowlock.held(keeper_lock(sock)):
         parts.say(NOT_ANSWERING)
     else:
         parts.say(f"the keeper does not run ({'wanted' if wanted else 'not wanted'})")
     parts.say(_policy_line_here(parts))
-    ids = answer.reply.get("ids", {}) if answer is not None else dict.fromkeys(parts.consoles(), {})
+    ids = answer.reply.get("ids", {}) if window else dict.fromkeys(parts.consoles(), {})
     for ident, entry in ids.items():
         parts.say(_console_line(ident, {**_console_here(ident), **entry}))
     if answer is None:
@@ -217,8 +234,11 @@ def _status_running(parts: Parts, sock: Path, answer: Answer) -> int:
             note, well = parts.way.job_note(answer.pid)
             if note:
                 parts.say(note)
-    policy = answer.reply.get("policy") or {}
-    parts.say(_policy_line(policy.get("code", ""), policy.get("days_left")))
+    policy = answer.reply.get("policy")
+    if isinstance(policy, dict) and "code" in policy:
+        parts.say(_policy_line(policy["code"], policy.get("days_left")))
+    else:
+        parts.say("policy: not known")
     ids = answer.reply.get("ids", {})
     for ident, entry in ids.items():
         parts.say(_console_line(ident, entry))
@@ -282,7 +302,9 @@ def _console_here(ident: str) -> dict[str, Any]:
 
 def _console_line(ident: str, entry: dict[str, Any]) -> str:
     notes = []
-    if entry.get("latched"):
+    if "latched" not in entry:
+        notes.append("latch: not known")
+    elif entry["latched"]:
         notes.append(f"latched: {clean_text(entry.get('latch_reason'))}")
     park = entry.get("park", {})
     if park is None:
@@ -294,13 +316,23 @@ def _console_line(ident: str, entry: dict[str, Any]) -> str:
     return f"{clean_text(ident)}: {'; '.join(notes) if notes else 'not latched, not parked'}"
 
 
+def _refusal_time() -> str:
+    """" at <local time>" of the last refusal, from its file's own time; "" when that cannot be read."""
+    try:
+        since = os.lstat(state_dir() / REFUSED_FILE).st_mtime
+    except OSError:
+        return ""
+    return f" at {time.strftime('%Y-%m-%d %H:%M', time.localtime(since))}"
+
+
 def _refusal_sentence(code: str) -> str:
-    """What the kept code of the last refusal means to a person."""
+    """What the kept code of the last refusal means to a person, and when it was: it may be an old one."""
+    refused = f"the last start was refused{_refusal_time()}"
     if code == "no_console":
-        return "the last start was refused: no console to serve; pair one: 3ds-mcp pair <console-ip> <code>"
+        return f"{refused}: no console to serve; pair one: 3ds-mcp pair <console-ip> <code>"
     if code == "already_running":
-        return "the last start was refused: another keeper or guard held the socket"
-    return f"the last start was refused by the policy ({code}); see: 3ds-mcp policy doctor"
+        return f"{refused}: another keeper or guard held the socket"
+    return f"{refused} by the policy ({code}); see: 3ds-mcp policy doctor"
 
 
 # --- on --------------------------------------------------------------------------
@@ -323,10 +355,13 @@ def on(parts: Parts) -> int:
         return 1
     sock = Path(guard_socket_path())
     answer = parts.ask(sock)
-    if (answer is not None and not answer.is_keeper) or windowlock.held(windowlock.lock_path(sock)):
+    if (answer is not None and answer.is_window) or windowlock.held(windowlock.lock_path(sock)):
         parts.say("close the guard window first")
         return 1
     if answer is not None:
+        if not answer.is_keeper:
+            parts.say(NOT_UNDERSTOOD)
+            return 1
         if parts.wanted():
             parts.say("already runs")
             return 0
@@ -403,7 +438,7 @@ def off(parts: Parts) -> int:
             parts.say(str(exc))
             return 1
     pid = first.pid if first is not None and first.is_keeper else None
-    window = first is not None and not first.is_keeper or windowlock.held(windowlock.lock_path(sock))
+    window = (first is not None and first.is_window) or windowlock.held(windowlock.lock_path(sock))
     locked = windowlock.held(keeper_lock(sock))
     if pid is None:
         if first is not None and first.is_keeper:
@@ -444,21 +479,24 @@ def _wait_for_end(parts: Parts, sock: Path, pid: int | None, sent: bool) -> str:
     not. While no signal was ``sent``, ask again every ``ASK_AGAIN_S``: a keeper that answers now is signalled after the
     same two answers, and a window that answers ends the wait."""
     began = asked = parts.clock()
-    silent = False  # the last question of this wait got no answer
+    why = ""  # what the last question of this wait found, when it was not a keeper
     while (pid is not None and parts.alive(pid)) or windowlock.held(keeper_lock(sock)):
         if parts.clock() - began >= OFF_WAIT_S:
-            why = f": {NOT_ANSWERING}" if silent else ""
             return f"the keeper has not ended after {OFF_WAIT_S:.0f} s{why}; {OFF_AGAIN}"
         parts.sleep(POLL_S)
         if sent or parts.clock() - asked < ASK_AGAIN_S:
             continue
         asked = parts.clock()
         answer = parts.ask(sock)
-        silent = answer is None
         if answer is None:
+            why = f": {NOT_ANSWERING}"
             continue
-        if not answer.is_keeper:
+        if answer.is_window:
             return CLOSE_THEN_OFF
+        if not answer.is_keeper:
+            why = f": {NOT_UNDERSTOOD}"
+            continue
+        why = ""
         if answer.pid is not None and _signal_if_same(parts, sock, answer.pid):
             pid, sent = answer.pid, True
     return ""
@@ -485,6 +523,7 @@ def unpark(parts: Parts, ident: str) -> int:
     if record.reason == "latched_wait":
         parts.say(f"this command never clears a latch and does not remove this park: {LATCH_HINT}")
         return 1
+    parts.drop_typed(parts.fds[0])
     parts.out.write(QUESTION)
     parts.out.flush()
     if parts.read_line().strip().lower() != "y":
@@ -492,8 +531,11 @@ def unpark(parts: Parts, ident: str) -> int:
         return 1
     try:
         cleared = clear_park(folder, only=record)
-    except OSError:
-        parts.say(f"not cleared: the folder of {ident} is held by another process; run it again")
+    except OSError as exc:
+        if exc.errno == errno.ETIMEDOUT:  # the park lock was not freed in time
+            parts.say(f"not cleared: the folder of {ident} is held by another process; run it again")
+        else:
+            parts.say(f"not cleared: the park cannot be removed (error {exc.errno})")
         return 1
     if not cleared:
         parts.say(f"not cleared: the park of {ident} changed while you were reading; run it again")

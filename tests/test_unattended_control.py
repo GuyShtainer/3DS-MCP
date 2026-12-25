@@ -3,6 +3,7 @@
 No keeper starts here against a real folder: the autouse fixture makes every way out raise. Ids are made up.
 """
 
+import errno
 import functools
 import io
 import json
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -257,15 +259,22 @@ def test_status_window_is_not_the_keeper(serve):
         assert not any(line.startswith("keeper:") for line in said(made))
 
 
+REFUSED_AT = time.mktime((2026, 3, 4, 5, 6, 0, 0, 0, -1))  # local time, made up
+
+
 @pytest.mark.parametrize("wanted, kept, code, sentence", [
     (False, "expired", 0, None),
-    (True, "expired", 1, "the last start was refused by the policy (expired); see: 3ds-mcp policy doctor"),
+    (True, "expired", 1,
+     "the last start was refused at 2026-03-04 05:06 by the policy (expired); see: 3ds-mcp policy doctor"),
     (True, "no_console", 1,
-     "the last start was refused: no console to serve; pair one: 3ds-mcp pair <console-ip> <code>"),
+     "the last start was refused at 2026-03-04 05:06: no console to serve; pair one: 3ds-mcp pair <console-ip> <code>"),
+    (True, "already_running", 1,
+     "the last start was refused at 2026-03-04 05:06: another keeper or guard held the socket"),
 ])
 def test_status_none_says_why_not(wanted, kept, code, sentence):
-    """Red when `wanted` alone is read."""
+    """Red when `wanted` alone is read, or a refusal is told without its time."""
     note_refusal(kept, "made up", log=lambda line: None)
+    os.utime(state_dir() / "keeper-refused", (REFUSED_AT, REFUSED_AT))
     write_park(console_state_dir("n1"), "debugger_stopped")
     (console_state_dir("o3")).mkdir(parents=True)
     (console_state_dir("o3") / "latch.json").write_text(json.dumps({"reason": "made-up reason"}))
@@ -445,8 +454,9 @@ def test_seconds_never_an_answer(tmp_path):
     clock = FakeClock()
     code, made, _ = on_after(tmp_path, clock, None, way=way)
     assert code == 1 and clock.now == 30
+    at = time.strftime("%Y-%m-%d %H:%M", time.localtime((state_dir() / "keeper-refused").stat().st_mtime))
     assert said(made) == [
-        "the keeper did not answer in 30 s: the last start was refused: no console to serve; pair one: "
+        f"the keeper did not answer in 30 s: the last start was refused at {at}: no console to serve; pair one: "
         "3ds-mcp pair <console-ip> <code>",
         "log: keeper.log in the state folder",
     ]
@@ -743,13 +753,98 @@ def test_unpark_folder_lock_held(pty_fds, monkeypatch):
     folder, record = parked()
 
     def held(*args, **kwargs):
-        raise OSError("made up")
+        raise OSError(errno.ETIMEDOUT, "made up")
 
     monkeypatch.setattr(controlcmd, "clear_park", held)
     made = unpark_parts(pty_fds)
     assert controlcmd.unpark(made, "n1") == 1
     assert said(made)[-1].endswith("not cleared: the folder of n1 is held by another process; run it again")
     assert read_park(folder) == record
+
+
+def test_unpark_a_park_that_cannot_be_removed(pty_fds):
+    """Red when every error is told as a held folder. ``parked.json`` is a folder here."""
+    folder = console_state_dir("n1")
+    (folder / "parked.json").mkdir(parents=True)
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 1
+    line = said(made)[-1].removeprefix("have you done this? y/N ")
+    assert re.fullmatch(r"not cleared: the park cannot be removed \(error \d+\)", line), line
+    assert (folder / "parked.json").is_dir()
+
+
+def test_unpark_a_key_typed_before_the_question_is_no_answer():
+    """Red when what waits in the terminal is read as the answer. The person types ``n`` after the question."""
+    folder, record = parked()
+    master, slave = os.openpty()
+
+    def read_line():
+        os.write(master, b"n\n")
+        return os.read(slave, 100).decode()
+
+    read_end, write_end = os.pipe()
+    try:
+        os.write(master, b"y\n")
+        made = parts(fds=(slave, slave), read_line=read_line)
+        assert controlcmd.unpark(made, "n1") == 1
+        controlcmd._drop_typed(read_end)  # not a terminal: left alone
+    finally:
+        for fd in (master, slave, read_end, write_end):
+            os.close(fd)
+    assert read_park(folder) == record
+
+
+NOT_UNDERSTOOD = "something answers on the guard's socket that is not understood"
+ODD_REPLIES = [{"ok": False, "error": "internal error: OSError"}, {"ok": True, "mode": "made-up mode"}]
+
+
+def an_odd_answer(reply=ODD_REPLIES[0]):
+    return controlcmd.Answer(reply, 4242)
+
+
+@pytest.mark.parametrize("reply", ODD_REPLIES)
+def test_status_an_odd_answer_is_no_window(reply):
+    """Red when every answer that is not a keeper's is a window."""
+    made = parts(ask=lambda sock: an_odd_answer(reply), consoles=lambda: ["n1"])
+    assert controlcmd.status(made) == 0
+    assert said(made) == [NOT_UNDERSTOOD, "policy: valid, 12 days left", "n1: not latched, not parked",
+                          "log: keeper.log in the state folder"]
+
+
+def test_on_an_odd_answer_is_no_window(tmp_path):
+    """Red when `on` says to close a window that nobody saw, or goes on to start."""
+    way = FakeWay(wanted=True)
+    made = parts(way=way, root=checkout(tmp_path), ask=lambda sock: an_odd_answer())
+    assert controlcmd.on(made) == 1
+    assert said(made) == [NOT_UNDERSTOOD]
+    assert way.calls == []
+
+
+def test_off_an_odd_answer_is_no_window():
+    """Red when `off` says to close a window that nobody saw."""
+    world = LateWorld(lambda now, question: an_odd_answer())
+    assert world.off() == (1, [f"the keeper has not ended after 60 s: {NOT_UNDERSTOOD}; run 3ds-mcp unattended off again"])
+    assert world.kills == []
+
+
+def test_status_a_missing_policy_is_not_known(serve):
+    """Red when no `policy` in the reply reads as a valid one."""
+    reply = keeper_reply()
+    del reply["policy"]
+    serve(lambda: reply)
+    made = parts()
+    assert controlcmd.status(made) == 0
+    assert said(made)[2] == "policy: not known"
+
+
+def test_status_a_missing_latch_is_not_known(serve):
+    """Red when no `latched` in a console's entry reads as not latched."""
+    reply = keeper_reply()
+    del reply["ids"]["n1"]["latched"]
+    serve(lambda: reply)
+    made = parts()
+    assert controlcmd.status(made) == 0
+    assert said(made)[3:5] == ["n1: latch: not known", "o3: not latched, not parked"]
 
 
 def test_steps_hand_steps_can_be_typed():
