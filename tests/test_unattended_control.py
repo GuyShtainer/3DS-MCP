@@ -281,15 +281,21 @@ def test_status_none_says_why_not(wanted, kept, code, sentence):
     ]
 
 
-def test_status_none_with_the_lock_held():
-    """Red when a keeper that does not answer yet is not mentioned."""
+NOT_ANSWERING = (
+    "a keeper process is there but does not answer: it is starting, stopping, or waits for a console or a guard window"
+)
+
+
+@pytest.mark.parametrize("wanted, code", [(False, 0), (True, 1)])
+def test_status_none_with_the_lock_held(wanted, code):
+    """Red when a keeper that does not answer is said not to run."""
     fd = windowlock.take(controlcmd.keeper_lock(guard_socket_path()))
     try:
-        made = parts(consoles=lambda: [])
-        assert controlcmd.status(made) == 0
+        made = parts(way=FakeWay(wanted=wanted), consoles=lambda: [])
+        assert controlcmd.status(made) == code
     finally:
         windowlock.release(fd)
-    assert "a keeper is starting or stopping" in said(made)
+    assert said(made) == [NOT_ANSWERING, "policy: valid, 12 days left", "log: keeper.log in the state folder"]
 
 
 def test_job_note_another_keeper_answers(serve):
@@ -375,7 +381,7 @@ def test_worktree_not_from_here(tmp_path):
     ("window", "close the guard window first"),
     ("window_lock", "close the guard window first"),
     ("by_hand", "a keeper that was started by hand runs: 3ds-mcp unattended off first"),
-    ("stopping", "a keeper is still stopping, try again"),
+    ("stopping", f"{NOT_ANSWERING}; try again"),
     ("no_way", "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."),
 ])
 def test_on_stops_at_what_is_in_the_way(tmp_path, case, sentence):
@@ -515,7 +521,7 @@ def test_off_gone_no_signal_to_a_stranger():
     world = OffWorld(gone_after_unwant=True)
     made = world.parts()
     assert controlcmd.off(made) == 0
-    assert world.calls == ["ask", "unwant", "ask"]
+    assert [call for call in world.calls if call != "ask"] == ["unwant"]
     assert world.clock.now == 3
 
 
@@ -524,7 +530,7 @@ def test_off_slow_it_does_not_end():
     world = OffWorld(ends_after=1000)
     made = world.parts()
     assert controlcmd.off(made) == 1
-    assert said(made) == ["the keeper has not ended after 60 s"]
+    assert said(made) == ["the keeper has not ended after 60 s; run 3ds-mcp unattended off again"]
     assert world.calls == ["ask", "unwant", "ask", ("kill", 4242, signal.SIGTERM)]
     assert world.clock.now == 60
 
@@ -544,6 +550,94 @@ def test_off_nothing_runs():
         windowlock.release(window)
         windowlock.release(waiting)
     assert said(made) == ["close the guard window, then run off again"]
+
+
+class LateWorld:
+    """``keeper.lock`` is held; ``answers(now, question)`` says what is on the socket. After a SIGTERM the keeper frees the
+    lock 3 s later, and its process ends ``lingers`` s after that."""
+
+    def __init__(self, answers):
+        self.answers, self.clock, self.kills, self.ends_at, self.asked = answers, FakeClock(), [], None, 0
+        self.lingers = 0
+        self.fd = windowlock.take(controlcmd.keeper_lock(guard_socket_path()))
+
+    def ask(self, sock):
+        self.asked += 1
+        return self.answers(self.clock.now, self.asked)
+
+    def kill(self, pid, signum):
+        self.kills.append((pid, signum, self.clock.now))
+        self.ends_at = self.clock.now + 3
+
+    def sleep(self, seconds):
+        self.clock.sleep(seconds)
+        if self.ends_at is not None and self.clock.now >= self.ends_at:
+            self.close()
+
+    def close(self):
+        if self.fd is not None:
+            windowlock.release(self.fd)
+            self.fd = None
+
+    def off(self):
+        made = parts(way=FakeWay(wanted=True), clock=self.clock, sleep=self.sleep, ask=self.ask, kill=self.kill,
+                     alive=lambda pid: self.ends_at is None or self.clock.now < self.ends_at + self.lingers)  # fmt: skip
+        try:
+            return controlcmd.off(made), said(made)
+        finally:
+            self.close()
+
+
+STOPPED = ["the keeper has stopped", "delete the policy file to forbid it for good"]
+
+
+def test_off_a_keeper_that_answers_late_is_signalled_once():
+    """Red when `off` asks only at the start, or does not wait for the process it signalled."""
+    world = LateWorld(lambda now, question: a_keeper() if now >= 1 else None)
+    world.lingers = 2  # the lock is free at second 4, the process has ended at second 6
+    assert world.off() == (0, STOPPED)
+    assert world.kills == [(4242, signal.SIGTERM, 1)]
+    assert world.clock.now == 6
+
+
+def test_off_a_late_answer_is_checked_twice_too():
+    """Red when the wait signals on one answer."""
+    world = LateWorld(lambda now, question: {2: a_keeper(4242), 3: a_keeper(5555)}.get(question))
+    world.ends_at = 5  # it ends by itself, after both answers
+    assert world.off() == (0, STOPPED)
+    assert world.kills == []
+
+
+def test_off_a_window_that_opens_between_ends_the_wait():
+    """Red when the window between the two questions is waited out."""
+    world = LateWorld(lambda now, question: a_keeper() if question == 1 else a_window())
+    assert world.off() == (1, ["close the guard window, then run off again"])
+    assert world.kills == [] and world.clock.now == 1
+
+
+def test_off_never_an_answer_names_the_causes():
+    """Red when the 60 s sentence does not say what a silent keeper may be doing."""
+    world = LateWorld(lambda now, question: None)
+    assert world.off() == (1, [f"the keeper has not ended after 60 s: {NOT_ANSWERING}; run 3ds-mcp unattended off again"])
+    assert world.kills == [] and world.clock.now == 60
+
+
+def test_the_real_socket_with_the_life_lock_held(serve):
+    """Red when a held keeper.lock is read before the socket is asked: the common path of a keeper that serves."""
+    serve(keeper_reply)
+    fd = windowlock.take(controlcmd.keeper_lock(guard_socket_path()))
+    kills = []
+
+    def kill(pid, signum):
+        kills.append((pid, signum))
+        windowlock.release(fd)
+
+    made = parts(way=FakeWay(wanted=True), ask=controlcmd.ask, kill=kill, alive=lambda pid: False)
+    assert controlcmd.status(made) == 0
+    assert said(made)[0] == "the keeper runs" and NOT_ANSWERING not in said(made)
+    made = parts(way=FakeWay(wanted=True), ask=controlcmd.ask, kill=kill, alive=lambda pid: False)
+    assert controlcmd.off(made) == 0
+    assert kills == [(os.getpid(), signal.SIGTERM)] and said(made) == STOPPED
 
 
 # ---- unpark ----------------------------------------------------------------------

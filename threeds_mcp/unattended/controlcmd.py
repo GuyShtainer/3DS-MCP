@@ -47,11 +47,17 @@ LOG_LINE = "log: keeper.log in the state folder"
 ON_WAIT_S = 30.0  # from the start of `on` to the keeper's first answer
 OFF_WAIT_S = 60.0
 POLL_S = 0.5
+ASK_AGAIN_S = 1.0  # `off` asks this often while no signal was sent
 EXAMPLE = "docs/user/unattended-policy.example.toml"
 NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
 FORBID_LINE = "delete the policy file to forbid it for good"
 QUESTION = "have you done this? y/N "
 LATCH_HINT = "open 3ds-mcp guard and press c"
+NOT_ANSWERING = (
+    "a keeper process is there but does not answer: it is starting, stopping, or waits for a console or a guard window"
+)
+CLOSE_THEN_OFF = "close the guard window, then run off again"
+OFF_AGAIN = "run 3ds-mcp unattended off again"
 
 
 # --- what a command is made of ---------------------------------------------------
@@ -184,6 +190,8 @@ def status(parts: Parts) -> int:
     wanted = parts.wanted()
     if answer is not None:
         parts.say("a guard window is open")
+    elif windowlock.held(keeper_lock(sock)):
+        parts.say(NOT_ANSWERING)
     else:
         parts.say(f"the keeper does not run ({'wanted' if wanted else 'not wanted'})")
     parts.say(_policy_line_here(parts))
@@ -194,8 +202,6 @@ def status(parts: Parts) -> int:
         code = read_refusal() if wanted else None
         if code is not None:
             parts.say(_refusal_sentence(code))
-        if windowlock.held(keeper_lock(sock)):
-            parts.say("a keeper is starting or stopping")
     parts.say(LOG_LINE)
     return 1 if wanted else 0
 
@@ -327,7 +333,7 @@ def on(parts: Parts) -> int:
         parts.say("a keeper that was started by hand runs: 3ds-mcp unattended off first")
         return 1
     if windowlock.held(keeper_lock(sock)):
-        parts.say("a keeper is still stopping, try again")
+        parts.say(f"{NOT_ANSWERING}; try again")
         return 1
     if parts.way is None:
         parts.say(NO_WAY)
@@ -385,8 +391,9 @@ def _still_failing(parts: Parts, sock: Path, answer: Answer, began: float) -> bo
 
 
 def off(parts: Parts) -> int:
-    """Stop wanting the keeper and stop the one that answers. 0: none runs any more; 1: it could not be stopped (the printed
-    sentence says why). At most one SIGTERM, only to the process that still answers on the socket; never SIGKILL."""
+    """Stop wanting the keeper and stop the one that answers, also one that answers only during the wait. 0: none runs any
+    more; 1: it could not be stopped (the printed sentence says why). At most one SIGTERM, only to the process that
+    answered twice as the keeper with the same number; never SIGKILL."""
     sock = Path(guard_socket_path())
     first = parts.ask(sock)  # the number must be known before the socket goes
     if parts.way is not None:
@@ -403,41 +410,58 @@ def off(parts: Parts) -> int:
             parts.say("the keeper answers but its process number cannot be read; it was not stopped")
             return 1
         if window and locked:
-            parts.say("close the guard window, then run off again")
+            parts.say(CLOSE_THEN_OFF)
             return 1
         if not locked:
             parts.say("the keeper does not run")
             parts.say(FORBID_LINE)
             return 0
-    else:
-        _signal_if_same(parts, sock, pid)
-    if not _wait_for_end(parts, sock, pid):
-        parts.say(f"the keeper has not ended after {OFF_WAIT_S:.0f} s")
+    sent = pid is not None and _signal_if_same(parts, sock, pid)
+    problem = _wait_for_end(parts, sock, pid, sent)
+    if problem:
+        parts.say(problem)
         return 1
     parts.say("the keeper has stopped")
     parts.say(FORBID_LINE)
     return 0
 
 
-def _signal_if_same(parts: Parts, sock: Path, pid: int) -> None:
-    """One SIGTERM, only when the same process still answers as the keeper: an old number may be a stranger's by now."""
+def _signal_if_same(parts: Parts, sock: Path, pid: int) -> bool:
+    """One SIGTERM, only when the same process still answers as the keeper: an old number may be a stranger's by now.
+    True when the signal was tried."""
     again = parts.ask(sock)
     if again is None or not again.is_keeper or again.pid != pid:
-        return
+        return False
     try:
         parts.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass  # it ended by itself; the wait sees that
+    return True
 
 
-def _wait_for_end(parts: Parts, sock: Path, pid: int | None) -> bool:
-    """True when process ``pid`` (if known) has ended and ``keeper.lock`` is free, within ``OFF_WAIT_S``."""
-    began = parts.clock()
+def _wait_for_end(parts: Parts, sock: Path, pid: int | None, sent: bool) -> str:
+    """Wait until process ``pid`` (if known) has ended and ``keeper.lock`` is free; "" then, else the sentence that says why
+    not. While no signal was ``sent``, ask again every ``ASK_AGAIN_S``: a keeper that answers now is signalled after the
+    same two answers, and a window that answers ends the wait."""
+    began = asked = parts.clock()
+    silent = False  # the last question of this wait got no answer
     while (pid is not None and parts.alive(pid)) or windowlock.held(keeper_lock(sock)):
         if parts.clock() - began >= OFF_WAIT_S:
-            return False
+            why = f": {NOT_ANSWERING}" if silent else ""
+            return f"the keeper has not ended after {OFF_WAIT_S:.0f} s{why}; {OFF_AGAIN}"
         parts.sleep(POLL_S)
-    return True
+        if sent or parts.clock() - asked < ASK_AGAIN_S:
+            continue
+        asked = parts.clock()
+        answer = parts.ask(sock)
+        silent = answer is None
+        if answer is None:
+            continue
+        if not answer.is_keeper:
+            return CLOSE_THEN_OFF
+        if answer.pid is not None and _signal_if_same(parts, sock, answer.pid):
+            pid, sent = answer.pid, True
+    return ""
 
 
 # --- unpark ----------------------------------------------------------------------
