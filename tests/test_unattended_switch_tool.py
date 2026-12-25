@@ -162,16 +162,29 @@ async def test_status_shows_the_section_with_one_console():
     switch.set_agents(False)
     h = build(specs=[])
     data = json.loads((await h.text("n3ds_status")).partition("\n")[2])
-    assert data["unattended"] == {"agents": "forbidden", "wanted": False, "last": None}
+    assert data["unattended"] == {"agents": "forbidden", "wanted": False, "switching": False, "last": None}
 
 
 async def test_status_shows_the_section_with_two_consoles():
     d = dispatcher()
     got = await d.call(spec_of("n3ds_status", Kind.LOCAL), {}, None, "u")
-    assert got.data["unattended"] == {"agents": "allowed", "wanted": False, "last": None}
+    assert got.data["unattended"] == {"agents": "allowed", "wanted": False, "switching": False, "last": None}
 
 
 def test_it_marks_an_open_recipe_run():
     watch = TaintWatch(generation=lambda: 0, faults=lambda: 0)
     watch.see(TOOL, Kind.SAFETY, "c1")
     assert [name for name, _ in watch.foreign] == [TOOL]
+
+
+async def test_a_removed_working_folder_is_no_error(monkeypatch, tmp_path):
+    """Red when the tool ends FAILED internal because the server's folder is gone."""
+    world = World(tmp_path)
+    calls = with_fakes(monkeypatch, world.parts)
+    h = build(specs=[])
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    error, head, _ = await use(h, True)
+    assert not error and calls[0][3] == {"folder": ""}, head

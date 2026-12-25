@@ -77,7 +77,8 @@ class _Click:
             self.at, self.since = refused["at"], None
             self.dropped = first_look and time.time() - refused["at"] > STALE_CLICK_S
         if not self.dropped and not facts.switching:
-            now = (menumodel.state(facts), facts.wanted, facts.policy_code, menumodel.window_open(facts))
+            now = (menumodel.state(facts), facts.wanted, facts.policy_code, menumodel.window_open(facts),
+                   facts.agents_allowed)  # fmt: skip
             if self.since is None:
                 self.since = now
             self.dropped = now != self.since
@@ -131,7 +132,7 @@ class _Reader:
         sock = Path(guard_socket_path())
         kept = switch.last_switch()  # first: what it holds was written before the lock below was freed
         refused = kept["refused"]
-        switching = windowlock.held(state_dir() / switch.SWITCH_LOCK)
+        switching = windowlock.taken(state_dir() / switch.SWITCH_LOCK)
         keeper_locked = windowlock.held(controlcmd.keeper_lock(sock))
         window_locked = windowlock.held(windowlock.lock_path(sock))
         wanted = self.parts.wanted()

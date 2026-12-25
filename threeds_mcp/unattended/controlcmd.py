@@ -16,7 +16,7 @@ import sys
 import termios
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Protocol, TextIO
@@ -61,6 +61,7 @@ NOT_ANSWERING = (
 NOT_UNDERSTOOD = "something answers on the guard's socket that is not understood"
 CLOSE_THEN_OFF = "close the guard window, then run off again"
 OFF_AGAIN = "run 3ds-mcp unattended off again"
+CALLED_OFF = "switched off while it was starting; it is not started again"
 
 
 # --- what a command is made of ---------------------------------------------------
@@ -71,13 +72,17 @@ class StartError(Exception):
 
 
 class StartWay(Protocol):
-    """What starts the keeper and keeps it running."""
+    """What starts the keeper and keeps it running.
+
+    Each of ``wanted``, ``start`` and ``unwant`` needs a time limit of its own: the menu's reader asks ``wanted`` every
+    second, ``n3ds_status`` asks it inside the event loop, and all three run while ``switch.lock`` is held.
+    """
 
     def wanted(self) -> bool:
         """True when the keeper is meant to run."""
 
     def start(self) -> None:
-        """Want the keeper and start it. Raises ``StartError``."""
+        """Want the keeper and start it: ``wanted`` is True when this returns. Raises ``StartError``."""
 
     def unwant(self) -> None:
         """Stop wanting it, so that it is not started again. Raises ``StartError``."""
@@ -161,6 +166,12 @@ class Parts:
     isatty: Callable[[int], bool] = field(default_factory=lambda: os.isatty)
     read_line: Callable[[], str] = field(default_factory=lambda: sys.stdin.readline)
     drop_typed: Callable[[int], None] = field(default_factory=lambda: _drop_typed)
+    # What the switch adds for one caller. ``called_off``: a person has switched off since this `on` began. ``may_start``:
+    # a line why `on` must not start now, or "". ``may_stop``: a line why `off` must not stop a keeper that gave this
+    # answer (None: none), or "".
+    called_off: Callable[[], bool] = field(default_factory=lambda: lambda: False)
+    may_start: Callable[[], str] = field(default_factory=lambda: lambda: "")
+    may_stop: Callable[[Answer | None], str] = field(default_factory=lambda: lambda answer: "")
 
     def say(self, line: str) -> None:
         print(line, file=self.out, flush=True)
@@ -341,6 +352,7 @@ def on(parts: Parts) -> int:
     """Start the keeper and wait for its first answer. 0: it runs; 1: not (the printed sentence says why). The order of the
     refusals is the point: nothing is started before every one of them has passed."""
     began = parts.clock()
+    was_wanted = parts.wanted()
     try:
         parts.load()
     except PolicyError as exc:
@@ -373,6 +385,11 @@ def on(parts: Parts) -> int:
         parts.say(NO_WAY)
         return 1
     clear_refusal()  # so that what is read after the wait is of this start
+    off_meanwhile = parts.called_off() or (was_wanted and not parts.wanted())
+    why = CALLED_OFF if off_meanwhile else parts.may_start()
+    if why:
+        parts.say(why)
+        return 1
     try:
         parts.way.start()
     except StartError as exc:
@@ -384,6 +401,8 @@ def on(parts: Parts) -> int:
 def _wait_for_start(parts: Parts, sock: Path, began: float) -> int:
     answer = parts.ask(sock)
     while answer is None or not answer.is_keeper:
+        if _off_since_start(parts):
+            return _give_up(parts)
         if parts.clock() - began >= ON_WAIT_S:
             code = read_refusal()
             why = refusal_sentence(code) if code else "no reason was kept"
@@ -392,10 +411,28 @@ def _wait_for_start(parts: Parts, sock: Path, began: float) -> int:
             return 1
         parts.sleep(POLL_S)
         answer = parts.ask(sock)
+    if _off_since_start(parts):
+        return _give_up(parts)
     parts.say(f"running after {parts.clock() - began:.0f} s")
-    if _still_failing(parts, sock, answer, began):
+    failing = _still_failing(parts, sock, answer, began)
+    if _off_since_start(parts):
+        return _give_up(parts)
+    if failing:
         parts.say(NETWORK_HINT)
     return 0
+
+
+def _off_since_start(parts: Parts) -> bool:
+    return parts.called_off() or not parts.wanted()
+
+
+def _give_up(parts: Parts) -> int:
+    """End a running `on` that was switched off; 1. A person's `off` that came just before ``start`` wanted it could not
+    take that back, so it is run once more: a person's, which nothing holds back."""
+    if parts.wanted() and off(replace(parts, may_stop=lambda answer: "")):
+        return 1  # it said why it could not
+    parts.say(CALLED_OFF)
+    return 1
 
 
 def _send_errors(answer: Answer) -> int:
@@ -407,7 +444,7 @@ def _still_failing(parts: Parts, sock: Path, answer: Answer, began: float) -> bo
     True when they were still growing then."""
     errors, grew_at = _send_errors(answer), None
     seen_at = parts.clock()
-    while errors and parts.clock() - began < ON_WAIT_S:
+    while errors and parts.clock() - began < ON_WAIT_S and not _off_since_start(parts):
         if parts.clock() - (seen_at if grew_at is None else grew_at) >= RETRY_SEEN_S:
             break
         parts.sleep(POLL_S)
@@ -424,12 +461,20 @@ def _still_failing(parts: Parts, sock: Path, answer: Answer, began: float) -> bo
 # --- off -------------------------------------------------------------------------
 
 
+class _MayNotStop(Exception):
+    """The answer a signal would go out on says that it must not; the text is the sentence."""
+
+
 def off(parts: Parts) -> int:
     """Stop wanting the keeper and stop the one that answers, also one that answers only during the wait. 0: none runs any
     more; 1: it could not be stopped (the printed sentence says why). At most one SIGTERM, only to the process that
     answered twice as the keeper with the same number; never SIGKILL."""
     sock = Path(guard_socket_path())
     first = parts.ask(sock)  # the number must be known before the socket goes
+    why = parts.may_stop(first)  # before `unwant`, which may already end a keeper
+    if why:
+        parts.say(why)
+        return 1
     if parts.way is not None:
         try:
             parts.way.unwant()
@@ -450,8 +495,11 @@ def off(parts: Parts) -> int:
             parts.say("the keeper does not run")
             parts.say(FORBID_LINE)
             return 0
-    sent = pid is not None and _signal_if_same(parts, sock, pid)
-    problem = _wait_for_end(parts, sock, pid, sent)
+    try:
+        sent = pid is not None and _signal_if_same(parts, sock, pid)
+        problem = _wait_for_end(parts, sock, pid, sent)
+    except _MayNotStop as held:
+        problem = str(held)
     if problem:
         parts.say(problem)
         return 1
@@ -466,6 +514,9 @@ def _signal_if_same(parts: Parts, sock: Path, pid: int) -> bool:
     again = parts.ask(sock)
     if again is None or not again.is_keeper or again.pid != pid:
         return False
+    why = parts.may_stop(again)
+    if why:
+        raise _MayNotStop(why)
     try:
         parts.kill(pid, signal.SIGTERM)
     except ProcessLookupError:

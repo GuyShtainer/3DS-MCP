@@ -175,7 +175,7 @@ def _last_text(last: Mapping[str, Any]) -> str:
 def _switch_rows(number: int, facts: Facts) -> list[Row]:
     """The two clicks and what belongs under them."""
     tick = facts.wanted or facts.keeper_locked or _is_keeper(facts)
-    run = () if number == 1 else ("unattended", "off" if tick else "on", "--by", "menu")
+    run = ("unattended", "off" if tick or number == 1 else "on", "--by", "menu")  # off never waits behind a switch
     allowed = facts.agents_allowed
     rows = [
         Row("click", SWITCH_TEXT, tick, run),

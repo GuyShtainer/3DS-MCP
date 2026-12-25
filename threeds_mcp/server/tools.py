@@ -10,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any, Literal
 
 import anyio
@@ -187,7 +186,7 @@ async def _switch_unattended(on: bool) -> ToolResult:
     with anyio.move_on_after(SWITCH_WAIT_S):
         # never ``tee``: stdout belongs to the protocol
         done = await anyio.to_thread.run_sync(
-            lambda: switch.switch(on, Caller.AGENT, folder=Path.cwd().name), abandon_on_cancel=True
+            lambda: switch.switch(on, Caller.AGENT, folder=switch.folder_here()), abandon_on_cancel=True
         )
     data = {"on": on, "lines": [] if done is None else list(done.lines), **switch.status_fields()}
     if done is None:

@@ -6,11 +6,13 @@ Functions, not constants: tests move the home folder and the state folder.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 from threeds_mcp.config import state_dir
 
 APP_ID = "org.threeds-mcp.menu"
+PS_LOCALE = {"LC_ALL": "en_US.UTF-8"}  # without one `ps` mangles a path with a letter like é
 
 
 def app_dir() -> Path:
@@ -21,6 +23,12 @@ def app_dir() -> Path:
 def app_exe() -> Path:
     """The program inside the installed app."""
     return app_dir() / "Contents" / "MacOS" / "3ds-mcp-menu"
+
+
+def is_app(program: str) -> bool:
+    """True when the program path ``program``, as ``ps`` shows it, is the installed app's, links followed on both
+    sides."""
+    return os.path.isabs(program) and os.path.realpath(program) == os.path.realpath(app_exe())
 
 
 def config_file() -> Path:
