@@ -8,6 +8,7 @@ address fails the test.
 from __future__ import annotations
 
 import ipaddress
+import os
 import shutil
 import socket
 import tempfile
@@ -101,6 +102,42 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch):
     yield root
     shutil.rmtree(root, ignore_errors=True)
     assert not VIOLATIONS, f"network fence violations: {VIOLATIONS}"
+
+
+@pytest.fixture(autouse=True)
+def _close_what_servers_hold(monkeypatch: pytest.MonkeyPatch):
+    """Close the files a test's servers left open. A server holds its console lock and its transcript for its whole life
+    (``MachineLock`` and ``RunStore`` keep raw descriptors, no finaliser), so every test that drops one adds open files to
+    the pytest process until ``select()`` fails at number 1024. The public ``release`` of the lock is not called, so a test
+    that records or patches it sees nothing extra; nothing is written and no marker is removed."""
+    from threeds_mcp.run.transcript import RunStore
+    from threeds_mcp.server.machinelock import MachineLock
+
+    locks: list[MachineLock] = []
+    stores: list[RunStore] = []
+    acquire, make_store = MachineLock.acquire, RunStore.__init__
+
+    def acquiring(self):  # type: ignore[no-untyped-def]
+        other = acquire(self)
+        if other is None:
+            locks.append(self)
+        return other
+
+    def making(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        make_store(self, *args, **kwargs)
+        stores.append(self)
+
+    monkeypatch.setattr(MachineLock, "acquire", acquiring)
+    monkeypatch.setattr(RunStore, "__init__", making)
+    yield
+    for lock in locks:
+        fd, lock._fd = lock._fd, None
+        if fd is not None:
+            os.close(fd)  # closing drops the flock
+    for store in stores:
+        store._release(keep_marker=True)
+        if store._norun is not None:
+            store._norun.close()
 
 
 class UdpReceiver:
