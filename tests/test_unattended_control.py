@@ -249,6 +249,16 @@ def test_status_run_the_truth_and_whose_number(serve):
     ]
 
 
+def test_status_a_hand_step_is_told_once(serve):
+    """Red when the keeper's `parked: ...` refusal repeats the hand step."""
+    step = HAND_STEPS["debugger_stopped"]
+    refused = f"parked: debugger_stopped: {step}"
+    serve(lambda: keeper_reply(park=park_summary("debugger_stopped"), refused=refused))
+    made = parts()
+    assert controlcmd.status(made) == 0
+    assert said(made)[3] == f"n1: parked: {step}"
+
+
 def test_status_window_is_not_the_keeper(serve):
     """Red when the window counts as a keeper."""
     serve(lambda: {"ok": True, "ids": {"n1": {"latched": False, "send_errors": 0}}})
@@ -707,6 +717,24 @@ def test_unpark_latch_never(pty_fds):
     assert said(made)[-1] == ("this command never clears a latch and does not remove this park: "
                               "open 3ds-mcp guard and press c")
     assert [(folder / name).read_bytes() for name in ("parked.json", "latch.json")] == before
+
+
+def test_unpark_latched_wait_with_the_latch_gone(pty_fds):
+    """Red when a person is told to clear a latch that is not there."""
+    folder, record = parked("latched_wait")
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 1
+    assert said(made)[-1] == "there is no latch any more: the keeper removes this park itself when it runs"
+    assert read_park(folder) == record
+
+
+def test_unpark_recover_cap_is_not_asked_about(pty_fds):
+    """Red when a person is asked to confirm a pause, and it is removed on a yes."""
+    folder, record = parked("recover_cap", latch=True)
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 1
+    assert said(made) == ["n1 is parked: recover_cap", HAND_STEPS["recover_cap"], "nothing to confirm"]
+    assert read_park(folder) == record
 
 
 def test_unpark_latch_stays_behind_another_park(pty_fds):

@@ -51,6 +51,7 @@ OFF_WAIT_S = 60.0
 POLL_S = 0.5
 ASK_AGAIN_S = 1.0  # `off` asks this often while no signal was sent
 ASK_AGAIN_S = 1.0  # `off` asks this often while no signal was sent
+ASK_AGAIN_S = 1.0  # `off` asks this often while no signal was sent
 EXAMPLE = "docs/user/unattended-policy.example.toml"
 NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
 FORBID_LINE = "delete the policy file to forbid it for good"
@@ -311,7 +312,7 @@ def _console_line(ident: str, entry: dict[str, Any]) -> str:
         notes.append("park: not known")
     elif park.get("parked"):
         notes.append(f"parked: {park.get('hand_step')}")
-    if entry.get("refused"):
+    if entry.get("refused") and not str(entry["refused"]).startswith("parked:"):  # the park is told above
         notes.append(f"refused: {clean_text(entry['refused'])}")
     return f"{clean_text(ident)}: {'; '.join(notes) if notes else 'not latched, not parked'}"
 
@@ -521,7 +522,13 @@ def unpark(parts: Parts, ident: str) -> int:
     parts.say(f"{ident} is parked: {record.reason}")
     parts.say(HAND_STEPS[record.reason])
     if record.reason == "latched_wait":
-        parts.say(f"this command never clears a latch and does not remove this park: {LATCH_HINT}")
+        if _latch_reason(folder) is None:
+            parts.say("there is no latch any more: the keeper removes this park itself when it runs")
+        else:
+            parts.say(f"this command never clears a latch and does not remove this park: {LATCH_HINT}")
+        return 1
+    if record.reason == "recover_cap":  # removing it only brings it back, with a new message
+        parts.say("nothing to confirm")
         return 1
     parts.drop_typed(parts.fds[0])
     parts.out.write(QUESTION)
