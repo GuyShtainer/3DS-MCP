@@ -213,11 +213,11 @@ def status(parts: Parts) -> int:
     parts.say(_policy_line_here(parts))
     ids = answer.reply.get("ids", {}) if window else dict.fromkeys(parts.consoles(), {})
     for ident, entry in ids.items():
-        parts.say(_console_line(ident, {**_console_here(ident), **entry}))
+        parts.say(console_line(ident, {**console_here(ident), **entry}))
     if answer is None:
         code = read_refusal() if wanted else None
         if code is not None:
-            parts.say(_refusal_sentence(code))
+            parts.say(refusal_sentence(code))
     parts.say(LOG_LINE)
     return 1 if wanted else 0
 
@@ -240,7 +240,7 @@ def _status_running(parts: Parts, sock: Path, answer: Answer) -> int:
         parts.say("policy: not known")
     ids = answer.reply.get("ids", {})
     for ident, entry in ids.items():
-        parts.say(_console_line(ident, entry))
+        parts.say(console_line(ident, entry))
     if _sends_grow(parts, sock, ids):
         parts.say(NETWORK_HINT)
     parts.say(LOG_LINE)
@@ -292,14 +292,14 @@ def _latch_reason(folder: Path) -> str | None:
     return None
 
 
-def _console_here(ident: str) -> dict[str, Any]:
+def console_here(ident: str) -> dict[str, Any]:
     """One console's entry as a keeper's status has it, read from its folder."""
     folder = console_state_dir(ident)
     reason = _latch_reason(folder)
     return {"latched": reason is not None, "latch_reason": reason or "", "park": status_summary(read_park(folder))}
 
 
-def _console_line(ident: str, entry: dict[str, Any]) -> str:
+def console_line(ident: str, entry: dict[str, Any]) -> str:
     notes = []
     if "latched" not in entry:
         notes.append("latch: not known")
@@ -324,7 +324,7 @@ def _refusal_time() -> str:
     return f" at {time.strftime('%Y-%m-%d %H:%M', time.localtime(since))}"
 
 
-def _refusal_sentence(code: str) -> str:
+def refusal_sentence(code: str) -> str:
     """What the kept code of the last refusal means to a person, and when it was: it may be an old one."""
     refused = f"the last start was refused{_refusal_time()}"
     if code == "no_console":
@@ -386,7 +386,7 @@ def _wait_for_start(parts: Parts, sock: Path, began: float) -> int:
     while answer is None or not answer.is_keeper:
         if parts.clock() - began >= ON_WAIT_S:
             code = read_refusal()
-            why = _refusal_sentence(code) if code else "no reason was kept"
+            why = refusal_sentence(code) if code else "no reason was kept"
             parts.say(f"the keeper did not answer in {ON_WAIT_S:.0f} s: {why}")
             parts.say(LOG_LINE)
             return 1
