@@ -6,6 +6,7 @@ No keeper starts here against a real folder: the autouse fixture makes every way
 import io
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -321,3 +322,223 @@ def test_hint_macos_or_the_console(serve, first, later, hint):
     assert controlcmd.status(made) == 0
     assert (controlcmd.NETWORK_HINT in said(made)) is hint
     assert clock.now == 11
+
+
+# ---- on --------------------------------------------------------------------------
+
+
+def a_keeper(pid=4242, **reply):
+    return controlcmd.Answer({**keeper_reply(), **reply}, pid)
+
+
+def a_window():
+    return controlcmd.Answer({"ok": True, "ids": {}}, 77)
+
+
+def checkout(tmp_path, *, worktree=False, example=True):
+    root = tmp_path / "checkout"
+    (root / "docs" / "user").mkdir(parents=True)
+    if worktree:
+        (root / ".git").write_text("gitdir: elsewhere\n")
+    else:
+        (root / ".git").mkdir()
+    if example:
+        (root / "docs" / "user" / "unattended-policy.example.toml").write_text("")
+    return root
+
+
+def test_p10_on_needs_a_policy_first(tmp_path):
+    """Red when the policy check is not the first: this is a worktree, with a way."""
+    way = FakeWay()
+    made = parts(way=way, load=refuses("absent"), root=checkout(tmp_path, worktree=True), ask=lambda sock: None)
+    assert controlcmd.on(made) == 1
+    assert said(made) == [
+        "the policy file cannot be used (absent): made up text",
+        "write a draft, then: 3ds-mcp policy check <draft>",
+        "an example to copy: docs/user/unattended-policy.example.toml",
+    ]
+    assert way.calls == []
+
+
+def test_worktree_not_from_here(tmp_path):
+    """Red when the check goes."""
+    way = FakeWay()
+    made = parts(way=way, root=checkout(tmp_path, worktree=True), ask=lambda sock: None)
+    assert controlcmd.on(made) == 1
+    assert said(made) == ["run it from the main checkout"]
+    assert way.calls == []
+
+
+@pytest.mark.parametrize("case, sentence", [
+    ("window", "close the guard window first"),
+    ("window_lock", "close the guard window first"),
+    ("by_hand", "a keeper that was started by hand runs: 3ds-mcp unattended off first"),
+    ("stopping", "a keeper is still stopping, try again"),
+    ("no_way", "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."),
+])
+def test_on_stops_at_what_is_in_the_way(tmp_path, case, sentence):
+    """Red when one case falls through to start."""
+    way = None if case == "no_way" else FakeWay()
+    answer = {"window": a_window(), "by_hand": a_keeper()}.get(case)
+    lock = {"window_lock": windowlock.lock_path, "stopping": controlcmd.keeper_lock}.get(case)
+    fd = windowlock.take(lock(guard_socket_path())) if lock else None
+    made = parts(way=way, root=checkout(tmp_path), ask=lambda sock: answer)
+    try:
+        assert controlcmd.on(made) == 1
+    finally:
+        if fd is not None:
+            windowlock.release(fd)
+    assert said(made) == [sentence]
+    assert way is None or way.calls == []
+
+
+def test_on_twice_is_no_error(tmp_path):
+    """Red when there is a second start."""
+    way = FakeWay(wanted=True)
+    made = parts(way=way, root=checkout(tmp_path), ask=lambda sock: a_keeper())
+    assert controlcmd.on(made) == 0
+    assert said(made) == ["already runs"]
+    assert way.calls == []
+
+
+def on_after(tmp_path, clock, answer_at, errors=lambda now: 0, way=None):
+    """``on`` against a keeper that first answers at ``answer_at`` seconds with ``errors(now)`` failed sends."""
+
+    def answer(sock):
+        if answer_at is None or clock.now < answer_at:
+            return None
+        return controlcmd.Answer(keeper_reply(errors=errors(clock.now)), 4242)
+
+    way = way or FakeWay()
+    made = parts(way=way, clock=clock, root=checkout(tmp_path), ask=answer)
+    return controlcmd.on(made), made, way
+
+
+def test_seconds_counted_from_the_start_of_the_command(tmp_path):
+    """Red when the clock starts at the answer. The policy load takes 2 of the 7 s."""
+    clock = FakeClock()
+
+    def slow_load():
+        clock.sleep(2)
+        return valid_policy()
+
+    way = FakeWay()
+    made = parts(way=way, clock=clock, load=slow_load, root=checkout(tmp_path),
+                 ask=lambda sock: a_keeper() if clock.now >= 7 else None)
+    assert controlcmd.on(made) == 0
+    assert said(made) == ["running after 7 s"]
+    assert way.calls == ["start"]
+
+
+def test_seconds_never_an_answer(tmp_path):
+    """Red when the refusal of this start is not read, or anything is signalled (os.kill raises here)."""
+    note_refusal("already_running", "made up", log=lambda line: None)  # an old one: `on` forgets it first
+    way = FakeWay(on_start=lambda: note_refusal("no_console", "made up", log=lambda line: None))
+    clock = FakeClock()
+    code, made, _ = on_after(tmp_path, clock, None, way=way)
+    assert code == 1 and clock.now == 30
+    assert said(made) == [
+        "the keeper did not answer in 30 s: the last start was refused: no console to serve; pair one: "
+        "3ds-mcp pair <console-ip> <code>",
+        "log: keeper.log in the state folder",
+    ]
+
+
+def test_seconds_no_answer_and_no_reason(tmp_path):
+    """Red when a reason kept from an earlier start is still told."""
+    note_refusal("expired", "made up", log=lambda line: None)
+    code, made, _ = on_after(tmp_path, FakeClock(), None)
+    assert code == 1
+    assert said(made)[0] == "the keeper did not answer in 30 s: no reason was kept"
+
+
+@pytest.mark.parametrize("errors, hint", [
+    (lambda now: 1 + int(now // 10), True),  # grows to second 30
+    (lambda now: 2 if now >= 12 else 1, False),  # a no that became a yes
+])
+def test_denied_a_no_that_may_become_a_yes(tmp_path, errors, hint):
+    """Red when `on` gives up at the first error."""
+    clock = FakeClock()
+    code, made, way = on_after(tmp_path, clock, 1, errors)
+    assert code == 0 and way.calls == ["start"]
+    assert said(made) == ["running after 1 s", *([controlcmd.NETWORK_HINT] if hint else [])]
+    assert clock.now == (30 if hint else 23)
+
+
+# ---- off -------------------------------------------------------------------------
+
+
+class OffWorld:
+    """A keeper that answers as 4242 and ends ``ends_after`` s after its SIGTERM (or after ``unwant``)."""
+
+    def __init__(self, *, ends_after=3.0, gone_after_unwant=False):
+        self.calls, self.clock, self.ends_after = [], FakeClock(), ends_after
+        self.gone_after_unwant, self.ends_at = gone_after_unwant, None
+        self.way = FakeWay(self.calls, wanted=True)
+
+    def ask(self, sock):
+        self.calls.append("ask")
+        if self.gone_after_unwant and "unwant" in self.calls:
+            self.ends_at = self.ends_at if self.ends_at is not None else self.clock.now + self.ends_after
+            return None
+        return a_keeper()
+
+    def kill(self, pid, signum):
+        self.calls.append(("kill", pid, signum))
+        self.ends_at = self.clock.now + self.ends_after
+
+    def alive(self, pid):
+        assert pid == 4242
+        return self.ends_at is None or self.clock.now < self.ends_at
+
+    def parts(self):
+        def never():
+            raise AssertionError("off needs no policy")
+
+        return parts(way=self.way, load=never, clock=self.clock, ask=self.ask, kill=self.kill, alive=self.alive)
+
+
+def test_off_stopped_for_good():
+    """Red when the signal goes before unwant."""
+    world = OffWorld()
+    made = world.parts()
+    assert controlcmd.off(made) == 0
+    assert world.calls == ["ask", "unwant", "ask", ("kill", 4242, signal.SIGTERM)]
+    assert said(made) == ["the keeper has stopped", "delete the policy file to forbid it for good"]
+    assert world.clock.now == 3
+
+
+def test_off_gone_no_signal_to_a_stranger():
+    """Red when the old number is signalled."""
+    world = OffWorld(gone_after_unwant=True)
+    made = world.parts()
+    assert controlcmd.off(made) == 0
+    assert world.calls == ["ask", "unwant", "ask"]
+    assert world.clock.now == 3
+
+
+def test_off_slow_it_does_not_end():
+    """Red when off returns at once, or signals twice."""
+    world = OffWorld(ends_after=1000)
+    made = world.parts()
+    assert controlcmd.off(made) == 1
+    assert said(made) == ["the keeper has not ended after 60 s"]
+    assert world.calls == ["ask", "unwant", "ask", ("kill", 4242, signal.SIGTERM)]
+    assert world.clock.now == 60
+
+
+def test_off_nothing_runs():
+    """Red when a second off is an error, or a keeper waiting behind the window is missed."""
+    for _ in range(2):
+        made = parts(ask=lambda sock: None)  # no way: os.kill raises here
+        assert controlcmd.off(made) == 0
+        assert said(made) == ["the keeper does not run", "delete the policy file to forbid it for good"]
+    window = windowlock.take(windowlock.lock_path(guard_socket_path()))
+    waiting = windowlock.take(controlcmd.keeper_lock(guard_socket_path()))
+    try:
+        made = parts(ask=lambda sock: a_window())
+        assert controlcmd.off(made) == 1
+    finally:
+        windowlock.release(window)
+        windowlock.release(waiting)
+    assert said(made) == ["close the guard window, then run off again"]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -32,7 +33,7 @@ from threeds_mcp.server.latchfiles import read_entries
 from threeds_mcp.unattended import keeper, windowlock
 from threeds_mcp.unattended.park import read_park, status_summary
 from threeds_mcp.unattended.policy import Policy, PolicyError, days_left
-from threeds_mcp.unattended.refused import note_refusal, read_refusal
+from threeds_mcp.unattended.refused import clear_refusal, note_refusal, read_refusal
 
 KEEPER_LOCK = "keeper.lock"  # beside the guard socket, held for the keeper's whole life
 PS_TIMEOUT_S = 5.0
@@ -42,6 +43,12 @@ NETWORK_HINT = (
     "or the console is off"
 )
 LOG_LINE = "log: keeper.log in the state folder"
+ON_WAIT_S = 30.0  # from the start of `on` to the keeper's first answer
+OFF_WAIT_S = 60.0
+POLL_S = 0.5
+EXAMPLE = "docs/user/unattended-policy.example.toml"
+NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
+FORBID_LINE = "delete the policy file to forbid it for good"
 
 
 # --- what a command is made of ---------------------------------------------------
@@ -126,6 +133,7 @@ class Parts:
     clock: Callable[[], float] = field(default_factory=lambda: time.monotonic)
     sleep: Callable[[float], None] = field(default_factory=lambda: time.sleep)
     out: TextIO = field(default_factory=lambda: sys.stdout)
+    root: Path = field(default_factory=lambda: Path(__file__).parents[2])  # the checkout this code runs from
 
     def say(self, line: str) -> None:
         print(line, file=self.out, flush=True)
@@ -281,3 +289,146 @@ def _refusal_sentence(code: str) -> str:
     if code == "already_running":
         return "the last start was refused: another keeper or guard held the socket"
     return f"the last start was refused by the policy ({code}); see: 3ds-mcp policy doctor"
+
+
+# --- on --------------------------------------------------------------------------
+
+
+def on(parts: Parts) -> int:
+    """Start the keeper and wait for its first answer. 0: it runs; 1: not (the printed sentence says why). The order of the
+    refusals is the point: nothing is started before every one of them has passed."""
+    began = parts.clock()
+    try:
+        parts.load()
+    except PolicyError as exc:
+        parts.say(f"the policy file cannot be used ({exc.code}): {exc}")
+        parts.say("write a draft, then: 3ds-mcp policy check <draft>")
+        if (parts.root / EXAMPLE).is_file():
+            parts.say(f"an example to copy: {EXAMPLE}")
+        return 1
+    if (parts.root / ".git").is_file():  # a worktree: it may be removed under a running keeper
+        parts.say("run it from the main checkout")
+        return 1
+    sock = Path(guard_socket_path())
+    answer = parts.ask(sock)
+    if (answer is not None and not answer.is_keeper) or windowlock.held(windowlock.lock_path(sock)):
+        parts.say("close the guard window first")
+        return 1
+    if answer is not None:
+        if parts.wanted():
+            parts.say("already runs")
+            return 0
+        parts.say("a keeper that was started by hand runs: 3ds-mcp unattended off first")
+        return 1
+    if windowlock.held(keeper_lock(sock)):
+        parts.say("a keeper is still stopping, try again")
+        return 1
+    if parts.way is None:
+        parts.say(NO_WAY)
+        return 1
+    clear_refusal()  # so that what is read after the wait is of this start
+    try:
+        parts.way.start()
+    except StartError as exc:
+        parts.say(str(exc))
+        return 1
+    return _wait_for_start(parts, sock, began)
+
+
+def _wait_for_start(parts: Parts, sock: Path, began: float) -> int:
+    answer = parts.ask(sock)
+    while answer is None or not answer.is_keeper:
+        if parts.clock() - began >= ON_WAIT_S:
+            code = read_refusal()
+            why = _refusal_sentence(code) if code else "no reason was kept"
+            parts.say(f"the keeper did not answer in {ON_WAIT_S:.0f} s: {why}")
+            parts.say(LOG_LINE)
+            return 1
+        parts.sleep(POLL_S)
+        answer = parts.ask(sock)
+    parts.say(f"running after {parts.clock() - began:.0f} s")
+    if _still_failing(parts, sock, answer, began):
+        parts.say(NETWORK_HINT)
+    return 0
+
+
+def _send_errors(answer: Answer) -> int:
+    return sum(entry.get("send_errors", 0) for entry in answer.reply.get("ids", {}).values())
+
+
+def _still_failing(parts: Parts, sock: Path, answer: Answer, began: float) -> bool:
+    """Watch the failed sends until they are 0, have not grown for ``RETRY_SEEN_S`` or second ``ON_WAIT_S`` is reached;
+    True when they were still growing then."""
+    errors, grew_at = _send_errors(answer), None
+    seen_at = parts.clock()
+    while errors and parts.clock() - began < ON_WAIT_S:
+        if parts.clock() - (seen_at if grew_at is None else grew_at) >= RETRY_SEEN_S:
+            break
+        parts.sleep(POLL_S)
+        later = parts.ask(sock)
+        if later is None:
+            break
+        now = _send_errors(later)
+        if now > errors:
+            grew_at = parts.clock()
+        errors = now
+    return bool(errors) and grew_at is not None and parts.clock() - grew_at < RETRY_SEEN_S
+
+
+# --- off -------------------------------------------------------------------------
+
+
+def off(parts: Parts) -> int:
+    """Stop wanting the keeper and stop the one that answers. 0: none runs any more; 1: it could not be stopped (the printed
+    sentence says why). At most one SIGTERM, only to the process that still answers on the socket; never SIGKILL."""
+    sock = Path(guard_socket_path())
+    first = parts.ask(sock)  # the number must be known before the socket goes
+    if parts.way is not None:
+        try:
+            parts.way.unwant()
+        except StartError as exc:
+            parts.say(str(exc))
+            return 1
+    pid = first.pid if first is not None and first.is_keeper else None
+    window = first is not None and not first.is_keeper or windowlock.held(windowlock.lock_path(sock))
+    locked = windowlock.held(keeper_lock(sock))
+    if pid is None:
+        if first is not None and first.is_keeper:
+            parts.say("the keeper answers but its process number cannot be read; it was not stopped")
+            return 1
+        if window and locked:
+            parts.say("close the guard window, then run off again")
+            return 1
+        if not locked:
+            parts.say("the keeper does not run")
+            parts.say(FORBID_LINE)
+            return 0
+    else:
+        _signal_if_same(parts, sock, pid)
+    if not _wait_for_end(parts, sock, pid):
+        parts.say(f"the keeper has not ended after {OFF_WAIT_S:.0f} s")
+        return 1
+    parts.say("the keeper has stopped")
+    parts.say(FORBID_LINE)
+    return 0
+
+
+def _signal_if_same(parts: Parts, sock: Path, pid: int) -> None:
+    """One SIGTERM, only when the same process still answers as the keeper: an old number may be a stranger's by now."""
+    again = parts.ask(sock)
+    if again is None or not again.is_keeper or again.pid != pid:
+        return
+    try:
+        parts.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass  # it ended by itself; the wait sees that
+
+
+def _wait_for_end(parts: Parts, sock: Path, pid: int | None) -> bool:
+    """True when process ``pid`` (if known) has ended and ``keeper.lock`` is free, within ``OFF_WAIT_S``."""
+    began = parts.clock()
+    while (pid is not None and parts.alive(pid)) or windowlock.held(keeper_lock(sock)):
+        if parts.clock() - began >= OFF_WAIT_S:
+            return False
+        parts.sleep(POLL_S)
+    return True
