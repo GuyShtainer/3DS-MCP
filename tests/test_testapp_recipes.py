@@ -68,7 +68,7 @@ def test_the_folder_holds_exactly_the_shipped_recipes():
 @pytest.mark.parametrize("name", NAMES)
 def test_each_recipe_loads_clean_through_the_real_loader(name, tmp_path, real):
     found = _loaded(name, tmp_path, real)
-    assert (found.source, found.recipe.name, found.recipe.app, found.recipe.revision) == ("repo", name, "testapp", 1)
+    assert (found.source, found.recipe.name, found.recipe.app, found.recipe.revision) == ("repo", name, "testapp", 2 if name == "probe" else 1)
     assert found.recipe.title_id == TESTAPP_TITLE_ID
     listing = [e for e in RecipeLoader(RECIPES, tmp_path / "state").listing() if e.name == name]
     assert [e.status for e in listing] == ["ok"], listing
@@ -281,3 +281,13 @@ def test_the_hp2_1_shape_at_default_calibration_is_not_plannable_with_the_real_t
     with pytest.raises(RecipeError) as info:
         _plan_text(text, real)
     assert info.value.code == "invalid" and "a call holds 600 s" in str(info.value)
+
+
+def test_the_emulator_still_launches_look_and_the_probe_recipe_catches_a_crash(tmp_path, real):
+    """NOHANDS C: with a catch the emulator would skip the launch of ``look``, its shipped example; ``probe`` is a console recipe."""
+    from threeds_mcp.recipes.backend_emu import skip_unsupported  # noqa: PLC0415
+
+    marked, _ = skip_unsupported(_plan("look", real, tmp_path))
+    assert [p.skipped for p in marked.steps if p.step.do == "launch"] == [""]
+    launch = next(c for p in _plan("probe", real, tmp_path).main_steps for c in p.calls if c.tool == "n3ds_launch")
+    assert dict(launch.args)["catch"] is True

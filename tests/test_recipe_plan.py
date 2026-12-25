@@ -1005,3 +1005,10 @@ def test_a_hold_with_nothing_held_where_it_looks_is_not_planned(step, words):
 def test_what_the_hold_tool_would_refuse_is_refused_at_plan_time(step, words):
     symbols = (*make_manifest().symbols, SymbolSpec("g_wide", 0x131000, 4, "u64"))
     refused("invalid", words, text=MINI + f'[[step]]\ndo = "hold"\n{step}\n', name="mini", manifest=make_manifest(symbols=symbols))
+
+
+def test_a_launch_without_a_catch_is_noted_also_when_the_build_is_not_identified():
+    caught = MINI.replace("[build]", "catch = true\n[build]", 1) + '[[finally]]\ndo = "catch_end"\n'
+    any_build = MINI.replace('expect = "none"', 'expect = "any"')
+    for text, noted in ((any_build, True), (MINI, True), (caught, False)):
+        assert any("leaves no registers" in n for n in run_plan(text, "mini").notes) is noted

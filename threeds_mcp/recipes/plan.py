@@ -665,6 +665,7 @@ def plan(
         planned.append(PlannedStep(step, tuple(calls), budget, segment, _guard_question(ctx, step), "", crash_legs.get(step.id, "")))
 
     _build_notes(recipe, notes)
+    _catch_note(recipe, notes)
     planned = _quiet_windows(ctx, planned, tools)
     group = max([group] + [TOOL_GROUP.get(t, Group.ALL) for t in tools], key=lambda g: g.rank)
     finally_budget = sum(p.budget_s for p in planned if p.step.final)
@@ -847,6 +848,13 @@ def _build_notes(recipe: Recipe, notes: list[str]) -> None:
     sources = [s for s in keyed if s.do == "build" or (s.do == "expect_probe" and s.params["what"] == "status")]
     if recipe.build.require_proven and not sources:
         notes.append("no step in the keyed span can observe a build id: the run can only end UNPROVEN (build not observed)")
+
+
+def _catch_note(recipe: Recipe, notes: list[str]) -> None:
+    """NOHANDS C: an app started without a catch dies with nothing to read when nobody is at the console."""
+    launches = [s for s in recipe.steps if s.do == "launch"]
+    if launches and not any(_schema.opens_catch(s, recipe.catch) for s in recipe.steps):
+        notes.append("a crash here leaves no registers: set catch = true in the header and add catch_end to [[finally]] (the emulator skips such a launch)")
 
 
 def _segment(planned: list[PlannedStep], finally_budget: float = 0.0) -> tuple[list[PlannedStep], int]:
