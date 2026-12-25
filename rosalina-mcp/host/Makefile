@@ -122,7 +122,7 @@ $(BUILD)/test_autostart_off: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUI
 $(BUILD)/test_autostart_old: test_autostart.c $(AUTOSTART_SRC) $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c $(AUTOSTART_SRC)
 $(BUILD)/test_sense_probe: test_sense_probe.c ../src/core/sense_probe.c ../src/core/sense_probe.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_sense_probe.c ../src/core/sense_probe.c
+	$(CC) $(CFLAGS) -DMCP_PROBE_SETSENSE -o $@ test_sense_probe.c ../src/core/sense_probe.c
 $(BUILD)/test_lists: test_lists.c ../src/core/lists.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c ../src/core/numtext.c
 

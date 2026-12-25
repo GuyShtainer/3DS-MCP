@@ -51,3 +51,7 @@ McpProbe_SenseLight        0x4000  debug  MCP_PROBE_SENSE
 McpProbe_SenseIr           0x4000  debug  MCP_PROBE_SENSE
 McpProbe_SenseScan         0x4000  debug  MCP_PROBE_SENSE
 McpProbe_SenseCecd         0x4000  debug  MCP_PROBE_SENSE
+McpProbe_Slider            0x4000  debug  MCP_PROBE_SETSENSE
+McpProbe_Headset           0x4000  debug  MCP_PROBE_SETSENSE
+McpProbe_Loudness          0x4000  debug  MCP_PROBE_SETSENSE
+McpProbe_Route             0x4000  debug  MCP_PROBE_SETSENSE
