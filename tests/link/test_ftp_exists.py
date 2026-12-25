@@ -358,7 +358,8 @@ def test_the_six_reasons_have_fix_lines_and_unsettled_is_the_unknown_one():
     names = (Reason.FTP_UNREACHABLE, Reason.FTP_LOGIN, Reason.FTP_LOST, Reason.FTP_ERROR, Reason.FTP_UNSETTLED, Reason.FTP_NOT_PROVEN)
     assert all(name in MC_FIX_LINES for name in names)
     assert [name.value for name in names] == ["ftp_unreachable", "ftp_login", "ftp_lost", "ftp_error", "ftp_unsettled", "ftp_not_proven"]
-    assert list(Reason)[-6:] == list(names)
+    first = list(Reason).index(names[0])  # together and in this order; later reasons come after them
+    assert list(Reason)[first:first + 6] == list(names)
 
 
 # ---- the text helper ----------------------------------------------------------------------------------------------------------------------
