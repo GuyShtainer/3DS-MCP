@@ -41,6 +41,8 @@ FAILED_TRIES = 6
 _TRY_UNDER = ("latched_wait", "recover_failed", "app_open", "console_silent")  # other parks wait for hands
 _ENDED_BY_COUNT = ("console_silent", "app_open", "recover_failed")
 _EVIDENCE = ("classes", "checks", "started", "ended", "ledger_ids")
+# What a try shows when the neutral of this Mac did not leave: it ends before anything is asked of the console.
+_NOTHING_LEFT = {("neutral", "no"), ("restart", "not sent"), ("title", "not read"), ("file", "not read")}
 _CODE_WORD = re.compile(r"[A-Za-z_]{1,40}")  # only such a word of a job's line is logged
 
 
@@ -52,12 +54,31 @@ def _in_words(line: dict[str, Any] | None) -> str:
     words = (line["outcome"], line.get("reason"))
     return " ".join(word for word in words if isinstance(word, str) and _CODE_WORD.fullmatch(word))
 
+
+def _park_after(line: dict[str, Any] | None) -> str:
+    """The park after too many failed tries, from the last one's line. ``recover_failed`` tells the owner to turn the console
+    off and on, so it is given only where that can help."""
+    checks = [] if line is None else [check for check in line["checks"] if isinstance(check, dict)]
+    bad = [check for check in checks if check.get("ok") is not True]
+    values = {(str(check.get("name")), str(check.get("value"))) for check in bad}
+    if ("neutral", "no") in values and values <= _NOTHING_LEFT:
+        return "console_silent"  # the Mac's own packets failed, so nothing was asked of the console: it may be frozen
+    # Each of these waits for a person who looks: a class that no restart serves; a part of a write that was read after the
+    # restart and is not good; no restart was tried; every check passed and the clear itself failed.
+    other = any(check.get("class") not in RESTARTING for check in bad)
+    torn = any(check.get("name") in ("title", "file") and check.get("value") != "not read" for check in bad)
+    tried = any(check.get("name") == "restart" and check.get("value") not in ("not sent", "none") for check in checks)
+    passed = line is not None and line["outcome"] == maint.PASS
+    return "latched_wait" if other or torn or not tried or passed else "recover_failed"
+
+
 @dataclass
 class _Console:
     """What the recovery remembers of one console; in memory only."""
 
     job: Job | None = None
-    host: str = ""  # the console's when the job was started
+    host: str = ""  # the console's all of this is about
+    foreign: bool = False  # the job was started for another host
     due: float = 0.0  # no new try before this
     fails: int = 0  # failed tries in a row
     person: frozenset[str] | None = None  # the serials a job answered ``needs_person`` for
@@ -117,11 +138,14 @@ class Recovery:
         state = self._consoles.setdefault(ident, _Console())
         folder = parts.folder(ident)
         asked, state.asked = state.asked, None  # a look that ends early asks for neutral anew
+        if state.host != member.host:  # another console behind the id: nothing remembered is about it, nor a job that runs
+            state = self._consoles[ident] = _Console(job=state.job, host=member.host, foreign=state.job is not None)
         if state.job is not None:
             if state.job.running():
                 return
             job, state.job = state.job, None
-            if member.host == state.host:  # else the id names another console now, and the line is not about it
+            foreign, state.foreign = state.foreign, False
+            if not foreign:  # else the line is not about this console
                 self._take(member, folder, state, job, now)
         if not member.latch_state()[0]:
             state.fails, state.due, state.held_since, state.busy_since = 0, 0.0, None, None
@@ -186,7 +210,6 @@ class Recovery:
             self._keeper._log_once(f"the check of {ident} could not be started (error {exc.errno})")
             self._failed(folder, ident, state, None, now)
             return
-        state.host = member.host
         state.job = Job(process, parts.clock, parts.sleep_clock, job=JOB, console_id=ident)
 
     def _take(self, member: GuardEngine, folder: Path, state: _Console, job: Job, now: float) -> None:
@@ -261,16 +284,11 @@ class Recovery:
         log(f"the check of {ident} did not clear the latch ({state.fails} in a row; {_in_words(line)})")
         if state.fails < FAILED_TRIES:
             return
-        checks = [] if line is None else [check for check in line["checks"] if isinstance(check, dict)]
-        # Off and on again does not help a check of a class that no restart serves, nor when no restart was tried, nor when
-        # every check passed and the clear itself failed: a person has to look.
-        other = any(check.get("class") not in RESTARTING and check.get("ok") is not True for check in checks)
-        tried = any(check.get("name") == "restart" and check.get("value") != "not sent" for check in checks)
-        passed = line is not None and line["outcome"] == maint.PASS
-        if other or not tried or passed:
-            self._park(folder, ident, "latched_wait")
+        reason = _park_after(line)
+        if reason == "recover_failed":
+            self._park(folder, ident, reason, boot_count=self._count(folder, line))
         else:
-            self._park(folder, ident, "recover_failed", boot_count=self._count(folder, line))
+            self._park(folder, ident, reason)
 
     @staticmethod
     def _count(folder: Path, line: dict[str, Any] | None) -> int | None:

@@ -21,18 +21,22 @@ import pytest
 
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.ir import NEUTRAL_PACKET
+from threeds_mcp.link import client as link
 from threeds_mcp.run.unknowns import UNKNOWN_FILE, UnknownLedger
+from threeds_mcp.server import lastwrite, radiorecord
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, read_entries, write_pending
 from threeds_mcp.server.latchlog import HISTORY_FILE, append_event, read_history
 from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.unattended import jobs, maint, restartbound, windowlock
 from threeds_mcp.unattended import keeper as keeper_module
+from threeds_mcp.unattended import recover as recover_module
 from threeds_mcp.unattended import recovery as recovery_module
 from threeds_mcp.unattended.freeze import RestartNote, write_note
 from threeds_mcp.unattended.park import clear_park, write_park
 from threeds_mcp.unattended.policy import PolicyError
 from tests.test_guard_engine import FakeClock
 from tests.test_guard_server import wait_until
+from tests.test_unattended_freeze import NO, Fake, status
 from tests.test_unattended_rules import OTHER_ROUTER, ROUTER
 from tests.test_unattended_told import Told
 
@@ -848,3 +852,127 @@ def test_r9_a_new_latch_does_not_wait_for_the_old_ones_retry(told):
     told.attempt()
     assert len(told.started) == 2 and told.started[1].at - since <= 10
 
+
+# -- the second check of the cure: what the owner is told after six tries, with the real job code over fake parts ---------
+
+
+def _real_tries(told, count, looks, *, neutral=True, settled=None):
+    """Make the next ``count`` jobs the real ``recover_console`` over ``Fake`` parts; the fakes of the jobs that ran."""
+    ran = []
+
+    def job():
+        kwargs = {} if settled is None else {"settled": settled}
+        fake = Fake(told.world.folder("n1"), *looks(len(ran)), console="n1", policy=NO, **kwargs)
+        fake.parts.wall = time.time
+        ends = []
+
+        def connect():
+            ours, other = socket.socketpair()
+            ends.append(other)
+            return ours
+
+        sources = maint.Sources(
+            load=lambda: NO, enabled_ids=lambda: ("n1", "o3"), connect=connect, mode=lambda: "unattended", parent=os.getpid,
+            folder=told.world.folder, parts=lambda policy, ident: restartbound.bounded(fake.parts),
+        )  # fmt: skip
+        fake.report = maint.recover_console("n1", neutral, sources)
+        ran.append(fake)
+        return fake.report.line().encode()
+
+    told.answers = [{"data": job}] * count
+    return ran
+
+
+def _values(fake):
+    return {check["name"]: check["value"] for check in fake.report.checks}
+
+
+@pytest.mark.parametrize("got, park", [("torn", "latched_wait"), ("not read", "recover_failed")])
+def test_r12_power_does_not_mend_a_file_that_is_not_whole(told, monkeypatch, got, park):
+    """Red when a file that was read after the restart and is not whole counts as a case for POWER."""
+    folder = told.world.folder("n1")
+    folder.mkdir(parents=True, exist_ok=True)
+    told.build()
+    lastwrite.begin(folder)
+    lastwrite.note_put(folder, "/3ds/a.bin", "aa" * 32, 100, lastwrite.BEFORE_NO)
+    time.sleep(0.01)
+    told.latch_job(cls="other")
+    whole = link.Settled(link.ResultKind.OK, "ok", "console_reply", value=("bb" * 32, 50))
+    answer = whole if got == "torn" else link._refused("x", "y")
+    monkeypatch.setattr(recover_module, "_opened", lambda run: contextlib.nullcontext(None))
+    monkeypatch.setattr(recover_module, "FsOps", lambda opened: SimpleNamespace(hash=lambda path, budget: answer))
+    restarted = link.Settled(link.ResultKind.OK, "ok", "boot_count+1")
+    ran = _real_tries(told, 6, lambda n: (status(boot=7 + n), status(boot=8 + n)), settled=restarted)
+    for _ in range(6):
+        told.attempt(wait=600)
+    assert any(fake.reboots for fake in ran) and (_values(ran[-1])["file"] == "not read") is (got == "not read")
+    assert told.reason() == park
+
+
+def test_r13_a_console_that_is_off_the_air_on_purpose_is_no_case_for_power(told):
+    """Red when the restart value ``none`` (nothing sent, nothing asked) counts as a tried restart."""
+    told.build()
+    told.latch_job()
+    now = time.time()
+    radiorecord.write_record(told.world.folder("n1"), radiorecord.Record(now + 86400, 86400, now, "0" * 32, 7, (0, 0)))
+    ran = _real_tries(told, 6, lambda n: (None,))
+    for _ in range(6):
+        told.attempt(wait=600)
+    assert _values(ran[-1])["restart"] == "none" and not any(fake.reboots for fake in ran)
+    assert told.reason() == "latched_wait"
+
+
+def test_r14_a_mac_whose_packets_fail_still_names_power(told):
+    """Red when a frozen console that this Mac cannot send to is told as an unclear result. Its first answer ends the park."""
+    told.build()
+    told.latch_job()
+    ran = _real_tries(told, 6, lambda n: (None,), neutral=False)
+    for _ in range(6):
+        told.attempt(wait=600)
+    seen = _values(ran[-1])
+    assert (seen["neutral"], seen["restart"]) == ("no", "not sent") and not any(fake.looks for fake in ran)
+    assert told.reason() == "console_silent"
+    assert "hold POWER" in told.park("n1").hand_step
+    restarted = link.Settled(link.ResultKind.OK, "ok", "boot_count+1")
+    _real_tries(told, 1, lambda n: (status(boot=9), status(boot=10)), settled=restarted)
+    told.attempt(wait=600)
+    assert told.park("n1") is None and not told.latched()
+
+
+def _other_host(told, host):
+    told.ident_of[host] = "n1"
+    told.world.consoles = {**told.world.consoles, "n1": host}
+    told.world.clock.advance(60)
+    told.awake.advance(60)
+    told.keeper.look_at_consoles()
+    assert told.keeper.rebuild_due
+    told.keeper.close()
+    assert told.keeper.build()
+
+
+def test_r15_a_host_that_changed_and_changed_back_drops_the_job(told):
+    """Red when only the hosts at the start and at the end of a job are compared."""
+    told.answers = [{"outcome": "pass", "hang": True}]
+    told.build()
+    told.latch_job()
+    told.begin()
+    first = told.world.consoles["n1"]
+    _other_host(told, "192.0.2.77")
+    told.look()
+    _other_host(told, first)
+    told.children[0].done.set()
+    told.look()
+    assert told.clears() == [] and told.latched() and told.state().fails == 0
+
+
+def test_r16_failed_tries_of_the_old_console_do_not_count_for_the_new_one(told):
+    """Red when the count of failed tries outlives a change of host."""
+    told.answers = [{"outcome": "fail"}] * 6
+    told.build()
+    told.latch_job()
+    for _ in range(5):
+        told.attempt(wait=600)
+    assert told.state().fails == 5
+    _other_host(told, "192.0.2.77")
+    told.attempt(wait=600)
+    assert told.state().fails == 1 and told.park("n1") is None
