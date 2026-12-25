@@ -49,6 +49,9 @@ class KeeperRules(Protocol):
     def judge(self, console_id: str, host: str, *, play: bool = False) -> str:
         """"" when the console may be served (with ``play``: may get input), else ``<code>: <text>``."""
 
+    def reachable(self, console_id: str, host: str) -> str:
+        """"" when the console is one the policy takes and can be spoken to from here, else ``<code>: <text>``."""
+
     def check_script(self, console_id: str, steps: Sequence[Step]) -> str:
         """"" when the validated script holds no menu combo, else ``menu_combo: <text>``."""
 
@@ -117,9 +120,9 @@ class PolicyRules:
         except Exception as exc:  # noqa: BLE001 - the contract: an inner error refuses
             return _rules_error(exc)
 
-    def judge(self, console_id: str, host: str, *, play: bool = False) -> str:
-        """The first rule that refuses, in this order: policy, covered, same host, private host, home router, park, and
-        with ``play`` the input switch. It reads files and never waits for the router."""
+    def reachable(self, console_id: str, host: str) -> str:
+        """The first of these that refuses, "" when none does: policy, covered, same host, private host, home router. No
+        park and no switch is looked at. It reads files and never waits for the router."""
         try:
             policy = self._load()
             consoles = self._consoles()
@@ -132,10 +135,23 @@ class PolicyRules:
             if kept is None or self._sleep_clock() - kept[1] > GATEWAY_MAX_AGE_S:
                 return "gateway_unreadable: the home router has not been read lately"
             check_gateway(policy, kept[0])
+            return ""
+        except PolicyError as exc:
+            return _refusal(exc)
+        except Exception as exc:  # noqa: BLE001 - the contract: an inner error refuses
+            return _rules_error(exc)
+
+    def judge(self, console_id: str, host: str, *, play: bool = False) -> str:
+        """The first rule that refuses, in this order: ``reachable`` (policy, covered, same host, private host, home
+        router), park, and with ``play`` the input switch. It reads files and never waits for the router."""
+        try:
+            refused = self.reachable(console_id, host)
+            if refused:
+                return refused
             park = read_park(self._folder(console_id))
             if park is not None:
                 return f"parked: {park.reason}: {park.hand_step}"
-            if play and not allows(policy, console_id, "input"):
+            if play and not allows(self._load(), console_id, "input"):
                 return "switched_off: the policy does not allow input"
             return ""
         except PolicyError as exc:

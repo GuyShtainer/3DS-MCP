@@ -216,3 +216,11 @@ def test_console_and_policy_status(world):
     assert world.rules.policy_status() == {"code": "absent", "days_left": None, "warn": False}
 
 
+
+
+def test_k19_reachable_looks_at_neither_the_park_nor_the_input_switch(world):
+    """Red when the split moved a check: a parked console with input switched off can still be reached."""
+    record = write_park(world.folder("n1"), "app_open")
+    world.policy = replace(world.policy, tools={**world.policy.tools, "input": False})
+    assert world.rules.reachable("n1", HOSTS["n1"]) == ""
+    assert world.judge(play=True) == f"parked: app_open: {record.hand_step}"
