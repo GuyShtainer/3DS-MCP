@@ -36,14 +36,20 @@ EXTRA_NEXT_CALLS = 2
 NOTE_UNKNOWN = "batch stopped: UNKNOWN"
 NOTE_INTERRUPTED = "batch stopped: interrupted"
 NOTE_RUNNER_FAULT = "batch stopped: runner fault"
+NOTE_END_REFUSED = "batch stopped: end refused"
+# every cause a NOT_RUN or UNKNOWN outcome of this loop can carry (the scrubber must know each one)
+CAUSES = ("guard", "latch", "lease", "unknown", "start", "end", "stopped", "interrupted")
 T = TypeVar("T")
 
 
 @dataclass
 class _Batch:
-    """What the finally needs: whether a recipe run is still open on the console."""
+    """What the finally needs: whether a recipe run is still open on the console, the note its end gets and the cause of the
+    recipes left without an outcome."""
 
     open: bool = False
+    note: str = ""
+    unrun_cause: str = "interrupted"
 
 
 def _not_run(item: Selected, cause: str, *, reason: str = "") -> Outcome:
@@ -76,7 +82,7 @@ async def _end(start: HardwareStart, note: str) -> ToolResult:
 
 
 async def _run_one(start: HardwareStart, item: Selected, plan: Any, inputs: Mapping[str, str], loader: Any, stop_on_fail: bool,
-                   say: Callable[[str], None], batch: _Batch) -> tuple[Outcome, str]:
+                   say: Callable[[str], None], batch: _Batch, place: int) -> tuple[Outcome, str]:
     """One recipe, steps 11-12. Returns its outcome and the cause that stops the batch ('' to go on)."""
     status = await start.guard.status()
     if not status.reachable:
@@ -97,13 +103,14 @@ async def _run_one(start: HardwareStart, item: Selected, plan: Any, inputs: Mapp
     saw_unknown = await _drive(start, plan, batch)
     ended = await _end(start, NOTE_UNKNOWN if saw_unknown else "")
     if ended.cls is ResultClass.REFUSED:  # BUSY: the run stays open, the finally tries once more
+        batch.note = NOTE_UNKNOWN if saw_unknown else NOTE_END_REFUSED
         if saw_unknown:  # a step was UNKNOWN: plan 2.4, exit 3 wins over everything
             return _unknown(item, "unknown", reason=_reason(ended)), "unknown"
         return _not_run(item, "end", reason=_reason(ended)), "end"
     batch.open = False
     if ended.cls is not ResultClass.OK:  # the end could not be written: nothing to judge
         return _unknown(item, "end", reason=_reason(ended)), "end"
-    outcome = _judge(item, ended, start.runs_root, loader)
+    outcome = _judge(item, ended, start.runs_root, loader, place)
     status = await start.guard.status()
     if outcome.verdict is not Verdict.UNKNOWN and (saw_unknown or await _latched(start, status)):
         outcome = replace(outcome, verdict=Verdict.UNKNOWN, cause="unknown" if saw_unknown else "latch")
@@ -127,11 +134,15 @@ async def _drive(start: HardwareStart, plan: Any, batch: _Batch) -> bool:
     raise RuntimeError("the recipe did not finish within its planned segments")
 
 
-def _judge(item: Selected, ended: ToolResult, runs_root: Path, loader: Any) -> Outcome:
-    """The run's own record judges it; only the folder's name is taken from the end result."""
+def _judge(item: Selected, ended: ToolResult, runs_root: Path, loader: Any, place: int) -> Outcome:
+    """The run's own record judges it; only the folder's name is taken from the end result. ``place`` is the recipe's place in the
+    batch (from 1): a local recipe's public run name is numbered by it."""
     name = Path(str(ended.data["folder"])).name
     judged, _shas = report_runs_with_sha([name], runs_root, loader)
-    return judged[0]
+    outcome = judged[0]
+    if outcome.run_public.startswith("local-run-"):  # judged one at a time, each would be number 1
+        outcome = replace(outcome, run_public=f"local-run-{place}")
+    return outcome
 
 
 async def run_hardware(start: HardwareStart, selected: Sequence[Selected], inputs: Mapping[str, str], *, stop_on_fail: bool,
@@ -146,24 +157,31 @@ async def run_hardware(start: HardwareStart, selected: Sequence[Selected], input
             if stopped:
                 outcomes.append(_not_run(item, stopped))
                 continue
-            outcome, stopped = await _run_one(start, item, plan, inputs, loader, stop_on_fail, say, batch)
+            outcome, stopped = await _run_one(start, item, plan, inputs, loader, stop_on_fail, say, batch, len(outcomes) + 1)
             outcomes.append(outcome)
             say(f"{item.label}: {outcome.verdict.value}" + (f" ({outcome.cause})" if outcome.cause else ""))
+    except Exception:
+        batch.note, batch.unrun_cause = NOTE_RUNNER_FAULT, "stopped"
+        raise
+    except BaseException:  # a signal's cancel
+        batch.note = NOTE_INTERRUPTED
+        raise
     finally:
         with anyio.CancelScope(shield=True):
             try:
                 if batch.open:
                     with contextlib.suppress(Exception):
-                        await _end(start, NOTE_INTERRUPTED)
-                _fill_unrun(start, selected, outcomes)
+                        await _end(start, batch.note)
+                _fill_unrun(start, selected, outcomes, batch.unrun_cause)
             finally:
                 await start.close()
     return list(outcomes)
 
 
-def _fill_unrun(start: HardwareStart, selected: Sequence[Selected], outcomes: MutableSequence[Outcome]) -> None:
+def _fill_unrun(start: HardwareStart, selected: Sequence[Selected], outcomes: MutableSequence[Outcome], cause: str) -> None:
     """A cancel or a fault left recipes without an outcome: the one in flight is UNKNOWN when the console is latched (exit 3), else
-    NOT_RUN; every later one is NOT_RUN 'interrupted', so a report lists every recipe that was chosen."""
+    NOT_RUN; every later one is NOT_RUN with ``cause`` ('interrupted' for a signal, 'stopped' for a fault), so a report lists every
+    recipe that was chosen."""
     if len(outcomes) >= len(selected):
         return
     try:
@@ -171,8 +189,8 @@ def _fill_unrun(start: HardwareStart, selected: Sequence[Selected], outcomes: Mu
     except Exception:  # noqa: BLE001 - the latch cannot be read: say nothing worse than the truth we have
         latched = False
     item = selected[len(outcomes)]
-    outcomes.append(_unknown(item, "latch") if latched else _not_run(item, "interrupted"))
-    outcomes.extend(_not_run(rest, "interrupted") for rest in selected[len(outcomes):])
+    outcomes.append(_unknown(item, "latch") if latched else _not_run(item, cause))
+    outcomes.extend(_not_run(rest, cause) for rest in selected[len(outcomes):])
 
 
 async def with_signals(body: Callable[[], Awaitable[T]]) -> tuple[T | None, bool]:
