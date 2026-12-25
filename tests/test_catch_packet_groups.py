@@ -275,6 +275,85 @@ async def test_a_continue_that_waited_through_a_loss_says_so_and_the_session_sta
         await until(lambda: bool(rig.latches))
 
 
+async def test_two_stops_collected_at_once_each_keep_their_own_record(tmp_path) -> None:
+    """A continue while the first stop is still being read, then a second stop whose shorter read ends first."""
+    async with threads_rig(tmp_path) as (rig, stub, ids):
+        session = rig.session
+        more = [f"p{session.pid:x}.{session.pid + n:x}" for n in range(16, 32)]
+        stub.pcs = {**dict.fromkeys(more, OTHER_PCS[0]), **stub.pcs}  # the first read has many threads to go through
+
+        async def second_stop() -> None:
+            stub.list_left = ids[-1]  # the second read finds one thread
+            await stub.stop(signal=0x0B)
+            await until(lambda: waiting(session) > 0)  # both reads are under way: one waits for this reply, one for its turn
+
+        async def the_continue_waits() -> None:
+            stub.held = (f"Hg{more[1]}", second_stop)
+            await until(lambda: waiting(session) > 0)
+
+        mark = len(session.sent)
+        stub.held = (f"Hg{more[0]}", the_continue_waits)
+        await stub.stop(signal=5, extra="watch:200000;")
+        await until(lambda: stub.held is not None and stub.held[0] == f"Hg{more[1]}")
+        await session.continue_()
+
+        def done() -> list[str]:
+            return [row["text"].split()[0] for row in session.log.lines("stops") if " collected: " in row["text"]]
+
+        await until(lambda: len(done()) == 2)
+        sent = session.sent[mark:]
+        assert sent.index("c") < sent.index(f"Hg{more[1]}")  # the app ran again before its second stop
+        folder = tmp_path / "run" / "catch"
+        records = {path.name: json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("stop-*.json")}
+        assert done() == ["fault", "breakpoint"]  # the second stop's read ended first
+        assert {name: (r["kind"], len(r["threads"])) for name, r in records.items()} == {
+            "stop-1.json": ("breakpoint", len(stub.pcs)), "stop-2.json": ("fault", 1)}  # fmt: skip
+        assert session.stops_collected == 2 and session.ended is None and rig.latches == []
+
+
+async def _cancelled_list(session: CatchSession, stub: ThreadStub) -> None:
+    """A thread list whose caller is cancelled while its first packet is out."""
+    cancelled = anyio.Event()
+    async with anyio.create_task_group() as tasks:
+
+        async def cancel_the_caller() -> None:
+            tasks.cancel_scope.cancel()
+            await cancelled.wait()
+
+        stub.held = ("qfThreadInfo", cancel_the_caller)
+        tasks.start_soon(session.list_threads)
+    cancelled.set()
+
+
+async def _capped_list(session: CatchSession, stub: ThreadStub) -> None:
+    """A thread list that stops at 64 ids, before the stub said it was the end."""
+    stub.pcs = {f"p{session.pid:x}.{session.pid + n:x}": SVC_PC for n in range(70)}
+    assert len(await session.list_threads()) == 64
+
+
+@pytest.mark.parametrize("leave_early", [_cancelled_list, _capped_list])
+async def test_a_thread_list_left_early_does_not_empty_the_next_one(tmp_path, leave_early) -> None:
+    async with threads_rig(tmp_path) as (rig, stub, _ids):
+        session = rig.session
+        await stub.stop(signal=0x0B)
+        await until(lambda: session.stops_collected == 1)
+        await leave_early(session, stub)
+        with anyio.fail_after(5):
+            assert await session.list_threads() == list(stub.pcs)[:64]
+        assert session.ended is None and rig.latches == []
+
+
+async def test_a_thread_list_read_whole_costs_the_next_one_no_packet(tmp_path) -> None:
+    async with threads_rig(tmp_path) as (rig, stub, ids):
+        session = rig.session
+        await stub.stop(signal=0x0B)
+        await until(lambda: session.stops_collected == 1)
+        for _ in range(2):
+            mark = len(session.sent)
+            assert await session.list_threads() == ids
+            assert session.sent[mark:] == ["qXfer:threads:read::0,fff", "qfThreadInfo", "qsThreadInfo"]
+
+
 async def test_every_packet_of_a_group_is_sent_by_the_holder_of_the_group_lock(tmp_path) -> None:
     """The rule itself, for the orders the tests above do not force: no select, register, list or continue packet without the lock."""
     async with threads_rig(tmp_path) as (rig, stub, ids):
