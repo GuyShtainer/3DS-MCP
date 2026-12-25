@@ -47,12 +47,23 @@ def _parse_line(data: bytes, job: str, console_id: str) -> dict[str, Any] | None
         return None
     if not isinstance(line, dict):
         return None
-    park, boot_count = line.get("park"), line.get("boot_count", False)  # a missing count is not None
-    good = (line.get("job") == job and _names_console(line, console_id) and line.get("outcome") in _OUTCOMES
-            and isinstance(park, str) and (park == "" or park in HAND_STEPS)
+    boot_count = line.get("boot_count", False)  # a missing count is not None
+    good = (line.get("job") == job and _names_console(line, console_id)
             and (boot_count is None or type(boot_count) is int)
-            and all(isinstance(line.get(name), list) for name in _LISTS))
+            and (_recover_form(line) if job == maint.RECOVER else _short_form(line, job)))
     return line if good else None
+
+
+def _recover_form(line: dict[str, Any]) -> bool:
+    park = line.get("park")
+    return (line.get("outcome") in _OUTCOMES and isinstance(park, str) and (park == "" or park in HAND_STEPS)
+            and all(isinstance(line.get(name), list) for name in _LISTS))
+
+
+def _short_form(line: dict[str, Any], job: str) -> bool:
+    bits = line.get("bits")
+    return (line.get("outcome") in maint.SHORT_OUTCOMES.get(job, ()) and type(bits) is int and 0 <= bits <= 3
+            and line.get("app") in maint.APPS and isinstance(line.get("reason"), str))
 
 
 class Job:
