@@ -1,5 +1,5 @@
 """The ``3ds-mcp`` command: ``guard | neutral | stop | serve | stress [--folder F] [--steps N] | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
-setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | unattended on|off|status | unpark | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | unattended on|off|status|agents|watch | menubar | unpark | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command, but only while at most one console is configured.
 ``--console <id>`` (MULTI-CONSOLE 2.1) picks one console's files on ``neutral``, ``stop``, ``unknowns``, ``pair``, ``grants`` and
@@ -12,6 +12,7 @@ the guard.
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import sys
 from collections.abc import Callable, Sequence
@@ -77,8 +78,8 @@ def _build_parser() -> argparse.ArgumentParser:
     policy_sub = policy.add_subparsers(dest="policy_cmd", required=True)
     policy_sub.add_parser("check", help="judge a draft and print the sudo lines (never runs them)").add_argument("file")
     policy_sub.add_parser("doctor", help="what the installed file allows")
-    unattended = sub.add_parser("unattended", help="the keeper of the unattended policy: on, off or status")
-    unattended.add_argument("unattended_cmd", choices=["on", "off", "status"])
+    _add_unattended(sub)
+    sub.add_parser("menubar", help="build the menu bar icon of the unattended switch and open it (macOS)")
     unpark = sub.add_parser("unpark", help="after you have done a parked console's hand step: remove its park "
                                            "(a terminal only, y/N; never a latch)")
     unpark.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -122,6 +123,68 @@ def _build_parser() -> argparse.ArgumentParser:
     revoke.add_argument("folder", nargs="?", help="the folder, for example /data/mine")
     revoke.add_argument("--all", action="store_true", dest="all_folders", help="every granted folder")
     return parser
+
+
+def _add_unattended(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    unattended = sub.add_parser("unattended", help="the keeper of the unattended policy: on, off, status, agents, watch")
+    usub = unattended.add_subparsers(dest="unattended_cmd", required=True)
+    for name, text in (("on", "start the keeper"), ("off", "stop the keeper")):
+        usub.add_parser(name, help=text).add_argument("--by", choices=["menu"], help="used by the menu bar icon only")
+    usub.add_parser("status", help="what runs, under which policy and what each console waits for")
+    agents = usub.add_parser("agents", help="may agents use the switch? Without a word: show the setting")
+    agents.add_argument("setting", nargs="?", choices=["allow", "forbid"], help="a person changes it, never an agent")
+    agents.add_argument("--by", choices=["menu"], help="used by the menu bar icon only")
+    usub.add_parser("watch", help="the menu's lines, for the menu bar icon")
+
+
+def _unattended(args: argparse.Namespace) -> int:
+    """``unattended``: the switch, its setting, the status and the menu's reader."""
+    command = args.unattended_cmd
+    if command == "status":
+        from threeds_mcp.unattended import controlcmd  # late, here and below: keeps the hook fast
+
+        return controlcmd.status(controlcmd.Parts())
+    if command == "watch":
+        from threeds_mcp.unattended import watch
+
+        return watch.main()
+    from threeds_mcp.unattended import caller, switch
+
+    if command == "agents" and args.setting is None:
+        allowed, problem = switch.agents_setting()
+        print(f"agents: {'allowed' if allowed else 'forbidden'}{f' ({problem})' if problem else ''}")
+        return 0
+    try:
+        asker = caller.who(args.by == "menu")
+    except caller.NotTheMenu:
+        print("--by menu is for the menu bar icon", file=sys.stderr)
+        return 2
+    if command == "agents":
+        return _set_agents(asker is caller.Caller.AGENT, asker is caller.Caller.MENU, args.setting == "allow")
+    return switch.switch(command == "on", asker, folder=Path.cwd().name, tee=sys.stdout).code
+
+
+def _set_agents(by_agent: bool, by_menu: bool, allowed: bool) -> int:
+    """Change the setting for a person: the menu, or someone at a terminal; never an agent."""
+    from threeds_mcp.stress.fence import NoTty, require_tty
+    from threeds_mcp.unattended import switch
+
+    if by_agent:
+        print("an agent may not change this setting: a person does, in the menu bar or at a terminal")
+        return 1
+    if not by_menu:
+        try:
+            require_tty(0, 1, isatty=os.isatty)
+        except NoTty:
+            print("changing this setting needs a terminal: a person does it")
+            return 2
+    try:
+        switch.set_agents(allowed)
+    except OSError as exc:
+        print(f"the setting could not be written (error {exc.errno})")
+        return 1
+    print(f"agents: {'allowed' if allowed else 'forbidden'}")
+    return 0
 
 
 def _init_usage_error(message: str) -> NoReturn:
@@ -323,10 +386,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return controlcmd.run_unattended(Path(guard_socket_path()))
     if args.command == "unattended":
-        from threeds_mcp.unattended import controlcmd
+        return _unattended(args)
+    if args.command == "menubar":
+        from threeds_mcp.menubar import build
 
-        command = {"on": controlcmd.on, "off": controlcmd.off, "status": controlcmd.status}[args.unattended_cmd]
-        return command(controlcmd.Parts())
+        return build.main()
     if args.command == "unpark":
         from threeds_mcp.unattended import controlcmd
 
