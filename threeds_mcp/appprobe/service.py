@@ -493,6 +493,8 @@ class ProbeService:
         when this server never sent cmd 6 (an earlier run, another session, a restarted server)."""
         active = overrides_active(counters)
         data["overrides_active"] = active
+        if active and counters.ovr_state is not None and counters.ovr_state & LID_SLEEP_ASKED:
+            data["lid_sleep_asked"] = True  # the hang check: a still frame counter is the override, not a hang
         if active:
             self._pub_active.add(name)
         else:
@@ -1228,6 +1230,7 @@ def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...]
     return tuple(min(1000, round(1000 * t / window)) for t in counters.idle_ticks)
 
 
+LID_SLEEP_ASKED = 0x40  # ovr_state: a closed lid with sleep is in force (MCPPROBE_OVR_ST_LID_SLEEP)
 SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6, lid 0x100, headset 0x200)
 
 

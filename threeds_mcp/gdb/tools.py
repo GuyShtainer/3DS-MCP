@@ -515,7 +515,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
     async def n3ds_hang_check(session: GateSession, seconds: int = 10, source: str = "auto") -> ToolResult:
         """Is the caught app hung? Watches it for `seconds` (2 to 120): the probe's frame counter (and the helper's GPU-hang marker) when the app
-        has a probe, else two screenshots compared by what changed on screen (source: auto, shots, stream, probe). Moving: answers "alive". Not moving:
+        has a probe, else two screenshots compared by what changed on screen (source: auto, shots, stream, probe). Moving: answers "alive" (also "asleep by override" while n3ds_probe_override holds the app's lid closed with sleep). Not moving:
         interrupts the app, reads every thread's registers and stack, answers "hung" with each thread's pc and symbolized backtrace (a frame's
         [guessed], [fp] or [lr] mark says how the unwinder found it), saves the full report in the run folder, and lets the app continue. It never kills
         the app. Needs a live catch run (n3ds_launch catch=true or n3ds_catch_attach); a catch that is already stopped on a fault is read with n3ds_catch_log."""
