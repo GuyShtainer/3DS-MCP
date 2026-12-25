@@ -65,6 +65,19 @@ n=$(mic_syms "$OUT/mcpprobe_feed_ctr.o" | wc -l | tr -d ' ')
 n=$(mic_syms "$OUT/micfeed_ctr.o" | wc -l | tr -d ' ')
 [ "$n" -eq 14 ] && say "ok   switch 1: seven __wrap_ and seven __real_" || bad "switch 1 names $n of the 14 wrap and __real_ symbols"
 
+say "== the camera feed (ABI 1.7): switch 0 has no wrap and needs no __real_ symbol; switch 1 compiles with -Werror and has the ten"
+cam_syms() { "$NM" "$1" | grep -E ' __(wrap|real)_CAMU_(StartCapture|StopCapture|IsBusy|ClearBuffer|SetReceiving|IsFinishedReceiving|SetOutputFormat|SetSize|SetDetailSize|Activate)$' | awk '{print $NF}' | sort; }
+for o in "$OUT/mcpprobe_feed_ctr.o" "$OUT/micfeed_ctr.o"; do
+	n=$(cam_syms "$o" | wc -l | tr -d ' ')
+	[ "$n" -eq 0 ] && say "ok   switch 0: none" || bad "switch 0 names $n wrap or __real_ symbols in $(basename "$o")"
+done
+for mic in 0 131072; do
+	"$CC" -std=gnu17 $ARCH -g -O2 -Wall -Wextra -Werror -mword-relocations -ffunction-sections -D__3DS__ -DMCPPROBE_CAM_FEED_BYTES=192064 -DMCPPROBE_MIC_FEED_BYTES=$mic \
+		-DTHREEDS_MCP_PROBE -I"$LIBCTRU_INC" -I"$DP/include" -I"$DP/core" -I"$DP/ctr" -c "$DP/ctr/mcpprobe_feed_ctr.c" -o "$OUT/camfeed_ctr.o" || bad "mcpprobe_feed_ctr does not compile with the camera on (mic $mic)"
+	n=$(cam_syms "$OUT/camfeed_ctr.o" | wc -l | tr -d ' ')
+	[ "$n" -eq 20 ] && say "ok   switch 1 (mic $mic): ten __wrap_ and ten __real_" || bad "switch 1 names $n of the 20 wrap and __real_ symbols"
+done
+
 say "== no 64-bit atomic or sync library call, no unresolved libgcc atomic"
 if "$NM" -u "$OUT"/mcpprobe_*.o | grep -E '__(atomic|sync)_'; then bad "atomic library calls: ldrexd/strexd were not inlined"; else say "ok   none"; fi
 
