@@ -148,6 +148,8 @@ PROBE_MODE	:=	probe
 # mcpprobe_build_id is written by the $(BUILD) recipe below, not carried in a -D (the id exists only in that shell)
 BID_SUFFIX	:=	+probe
 BID_EXTRA	=	printf 'const char mcpprobe_build_id[] = "%s";\n' "$$id" >> $@/build_id.c.new;
+# NH-A3: the kit build alone asks for the microphone and camera services (app-kit.rsf)
+RSF		:=	app-kit.rsf
 SOURCES		+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/core $(DEBUGPROBE)/ctr
 INCLUDES	+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/include
 # NH-A3: the QR reader of "qr=1" (NOTICE.md)

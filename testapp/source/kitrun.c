@@ -127,7 +127,7 @@ static void kit_log(const char *fmt, ...) {
 // NH-A3: a once-a-second sensor line: kept for its own row of the bottom screen and appended to kit.log.
 static void kit_sense_line(char *row, size_t cap, const char *line) {
 	FILE *fp;
-	(void)snprintf(row, cap, "%s", line);
+	(void)snprintf(row, cap, "%.*s", (int)(cap - 1u), line);	/* the screen row is cut; kit.log has the whole line */
 	fp = fopen(KIT_LOG, "ab");
 	if (fp != NULL) {
 		fprintf(fp, "%s\n", line);
