@@ -27,7 +27,7 @@ import anyio.abc
 import anyio.from_thread
 import anyio.lowlevel
 
-from threeds_mcp.gdb import catchrecord
+from threeds_mcp.gdb import catchfiles, catchrecord
 from threeds_mcp.gdb.rsp import (
     MEM_READ_MAX,
     OSDATA_CHUNK,
@@ -364,9 +364,9 @@ class CatchSession:
         self._regions: tuple[int, list[Any], bool] | None = None
         self.disarm_owed = False
         self.loss_reported = False  # the loss's one UNKNOWN is its written latch (B1); set when the write failed and a tool raised it
-        self._collects_started = 0  # the number of the newest collect: its ``stop-<n>.json``
+        self._collect_number = 0  # the number of the newest collect: its ``stop-<n>.json``, after those already in the run folder
         self.stops_collected = 0  # collects that are done (explore waits for it); two can run at once, so it names no file
-        self.hangs = 0  # K3: hang reports saved (hang-<n>.json)
+        self.hangs = 0  # K3: hang reports of this session (a count: the file has its own number)
         self.started = self.last_used = clock()
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
         self._send_lock = anyio.Lock()  # one packet and its reply
@@ -1196,21 +1196,20 @@ class CatchSession:
         ``<run>/catch/stop-<n>.json`` (raw bytes stay in that local file, R7) and a summary in the log. ``serial`` is the stop's
         ``stop_serial``: an app let go before the reads were done ends them, and the file then holds the threads read at THIS stop and
         says ``"partial"`` with the reason."""
-        self._collects_started += 1  # before any await: after a continue the next stop's collect runs beside this one
-        number = self._collects_started
+        folder = self._run_dir / "catch" if self._run_dir is not None else None
+        # before any await: after a continue the next stop's collect runs beside this one
+        number = self._collect_number = catchfiles.next_number(folder, "stop", self._collect_number) if folder is not None else self._collect_number + 1
         threads, partial = await self._read_threads_of(stop, serial)
         frames = self.hook_frames(stop, threads, "symbolizing the stop failed") or []  # S4b: a raising hook must not cancel the server's task group
         if number > self._summary_number:  # the collect of an older stop can end after a newer one's
             self._summary_number = number
             self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
-        if self._run_dir is not None:
-            path = self._run_dir / "catch" / f"stop-{number}.json"
+        if folder is not None:
             record = {"kind": kind, "signal": stop.signal, "registers": stop.registers, "threads": threads}
             if partial:
                 record["partial"] = partial
             with contextlib.suppress(OSError):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(record), encoding="utf-8")
+                catchfiles.write_new(folder, "stop", number, json.dumps(record))
         self.stops_collected += 1
         self.log.add("stop", f"{kind} collected: {len(threads)} thread(s), pc {stop.registers.get('pc', 0):#x}" + (f"; partial: {partial}" if partial else ""))
 
