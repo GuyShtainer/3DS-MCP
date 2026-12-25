@@ -168,7 +168,8 @@ class _Fixture:
         fault = entry["fault"]
         reply = " ".join(filter(None, (str(entry["status"] or ""), f"fault {fault}" if fault else "")))
         record = netlog.build_entry(
-            t_ms=int((time.monotonic() - self._began) * 1000), service=entry["service"], peer=netlog.CONSOLE_PLACEHOLDER,  # only the console is ever served
+            t_ms=int((time.monotonic() - self._began) * 1000), service=entry["service"],
+            peer=netlog.CONSOLE_PLACEHOLDER,  # only the console is ever served
             method=entry["method"], path=entry["path"], headers=(), body=b"", matched=entry["route"],
             reply=reply, unexpected=entry["route"] is None, bind_host=self.bind_host, console_host=self.peer)
         for key in ("header_names", "body_len", "body_sha256", "body_head"):
@@ -285,8 +286,9 @@ class FixtureHost:
         except PlanError as error:
             raise NetRefused("bad_argument", str(error)) from None
         except StubFailed as error:
-            if error.reason == "net_port_busy":  # the stub stopped itself; end its thread and say which state
-                self.stop("phase")
+            # net_port_busy: the stub stopped itself. End its thread, and say so if that could not be confirmed.
+            if error.reason == "net_port_busy" and not (outcome := self.stop("phase", STOP_BOUND_S)).stopped:
+                raise NetRefused("net_stop_unconfirmed", outcome.detail) from None
             raise NetRefused(error.reason, str(error)) from None
 
     def counters(self) -> Mapping[str, Any]:
@@ -296,18 +298,18 @@ class FixtureHost:
         return fixture.stub.counters()
 
     # ---- stop -----------------------------------------------------------------------------
-    def stop(self, reason: str, timeout_s: float | None = None) -> StopOutcome:
-        bound = STOP_BOUND_S if timeout_s is None else timeout_s
-        deadline = time.monotonic() + bound
+    def stop(self, reason: str, timeout_s: float = STOP_BOUND_S) -> StopOutcome:
+        deadline = time.monotonic() + timeout_s
         with self._lock:
             self._stops += 1
+            starting = self._starting
         try:
-            if not self._op.acquire(timeout=max(0.0, bound)):
-                self._detail = "another start or stop did not finish within the bound"
-                self.state = "stop_unconfirmed"
-                return StopOutcome(False, self._detail)
+            # A stop during a start waits for it (the start is bounded) and then stops with its full bound.
+            if not self._op.acquire(timeout=max(0.0, timeout_s) + (START_BOUND_S + STOP_BOUND_S if starting else 0.0)):
+                # whoever holds it writes the true state; this call only could not confirm
+                return StopOutcome(False, "another start or stop did not finish within the bound")
             try:
-                return self._stop(max(0.0, deadline - time.monotonic()))
+                return self._stop(timeout_s if starting else max(0.0, deadline - time.monotonic()))
             finally:
                 self._op.release()
         finally:
@@ -347,7 +349,7 @@ class FixtureHost:
                 except Exception as error:  # a broken transcript must not keep the fixture up
                     _logger.warning("the netfix lifetime line was not written: %s", type(error).__name__)
             try:
-                outcome = self.stop(reason)
+                outcome = self.stop(reason, STOP_BOUND_S)
             except Exception as error:
                 self._detail, self.state = f"the stop failed: {type(error).__name__}", "stop_unconfirmed"
                 outcome = StopOutcome(False, self._detail)

@@ -245,7 +245,7 @@ def test_t12b_counters_are_exact_while_requests_arrive(made, tmp_path):
 def test_log_entries_hold_placeholders_and_no_field_the_stub_cannot_know(made, tmp_path):
     host = made()
     port = start(host, tmp_path).ports["api"]
-    fetch(port, f"/nothing?password=hunter2&at={LOOPBACK}")
+    fetch(port, f"/at/{LOOPBACK}?password=hunter2")  # the stub drops the query
     assert host.stop("done").stopped
     text = (tmp_path / "net" / "requests.jsonl").read_text()
     assert LOOPBACK not in text and "hunter2" not in text and "[fixture address]" in text
@@ -405,6 +405,19 @@ def test_a_latch_reason_stops_the_fixture(made, tmp_path):
     assert refused(port) and lines == []
 
 
+def test_a_latch_that_lands_during_a_start_stops_the_fixture_after_it(made, tmp_path, monkeypatch):
+    host, told = made(), []
+    real = host_mod.write_evidence
+
+    def latch_mid_start(path, data):
+        host.stop_in_background("latch", told.append)
+        real(path, data)
+    monkeypatch.setattr(host_mod, "write_evidence", latch_mid_start)
+    port = start(host, tmp_path).ports["api"]
+    wait_until(lambda: host.state == "stopped")
+    assert refused(port) and told == []
+
+
 # ---- phases ----------------------------------------------------------------------------------------------------
 
 def test_phase_switches_and_clears(made, tmp_path):
@@ -438,3 +451,21 @@ def test_a_failed_rebind_stops_the_fixture(made, tmp_path):
         with pytest.raises(NetRefused) as caught:
             host.phase("")
     assert caught.value.reason == "net_port_busy" and host.state == "stopped"
+
+
+def test_a_failed_rebind_with_a_stuck_handler_is_unconfirmed(made, tmp_path, monkeypatch):
+    stuck = Stuck(monkeypatch)
+    monkeypatch.setattr(host_mod, "STOP_BOUND_S", 0.5)
+    port = free_port()
+    plan = dict(PLAN, services=[dict(PLAN["services"][0], port=port)],
+                phases=[{"name": "gone", "service": "api", "fault": "refuse"}])
+    host = made()
+    start(host, tmp_path, plan)
+    with stuck.hang(port), socket.socket() as taken:
+        host.phase("gone")
+        taken.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        taken.bind((LOOPBACK, port))
+        taken.listen()
+        with pytest.raises(NetRefused) as caught:
+            host.phase("")
+        assert caught.value.reason == "net_stop_unconfirmed" and host.state == "stop_unconfirmed"
