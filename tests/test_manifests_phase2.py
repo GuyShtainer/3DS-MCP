@@ -345,7 +345,7 @@ def test_the_probe_branch_adds_the_probe_flags_and_sources(tmp_path: Path) -> No
     assert "-D'MCPPROBE(" not in v["CFLAGS"]  # the two branches never both define MCPPROBE
     assert "-DTHREEDS_MCP_PROBE" in v["CFLAGS"]
     assert f"-include {root}/../debugprobe/include/mcpprobe.h" in v["CFLAGS"]  # absolute $(TOPDIR) path
-    assert v["SOURCES"] == "source core fsmatrix/core fsmatrix/ctr fsmatrix/probe ../debugprobe/core ../debugprobe/ctr"
+    assert v["SOURCES"] == "source core fsmatrix/core fsmatrix/ctr fsmatrix/probe ../debugprobe/core ../debugprobe/ctr third_party/quirc"
     assert "../debugprobe/include" in v["INCLUDES"] and "fsmatrix/core" in v["INCLUDES"] and "fsmatrix/probe" in v["INCLUDES"]
     for name in ("fsmatrix_core.c", "fsmatrix_ctr.c", "testapp_probe.c", "mcpprobe_core.c", "mcpprobe_ctr.c"):
         assert name in v["CFILES"].split()

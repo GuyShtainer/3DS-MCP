@@ -148,8 +148,13 @@ PROBE_MODE	:=	probe
 # mcpprobe_build_id is written by the $(BUILD) recipe below, not carried in a -D (the id exists only in that shell)
 BID_SUFFIX	:=	+probe
 BID_EXTRA	=	printf 'const char mcpprobe_build_id[] = "%s";\n' "$$id" >> $@/build_id.c.new;
+# NH-A3: the kit build alone asks for the microphone and camera services (app-kit.rsf)
+RSF		:=	app-kit.rsf
 SOURCES		+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/core $(DEBUGPROBE)/ctr
 INCLUDES	+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/include
+# NH-A3: the QR reader of "qr=1" (NOTICE.md)
+SOURCES		+=	third_party/quirc
+INCLUDES	+=	third_party/quirc
 # B2: the stdout/stderr tee to the debugger (debugprobe/ctr/mcpprobe_stdout.c) is OFF in the test app (0): its screen is a printf console
 # drawn every frame. `make MCPPROBE=1 MCPPROBE_STDOUT=1` turns it on for a hardware check of the forwarding tee.
 MCPPROBE_STDOUT	?=	0
@@ -244,6 +249,10 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CFILES		:=	$(filter-out test_%.c,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))) build_id.c
 ifneq ($(KITCMDS),1)
 CFILES		:=	$(filter-out kitrun.c kitcmd.c,$(CFILES))
+endif
+# NH-A3: the microphone meter ("mic=1") and the QR reader ("qr=1") are in the probe build alone
+ifneq ($(MCPPROBE),1)
+CFILES		:=	$(filter-out kitlevel.c kitmic.c kitgray.c kitqr.c,$(CFILES))
 endif
 ifneq ($(FIXTURE),1)
 CFILES		:=	$(filter-out fixture.c,$(CFILES))
@@ -390,6 +399,8 @@ main.o: CFLAGS += -fno-toplevel-reorder
 ifeq ($(MCPPROBE),1)
 # the debug hooks in main.c call this glue; main.c itself never includes it, so release has no trace of it
 main.o: CFLAGS += -include $(TOPDIR)/fsmatrix/probe/testapp_probe.h
+# vendored, unchanged: its warnings stay warnings
+quirc.o decode.o identify.o version_db.o: CFLAGS += -Wno-error
 endif
 ifeq ($(FSMATRIX),1)
 # the matrix-only build: the same hooks, resolved to the matrix and empty inlines (see the header)

@@ -52,6 +52,19 @@ int main(void) {
 		}
 		CHECK(mcp_kit_tone_seconds(NULL) == 0);
 	}
+	/* NH-A3: mic=1 and qr=1 are switches, not commands; every other value is refused */
+	{
+		static const struct { const char *arg; int bit; } ss[] = {
+			{"mic=1", MCP_KIT_SENSE_MIC}, {"qr=1", MCP_KIT_SENSE_QR}, {"mic=2", 0}, {"qr=2", 0}, {"mic=0", 0}, {"qr=0", 0},
+			{"mic=", 0}, {"qr=", 0}, {"mic", 0}, {"qr", 0}, {"mic=1x", 0}, {"mic=01", 0}, {"qr=11", 0}, {"mic= 1", 0},
+			{"Mic=1", 0}, {"QR=1", 0}, {"", 0}, {"tone_s=1", 0}, {"crash", 0}, {"plant=1", 0},
+		};
+		for (i = 0; i < sizeof(ss) / sizeof(ss[0]); i++) {
+			CHECK(mcp_kit_sense_arg(ss[i].arg) == ss[i].bit);
+		}
+		CHECK(mcp_kit_sense_arg(NULL) == 0);
+		CHECK(mcp_kit_from_arg("mic=1") == MCP_KIT_NONE && mcp_kit_from_arg("qr=1") == MCP_KIT_NONE);
+	}
 	CHECK(strcmp(mcp_kit_name(MCP_KIT_NONE), "") == 0 && strcmp(mcp_kit_name(MCP_KIT_COUNT), "") == 0);
 	/* F2: slot 0 follows the scripted input only, and the plant flips it */
 	CHECK(mcp_kit_slot0(0x123u, 0) == 0x123u && mcp_kit_slot0(0x123u, 1) == (0x123u ^ 0xA5A5A5A5u));
