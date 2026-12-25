@@ -25,6 +25,7 @@ from typing import Any, Final, NamedTuple
 import anyio
 import anyio.abc
 import anyio.from_thread
+import anyio.lowlevel
 
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.gdb.rsp import (
@@ -294,6 +295,7 @@ class _Waiter:
     reply: bytes | None = None
     stopped: bytes | None = None  # a stop reply arrived while a non-stop reply was expected
     error: BaseException | None = None
+    owed: bool = False  # counted in ``CatchSession._owed``: the request ended and its reply is still to come
 
 
 class CatchSession:
@@ -358,6 +360,7 @@ class CatchSession:
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
         self._send_lock = anyio.Lock()
         self._waiter: _Waiter | None = None
+        self._owed = 0  # replies still to come for requests that ended without them: dropped in order, never the next request's answer
         self._interrupt_sent = False
         self._deferred: list[bytes] = []
         self._interrupt_held = False  # K3: a hang snapshot holds the app on our interrupt, so its stack reads pass the fence
@@ -443,6 +446,7 @@ class CatchSession:
                 raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
             if self._reader_gone:
                 return await self._request_without_reader(packet, timeout)
+            await anyio.lowlevel.checkpoint_if_cancelled()  # a cancel that is already here owes no reply: nothing was sent
             waiter = self._waiter = _Waiter(expect)
             try:
                 await self._send(packet)
@@ -454,6 +458,9 @@ class CatchSession:
             except RspError as exc:
                 await self.lose(f"transport: {exc}")
                 raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
+            except anyio.get_cancelled_exc_class():
+                self._owe(waiter)  # also when the cancel came inside the send: one reply too many dropped ends UNKNOWN, one too few is wrong data
+                raise
             finally:
                 self._waiter = None
             if waiter.error is not None:
@@ -462,6 +469,13 @@ class CatchSession:
                 raise Failed(Reason.CATCH_STOPPED, "the app stopped while the request waited")  # K6-F: bytes went out, so FAILED, never REFUSED
             assert waiter.reply is not None  # noqa: S101
             return waiter.reply
+
+    def _owe(self, waiter: _Waiter) -> None:
+        """The request ends without its reply. Luma still answers it, in order (gdb/server.c GDB_DoPacket: one packet, one reply; the
+        stop came from its monitor thread), so the next reply that is no stop, ``O`` or ``F`` belongs to it. Counted once per request."""
+        if waiter.reply is None and not waiter.owed:
+            waiter.owed = True
+            self._owed += 1
 
     async def _request_without_reader(self, packet: str, timeout: float | None) -> bytes:
         """N2: the reader is gone (the server is shutting down), so nothing would wake a waiter: send and read the reply here."""
@@ -542,6 +556,10 @@ class CatchSession:
         if is_stop_reply(packet):
             await self._route_stop(packet)
             return
+        if self._owed:
+            self._owed -= 1
+            self.log.add("note", f"late reply {packet[:24]!r} dropped: its request had ended")
+            return
         waiter = self._waiter
         if waiter is not None and waiter.reply is None and waiter.stopped is None:
             if not reply_fits(waiter.expect, packet):  # N-K1-3: a reply of the wrong kind is a protocol break, the session's loss
@@ -570,6 +588,8 @@ class CatchSession:
             waiter.reply = reply  # the request that wanted a stop takes it and handles it
             await self._release(waiter)
             return
+        if waiter is not None:
+            self._owe(waiter)  # before any await: the reply may be the very next packet
         await self.on_stop(reply, from_reader=True)
         if waiter is not None and waiter.reply is None:
             waiter.stopped = reply
@@ -1375,6 +1395,8 @@ class CatchSession:
     async def _inline(self, packet: str) -> bytes:
         """A request made by the reader itself (it cannot wait on itself): send, then poll for the reply, logging any ``O``."""
         await self._send(packet)
+        late = self._owed  # replies of ended requests that come before ours
+        self._owed += 1  # ours, until it is here
         with anyio.fail_after(self._timeout):
             while True:
                 reply = await self.stream.poll_packet(self._timeout)
@@ -1383,6 +1405,13 @@ class CatchSession:
                 if reply[:1] == b"O" and len(reply) % 2 == 1:
                     with contextlib.suppress(RspError):
                         self.log.add("debug", parse_output(reply))
+                    continue
+                if is_stop_reply(reply) or (reply[:1] == b"F" and _is_hio_request(reply)):
+                    return reply  # no answer to any request: the caller cannot decode it
+                self._owed -= 1
+                if late:
+                    late -= 1
+                    self.log.add("note", f"late reply {reply[:24]!r} dropped: its request had ended")
                     continue
                 return reply
 
