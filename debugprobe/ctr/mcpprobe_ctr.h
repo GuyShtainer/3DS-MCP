@@ -4,6 +4,7 @@
 #ifndef MCPPROBE_CTR_H
 #define MCPPROBE_CTR_H
 
+#include <3ds.h>
 #include <stdint.h>
 
 #include "../core/mcpprobe_core.h"
@@ -37,6 +38,13 @@ int mcpprobe_snd_ctr_pending(void);
    (the time override must not move the probe's own jump detector) */
 void mcpprobe_override_ctr_params(mcpprobe_params *p);
 uint64_t mcpprobe_ctr_wall_ms(void);
+
+/* mcpprobe_sense_ctr.c (ABI 1.5): the senses state into the core's params (left NULL when MCPPROBE_SENSES is 0); real_sleep: the
+   probe's own APT hook saw the console sleep; hook / unhook: the probe's own cookie, past the wraps so it is not copied */
+void mcpprobe_sense_ctr_params(mcpprobe_params *p);
+void mcpprobe_sense_ctr_real_sleep(void);
+void mcpprobe_sense_ctr_hook(aptHookCookie *cookie, aptHookFn callback);
+void mcpprobe_sense_ctr_unhook(aptHookCookie *cookie);
 
 /* mcpprobe_stdout.c: stdout and stderr through svcOutputDebugString (MCPPROBE_STDOUT); no-ops when it is 0 */
 void mcpprobe_stdout_install(void);

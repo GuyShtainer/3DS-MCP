@@ -120,6 +120,7 @@ static void apt_cb(APT_HookType hook, void *param)
 		break;
 	case APTHOOK_ONSLEEP:
 		mcpprobe_core_apt_event(&g_core, MCPPROBE_APT_SLEEP);
+		mcpprobe_sense_ctr_real_sleep(); /* a hold in progress ends without telling the app twice */
 		break;
 	case APTHOOK_ONRESTORE:
 	case APTHOOK_ONWAKEUP:
@@ -188,6 +189,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	mcpprobe_ctr_fs_fill(&p.plat);
 	mcpprobe_override_ctr_params(&p);
 	mcpprobe_snd_ctr_params(&p);
+	mcpprobe_sense_ctr_params(&p);
 	p.lock.ctx = NULL;
 	p.lock.try_lock = l_try;
 	p.lock.unlock = l_unlock;
@@ -227,7 +229,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	}
 	g_core_id = core;
 	g_tprio = tprio;
-	aptHook(&g_cookie, apt_cb, NULL); /* registered from the main thread, before mcpprobe_start */
+	mcpprobe_sense_ctr_hook(&g_cookie, apt_cb); /* registered from the main thread, before mcpprobe_start */
 	g_hooked = 1;
 	g_inited = 1;
 	mcpprobe_stdout_install(); /* stdout and stderr to the debugger (no-op when MCPPROBE_STDOUT is 0) */
@@ -278,7 +280,7 @@ int mcpprobe_exit(void)
 	g_thread = NULL;
 	mcpprobe_core_finish(&g_core); /* the thread is gone: close an answer file it left open */
 	if (g_hooked) {
-		aptUnhook(&g_cookie);
+		mcpprobe_sense_ctr_unhook(&g_cookie);
 		g_hooked = 0;
 	}
 	mcpprobe_ctr_fs_close();

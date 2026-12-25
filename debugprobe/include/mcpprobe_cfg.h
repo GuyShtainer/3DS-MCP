@@ -51,6 +51,10 @@
 #ifndef MCPPROBE_STDOUT
 #define MCPPROBE_STDOUT 1 /* 1: mcpprobe_init sends stdout and stderr to the debugger (svcOutputDebugString, lines of 256 bytes at most) */
 #endif
+/* ABI 1.5 (lid, sleep and headset as the app sees them; cmd 14). */
+#ifndef MCPPROBE_SENSES
+#define MCPPROBE_SENSES 0 /* 1 = ctr/mcpprobe_sense_ctr.c compiles its wraps (the app's LDFLAGS then need the four --wrap flags named at its head); 0 = none, cmd 14 answers "unsupported" */
+#endif
 /* ABI 1.2 (helper v2 overrides and replay, KIT-PLAN 2.K9b). */
 #ifndef MCPPROBE_OVERRIDE
 #define MCPPROBE_OVERRIDE 1 /* 1 = the -Wl,--wrap overrides are compiled (the app's LDFLAGS then need every --wrap of INTEGRATION.md section 5b); 0 = none, cmds 8 and 9 answer "unsupported" */
@@ -87,6 +91,9 @@
 
 #if MCPPROBE_IDLE != 0 && MCPPROBE_IDLE != 1
 #error "MCPPROBE_IDLE must be 0 or 1"
+#endif
+#if MCPPROBE_SENSES != 0 && MCPPROBE_SENSES != 1
+#error "MCPPROBE_SENSES must be 0 or 1"
 #endif
 #if MCPPROBE_OVERRIDE != 0 && MCPPROBE_OVERRIDE != 1
 #error "MCPPROBE_OVERRIDE must be 0 or 1"
