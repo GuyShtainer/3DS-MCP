@@ -386,11 +386,21 @@ def _say(value: Any) -> str:
 
 
 def _override_values(value: Any) -> dict[str, Any]:
-    """``override``'s ``values``: the tool's own table and range check (``encode_override_values``), run at parse time."""
+    """``override``'s ``values``: the tool's own table and range check (``encode_override_values``), run at parse time;
+    ``mic_file`` and ``camera_file`` are absolute paths, as a ``sound`` or ``picture`` step's ``file`` is."""
     if type(value) is not dict:
         raise ParamError("must be a table of override values")
+    rest = dict(value)
+    for key, what in (("mic_file", "a sound file"), ("camera_file", "a picture file")):
+        if key not in rest:
+            continue
+        try:
+            _absolute_file(what)(rest.pop(key))
+        except ParamError as exc:
+            raise ParamError(f"{key} {exc}") from exc
     try:
-        encode_override_values(value)
+        if rest or not value:
+            encode_override_values(rest)
     except ValueError as exc:
         raise ParamError(str(exc)) from exc
     return dict(value)

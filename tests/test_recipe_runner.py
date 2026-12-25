@@ -536,3 +536,28 @@ def test_an_override_step_takes_the_lid_keys_and_a_typing_error_fails_at_check_t
     assert step.params["values"] == {"lid": "sleep", "lid_seconds": 10}
     with pytest.raises(RecipeError, match="unknown override lids"):
         recipe('lids = "sleep"')
+
+
+def test_an_override_step_names_the_feed_files_and_every_new_key_at_once() -> None:
+    """NH-A2C, ruling 2: ``mic_file``, ``camera_file`` and the lid keys parse; a typing error or a relative path fails when the
+    recipe is read; the emulator skips the step, names why and makes no call."""
+    from threeds_mcp.recipes.backend_emu import skip_unsupported
+    from threeds_mcp.recipes.schema import RecipeError, parse_recipe
+
+    head = MINI + '[[step]]\ndo = "override"\nvalues = { '
+    tail = ' }\n[[finally]]\ndo = "override_clear"\n'
+    every = 'mic_file = "/s/tone.wav", camera_file = "/s/card.png", lid = "closed", lid_seconds = 5, headset = "in"'
+    step = parse_recipe("mini", (head + every + tail).encode()).steps[-1]
+    assert step.params["values"] == {"mic_file": "/s/tone.wav", "camera_file": "/s/card.png", "lid": "closed", "lid_seconds": 5, "headset": "in"}
+    for values, match in (
+        ('camera_fil = "/s/card.png"', "unknown override camera_fil"),
+        ('camera_file = "card.png"', "camera_file must be an absolute path to a picture file"),
+        ("mic_file = 3", "mic_file must be a sound file"),
+        ("", "."),
+    ):
+        with pytest.raises(RecipeError, match=match):
+            parse_recipe("mini", (head + values + tail).encode())
+    plan = run_plan(head + 'camera_file = "/s/card.png"' + tail, "mini")
+    marked, skipped = skip_unsupported(plan)
+    item = next(s for s in marked.steps if s.step.do == "override")
+    assert item.step.id in skipped and item.calls == () and item.skipped == "not on the emulator"
