@@ -1,0 +1,80 @@
+# H1 and H2: the app's requests against the basic stub script, then the outage phase. A press starts one round of four
+# requests on the app's worker thread; the sleep lets the round end before it is judged.
+format = 1
+name = "net"
+revision = 1
+title = "Network: stub replies, then an outage"
+app = "netfix"
+title_id = "000400000F3DEA00"
+
+[build]
+expect = "none"
+
+[[step]]
+do = "net_fixture"
+script = "basic"
+
+[[step]]
+do = "launch"
+
+[[step]]
+do = "press"
+buttons = ["A"]
+
+[[step]]
+do = "sleep"
+seconds = 3
+
+[[step]]
+do = "expect_net"
+service = "api"
+route = "GET /ping"
+count = 1
+op = "ge"
+
+[[step]]
+do = "press"
+buttons = ["A"]
+
+[[step]]
+do = "sleep"
+seconds = 3
+
+[[step]]
+do = "expect_net"
+service = "api"
+route = "* /data"
+count = 2
+op = "eq"
+
+[[step]]
+do = "expect_net"
+service = "raw"
+exchange = "hello"
+count = 1
+op = "ge"
+
+[[step]]
+do = "expect_net"
+service = "echo"
+exchange = "hello"
+count = 1
+op = "ge"
+
+[[step]]
+do = "net_fixture"
+phase = "outage"
+
+[[step]]
+do = "press"
+buttons = ["A"]
+
+[[step]]
+do = "sleep"
+seconds = 3
+
+[[step]]
+do = "expect_net"
+service = "api"
+since = "last"
+faults_served = { op = "ge", value = 1 }

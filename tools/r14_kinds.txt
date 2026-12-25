@@ -7,3 +7,5 @@ plugin
 mod
 mem_*
 cheats
+net_fixture
+expect_net
