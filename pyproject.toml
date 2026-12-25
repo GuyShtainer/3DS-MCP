@@ -19,6 +19,9 @@ dependencies = ["mcp==2.3.*", "pyelftools==0.32"]
 [tool.setuptools.packages.find]
 include = ["threeds_mcp*"]
 
+[tool.setuptools.package-data]
+threeds_mcp = ["menubar/*.swift"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
