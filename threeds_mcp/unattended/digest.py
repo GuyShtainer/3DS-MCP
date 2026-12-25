@@ -14,6 +14,7 @@ import math
 import os
 import stat
 import tempfile
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
@@ -22,20 +23,24 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
-from threeds_mcp.run.transcript import NORUN_FILE, TRANSCRIPT
+from threeds_mcp.run.transcript import MAX_LINE_BYTES, NORUN_FILE, NORUN_MAX_BYTES, TRANSCRIPT
 from threeds_mcp.server.latchlog import HistoryUnreadable, read_history
 from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.unattended import policy as pol
-from threeds_mcp.unattended.park import HAND_STEPS
+from threeds_mcp.unattended.park import HAND_STEPS, read_park
 
 PARK_LOG = "park-log.jsonl"
 INSTALL_LOG = "unattended-installs.log"  # the name server/wiring.py gives it
 SENT_FILE = "digest-sent.json"
 MAX_TEXT = 600
+CUT_MARK = " ..."  # ends a text that was cut
 MAX_CODES = 3
 OTHERS = "others"  # an empty or unknown code, and every code after the first ``MAX_CODES``
 _REASON_CODES = frozenset(reason.value for reason in Reason)
 _STAMP = "%Y-%m-%dT%H:%M:%SZ"
+# The side log drops its older half when it is full: a file of this size may have been cut (``run.transcript``).
+_CUT_LOG_BYTES = NORUN_MAX_BYTES // 2 - MAX_LINE_BYTES
+_PAUSE_LINES, _PAUSE_S = 50, 0.001  # the guard's 60 Hz tick shares this process: let it run while a big file is read
 
 
 class Stopped(Exception):
@@ -45,12 +50,13 @@ class Stopped(Exception):
 @dataclass(frozen=True)
 class Counts:
     """What one console did in a span; ``None`` where the source could not be read. ``parks`` and ``refusals`` are
-    ``{code word: number}``."""
+    ``{code word: number}``. ``parked`` is the code word of the park that stands now, "" without one."""
 
     recoveries: int | None
     parks: Mapping[str, int] | None
     answers: int | None
     refusals: Mapping[str, int] | None
+    parked: str = ""
 
 
 def note_park(folder: Path, reason: str, since: float) -> None:
@@ -176,8 +182,14 @@ def _transcripts(folder: Path) -> list[Path]:
                 for e in entries if e.name == NORUN_FILE or e.is_dir(follow_symlinks=False)]
 
 
+def _cut_in_span(path: Path, first: float | None, since: float) -> bool:
+    """True when ``path`` is the side log, its first line is already inside the span and it is big enough to have been cut:
+    lines of the span may be gone. A young file that was never cut can be taken for one, which is the safe side."""
+    return path.name == NORUN_FILE and first is not None and first >= since and os.lstat(path).st_size >= _CUT_LOG_BYTES
+
+
 def _refusals(folder: Path, since: float, until: float, stopped: Callable[[], bool]) -> Mapping[str, int] | None:
-    """REFUSED lines by reason code, of the files changed since ``since``."""
+    """REFUSED lines by reason code, of the files changed since ``since``; None also when the side log lost lines of the span."""
     found: Counter[str] = Counter()
     try:
         for path in _transcripts(folder):
@@ -189,20 +201,33 @@ def _refusals(folder: Path, since: float, until: float, stopped: Callable[[], bo
                 continue
             if changed < since:
                 continue
-            found.update(_code(e.get("reason"), _REASON_CODES) for e in _lines(path)
-                         if e.get("class") == ResultClass.REFUSED.value and _within(_stamped(e.get("_t")), since, until))
+            for number, entry in enumerate(_lines(path)):
+                stamp = _stamped(entry.get("_t"))
+                if number == 0 and _cut_in_span(path, stamp, since):
+                    return None
+                if number % _PAUSE_LINES == _PAUSE_LINES - 1:
+                    time.sleep(_PAUSE_S)
+                if entry.get("class") == ResultClass.REFUSED.value and _within(stamp, since, until):
+                    found[_code(entry.get("reason"), _REASON_CODES)] += 1
     except OSError:
         return None
     return found
 
 
+def _parked(folder: Path) -> str:
+    """The code word of the park that stands for the console of ``folder``, "" without one."""
+    record = read_park(folder)
+    return "" if record is None else _code(record.reason, HAND_STEPS)
+
+
 def collect(folder: Path, since: float, until: float, stopped: Callable[[], bool] = lambda: False) -> Counts:
-    """What the console of state folder ``folder`` did with ``since <= t < until`` (epoch seconds). Reads only.
+    """What the console of state folder ``folder`` did with ``since <= t < until`` (epoch seconds), and whether it is parked
+    now. Reads only.
 
     ``stopped`` is asked between two files; when it says yes, ``Stopped`` is raised.
     """
     return Counts(_recoveries(folder, since, until), _parks(folder, since, until), _answers(folder, since, until),
-                  _refusals(folder, since, until, stopped))
+                  _refusals(folder, since, until, stopped), _parked(folder))
 
 
 def running_build(folder: Path) -> int | None:
@@ -233,6 +258,11 @@ def _coded(found: Mapping[str, int] | None, one: str, many: str) -> str:
 
 
 def _console(counts: Counts) -> str:
+    """One console's part. A park that stands comes first: it may have begun before the span."""
+    return f"parked now ({counts.parked}), {_counted(counts)}" if counts.parked else _counted(counts)
+
+
+def _counted(counts: Counts) -> str:
     if (counts.recoveries, counts.answers, counts.parks, counts.refusals) == (0, 0, {}, {}):
         return "nothing"
     return ", ".join((_number(counts.recoveries, "recovery", "recoveries"), _coded(counts.parks, "park", "parks"),
@@ -241,7 +271,8 @@ def _console(counts: Counts) -> str:
 
 def text(day: date, per_console: Mapping[str, Counts], policy: pol.Policy, builds: Mapping[str, int | None]) -> str:
     """The message of ``day``: a part per console, then the policy's end when it is near and the proof rows that passed
-    on another build than ``builds`` names (an unknown build says nothing). At most ``MAX_TEXT`` characters."""
+    on another build than ``builds`` names (an unknown build says nothing). At most ``MAX_TEXT`` characters; a longer text is
+    cut between two words and ends with ``CUT_MARK``."""
     parts = [f"{ident}: {_console(counts)}" for ident, counts in per_console.items()]
     if pol.warns(policy, day):
         days = pol.days_left(policy, day)
@@ -253,7 +284,11 @@ def text(day: date, per_console: Mapping[str, Counts], policy: pol.Policy, build
         other = pol.proofs_on_other_build(policy, build)
         if other:
             parts.append(f"proof rows of another build on {ident}: {', '.join(other)}")
-    return f"3ds-mcp daily: {'; '.join(parts)}"[:MAX_TEXT]
+    message = f"3ds-mcp daily: {'; '.join(parts)}"
+    if len(message) <= MAX_TEXT:
+        return message
+    # One character more than fits: a space there means the last word is whole.
+    return message[: MAX_TEXT - len(CUT_MARK) + 1].rsplit(" ", 1)[0].rstrip(",;") + CUT_MARK
 
 
 __all__ = ["INSTALL_LOG", "PARK_LOG", "SENT_FILE", "Counts", "Stopped", "collect", "note_park", "read_sent", "running_build",

@@ -156,7 +156,31 @@ def test_the_text_holds_code_words_and_counts_only(world):
     assert "1 park (others)" in message and "2 refusals (needs_human 1, others 1)" in message
     assert not any(private in message for private in PRIVATE), message
     many = {f"n{number}": evidence.collect() for number in range(20)}
-    assert len(digest.text(TODAY, many, world.policy, {})) == 600
+    cut = digest.text(TODAY, many, world.policy, {})
+    assert len(cut) <= 600 and cut.endswith(" ...")
+
+
+def test_more_refusals_than_the_side_log_keeps_are_not_known(world, monkeypatch):
+    """Red when what is left of a side log that lost lines of the span is counted as the whole."""
+    evidence = Evidence(world.folder("n1"))
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    padded = {"call_id": "x" * 60, "args": {"buttons": ["A"], "frames": 4}}
+    evidence.calls(evidence.now, [("REFUSED", "needs_human", padded)] * 5000)
+    assert "refusals not known" in said(world, evidence)
+
+
+def test_a_long_text_is_cut_between_words_and_says_so(world, monkeypatch):
+    """Red when the text is cut through a number or a code word, or without a sign."""
+    codes = {"park_file_unreadable": 1234, "module_update_open": 1234, "debugger_stopped": 1234}
+    refused = {"needs_human": 3702, "busy": 3702, "parked": 3702, digest.OTHERS: 3702}
+    counts = digest.Counts(1234, codes, 1234, refused, parked="park_file_unreadable")
+    many = {ident: counts for ident in ("n1", "o3", "n2")}
+    cut = digest.text(TODAY, many, world.policy, {})
+    monkeypatch.setattr(digest, "MAX_TEXT", 10_000)
+    whole = digest.text(TODAY, many, world.policy, {})
+    assert len(whole) > 600 >= len(cut) and cut.endswith(" ...")
+    kept = cut.removesuffix(" ...")
+    assert whole.startswith(kept) and whole[len(kept)] in " ,;"
 
 
 @pytest.fixture
@@ -302,6 +326,56 @@ def test_a_first_start_says_nothing_until_the_next_day(told, content):
     assert told.sends.phone == [] and marked(told) == (TODAY, moment(0, 14))
     look(told, moment(1, 8))
     assert told.sends.phone == [QUIET_DAY]
+
+
+def test_a_console_that_stays_parked_is_said_every_day(told):
+    """Red when only the parks that began in the span are told."""
+    folder = told.world.folder("n1")
+    write_park(folder, "debugger_stopped", clock=lambda: moment(0, 12))
+    digest.note_park(folder, "debugger_stopped", moment(0, 12))
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    serve(told, moment(1, 8))
+    for days in (1, 2, 3):
+        look(told, moment(days, 8), seconds=86400)
+    assert len(told.sends.phone) == 3
+    assert all("n1: parked now (debugger_stopped), " in message for message in told.sends.phone), told.sends.phone
+    assert told.sends.phone[1:] == ["3ds-mcp daily: n1: parked now (debugger_stopped), nothing; o3: nothing"] * 2
+
+
+def test_a_failed_digest_is_not_tried_again_in_the_quiet_hours(told):
+    """Red when only the first try asks for the quiet hours."""
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    tries = []
+    told.sends.during = lambda: tries.append(datetime.fromtimestamp(told.wall).hour)
+    told.sends.phone_fails = 99
+    serve(told, moment(1, 8))
+    for hours in range(24):  # 08:00 to 07:00 of the next day
+        look(told, moment(1, 8) + 3600 * hours, seconds=3600)
+    assert tries == list(range(8, 23))
+
+
+def test_a_mark_far_ahead_is_written_anew(told):
+    """Red when a mark of a wrong clock stops the daily message until that clock's day."""
+    digest.write_sent(told.parts.digest_folder(), TODAY + timedelta(days=800), moment(800, 8))
+    serve(told, moment(1, 9))
+    look(told, moment(1, 9))
+    assert told.sends.phone == [] and marked(told) == (TODAY + timedelta(days=1), moment(1, 9))
+    for days in (2, 3, 4):
+        look(told, moment(days, 9))
+    assert len(told.sends.phone) == 3
+
+
+def test_what_happens_after_the_clock_was_ahead_is_counted(told):
+    """Red when the next span starts at the wrong clock's second."""
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    serve(told, moment(1, 8))
+    for at in (moment(1, 8), moment(3, 12), moment(1, 13)):  # two days ahead for one look
+        look(told, at)
+    for days in (1, 2):
+        append_event(told.world.folder("n1"), {"t": moment(days, 14), "event": "clear", "by": "maint_recover"})
+    for days in (2, 3, 4):
+        look(told, moment(days, 8, 30), seconds=86400)
+    assert "n1: 2 recoveries," in told.sends.phone[-1], told.sends.phone
 
 
 def test_a_clock_set_back_waits_until_the_marked_day_has_passed(told):

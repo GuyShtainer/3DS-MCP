@@ -281,6 +281,7 @@ class Keeper:
         self._digest_telling: threading.Thread | None = None  # collects and sends, or sends again
         self._digest_again: _Again | None = None  # the last digest's message, until it is delivered
         self._digest_message = ""
+        self._digest_policy: Policy | None = None  # the policy the last digest was made with
         try:
             self._phone = list(parts.load().notify_command)
             self._policy_good = True
@@ -559,13 +560,13 @@ class Keeper:
 
         Due is looked at every ``POLICY_LOOK_S``. Reading and sending are on a thread of their own. The day's mark is on disk
         before the message goes out, so a crash loses one digest and never repeats one. A message that did not reach the
-        phone is tried again after ``NOTICE_AGAIN_S`` with the same text.
+        phone is tried again after ``NOTICE_AGAIN_S`` with the same text, but not in the quiet hours.
         """
         if self._digest_telling is not None and self._digest_telling.is_alive():
             return
         now = self.parts.sleep_clock()
         again = self._digest_again
-        if again is not None and again.take(now):
+        if again is not None and not self._digest_quiet() and again.take(now):
             self._start_digest(partial(self._send_digest, again))
             return
         if now < self._next_digest_look:
@@ -577,8 +578,17 @@ class Keeper:
             folders = {engine.console_id: self.parts.folder(engine.console_id) for engine in self.engine.all_engines()}
             self._start_digest(partial(self._make_digest, *due, folders))
 
+    def _digest_quiet(self) -> bool:
+        """True in the quiet hours of the policy the last digest was made with."""
+        policy = self._digest_policy
+        return policy is not None and in_quiet_hours(policy, datetime.fromtimestamp(self.parts.wall()))
+
     def _digest_due(self) -> tuple[Policy, date, float, int] | None:
-        """``(policy, today, since, until)`` when today's digest is due. With no readable mark, today is marked as said."""
+        """``(policy, today, since, until)`` when today's digest is due. With no readable mark, today is marked as said.
+
+        A mark whose ``until`` lies ahead was written by a wrong clock: it is written anew with this second, and its day is
+        kept when that is at most 7 days ahead, else it becomes today. Nothing is due at that look.
+        """
         try:
             policy = self.parts.load()
         except PolicyError:
@@ -597,6 +607,12 @@ class Keeper:
                 self._log_once(f"the mark of the daily digest could not be written (error {exc.errno})")
             return None
         day, since = sent
+        if since > until:
+            try:
+                write_sent(folder, day if (day - local.date()).days <= 7 else local.date(), until)
+            except OSError as exc:
+                self._log_once(f"the mark of the daily digest could not be written (error {exc.errno})")
+            return None
         if day >= local.date() or local.time() < policy.quiet_hours.end or in_quiet_hours(policy, local):
             return None
         self._phone = list(policy.notify_command)
@@ -626,7 +642,7 @@ class Keeper:
         except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, look again when due
             self._log_once(f"the daily digest could not be made ({type(exc).__name__})")
             return
-        self._digest_message = message
+        self._digest_message, self._digest_policy = message, policy
         again = self._digest_again = _Again(self.parts.sleep_clock())
         again.take(again.due)
         self._send_digest(again)
