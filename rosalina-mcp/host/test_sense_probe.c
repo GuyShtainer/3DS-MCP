@@ -317,8 +317,8 @@ typedef struct {
     int reverts;
 } Fake;
 
-static int f_read(void *c, uint32_t i, uint32_t *v) { *v = ((Fake *)c)->reg[i]; return 0; }
-static int f_write(void *c, uint32_t i, uint32_t v)
+int sense_io_read(void *c, uint32_t i, uint32_t *v) { *v = ((Fake *)c)->reg[i]; return 0; }
+int sense_io_write(void *c, uint32_t i, uint32_t v)
 {
     Fake *f = c;
     if (f->fail_write != 0u && --f->fail_write == 0u)
@@ -327,16 +327,16 @@ static int f_write(void *c, uint32_t i, uint32_t v)
     f->reg[i] = v;
     return 0;
 }
-static uint32_t f_ms(void *c) { return ((Fake *)c)->ms; }
-static void f_wait(void *c)
+uint32_t sense_io_ms(void *c) { return ((Fake *)c)->ms; }
+void sense_io_wait(void *c)
 {
     Fake *f = c;
     f->ms += 20u;
     if (f->reverts)
         f->reg[0] = 11u;
 }
-static int f_stop(void *c) { return ((Fake *)c)->ms >= ((Fake *)c)->stop_at; }
-static void f_line(void *c, const char *s)
+int sense_io_stop(void *c) { return ((Fake *)c)->ms >= ((Fake *)c)->stop_at; }
+void sense_io_line(void *c, const char *s)
 {
     Fake *f = c;
     SenseParsed p;
@@ -352,7 +352,6 @@ static void f_line(void *c, const char *s)
 
 static uint32_t fake_run(Fake *f, uint32_t regs, int rewrite_once)
 {
-    SenseHoldIo io = {f, f_read, f_write, f_ms, f_wait, f_stop, f_line};
     SenseHoldPlan p;
     uint32_t orig[SENSE_HOLD_REGS], r, k;
     memset(&p, 0, sizeof p);
@@ -369,9 +368,9 @@ static uint32_t fake_run(Fake *f, uint32_t regs, int rewrite_once)
     }
     p.phase[0].look_ms = 200u;
     p.phase[1].look_ms = 200u;
-    if (sense_hold_orig(&io, &p, orig) != 0)
+    if (sense_hold_orig(f, &p, orig) != 0)
         return 99u;
-    return sense_hold_run(&io, &p, orig);
+    return sense_hold_run(f, &p, orig);
 }
 
 static void hold_runs(void)

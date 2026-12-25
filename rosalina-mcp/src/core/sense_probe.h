@@ -161,21 +161,22 @@ typedef struct {
     int rewrite_once; /* write once more after the first change (the slider only) */
 } SenseHoldPlan;
 
-typedef struct {
-    void *ctx;
-    int (*read)(void *ctx, uint32_t i, uint32_t *v); /* 0 = read */
-    int (*write)(void *ctx, uint32_t i, uint32_t v); /* 0 = written */
-    uint32_t (*ms)(void *ctx);                       /* a millisecond clock */
-    void (*wait)(void *ctx);                         /* one look period (20 ms) */
-    int (*stop)(void *ctx);                          /* 1 = end now; the restore still runs */
-    void (*line)(void *ctx, const char *line);
-} SenseHoldIo;
+/* The console's side of a hold probe, fixed at link time (mcp_probe.c; the host test has its own), so the stack check
+ * follows every call. Built only with MCP_PROBE_SETSENSE. */
+#ifdef MCP_PROBE_SETSENSE
+int sense_io_read(void *ctx, uint32_t i, uint32_t *v); /* 0 = read */
+int sense_io_write(void *ctx, uint32_t i, uint32_t v); /* 0 = written */
+uint32_t sense_io_ms(void *ctx);                       /* a millisecond clock */
+void sense_io_wait(void *ctx);                         /* one look period (20 ms) */
+int sense_io_stop(void *ctx);                          /* 1 = end now; the restore still runs */
+void sense_io_line(void *ctx, const char *line);
+#endif
 
 /* Reads and logs the originals (`orig reg= value=`). 0 = all read; else nothing may be written. */
-int sense_hold_orig(const SenseHoldIo *io, const SenseHoldPlan *p, uint32_t orig[SENSE_HOLD_REGS]);
+int sense_hold_orig(void *ctx, const SenseHoldPlan *p, uint32_t orig[SENSE_HOLD_REGS]);
 /* Each phase: write, look, one verdict line per register (with phase=). Then ALWAYS the restore and `restored reg= orig=
  * now= ok=`, then `end stopped= write_failed= rewrites=`. Returns the registers that did not read back as before. */
-uint32_t sense_hold_run(const SenseHoldIo *io, const SenseHoldPlan *p, const uint32_t orig[SENSE_HOLD_REGS]);
+uint32_t sense_hold_run(void *ctx, const SenseHoldPlan *p, const uint32_t orig[SENSE_HOLD_REGS]);
 
 /* The five codec values in the write order 0/65, 0/66, 100/123, 0/116, 100/49. */
 /* percent 0 to 100, as Luma v13.4 SysConfigMenu_ApplyVolumeOverride computes it for a menu override */
