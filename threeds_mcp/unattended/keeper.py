@@ -43,6 +43,7 @@ from threeds_mcp.guard import (
     make_udp_sender,
 )
 from threeds_mcp.unattended import jobs, windowlock
+from threeds_mcp.unattended.digest import note_park
 from threeds_mcp.unattended.housekeeping import Housekeeping
 from threeds_mcp.unattended.notify import notify_once, retry_notice, send_message
 from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, write_park
@@ -265,6 +266,7 @@ class Keeper:
         self._parked: set[str] = set()  # latched consoles whose park is written
         self._telling: dict[str, threading.Thread] = {}
         self._again: dict[str, _Again] = {}  # parks whose phone message failed
+        self._parks_noted: set[tuple[str, str, float]] = set()  # ``(id, reason, since)`` already in the park log
         self._phone: list[str] = []  # the phone command of the last policy that could be read
         self._policy_good = False
         self._policy_again: _Again | None = None  # the message "the policy cannot be used" still to be delivered
@@ -462,6 +464,8 @@ class Keeper:
                 self._log_once(f"the park of {ident} could not be written (error {exc.errno})")
                 continue
             record = read_park(folder)
+            if record is not None:
+                self._note_park(folder, ident, record.reason, record.since)
             if record is not None and record.reason not in REPLACEABLE:
                 self._parked.discard(ident)  # it replaced ours: park again once it is cleared
             telling = self._telling.get(ident)
@@ -481,6 +485,17 @@ class Keeper:
             thread = self._telling[ident] = threading.Thread(target=self._tell, args=(folder, ident, again),
                                                              name="keeper-notify")  # fmt: skip
             thread.start()
+
+    def _note_park(self, folder: Path, ident: str, reason: str, since: float) -> None:
+        """One line in the console's park log for a park this keeper has not noted yet."""
+        if (ident, reason, since) in self._parks_noted:
+            return
+        try:
+            note_park(folder, reason, since)
+        except OSError as exc:
+            self._log_once(f"the park of {ident} could not be noted (error {exc.errno})")
+        else:
+            self._parks_noted.add((ident, reason, since))
 
     def _tell(self, folder: Path, ident: str, again: _Again | None = None) -> None:
         """The first message of a park, or with ``again`` one more try of a phone message that failed."""
