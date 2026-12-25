@@ -249,8 +249,6 @@ def test_a_line_that_is_not_of_the_jobs_form_is_dropped(change):
     assert jobs._parse_line(json.dumps({**GOOD_LINE, **change}).encode(), "disarm", "n1") is None
 
 
-
-
 # ---- the keeper's side -------------------------------------------------------------------------------------------------
 DEAD = {"pid": 2_000_000_000, "session_dir": "made-up", "since_wall": 1.0, "last_used_wall": 1.0}
 
@@ -449,7 +447,7 @@ def test_a_job_that_never_took_the_lock_is_tried_six_times(keeps):
     assert keeps.log().count("did not get through 6 times") == 1
 
 
-@pytest.mark.parametrize("outcome", ["done", "none", "latched", "lock_held"])
+@pytest.mark.parametrize("outcome", ["done", "none", "latched"])
 def test_a_disarm_that_is_through_is_not_run_again(keeps, outcome):
     """Red when that outcome counts as a try to repeat."""
     keeps.build()
@@ -463,6 +461,32 @@ def test_a_disarm_that_is_through_is_not_run_again(keeps, outcome):
     assert len(keeps.started) == 1
 
 
+def test_a_lock_held_for_a_moment_does_not_end_the_switch_off(keeps):
+    """The holder may be a command that switches nothing off. Red when ``lock_held`` ends the timer, or counts as a failed try."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.answers = [*(keeps.short("disarm", "lock_held") for _ in range(7)), keeps.short("disarm", "done")]
+    for _ in range(120):
+        keeps.look(60)
+    assert len(keeps.ran("disarm")) == 8
+
+
+def test_a_new_address_does_not_lose_the_switch_off(keeps, monkeypatch):
+    """The failed ``disarm`` emptied the lock file, so only the timer still knows. Red when a changed host drops it."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.answers = [keeps.short("disarm", "failed"), keeps.short("disarm", "done")]
+    keeps.look(600)
+    keeps.look()
+    member = keeps.keeper.engine.member("n1")
+    host, member.host = member.host, "192.0.2.77"
+    monkeypatch.setattr(keeps.keeper.engine.rules, "reachable", lambda ident, at: "")  # the list has the new address too
+    for _ in range(15):
+        keeps.look(60)
+    assert len(keeps.ran("disarm")) == 2
+    member.host = host
 
 
 def test_an_unproven_line_latches_the_console(keeps):
