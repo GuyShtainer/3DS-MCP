@@ -22,8 +22,10 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
-from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, using_console
+from threeds_mcp import consoles
+from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, state_dir, using_console
 from threeds_mcp.gdb.catchrecord import pid_alive
+from threeds_mcp.run.effects import LIVE_PREFIX, LIVE_SUFFIX
 from threeds_mcp.run.transcript import OPEN_MARKER, _safe_pid
 from threeds_mcp.runcli import lease
 from threeds_mcp.runcli.fence import RecipeRunnerFence
@@ -37,6 +39,7 @@ LOG = logging.getLogger("threeds_mcp.runcli")
 
 RUNNER_NAME = "3ds-mcp run"
 CODE_LETTERS = 4
+STIMULUS_TOOLS = frozenset({"n3ds_show_picture", "n3ds_play_sound"})  # each needs a consent the fence never passes
 CAUSES = frozenset({"claudecode", "tty", "console", "lock", "pin", "run_open", "guard", "latch", "lease_other", "calibration",
                     "plan", "lease_cap", "bind", "lease_short"})  # fmt: skip
 
@@ -112,24 +115,50 @@ def _open_run_pid(runs_root: Path) -> int | None:
 
 def _slot_for(dispatcher: Any, console: str | None) -> Any:
     slots = dispatcher.slots
-    if console is not None:
-        slot = slots.get(console)
-        if slot is None:
-            raise HwRefusal(2, "console", "that console id is not set up; run 3ds-mcp doctor")
-        return slot
-    if len(slots) > 1:
-        raise HwRefusal(2, "console", "several consoles are set up; name one with --console")
-    return dispatcher.primary
+    if console is None:
+        from threeds_mcp.server.slots import _switched_off  # noqa: PLC0415, PLC2701 - the slot builder's own "enabled = false" rule
+
+        known = [cid for cid in consoles.configured_ids() if not _switched_off(cid)]
+        first = slots.get(ONE_CONSOLE_ID)  # n1 is always a slot, set up or not
+        if ONE_CONSOLE_ID not in known and first is not None and not first.wiring.console.calibration.inert:
+            known.insert(0, ONE_CONSOLE_ID)
+        if len(known) > 1:
+            raise HwRefusal(2, "console", "several consoles are set up; name one with --console")
+        if not known:
+            return dispatcher.primary
+        console = known[0]
+    slot = slots.get(console)
+    if slot is None:
+        raise HwRefusal(2, "console", "that console id is not set up; run 3ds-mcp doctor")
+    return slot
 
 
-def _keep_recovered_effects(dispatcher: Any) -> int:
+def _dead_effect_pids() -> dict[tuple[str, str, str], int]:
+    """(console id, kind, title) to the pid of the server that left the record, read before ``build_wiring`` removes the files."""
+    pids: dict[tuple[str, str, str], int] = {}
+    for path in state_dir().glob(f"{LIVE_PREFIX}*{LIVE_SUFFIX}"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            console_id = path.name[len(LIVE_PREFIX) : -len(LIVE_SUFFIX)]
+            for entry in data["entries"]:
+                pids[console_id, str(entry["kind"]), str(entry["title"])] = int(entry.get("pid", data["server_pid"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # recover_at_start skips the same file
+    return pids
+
+
+def _keep_recovered_effects(dispatcher: Any, pids: Mapping[tuple[str, str, str], int]) -> int:
     """``build_wiring`` deleted a dead server's effects files and kept the entries in that slot's ledger; put each back so the next
-    server still sees it. Returns the count (never a title)."""
+    server still sees it, with the dead server's pid, so this runner's own close of the same kind and title never drops it.
+    Returns the count (never a title)."""
     count = 0
     for slot in dispatcher.slots.values():
         ledger = slot.wiring.effects
         for entry in list(getattr(ledger, "stale", ())):
-            ledger.open_entry(entry.console_id, entry.kind, entry.title)
+            row = {"kind": entry.kind, "title": entry.title, "pid": pids.get((entry.console_id, entry.kind, entry.title), 0)}
+            rows = ledger._read_entries(entry.console_id)  # noqa: SLF001 - the ledger has no call that keeps a row's owner
+            if row not in rows:
+                ledger._write_entries(entry.console_id, [*rows, row])  # noqa: SLF001
             count += 1
     return count
 
@@ -146,8 +175,10 @@ async def start_hardware(
     guard: Any,
     clock: Any,
     say: Callable[[str], None],
+    on_root: Callable[[Path], None] | None = None,
 ) -> HardwareStart:
-    """Steps 0 and 2-10 of the plan's section 2.3, in order. Raises ``HwRefusal``; anything raised after the build closes first."""
+    """Steps 0 and 2-10 of the plan's section 2.3, in order. Raises ``HwRefusal``; anything raised after the build closes first.
+    ``on_root`` gets the chosen console's runs folder as soon as it is known, before the lock and any guard call."""
     if "CLAUDECODE" in environ:
         raise HwRefusal(2, "claudecode", "this command is started by a person at a terminal, never from inside Claude Code")
     try:
@@ -159,14 +190,15 @@ async def start_hardware(
     from threeds_mcp.server.app import DirectNeutralSender, bare_neutral_for, direct_neutral  # noqa: PLC0415 - app pulls in the SDK
     from threeds_mcp.server.slots import build_slots  # noqa: PLC0415
 
+    dead_pids = _dead_effect_pids()
     dispatcher = build_slots(guard, neutral_factory=lambda cid: direct_neutral if cid == ONE_CONSOLE_ID else DirectNeutralSender(),
                              neutral_for=bare_neutral_for, identity=identity, fence=fence)  # fmt: skip
     started = HardwareStart(dispatcher, None, "", guard, fence, identity, [], 0.0, Path(), (), 0)
     try:
-        started.recovered_effects = _keep_recovered_effects(dispatcher)
+        started.recovered_effects = _keep_recovered_effects(dispatcher, dead_pids)
         if started.recovered_effects:
             say(f"{started.recovered_effects} effect record(s) from a dead server were kept for the next start")
-        await _admit(started, selected, inputs, console, take_over, bind_wait_s, guard, clock, say)
+        await _admit(started, selected, inputs, console, take_over, bind_wait_s, guard, clock, say, on_root)
     except BaseException:
         await started.close()
         raise
@@ -174,12 +206,15 @@ async def start_hardware(
 
 
 async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mapping[str, str], console: str | None, take_over: bool,
-                 bind_wait_s: float, guard: Any, clock: Any, say: Callable[[str], None]) -> None:
+                 bind_wait_s: float, guard: Any, clock: Any, say: Callable[[str], None],
+                 on_root: Callable[[Path], None] | None = None) -> None:
     """Steps 3-10: fills ``started`` in place and raises ``HwRefusal`` on the first problem."""
     slot = _slot_for(started.dispatcher, console)
     console_id = slot.console_id
     if slot.wiring.console.calibration.inert:
         raise HwRefusal(4, "console", "that console is not set up (no address or key); run 3ds-mcp doctor")
+    if on_root is not None:
+        on_root(console_state_dir(console_id) / "runs")
     holder = slot.gate.lock.acquire()
     if holder is not None:
         raise HwRefusal(4, "lock", f"the console is held by {_who(holder.pid)}: n3ds_release in that session, or wait for its idle release")
@@ -216,9 +251,14 @@ async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mappin
         plans = []
         for chosen in selected:
             try:
-                plans.append(plan_of(services, chosen.loaded, inputs))
+                plan = plan_of(services, chosen.loaded, inputs)
             except Refused as exc:
                 raise HwRefusal(2, "plan", f"a recipe cannot be planned: {exc.reason.value}") from exc
+            if STIMULUS_TOOLS & set(plan.tools_called):
+                raise HwRefusal(2, "plan", f"{chosen.label}: a picture or sound step needs a person's yes (n3ds_sitting_consent), which "
+                                           "this runner never gives; run this recipe with n3ds_recipe_start in a session, or leave "
+                                           "it out of the batch")
+            plans.append(plan)
         need_s = lease.batch_need_s(plans)
         if lease.over_cap(need_s):
             raise HwRefusal(4, "lease_cap", f"split the batch: one grant covers at most {lease.LEASE_MAX_MINUTES} min")
