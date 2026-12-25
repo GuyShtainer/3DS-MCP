@@ -154,7 +154,7 @@ def build_small_tools(
         """Switch unattended mode on or off: the keeper on this Mac that serves the console while nobody is there.
 
         It needs no console. A person may forbid agents this switch (in the menu bar icon); then go on with other work.
-        Off is refused while something plays. The first on needs the person's rules file: the person installs it, never
+        Off is refused while something plays or when the keeper does not answer. The first on needs the person's rules file: the person installs it, never
         an agent. A sub-agent does not call this; it asks its main agent. n3ds_status shows the setting, whether the
         keeper is wanted and who switched last.
         """

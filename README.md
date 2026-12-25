@@ -99,8 +99,8 @@ the network probe. Nothing was started.` The switch is tried in tests only; no p
 
 `3ds-mcp menubar` builds the icon on your Mac into the Applications folder in your home folder and opens it. It needs
 Apple's Command Line Tools (`xcode-select --install`), and you run it from the main checkout, not from a git worktree.
-After an update of the program, or when the icon stays a question mark, choose its Quit row and then run
-`3ds-mcp menubar`. macOS may hide the icon: System Settings, Menu Bar (*unverified*).
+After an update of the program, or when the icon stays a question mark for more than a minute, run `3ds-mcp menubar`
+again: it also restarts an icon that is already there. macOS may hide the icon: System Settings, Menu Bar (*unverified*).
 
 | Icon | It means |
 |---|---|
@@ -113,7 +113,8 @@ After an update of the program, or when the icon stays a question mark, choose i
 A filled controller does not say that a console is switched on: the icon cannot see that, and the menu says so
 (`Not checked: whether the console is on.`). The tick `Unattended mode` switches. The tick `Agents may use this switch`
 is set at first (allowed); untick it and an agent's `on` and `off` are refused. While it is allowed, an agent's `off` is
-still refused while something plays. `Quit this icon (the keeper goes on)` removes the icon and leaves the keeper as it
+still refused while something plays, and when the keeper does not answer, so that this is not known. Your own `off`, by
+click or command, always goes through: it also ends an `on` that is still starting. `Quit this icon (the keeper goes on)` removes the icon and leaves the keeper as it
 is. The icon does not open at login; if you want that, add the app by hand in System Settings, General, Login Items
 (*unverified*).
 
