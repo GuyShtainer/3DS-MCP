@@ -437,6 +437,18 @@ def test_d7_a_disarm_that_does_not_get_through_is_tried_six_times(keeps, outcome
     assert keeps.log().count("did not get through 6 times") == 1
 
 
+def test_a_job_that_never_took_the_lock_is_tried_six_times(keeps):
+    """It leaves the dead server's record as it was. Red when that record is read as new: the tries then start anew for ever."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.answers = [keeps.short("disarm", "not_started", during=lambda: None) for _ in range(20)]
+    for _ in range(150):
+        keeps.look(60)
+    assert len(keeps.ran("disarm")) == 6
+    assert keeps.log().count("did not get through 6 times") == 1
+
+
 @pytest.mark.parametrize("outcome", ["done", "none", "latched", "lock_held"])
 def test_a_disarm_that_is_through_is_not_run_again(keeps, outcome):
     """Red when that outcome counts as a try to repeat."""

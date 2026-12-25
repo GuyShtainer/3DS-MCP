@@ -214,9 +214,10 @@ class Housekeeping:
             elif line is not None and line["outcome"] == maint.SEEN and line["boot_count"] is not None:
                 self._seen(ident, folder, state.asked_park, line["boot_count"])
             return
-        # A job without a line was cut off and left its own record, which is not news. One that gave its line emptied the
-        # file or never held it: a record there now is a server's, and is read as new.
-        state.record = _lock_bytes(folder) if line is None else b""
+        # Not news: the record of a job that was cut off (it has no line), and the one that was there before a job that never
+        # took the lock. Any other record there now is a server's, and is read as new.
+        current = _lock_bytes(folder)
+        state.record = current if line is None or current == state.record else b""
         outcome = None if line is None else line["outcome"]
         if outcome == maint.UNPROVEN:  # the job could not write the latch; the engine holds it and writes it again
             member.set_latch("keeper: DISARM could not be proven", cls="other")
