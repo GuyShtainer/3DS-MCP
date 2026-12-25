@@ -34,7 +34,9 @@ HAND_STEPS: dict[str, str] = {
         "An app is open and the Mac cannot close it: press HOME, tap Close. If HOME does nothing, hold POWER until "
         "the console turns off, then turn it on."
     ),
-    "debugger_stopped": "Hold POWER until the console turns off, then turn it on.",
+    "debugger_stopped": (
+        "Hold POWER until the console turns off, then turn it on. If it is still parked 15 minutes later, do it once more."
+    ),
     # A module that waits for A does not start its link, so it looks silent too (plan §4.2).
     "console_silent": (
         "The console does not answer: check that it is on, charging, and that wireless is on in the HOME menu. If it "
