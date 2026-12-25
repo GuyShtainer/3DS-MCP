@@ -3,11 +3,12 @@
 """Pack the test app's ``.cia`` from a built ``.elf`` and ``.smdh``, and write its build record (UNATTENDED-PLAN 3.4).
 
   pack_testapp_cia.py [--tools DIR]
+  pack_testapp_cia.py --3dsx          only write the record of the built .3dsx (the build machine has no git)
 
 Nothing is compiled: the ``.elf`` and ``.smdh`` come from the build machine. ``--tools`` is the folder with ``makerom`` and
 ``bannertool``. The record holds the SHA-256 of the ``.cia``, and says ``dirty`` when the ELF's build id does not stand for
 the committed sources here. No option sets the commit, the id or "clean". Exit 0 when a record was written (clean or
-dirty), 1 when not. No absolute path is printed.
+dirty), 1 when not. No absolute path is printed. There is one record: the last run decides which file may be sent.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ TOOL_TIMEOUT_S = 120
 GIT_TIMEOUT_S = 60
 MAX_SMDH_BYTES = 1 << 20
 MAX_CIA_BYTES = 64 << 20
+MAX_3DSX_BYTES = 64 << 20
 _BUILD_ID = re.compile(r"([0-9a-f]{7,40})-([0-9]{8}T[0-9]{6}Z)(?:\+kit|\+probe|\+fsmatrix)?")
 
 
@@ -130,6 +132,55 @@ def _read(path: Path, limit: int) -> bytes:
         raise Failed(f"cannot read {APP_FOLDER}/{path.name} ({exc}): build it on the PC and pull the .elf and .smdh first") from None
 
 
+def _read_elf(app: Path, target: str) -> tuple[bytes, str]:
+    """The built ELF and its build id."""
+    elf = _read(app / f"{target}.elf", MAX_ELF_BYTES)
+    build_id = scan.elf_build_id(elf)
+    if not build_id:
+        raise Failed("the .elf carries no build id")
+    return elf, build_id
+
+
+def _record(commit: str, why_dirty: str | None, build_id: str, digest: str, target: str, elf: bytes) -> str:
+    return json.dumps({"commit": commit, "dirty": why_dirty is not None, "build_id": build_id, "sha256": digest,
+                       "elf": f"{APP_FOLDER}/{target}.elf", "elf_sha256": hashlib.sha256(elf).hexdigest()}) + "\n"
+
+
+def _report(kind: str, build_id: str, digest: str, commit: str, why_dirty: str | None) -> list[str]:
+    state = (f"clean: commit {commit[:12]}" if why_dirty is None
+             else f"DIRTY: {why_dirty}; an install with nobody at the window will be refused (c10_untracked)")
+    return [f"build id: {build_id}", f"{kind} SHA-256: {digest}", state]
+
+
+def record_3dsx(root: Path) -> list[str]:
+    """Write ``build-record.json`` for the built ``testapp/<TARGET>.3dsx`` under ``root``; return the lines to print.
+
+    The old record is removed first. ``Failed`` when nothing was written, also when the .3dsx does not hold the ELF's id."""
+    root = root.resolve()
+    app = root / APP_FOLDER
+    try:
+        target = read_makefile(app / "Makefile", app).values["TARGET"]
+    except InitRefused as exc:
+        raise Failed(f"{APP_FOLDER}/Makefile cannot be read ({exc})") from None
+    except KeyError:
+        raise Failed(f"{APP_FOLDER}/Makefile does not set TARGET") from None
+    record_path = root / scan.RECORD_NAME
+    try:
+        record_path.unlink(missing_ok=True)
+        elf, build_id = _read_elf(app, target)
+        data = _read(app / f"{target}.3dsx", MAX_3DSX_BYTES)
+        if not data.startswith(b"3DSX") or build_id.encode() + b"\0" not in data:
+            raise Failed("the .3dsx is not of the same build as the .elf: pull both again")
+        commit, why_dirty = judge(root, build_id)
+        digest = hashlib.sha256(data).hexdigest()
+        draft = record_path.with_suffix(".tmp")
+        draft.write_text(_record(commit, why_dirty, build_id, digest, target, elf), encoding="utf-8")
+        os.replace(draft, record_path)
+    except OSError as exc:
+        raise Failed(f"a file cannot be written ({exc.strerror or type(exc).__name__})") from None
+    return _report(".3dsx", build_id, digest, commit, why_dirty)
+
+
 def pack_cia(root: Path, tools: Path | None, pack: Callable) -> list[str]:
     """Pack ``testapp/<TARGET>.cia`` under ``root``, write ``build-record.json`` there, and return the lines to print.
 
@@ -145,11 +196,8 @@ def pack_cia(root: Path, tools: Path | None, pack: Callable) -> list[str]:
     except KeyError as exc:
         raise Failed(f"{APP_FOLDER}/Makefile does not set {exc.args[0]}") from None
     elf_path, smdh_path = app / f"{target}.elf", app / f"{target}.smdh"
-    elf = _read(elf_path, MAX_ELF_BYTES)
+    elf, build_id = _read_elf(app, target)
     _read(smdh_path, MAX_SMDH_BYTES)
-    build_id = scan.elf_build_id(elf)
-    if not build_id:
-        raise Failed("the .elf carries no build id")
     if build_id.endswith("+probe"):
         rsf = PROBE_RSF
     commit, why_dirty = judge(root, build_id)
@@ -175,28 +223,25 @@ def pack_cia(root: Path, tools: Path | None, pack: Callable) -> list[str]:
             if _read(elf_path, MAX_ELF_BYTES) != elf:
                 raise Failed("the .elf changed while it was packed: run it again")
             digest = hashlib.sha256(data).hexdigest()
-            record = {"commit": commit, "dirty": why_dirty is not None, "build_id": build_id, "sha256": digest,
-                      "elf": f"{APP_FOLDER}/{elf_path.name}", "elf_sha256": hashlib.sha256(elf).hexdigest()}
             os.replace(out, app / f"{target}.cia")
             draft = temp / scan.RECORD_NAME
-            draft.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            draft.write_text(_record(commit, why_dirty, build_id, digest, target, elf), encoding="utf-8")
             os.replace(draft, record_path)
     except OSError as exc:
         raise Failed(f"a file cannot be written ({exc.strerror or type(exc).__name__})") from None
-    state = (f"clean: commit {commit[:12]}" if why_dirty is None
-             else f"DIRTY: {why_dirty}; an install with nobody at the window will be refused (c10_untracked)")
-    return [f"build id: {build_id}", f".cia SHA-256: {digest}", state]
+    return _report(".cia", build_id, digest, commit, why_dirty)
 
 
 def main(argv: list[str] | None = None, *, root: Path = ROOT, pack: Callable = subprocess.run) -> int:
     """Run the script; 0 when a record was written, 1 when refused or failed."""
     parser = argparse.ArgumentParser(description="Pack the test app's .cia and write its build record.")
     parser.add_argument("--tools", type=Path, metavar="DIR", help="the folder with makerom and bannertool")
+    parser.add_argument("--3dsx", dest="homebrew", action="store_true", help="pack nothing: write the record of the built .3dsx")
     args = parser.parse_args(argv)
     try:
-        lines = pack_cia(Path(root), args.tools, pack)
+        lines = record_3dsx(Path(root)) if args.homebrew else pack_cia(Path(root), args.tools, pack)
     except Failed as exc:
-        print(f"not packed: {exc}", file=sys.stderr)
+        print(f"{'no record' if args.homebrew else 'not packed'}: {exc}", file=sys.stderr)
         return 1
     print("\n".join(lines))
     return 0
