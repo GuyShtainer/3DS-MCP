@@ -84,6 +84,16 @@ mcp_kit_cmd mcp_kit_from_arg(const char *arg) {
 	return MCP_KIT_NONE;
 }
 
+int mcp_kit_sense_arg(const char *arg) {
+	if (arg == NULL) {
+		return 0;
+	}
+	if (strcmp(arg, "mic=1") == 0) {
+		return MCP_KIT_SENSE_MIC;
+	}
+	return strcmp(arg, "qr=1") == 0 ? MCP_KIT_SENSE_QR : 0;
+}
+
 const char *mcp_kit_name(mcp_kit_cmd cmd) {
 	return ((int)cmd > 0 && (int)cmd < (int)MCP_KIT_COUNT) ? names[cmd] : "";
 }
