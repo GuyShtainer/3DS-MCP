@@ -161,7 +161,7 @@ async def test_a_put_through_the_gate_is_granted_or_not_granted(tools_for):
     text = await t.text("n3ds_put", local=str(t.source_file), path="/other/x.bin")
     assert text.startswith("REFUSED") and "not_granted" in text and "n3ds_grant_folder" in text and not seen
     await t.text("n3ds_put", local=str(t.source_file), path="/stuff/x.bin")
-    assert seen == [frames.T_FS_WRITE_BEGIN]  # the grant opened the wall: the console was asked (and said no, in this script)
+    assert seen == [frames.T_FS_STAT, frames.T_FS_WRITE_BEGIN]  # the grant opened the wall: the console was asked (and said no, in this script)
 
 
 async def test_a_new_top_level_folder_asks_for_the_grant(tools_for):
