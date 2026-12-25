@@ -30,8 +30,9 @@ from threeds_mcp.guard import (
     pid_is_alive,
 )
 from threeds_mcp.server.latchfiles import read_entries
+from threeds_mcp.stress.fence import NoTty, require_tty
 from threeds_mcp.unattended import keeper, windowlock
-from threeds_mcp.unattended.park import read_park, status_summary
+from threeds_mcp.unattended.park import HAND_STEPS, clear_park, read_park, status_summary
 from threeds_mcp.unattended.policy import Policy, PolicyError, days_left
 from threeds_mcp.unattended.refused import clear_refusal, note_refusal, read_refusal
 
@@ -49,6 +50,8 @@ POLL_S = 0.5
 EXAMPLE = "docs/user/unattended-policy.example.toml"
 NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
 FORBID_LINE = "delete the policy file to forbid it for good"
+QUESTION = "have you done this? y/N "
+LATCH_HINT = "open 3ds-mcp guard and press c"
 
 
 # --- what a command is made of ---------------------------------------------------
@@ -134,6 +137,9 @@ class Parts:
     sleep: Callable[[float], None] = field(default_factory=lambda: time.sleep)
     out: TextIO = field(default_factory=lambda: sys.stdout)
     root: Path = field(default_factory=lambda: Path(__file__).parents[2])  # the checkout this code runs from
+    fds: tuple[int, int] = (0, 1)  # stdin and stdout, both of which must be a terminal for `unpark`
+    isatty: Callable[[int], bool] = field(default_factory=lambda: os.isatty)
+    read_line: Callable[[], str] = field(default_factory=lambda: sys.stdin.readline)
 
     def say(self, line: str) -> None:
         print(line, file=self.out, flush=True)
@@ -432,3 +438,43 @@ def _wait_for_end(parts: Parts, sock: Path, pid: int | None) -> bool:
             return False
         parts.sleep(POLL_S)
     return True
+
+
+# --- unpark ----------------------------------------------------------------------
+
+
+def unpark(parts: Parts, ident: str) -> int:
+    """Show the park of console ``ident`` and, on a person's ``y``, remove that one. It never clears a latch.
+    0: removed, or there was none; 1: it stays; 2: no terminal."""
+    try:
+        require_tty(*parts.fds, isatty=parts.isatty)
+    except NoTty:
+        parts.say("unpark needs a terminal: a person answers it")
+        return 2
+    folder = console_state_dir(ident)
+    record = read_park(folder)
+    if record is None:
+        parts.say(f"{ident} is not parked")
+        return 0
+    parts.say(f"{ident} is parked: {record.reason}")
+    parts.say(HAND_STEPS[record.reason])
+    if record.reason == "latched_wait":
+        parts.say(f"this command never clears a latch and does not remove this park: {LATCH_HINT}")
+        return 1
+    parts.out.write(QUESTION)
+    parts.out.flush()
+    if parts.read_line().strip().lower() != "y":
+        parts.say(f"not cleared: the answer was not y; {ident} stays parked")
+        return 1
+    try:
+        cleared = clear_park(folder, only=record)
+    except OSError:
+        parts.say(f"not cleared: the folder of {ident} is held by another process; run it again")
+        return 1
+    if not cleared:
+        parts.say(f"not cleared: the park of {ident} changed while you were reading; run it again")
+        return 1
+    parts.say(f"{ident} is no longer parked")
+    if _latch_reason(folder) is not None:
+        parts.say(f"{ident} is still latched: this command never clears a latch; {LATCH_HINT}")
+    return 0

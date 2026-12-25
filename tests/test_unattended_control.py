@@ -6,6 +6,7 @@ No keeper starts here against a real folder: the autouse fixture makes every way
 import io
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -20,7 +21,7 @@ from tests.test_unattended_keeper import harness  # noqa: F401 - the fixture
 from threeds_mcp import cli
 from threeds_mcp.config import console_state_dir, guard_socket_path, state_dir
 from threeds_mcp.unattended import controlcmd, keeper, windowlock
-from threeds_mcp.unattended.park import HAND_STEPS, write_park
+from threeds_mcp.unattended.park import HAND_STEPS, read_park, write_park
 from threeds_mcp.unattended.policy import PolicyError
 from threeds_mcp.unattended.refused import note_refusal, read_refusal
 
@@ -542,3 +543,174 @@ def test_off_nothing_runs():
         windowlock.release(window)
         windowlock.release(waiting)
     assert said(made) == ["close the guard window, then run off again"]
+
+
+# ---- unpark ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def pty_fds():
+    master, slave = os.openpty()
+    yield slave, slave
+    os.close(master)
+    os.close(slave)
+
+
+def unpark_parts(fds, answer="y\n", before=None):
+    def read_line():
+        if before:
+            before()
+        return answer
+
+    return parts(fds=fds, read_line=read_line)
+
+
+def parked(reason="debugger_stopped", *, latch=False):
+    folder = console_state_dir("n1")
+    record = write_park(folder, reason)
+    if latch:
+        (folder / "latch.json").write_text(json.dumps({"reason": "made-up reason"}))
+    return folder, record
+
+
+def test_unpark_a_persons_yes(pty_fds):
+    """Red when `n` clears."""
+    folder, record = parked()
+    made = unpark_parts(pty_fds, "n\n")
+    assert controlcmd.unpark(made, "n1") == 1
+    assert said(made) == [
+        "n1 is parked: debugger_stopped",
+        HAND_STEPS["debugger_stopped"],
+        "have you done this? y/N not cleared: the answer was not y; n1 stays parked",
+    ]
+    assert read_park(folder) == record
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 0
+    assert said(made)[-1] == "have you done this? y/N n1 is no longer parked"
+    assert read_park(folder) is None
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 0
+    assert said(made) == ["n1 is not parked"]
+
+
+def test_unpark_latch_never(pty_fds):
+    """Red when the reason is not read."""
+    folder, _ = parked("latched_wait", latch=True)
+    before = [(folder / name).read_bytes() for name in ("parked.json", "latch.json")]
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 1
+    assert said(made)[-1] == ("this command never clears a latch and does not remove this park: "
+                              "open 3ds-mcp guard and press c")
+    assert [(folder / name).read_bytes() for name in ("parked.json", "latch.json")] == before
+
+
+def test_unpark_latch_stays_behind_another_park(pty_fds):
+    """Red when the latch goes with the park, or is not spoken of."""
+    folder, _ = parked(latch=True)
+    latch = (folder / "latch.json").read_bytes()
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 0
+    assert read_park(folder) is None and (folder / "latch.json").read_bytes() == latch
+    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; open 3ds-mcp guard and press c"
+
+
+def test_unpark_tty_no_terminal(pty_fds):
+    """Red when the check goes: a pipe says y."""
+    folder, record = parked()
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, b"y\n")
+        made = unpark_parts((read_end, pty_fds[1]))
+        assert controlcmd.unpark(made, "n1") == 2
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert said(made) == ["unpark needs a terminal: a person answers it"]
+    assert read_park(folder) == record
+
+
+def test_unpark_race_only_what_was_shown(pty_fds):
+    """Red when `only=` is dropped."""
+    folder, _ = parked()
+
+    def replace_park():
+        (folder / "parked.json").unlink()
+        write_park(folder, "app_open")
+
+    made = unpark_parts(pty_fds, before=replace_park)
+    assert controlcmd.unpark(made, "n1") == 1
+    assert said(made)[-1].endswith("not cleared: the park of n1 changed while you were reading; run it again")
+    assert read_park(folder).reason == "app_open"
+
+
+def test_unpark_folder_lock_held(pty_fds, monkeypatch):
+    """Red when a held folder lock ends the command with a traceback."""
+    folder, record = parked()
+
+    def held(*args, **kwargs):
+        raise OSError("made up")
+
+    monkeypatch.setattr(controlcmd, "clear_park", held)
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 1
+    assert said(made)[-1].endswith("not cleared: the folder of n1 is held by another process; run it again")
+    assert read_park(folder) == record
+
+
+def test_steps_hand_steps_can_be_typed():
+    """Red when a command named in a hand step is not in the parser."""
+    found = [words.split() for text in HAND_STEPS.values()
+             for words in re.findall(r"3ds-mcp((?: (?:--)?[a-z]+(?:-[a-z]+)*)+)", text)]
+    assert found
+    for words in found:
+        cli._build_parser().parse_args(words)
+
+
+# ---- the branches no row above reaches -------------------------------------------
+
+
+def test_a_start_way_that_fails_says_why(tmp_path):
+    """Red when a StartError ends a command with a traceback, or `off` goes on to signal after it."""
+
+    def fails(sentence):
+        def raise_it():
+            raise controlcmd.StartError(sentence)
+
+        return raise_it
+
+    way = FakeWay(on_start=fails("made up start sentence"))
+    made = parts(way=way, root=checkout(tmp_path), ask=lambda sock: None)
+    assert controlcmd.on(made) == 1
+    assert said(made) == ["made up start sentence"]
+    way.unwant = fails("made up unwant sentence")
+    made = parts(way=way, ask=lambda sock: a_keeper())  # os.kill raises here
+    assert controlcmd.off(made) == 1
+    assert said(made) == ["made up unwant sentence"]
+
+
+def test_a_keeper_with_no_readable_number():
+    """Red when a signal is sent to no number, or `off` says that it stopped."""
+    made = parts(ask=lambda sock: a_keeper(None))  # os.kill raises here
+    assert controlcmd.off(made) == 1
+    assert said(made) == ["the keeper answers but its process number cannot be read; it was not stopped"]
+    made = parts(ask=lambda sock: a_keeper(None))
+    assert controlcmd.status(made) == 0
+    assert said(made)[1] == "keeper: process not known"
+
+
+def test_off_waits_for_a_keeper_that_does_not_answer_yet():
+    """Red when a held keeper.lock with no answer counts as stopped."""
+    clock = FakeClock()
+    fd = windowlock.take(controlcmd.keeper_lock(guard_socket_path()))
+
+    def sleep(seconds):
+        nonlocal fd
+        clock.sleep(seconds)
+        if clock.now >= 2 and fd is not None:
+            windowlock.release(fd)
+            fd = None
+
+    made = parts(clock=clock, sleep=sleep, ask=lambda sock: None)
+    assert controlcmd.off(made) == 0
+    assert clock.now == 2
+    assert said(made) == ["the keeper has stopped", "delete the policy file to forbid it for good"]
