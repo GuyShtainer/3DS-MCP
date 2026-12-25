@@ -194,6 +194,8 @@ class FakeApp:
         self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False
         self.sense_status, self.lid_sleep = 0, False  # ABI 1.5: cmd 14's status word, and whether a closed lid with sleep is in force  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
+        self.mic_files: list[bytes] = []  # the mic- file each cmd 15 found
+        self.feed_status = 0  # ABI 1.6: cmd 15's status word
         self.write_rec = True  # a cmd 9 makes the app write its rec- file (a test sets False for an app that never finishes)
         self.build_id = "0123456789ab+probe"
         self.poll_ms = int(poll_s * 1000)
@@ -420,6 +422,14 @@ class FakeApp:
                 if arg & 0xC:
                     self.ovr_mask |= 0x200
             payload = struct.pack("<II", self.sense_status, self.ovr_mask)
+        elif cmd == 15:  # ABI 1.6: the microphone's file; answered with its size, then deleted by the app
+            name = f"mic-{cand.session:08x}-{cand.seq:08x}.bin"
+            self.mic_files.append(self.sd.names.get(name, b""))
+            self.commands.append((cmd, arg, b""))
+            self.ovr_seen = True
+            if self.feed_status == 0:
+                self.ovr_mask |= 0x400
+            payload = struct.pack("<II", self.feed_status, arg & 0x3FFFFFFF if self.feed_status == 0 else 0)
         data = response(cmd, result, self.nonce, cand.session, cand.seq, payload, self.app_ms(sample_t))
         # the answer file in chunks, the expiry checked before each
         self.sd.names[tmp] = b""
@@ -465,7 +475,7 @@ class FakeApp:
         return self.log_head - total, self.log_head, len(self.log), b"".join(lines)
 
     def _parse(self, raw: bytes, cand: Candidate) -> tuple[int, int, int, int, int] | None:
-        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (14 if self.minor >= 5 else 12 if self.minor >= 3 else 9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
+        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (15 if self.minor >= 6 else 14 if self.minor >= 5 else 12 if self.minor >= 3 else 9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
             return None
         if any(raw[0x34:0x3C] if raw[5] == 6 else raw[0x18:0x3C]) or zlib.crc32(raw[:0x3C]) & 0xFFFFFFFF != struct.unpack_from("<I", raw, 0x3C)[0]:
             return None
@@ -546,7 +556,7 @@ class FakeProbeFiles:
 
     async def put_new(self, path, data, *, time_cap_s, session, seq, proc8, on_sent=None):  # type: ignore[no-untyped-def]
         name = path.rsplit("/", 1)[-1]
-        kind = "go" if name.startswith("go-") else "scr" if name.startswith("scr-") else "req"
+        kind = "go" if name.startswith("go-") else "scr" if name.startswith(("scr-", "mic-")) else "req"
         if kind == "go":
             self.marker_calls.append(self.world.t)
         self._step(f"{kind}_stat", 0.02, name)

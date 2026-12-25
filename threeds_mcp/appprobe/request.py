@@ -23,10 +23,13 @@ CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD = range(6, 10)  # ABI 1
 CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, CMD_HASH_SCREENS = range(10, 13)  # ABI 1.3 only (K9c)
 CMD_SOUND = 13  # ABI 1.4 only (mcp-336): the sound tap
 CMD_SENSE = 14  # ABI 1.5 only: lid, sleep and headset as the app sees them
+CMD_FEED = 15  # ABI 1.6 only: a file as the app's microphone
 CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle", 6: "override", 7: "override_clear",
-             8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens", 13: "sound", 14: "sense"}
+             8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens", 13: "sound", 14: "sense",
+             15: "feed"}
 MIN_MINOR = {CMD_IDLE: 1, CMD_OVERRIDE: 2, CMD_OVERRIDE_CLEAR: 2, CMD_SCRIPT: 2, CMD_RECORD: 2,
-             CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3, CMD_SOUND: 4, CMD_SENSE: 5}  # the ABI minor a command needs
+             CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3, CMD_SOUND: 4, CMD_SENSE: 5,
+             CMD_FEED: 6}  # the ABI minor a command needs
 FIELD_OFF, FIELD_BYTES = 0x18, 28  # cmd 6's field block: bytes 0x18-0x33 (0x34-0x3B stay zero)
 RING_MAX_LAST = 4096  # the wire's bound on ``arg`` of cmd 10 and 11
 SCRIPT_MAX_FRAMES, RECORD_MAX_FRAMES = 36000, 36000  # the wire's bound on ``arg`` of cmd 8 and 9
@@ -101,6 +104,7 @@ ALLOWED_RESULTS = {
     CMD_HASH_SCREENS: frozenset({RESULT_OK}),
     CMD_SOUND: frozenset({RESULT_OK}),
     CMD_SENSE: frozenset({RESULT_OK}),
+    CMD_FEED: frozenset({RESULT_OK}),
 }
 
 
@@ -156,8 +160,11 @@ def validate_request(r: Request) -> None:
     elif r.cmd == CMD_SENSE:
         if not sense_arg_ok(r.arg):
             raise ValueError("sense arg is a lid in bits 0-1, a headset in bits 2-3 and, for a closed lid, seconds 1..120 in bits 8-15")
+    elif r.cmd == CMD_FEED:
+        if r.arg >> FEED_KIND_SHIFT not in (FEED_MIC, FEED_CAM):
+            raise ValueError("feed arg is a kind (1 microphone, 2 camera) in bits 30-31 and the file's bytes below")
     elif r.arg:
-        raise ValueError("arg is 0 except for hush, idle, script, record, dump, hash_screens, sound and sense")
+        raise ValueError("arg is 0 except for hush, idle, script, record, dump, hash_screens, sound, sense and feed")
     if r.cmd == CMD_OVERRIDE:
         if len(r.fields) != FIELD_BYTES:
             raise ValueError(f"override carries {FIELD_BYTES} field bytes")
@@ -482,6 +489,21 @@ def parse_override_payload(payload: bytes) -> OverridePayload:
     return OverridePayload(*struct.unpack("<II", payload))
 
 
+# --------------------------------------------------------------------------- the microphone feed's file (ABI 1.6)
+
+FEED_KIND_SHIFT, FEED_MIC, FEED_CAM = 30, 1, 2  # cmd 15's argument
+FEED_M_MIC = 0x400  # the bit a fed microphone adds to the override mask
+FEED_MAGIC, FEED_VERSION, FEED_HEADER_BYTES = b"MCPF", 1, 32
+MIC_RATE, MIC_MAX_S = 16364, 4
+MIC_SAMPLES_MAX = MIC_RATE * MIC_MAX_S
+MIC_FILE_MAX_BYTES = FEED_HEADER_BYTES + 2 * MIC_SAMPLES_MAX  # 130944
+
+
+def build_mic_file(rate: int, pcm: bytes) -> bytes:
+    """The ``mic-`` file: the 32-byte header and signed 16-bit little-endian mono samples."""
+    return struct.pack("<4sIIIII8x", FEED_MAGIC, FEED_VERSION, FEED_MIC, rate, len(pcm), crc32(pcm)) + pcm
+
+
 # --------------------------------------------------------------------------- the script and record files (ABI 1.2)
 
 SCRIPT_MAGIC, RECORD_MAGIC = b"MCPS", b"MCPT"
@@ -549,6 +571,12 @@ def script_name(session: int, seq: int) -> str:
     """``scr-<s>-<q>.bin``."""
     _check_u32_pair(session, seq)
     return f"scr-{session:08x}-{seq:08x}.bin"
+
+
+def mic_name(session: int, seq: int) -> str:
+    """The file a ``feed`` request names."""
+    _check_u32_pair(session, seq)
+    return f"mic-{session:08x}-{seq:08x}.bin"
 
 
 def record_name(session: int, seq: int) -> str:

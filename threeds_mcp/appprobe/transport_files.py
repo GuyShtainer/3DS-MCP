@@ -25,9 +25,11 @@ import anyio
 from threeds_mcp.appprobe.abi import REASON_BAD_REQUEST, ProbeDecodeError
 from threeds_mcp.appprobe.clock import ClockFit
 from threeds_mcp.appprobe.request import (
+    CMD_FEED,
     CMD_HELLO,
     CMD_NAMES,
     CMD_RECORD,
+    CMD_SCRIPT,
     CMD_STATE,
     Response,
     decode_response,
@@ -36,6 +38,7 @@ from threeds_mcp.appprobe.request import (
     record_name,
     request_name,
     response_name,
+    mic_name,
     script_name,
 )
 from threeds_mcp.files.service import FilesFailed, ProbeNameTaken
@@ -203,6 +206,8 @@ class _Marker:
     record_error: RecordError | None = None  # the transcript line of the marker's put_new failed (re-raised after the verdict)
 
 
+UPLOAD_NAMES = {CMD_SCRIPT: script_name, CMD_FEED: mic_name}  # the file a request of this command names
+
 NO_ANSWER_TEXT = {
     "hello": "no answer to the hello",
     "state": "no answer by E + S and after the final stat; a .tmp and an orphan rsp-<s>-<q>.bin may still appear in the "
@@ -216,6 +221,7 @@ NO_ANSWER_TEXT = {
     "override_clear": "no answer; the overrides may still be cleared late; send override_clear again to be sure",
     "script": "no answer; the script may still start late; send override_clear to stop it",
     "record": "no answer; a recording may still start late and write a rec- file",
+    "feed": "no answer; the feed may still be armed late; send override_clear to stop it",
     "dump_frames": "no answer; ask again (a late answer file is removed by the app's clean-up); a script's freeze may have ended",
     "dump_touches": "no answer; the dump only reads: ask again (a late answer file is removed by the app's clean-up)",
     "hash_screens": "no answer; the screen slots may or may not have changed: the next counters show hash_flags",
@@ -232,7 +238,7 @@ class FilesTransport:
         self.packets_marked = 0  # how many markers had their open packet sent (tests)
         self.note: Callable[[dict[str, Any]], None] | None = None  # the transcript line writer for a tidy's failure note (the service sets it)
         self._tidy_failures: dict[tuple[str, int, int], int] = {}  # failed delete attempts per carried key (dropped after TIDY_MAX_ATTEMPTS)
-        self._carried: dict[tuple[str, int, int], None] = {}  # (folder, session, seq) of the scr- files this process carried to a verdict, oldest first
+        self._carried: dict[tuple[str, int, int], str] = {}  # (folder, session, seq) -> name of the uploaded files this process carried to a verdict, oldest first
         self.writes = 0  # request and marker files this transport got onto the card, ever; a call that saw it grow has WRITTEN (review M1)
 
     # ---- session, time -----------------------------------------------------------------------------
@@ -245,7 +251,7 @@ class FilesTransport:
         """A new session (after PROBE_NAME_TAKEN); the next call must send a hello first."""
         self._session = secrets.randbelow(0xFFFFFFFF) + 1
         self._seq = 0
-        self._carried.clear()  # the old session's scr- files are never tidied (the fence names the current session only): do not keep them (A4-8)
+        self._carried.clear()  # the old session's uploads are never tidied (the fence names the current session only): do not keep them (A4-8)
         self._tidy_failures.clear()
         return self._session
 
@@ -262,7 +268,7 @@ class FilesTransport:
         self, link: AppLink, cmd: int, *, effect: Effect, answer_bytes: int, window_ms: float | None = None,
         screen: int = 0, eye: int = 0, arg: int = 0, no_answer_extra: str = "",
         before_marker: Callable[[float], None] | None = None, force_nonce: int | None = None, force_exp_past: bool = False,
-        fields: bytes = b"", script: bytes | None = None, tidy: bool = False,
+        fields: bytes = b"", upload: bytes | None = None, tidy: bool = False,
     ) -> Answer:  # fmt: skip
         """One request and its answer, or an exception: ``Refused`` (a taken ``req-`` name), ``ProbeFailed``,
         ``Unknown`` (a hello without an answer; a verdict that could not be finished; a files-layer UNKNOWN).
@@ -277,10 +283,10 @@ class FilesTransport:
         nothing else: the same ``put_new`` for both names, the same marker marking, the same ``E + S`` verdict. The
         expected end is FAILED ``PROBE_NO_ANSWER``; an answer would be a defect of the app (H10, H12).
 
-        ``fields`` is cmd 6's 28-byte block. ``script`` is a ``script`` request's file: it is put as ``scr-<s>-<q>.bin``
-        BEFORE the request (inert until the marker, like the request), so a request never names a file that is not there.
+        ``fields`` is cmd 6's 28-byte block. ``upload`` is the file a request names (a ``script``'s ``scr-<s>-<q>.bin``, a
+        ``feed``'s ``mic-<s>-<q>.bin``): it is put BEFORE the request (inert until the marker, like the request), so a request never names a file that is not there.
 
-        ``tidy`` (a ``state`` answer only: status, log, counters without a reset) deletes up to two finished ``scr-`` files of
+        ``tidy`` (a ``state`` answer only: status, log, counters without a reset) deletes up to two finished uploaded files of
         this process AFTER the answer is built (SDL-A3, plan A.3 S3): see :meth:`_tidy`. It never changes the call's result."""
         timing = self.timing()
         window = timing.window_ms(cmd) if window_ms is None else window_ms
@@ -302,17 +308,18 @@ class FilesTransport:
                                  arg=arg, screen=screen, eye=eye, fields=fields)  # fmt: skip
         if cmd == CMD_RECORD:
             self._ask_fence(link, session, seq)  # before any packet of this request: the ``rec-`` the app will write is then ours to delete (SDL-A5)
-        if script is not None:
-            await self._put_script(link, script, session, seq, timing)
+        sent = None if upload is None else UPLOAD_NAMES[cmd](session, seq)
+        if upload is not None:
+            await self._put_upload(link, sent, upload, session, seq, timing)
         try:
             await self._put_request(link, request, session, seq, timing)
         except ProbeFailed:
-            self._carry(link, script, session, seq)  # the request put failed: its scr- is inert and finished
+            self._carry(link, sent, session, seq)  # the request put failed: its scr- is inert and finished
             raise
         bracket = timing.bracket_s(window, answer_bytes)
         left = effect.time_left_s()
         if left < bracket + PRE_MARKER_SLACK_S:
-            self._carry(link, script, session, seq)  # nothing live was sent: the scr- stays inert
+            self._carry(link, sent, session, seq)  # nothing live was sent: the scr- stays inert
             raise ProbeFailed(
                 Reason.DEADLINE,
                 f"nothing live: only an inert req- was written ({name}); the gate has {left:.1f} s left and the verdict "
@@ -327,7 +334,7 @@ class FilesTransport:
             exp = 0 if cmd == CMD_HELLO else link.fit.expiry(expiry_ms, t_go)
         if exp == 0 and cmd != CMD_HELLO:
             link.fit.reset()
-            self._carry(link, script, session, seq)
+            self._carry(link, sent, session, seq)
             raise ProbeFailed(Reason.DEADLINE, f"nothing live: only an inert req- was written ({name}); the probe-clock expiry fell on 0, a fresh hello comes next")
         if before_marker is not None:
             before_marker(expiry_ms)  # synchronous and instant: the server time of t_go stays the one E was computed from
@@ -342,7 +349,7 @@ class FilesTransport:
                 raise marker.record_error from failed  # the missing transcript line wins: the gate latches it (m2, RECHECK Rm2)
             raise
         effect.clear()
-        self._carry(link, script, session, seq)  # a verdict was reached: the app is done with this request
+        self._carry(link, sent, session, seq)  # a verdict was reached: the app is done with this request
         if marker.record_error is not None:
             raise marker.record_error  # the verdict is reached and the mark is clear; the gate latches the missing transcript line (m2)
         if data is None:
@@ -357,13 +364,13 @@ class FilesTransport:
         return answer
 
     # ---- the tidy of finished scr- files (SDL-A3, plan A.3 S3) -----------------------------------------------------
-    def _carry(self, link: AppLink, script: bytes | None, session: int, seq: int) -> None:
-        """Remember a ``scr-`` this process put and carried to a verdict (or to a failure before its marker)."""
-        if script is not None:
-            self._carried[(link.folder, session, seq)] = None
+    def _carry(self, link: AppLink, name: str | None, session: int, seq: int) -> None:
+        """Remember an uploaded file this process put and carried to a verdict (or to a failure before its marker)."""
+        if name is not None:
+            self._carried[(link.folder, session, seq)] = name
 
     async def _tidy(self, link: AppLink, effect: Effect, *, current_seq: int) -> None:
-        """Delete at most ``TIDY_MAX_PER_CALL`` finished ``scr-`` files of this folder and the CURRENT session, oldest first.
+        """Delete at most ``TIDY_MAX_PER_CALL`` finished uploaded files of this folder and the CURRENT session, oldest first.
 
         Called only after a ``state`` answer was built, so no call that can still end REFUSED gets here. A delete starts only
         with ``TIDY_CAP_S + PRE_MARKER_SLACK_S`` of the gate's time left, so a slow delete cannot move the deadline. A failure
@@ -381,7 +388,8 @@ class FilesTransport:
                 break
             if folder != link.folder or session != self._session or seq == current_seq:
                 continue
-            path = f"{folder}/{script_name(session, seq)}"
+            name = self._carried[key]
+            path = f"{folder}/{name}"
             if probe_entry(path) is None:
                 del self._carried[key]  # no put line (or already removed): there is nothing to delete
                 continue
@@ -397,7 +405,7 @@ class FilesTransport:
                     tries = self._tidy_failures.get(key, 0) + 1
                     if tries < TIDY_MAX_ATTEMPTS:
                         self._tidy_failures[key] = tries
-                        self._carried[key] = None  # a failure to settle is asked again later, at the back of the line
+                        self._carried[key] = name  # a failure to settle is asked again later, at the back of the line
                     else:
                         self._tidy_failures.pop(key, None)
                         self._tidy_note({"event": "probe_tidy", "path": path, "phase": "given_up", "attempts": tries})
@@ -430,16 +438,16 @@ class FilesTransport:
         except Exception:  # noqa: BLE001 - the note is the least important line there is
             LOG.warning("probe tidy note could not be written: %s", entry, exc_info=True)
 
-    async def _put_script(self, link: AppLink, script: bytes, session: int, seq: int, timing: Timing) -> None:
-        path = f"{link.folder}/{script_name(session, seq)}"
+    async def _put_upload(self, link: AppLink, name: str, data: bytes, session: int, seq: int, timing: Timing) -> None:
+        path = f"{link.folder}/{name}"
         try:
-            await self.files.put_new(path, script, time_cap_s=timing.transfer_s(2 * len(script)), session=session, seq=seq, proc8=_proc8(link))
+            await self.files.put_new(path, data, time_cap_s=timing.transfer_s(2 * len(data)), session=session, seq=seq, proc8=_proc8(link))
             self.writes += 1
         except ProbeNameTaken:
             self.renew_session()
             raise Refused(Reason.PROBE_NAME_TAKEN, f"{path} already exists; the session was renewed, call again") from None
         except FilesFailed as exc:
-            raise ProbeFailed(exc.reason, f"{exc.text}; at most an inert scr- exists (the name is never reused)") from exc
+            raise ProbeFailed(exc.reason, f"{exc.text}; at most an inert {name[:4]} exists (the name is never reused)") from exc
 
     async def _put_request(self, link: AppLink, request: bytes, session: int, seq: int, timing: Timing) -> None:
         path = f"{link.folder}/{request_name(session, seq)}"

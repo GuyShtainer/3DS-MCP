@@ -79,7 +79,7 @@ def test_decode_request_rejects_like_the_app():
     bad = [
         good[:63], good + b"\0", b"MCPX" + good[4:],
         fix_crc(good[:4] + b"\x02" + good[5:]),  # version 2
-        fix_crc(good[:5] + b"\x0f" + good[6:]),  # cmd 15 (14 is sense since ABI 1.5)
+        fix_crc(good[:5] + b"\x10" + good[6:]),  # cmd 16 (15 is feed since ABI 1.6)
         fix_crc(good[:0x20] + b"\x01" + good[0x21:]),  # nonzero padding
         good[:0x10] + b"\x09" + good[0x11:],  # CRC no longer matches
         good[:0x3C] + b"\0\0\0\0",
@@ -259,7 +259,7 @@ def test_the_allowed_result_sets_are_exactly_the_plan_4_8_ones():
         rq.CMD_HELLO: {0}, rq.CMD_STATE: {0}, rq.CMD_RESET: {0}, rq.CMD_HUSH: {5}, rq.CMD_FRAME: {0, 1, 2, 3, 4}, rq.CMD_IDLE: {0},
         rq.CMD_OVERRIDE: {0}, rq.CMD_OVERRIDE_CLEAR: {0}, rq.CMD_SCRIPT: {0}, rq.CMD_RECORD: {0},
         rq.CMD_DUMP_FRAMES: {0}, rq.CMD_DUMP_TOUCHES: {0}, rq.CMD_HASH_SCREENS: {0}, rq.CMD_SOUND: {0},
-        rq.CMD_SENSE: {0},
+        rq.CMD_SENSE: {0}, rq.CMD_FEED: {0},
     }
     for cmd, allowed in rq.ALLOWED_RESULTS.items():
         for result in allowed:
@@ -379,3 +379,12 @@ def test_sense_request_golden():
     assert (req.cmd, req.nonce, req.seq, req.arg) == (rq.CMD_SENSE, NONCE, 4, 0x0A0A)
     assert rq.encode_request(rq.CMD_SENSE, nonce=NONCE, session=req.session, seq=4, arg=0x0A0A) == raw
     assert rq.MIN_MINOR[rq.CMD_SENSE] == 5 and rq.ALLOWED_RESULTS[rq.CMD_SENSE] == {rq.RESULT_OK}
+
+
+def test_feed_request_and_mic_file_goldens():  # the same bytes the C helper is tested against
+    raw, file = golden("request-feed.hex"), golden("feed-mic.hex")
+    req = rq.decode_request(raw)
+    assert (req.cmd, req.arg) == (rq.CMD_FEED, rq.FEED_MIC << rq.FEED_KIND_SHIFT | len(file))
+    assert rq.encode_request(rq.CMD_FEED, nonce=req.nonce, session=req.session, seq=req.seq, arg=req.arg) == raw
+    assert rq.build_mic_file(rq.MIC_RATE, struct.pack("<4h", 0, 1000, -1000, 32767)) == file
+    assert rq.MIN_MINOR[rq.CMD_FEED] == 6
