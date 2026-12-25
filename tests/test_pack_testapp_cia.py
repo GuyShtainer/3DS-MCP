@@ -68,7 +68,7 @@ class Repo:
         self.root = root
         self.app = root / "testapp"
         self.app.mkdir(parents=True)
-        for name in ("Makefile", "app.rsf", "banner.png", "banner.wav"):
+        for name in ("Makefile", "app.rsf", "app-kit.rsf", "banner.png", "banner.wav"):
             shutil.copyfile(CHECKOUT / "testapp" / name, self.app / name)
         (root / "debugprobe").mkdir()
         (root / "debugprobe" / "probe.c").write_text("int probe;\n")
@@ -164,6 +164,8 @@ def test_p1_a_clean_pack_writes_the_sum_of_the_cia(repo, capsys, suffix):
     assert out.splitlines() == [f"build id: {build_id}", f".cia SHA-256: {hashlib.sha256(cia).hexdigest()}",
                                 f"clean: commit {repo.head()[:12]}"]
     assert [Path(argv[0]).name for argv, _ in fake.calls] == ["bannertool", "makerom"]
+    makerom = fake.calls[1][0]  # a +probe build gets the Makefile's MCPPROBE=1 permissions
+    assert makerom[makerom.index("-rsf") + 1] == ("app-kit.rsf" if suffix == "+probe" else "app.rsf")
     for _argv, kwargs in fake.calls:
         assert kwargs["cwd"] == repo.app.resolve() and kwargs["stdin"] is subprocess.DEVNULL and kwargs["timeout"] == 120
         assert kwargs["capture_output"] is True and "shell" not in kwargs

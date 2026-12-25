@@ -1,5 +1,5 @@
 # NH-A3: the permissions of the kit build (MCPPROBE=1) alone: app.rsf plus more services and system calls. The release build
-# uses app.rsf, and tools/pack_testapp_cia.py does too, so pack a kit .cia with `make cia MCPPROBE=1`.
+# uses app.rsf. `make cia MCPPROBE=1` and tools/pack_testapp_cia.py (for a build id that ends in +probe) use this file.
 BasicInfo:
   Title                   : "$(APP_TITLE)"
   ProductCode             : "$(APP_PRODUCT_CODE)"

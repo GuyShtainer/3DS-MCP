@@ -162,6 +162,8 @@ ifneq ($(filter-out 0 1,$(MCPPROBE_STDOUT)),)
 $(error MCPPROBE_STDOUT must be 0 or 1)
 endif
 CFLAGS		+=	-DMCPPROBE_STDOUT=$(MCPPROBE_STDOUT)
+# NOHANDS-PLAN A1 and A2: the lid, sleep and headset the app sees, and a microphone fed from a file (131072 bytes hold 4 s)
+CFLAGS		+=	-DMCPPROBE_SENSES=1 -DMCPPROBE_MIC_FEED_BYTES=131072
 CFLAGS		+=	-DTHREEDS_MCP_PROBE -include $(TOPDIR)/$(DEBUGPROBE)/include/mcpprobe.h
 endif
 
@@ -224,6 +226,10 @@ ifeq ($(MCPPROBE),1)
 # K9b: the input / time overrides (debugprobe/ctr/mcpprobe_override_ctr.c). Every flag needs its __wrap_ definition.
 LDFLAGS	+=	$(foreach s,hidScanInput hidKeysHeld hidKeysDown hidKeysUp hidTouchRead hidCircleRead hidAccelRead \
 		hidGyroRead HIDUSER_GetSoundVolume CFGU_GetSystemLanguage CFGU_SecureInfoGetRegion osGetTime time,-Wl,--wrap=$(s))
+# NOHANDS-PLAN A1 (debugprobe/ctr/mcpprobe_sense_ctr.c) and A2 (debugprobe/ctr/mcpprobe_feed_ctr.c)
+LDFLAGS	+=	$(foreach s,PTMU_GetShellState aptHook aptUnhook aptMainLoop,-Wl,--wrap=$(s))
+LDFLAGS	+=	$(foreach s,micInit micExit MICU_StartSampling MICU_StopSampling MICU_IsSampling MICU_AdjustSampling \
+		micGetLastSampleOffset,-Wl,--wrap=$(s))
 endif
 
 LIBS	:= -lctru -lm

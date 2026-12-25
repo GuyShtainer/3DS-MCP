@@ -58,6 +58,7 @@
 #define LAST_LINE_ROW 28
 #define MIC_ROW 22       // NH-A3: under the edge counters, above the getters (rows 26 to 28)
 #define QR_ROW 23
+#define LID_ROW 24
 #define SENSE_LINE_MAX (MCP_QR_TEXT_MAX + 8u)   // the longest: "qr=" and the text
 #define PLANT_X 150u
 #define PLANT_Y 100u
@@ -468,6 +469,30 @@ static uint64_t kit_now_ms(void) {
 // S4: once a second, one line with each overridden getter, on the bottom screen and in kit.log.
 static uint64_t g_getters_next_ms;
 static char g_getters_line[96];
+#ifdef THREEDS_MCP_PROBE
+// NOHANDS-PLAN A1: what the app sees of the lid, the headset and its sleep and wake hooks. The hook runs inside aptMainLoop, so it only counts.
+static aptHookCookie g_apt_cookie;
+static unsigned g_sleep_hooks, g_wake_hooks;
+static int g_ptmu_ok;
+static char g_lid_line[48];
+static void kit_apt_hook(APT_HookType hook, void *param) {
+	(void)param;
+	if (hook == APTHOOK_ONSLEEP) {
+		g_sleep_hooks++;
+	} else if (hook == APTHOOK_ONWAKEUP) {
+		g_wake_hooks++;
+	}
+}
+static void kit_lid_line(void) {
+	u8 open = 0;
+	int lid = -1;   // 1 open, 0 closed, -1 not known (no ptm:u)
+	if (g_ptmu_ok && R_SUCCEEDED(PTMU_GetShellState(&open))) {
+		lid = open != 0;
+	}
+	snprintf(g_lid_line, sizeof(g_lid_line), "lid=%d head=%d slept=%u woke=%u", lid, mcpprobe_get_headset() ? 1 : 0,
+	         g_sleep_hooks, g_wake_hooks);
+}
+#endif
 static void kit_getters_line(uint64_t now) {
 	accelVector a = {0, 0, 0};
 	angularRate g = {0, 0, 0};
@@ -491,9 +516,16 @@ static void kit_getters_line(uint64_t now) {
 	snprintf(g_getters_line, sizeof(g_getters_line), "get a=%d,%d,%d g=%d,%d,%d s3d=%.2f v=%u l=%u r=%u t=%lu",
 	         a.x, a.y, a.z, g.x, g.y, g.z, (double)s3d, (unsigned)vol, (unsigned)lang,
 	         (unsigned)reg, (unsigned long)time(NULL));
+#ifdef THREEDS_MCP_PROBE
+	kit_lid_line();
+#endif
 	fp = fopen(KIT_LOG, "ab");
 	if (fp != NULL) {
+#ifdef THREEDS_MCP_PROBE
+		fprintf(fp, "%s %s\n", g_getters_line, g_lid_line);
+#else
 		fprintf(fp, "%s\n", g_getters_line);
+#endif
 		fclose(fp);
 	}
 }
@@ -526,6 +558,8 @@ void kit_init(int argc, char **argv) {
 			g_seed_flag = 1;
 		}
 	}
+	g_ptmu_ok = R_SUCCEEDED(ptmuInit());
+	aptHook(&g_apt_cookie, kit_apt_hook, NULL);
 	kit_sense_start(kit_now_ms());
 #endif
 	kit_run(first);
@@ -589,6 +623,9 @@ void kit_draw_bottom(void) {
 	if (g_qr_line[0] != '\0') {
 		printf("\x1b[%d;1H%.39s\x1b[K", QR_ROW, g_qr_line);
 	}
+	if (g_lid_line[0] != '\0') {
+		printf("\x1b[%d;1H%.39s\x1b[K", LID_ROW, g_lid_line);
+	}
 #endif
 	if (g_last_line[0] != '\0') {   // HK1-7: the app's last kit log line, one row at the bottom (the bottom console is selected)
 		printf("\x1b[%d;1Hkit: %.35s\x1b[K", LAST_LINE_ROW, g_last_line);
@@ -614,6 +651,11 @@ void kit_exit(void) {
 #ifdef THREEDS_MCP_PROBE
 	kitmic_stop();
 	kitqr_stop();
+	aptUnhook(&g_apt_cookie);
+	if (g_ptmu_ok) {
+		ptmuExit();
+		g_ptmu_ok = 0;
+	}
 #endif
 	if (g_listen_fd >= 0) {
 		close(g_listen_fd);

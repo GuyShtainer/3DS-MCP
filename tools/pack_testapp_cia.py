@@ -35,6 +35,7 @@ from threeds_mcp.testapp import TEST_APP_TITLE_ID  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_FOLDER = "testapp"
+PROBE_RSF = "app-kit.rsf"  # the Makefile's choice for MCPPROBE=1: a +probe build asks for more services than app.rsf gives
 SOURCE_FOLDERS = ("testapp", "debugprobe")  # debugprobe too: a +probe build compiles it
 TOOL_FOLDERS = ("../../tools/bin", "../../../../../tools/bin")  # the main checkout's, then a lane worktree's
 TOOL_NAMES = ("makerom", "bannertool")
@@ -149,6 +150,8 @@ def pack_cia(root: Path, tools: Path | None, pack: Callable) -> list[str]:
     build_id = scan.elf_build_id(elf)
     if not build_id:
         raise Failed("the .elf carries no build id")
+    if build_id.endswith("+probe"):
+        rsf = PROBE_RSF
     commit, why_dirty = judge(root, build_id)
     tools = tools.resolve() if tools is not None else default_tools(root)
     record_path = root / scan.RECORD_NAME
