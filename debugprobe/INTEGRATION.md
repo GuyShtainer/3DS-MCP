@@ -153,6 +153,11 @@ call to a libctru function goes to the probe's `__wrap_<name>`, which answers fr
   HIDUSER_GetSoundVolume CFGU_GetSystemLanguage CFGU_SecureInfoGetRegion osGetTime time`, each as `-Wl,--wrap=<name>` in
   `LDFLAGS` (the test app's Makefile shows it). `hidScanInput` is wrapped too: the script and the recording advance by one
   frame at each call.
+- **Lid, sleep and headset** (ABI 1.5, cmd 14; off by default): build with `-DMCPPROBE_SENSES=1` and add four more flags in the
+  same `LDFLAGS` line: `-Wl,--wrap=PTMU_GetShellState -Wl,--wrap=aptHook -Wl,--wrap=aptUnhook -Wl,--wrap=aptMainLoop`. An app
+  that already wraps `aptMainLoop` itself has to chain the two. An app that wants the headset overridable calls
+  `mcpprobe_get_headset()` instead of the inline `osIsHeadsetConnected()`. With the switch 0 nothing changes in the link line and
+  cmd 14 answers "unsupported". The console itself never sleeps: only the app is told (limits: `ABI.md`).
 - **3D slider** (`osGet3DSliderState`) is `static inline` in libctru and cannot be wrapped. An app that wants it overridden
   calls `mcpprobe_get_3d_slider()` instead (it returns the real value when none is set).
 - **Not overridden**: values the app reads straight from the HID shared memory or from a service the list above does not

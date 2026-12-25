@@ -1,4 +1,4 @@
-# debugprobe ABI 1.4
+# debugprobe ABI 1.5
 
 This is the contract between the C probe (this directory) and the Python side (`threeds_mcp/appprobe/`). It is the
 plan's section 4 (v3) written out, plus the choices the plan left open (marked **Choice**). The golden files in
@@ -176,12 +176,12 @@ lower-case hex digits.
 |---|---|---|
 | 0x00 | char[4] | magic `MCPQ` |
 | 0x04 | u8 | version 1 |
-| 0x05 | u8 | cmd: 0 hello, 1 state, 2 frame, 3 hush, 4 reset, 5 idle (1.1 or later: an app that reports minor 0 rejects it), 6 override, 7 override_clear, 8 script, 9 record (1.2 or later: an app that reports a lower minor rejects them) |
+| 0x05 | u8 | cmd: 0 hello, 1 state, 2 frame, 3 hush, 4 reset, 5 idle (1.1 or later: an app that reports minor 0 rejects it), 6 override, 7 override_clear, 8 script, 9 record (1.2 or later: an app that reports a lower minor rejects them), 10-12 dumps and screen slots (1.3), 13 sound (1.4), 14 sense (1.5) |
 | 0x06 | u8 u8 | screen, eye (frame only; else 0) |
 | 0x08 | u32 | boot_nonce expected (**0 for `hello`**: the server does not know it yet; a nonzero match for the others) |
 | 0x0C | u32 | session (random per server start, nonzero) |
 | 0x10 | u32 | seq (per session, strictly increasing from 1) |
-| 0x14 | u32 | arg: hush seconds (1-600); for idle 0 (stop) or 1 (start); for script and record the frame count (script 1-36000, record 1 to the app's buffer); else 0 |
+| 0x14 | u32 | arg: hush seconds (1-600); for idle 0 (stop) or 1 (start); for script and record the frame count (script 1-36000, record 1 to the app's buffer); for the dumps, screen slots, sound and sense their own words (below); else 0 |
 | 0x18 | 28 bytes | the override fields, **cmd 6 only** (below); zero for every other command |
 | 0x34 | | zero to 0x3B |
 | 0x3C | u32 | CRC-32 (IEEE, zlib) of bytes 0x00-0x3B |
@@ -224,6 +224,7 @@ Payloads:
 | reset | OK | `{u32 max_epoch}` after the reset |
 | idle | OK | `{u32 arg; u32 idle_threads}`: the idle counting is started (arg 1, counts zeroed, `idle_since_ticks` set) or stopped (arg 0, the counts stay readable); `idle_threads` is how many idle threads exist (0 when `MCPPROBE_IDLE` is 0 or none could be made) |
 
+| sense | OK | `{u32 status; u32 value}`: status 0 and `value` the override mask in force with this request applied, or status 1 (UNSUPPORTED, nothing was changed; `value` is the mask in force) |
 | override | OK | `{u32 status; u32 value}`: status 0 and `value` the new mask of active overrides, or a status below (nothing was changed) |
 | override_clear | OK | `{u32 status; u32 value}`: `value` is the mask that was active; the script is stopped too |
 | script | OK | `{u32 status; u32 value}`: status 0 and `value` the frames now armed (playing starts at the next input scan after the answer), or a status below. A script command always stops the script before it, so a refused or failed file leaves none armed (one buffer cannot keep the old script while it checks the new one); status 2 (RANGE) carries the buffer's capacity in `value` |
@@ -331,8 +332,8 @@ reader reports them absent.
 | 0x4B0 | char[32] | step_name (at most 31 printable characters) |
 | 0x4D0 | u8[32] | self-test results: 0 none, 1 pass, 2 fail |
 | 0x4F0 | u64 | idle_until_ticks (ABI 1.2; ticks since the probe's start at the moment the idle counting was stopped; 0 while it counts, and 0 when it never ran; a reader uses it as the window end in place of the snapshot time, so a stopped window reads right) |
-| 0x4F8 | u32 | ovr_mask (ABI 1.2, group bit 7, present once any of cmds 6 to 9 was handled: the overrides in force, bits as in cmd 6; 0 when none) |
-| 0x4FC | u32 | ovr_state (bit 0 script loaded, 1 script playing, 2 script finished, 3 recording on, bits 4-5 the recording's done state: 1 buffer full, 2 written, 3 write failed) |
+| 0x4F8 | u32 | ovr_mask (ABI 1.2, group bit 7, present once any of cmds 6 to 9 was handled or cmd 14 set something: the overrides in force, bits as in cmd 6 plus 0x100 lid and 0x200 headset (1.5); 0 when none) |
+| 0x4FC | u32 | ovr_state (bit 0 script loaded, 1 script playing, 2 script finished, 3 recording on, bits 4-5 the recording's done state: 1 buffer full, 2 written, 3 write failed, 6 (1.5) a closed lid with sleep is in force) |
 | 0x500 | u32 u32 | ovr_script_frames, ovr_script_played |
 | 0x508 | u32 u32 | ovr_rec_want, ovr_rec_n |
 | 0x510 | | reserved to 0x800 |
@@ -382,9 +383,17 @@ The app's `-Wl,--wrap` getters (INTEGRATION.md section 5b) answer from here when
 
 The 3D slider getter is `static inline` in libctru and cannot be wrapped: an app that wants the override calls `mcpprobe_get_3d_slider()` (INTEGRATION.md). Shared-memory reads the app makes itself are not overridden.
 
-**cmd 7 (override_clear)** turns every override off and stops a playing script. **The script and record file** is a 16-byte header `{char[4] magic; u32 version = 1; u32 frames; u32 crc32 of the frame bytes}` and 16 bytes per frame `{u32 held; u16 touch_x; u16 touch_y; i16 circle_x; i16 circle_y; u32 reserved = 0}`, at most 36000 frames (576,016 bytes). The script's magic is `MCPS`, the record's `MCPT`. `held` is the key mask `hidKeysHeld` returns; `hidKeysDown` and `hidKeysUp` are made from the change between two frames. A frame is taken at each `hidScanInput`; a script that has played its last frame stops overriding (the real input shows again) and the app's state keeps the last counts in `played`.
+**cmd 7 (override_clear)** turns every override off, the lid and headset of cmd 14 included, and stops a playing script. **The script and record file** is a 16-byte header `{char[4] magic; u32 version = 1; u32 frames; u32 crc32 of the frame bytes}` and 16 bytes per frame `{u32 held; u16 touch_x; u16 touch_y; i16 circle_x; i16 circle_y; u32 reserved = 0}`, at most 36000 frames (576,016 bytes). The script's magic is `MCPS`, the record's `MCPT`. `held` is the key mask `hidKeysHeld` returns; `hidKeysDown` and `hidKeysUp` are made from the change between two frames. A frame is taken at each `hidScanInput`; a script that has played its last frame stops overriding (the real input shows again) and the app's state keeps the last counts in `played`.
 
 **cmd 8 (script)** reads `scr-<s>-<q>.bin` (the same session and seq as the request), checks size, magic, count and CRC, then arms it. **cmd 9 (record)** starts recording `arg` frames at the next scan; when they are all taken the app writes `rec-<s>-<q>.bin` and the recording buffer is free again. Starting a record while one is running or unwritten is BUSY.
+
+## Lid, sleep and headset (ABI 1.5, cmd 14)
+
+Only the app is told: the console never sleeps. A build without `MCPPROBE_SENSES` answers cmd 14 with status 1 (UNSUPPORTED).
+
+**Cmd 14 (sense)**, `arg`: bits 0-1 lid (0 leave, 1 closed, 2 closed with sleep, 3 open now), bits 2-3 headset (0 leave, 1 out, 2 in), bits 8-15 seconds (1-120 with lid 1 or 2, else 0), every other bit zero. A word that changes nothing, or breaks these rules, is rejected by the parser (E_FIELD). Status 1 also answers a sleep request once the app has registered more APT hooks than the helper's copy holds (16): it is logged once, and no hook is dropped silently.
+
+The lid reopens by itself when the seconds end; `override_clear` and the probe's exit end both at once. While the lid is closed `PTMU_GetShellState` answers closed. With sleep asked and `aptIsSleepAllowed()` true, the next `aptMainLoop` puts the sound to sleep, runs the app's `APTHOOK_ONSLEEP` hooks newest first, holds, wakes the sound, runs the `APTHOOK_ONWAKEUP` hooks and returns. A real sleep during the hold ends it with the sound's wake only (libctru has run the app's hooks). The hold calls `aptHandleSleep()` at each step and ends early when the app must close or go to the HOME menu. The app's other threads keep running (a real sleep stops them), and an app that calls `aptHandleSleep` itself without `aptMainLoop` never sees the fake.
 
 ## The frame hash ring and the touch log (ABI 1.3, cmds 10 to 12)
 
@@ -406,7 +415,7 @@ Two arrays in the app's own named `.bss`, `mcpprobe_frame_ring` (a power of two 
 
 Only in a build with `MCPPROBE_SND` (the ctr layer owns libctru's `ndspSetCapture` ring and the drain thread; the pure core in `core/mcpprobe_snd.c` does the rest). A build without it answers cmd 13 with status 1 and leaves the group bit (`v2_present` bit 9) clear.
 
-**Cmd 13 (sound)**, `arg` = `(mode << 16) | seconds`: seconds 0 stops, 1 to 600 starts; mode 0 mono 16,364 Hz, 1 stereo 16,364 Hz, 2 full 32,728 Hz stereo (modes above 2 and seconds above 600 are rejected, E_FIELD). Answer OK, 28-byte payload `{u32 status, u32 rate, u16 channels, u16 pad, u32 chunk_frames, u32 keep, u64 start_tick}`; status 0 started, 1 unsupported, 2 stopped, 3 replaced (a capture was running; its end chunk is written first). `start_tick` is the probe's system tick when the capture is taken up. The answer is planned first and the request goes to the drain thread only after the answer file is renamed. The wire parser accepts commands 1 to 13 (14 and up: E_CMD).
+**Cmd 13 (sound)**, `arg` = `(mode << 16) | seconds`: seconds 0 stops, 1 to 600 starts; mode 0 mono 16,364 Hz, 1 stereo 16,364 Hz, 2 full 32,728 Hz stereo (modes above 2 and seconds above 600 are rejected, E_FIELD). Answer OK, 28-byte payload `{u32 status, u32 rate, u16 channels, u16 pad, u32 chunk_frames, u32 keep, u64 start_tick}`; status 0 started, 1 unsupported, 2 stopped, 3 replaced (a capture was running; its end chunk is written first). `start_tick` is the probe's system tick when the capture is taken up. The answer is planned first and the request goes to the drain thread only after the answer file is renamed. The wire parser accepts commands 0 to 14 (15 and up: E_CMD).
 
 **Counters (v2 group bit 9, 0x548 to 0x567)**: `u32 snd_state` (bit 0 compiled in, bit 1 sound seen in the last 50 ms, bit 2 a capture is running), `u32 snd_chunks_written`, `u32 snd_chunks_dropped` (SD-stall drops and failed card writes), `u32 snd_ring_overruns`, `u32 snd_stops`, `u32 snd_seq_next` (the next chunk number), `u64 snd_frames` (DSP frames taken since the capture started). The block still ends at 0x800; a 1.3 reader reads every older field at its old offset.
 
