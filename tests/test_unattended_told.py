@@ -166,7 +166,8 @@ def test_a_held_folder_lock_does_not_stop_a_stop(isolated_env, tmp_path):
             receiver.drain(0.05)
             receiver.packets.clear()
         child.send_signal(signal.SIGTERM)
-        assert child.wait(4) == 0, errors.read_text(encoding="utf-8")
+        # Up to PARK_LOCK_WAIT_S for the lock and about 1 s for the close; the rest is room for a busy machine.
+        assert child.wait(20) == 0, errors.read_text(encoding="utf-8")
         for receiver in receivers:
             assert receiver.drain(0.5)[-1] == NEUTRAL_PACKET
         assert "the park of n1 could not be written" in errors.read_text(encoding="utf-8")
