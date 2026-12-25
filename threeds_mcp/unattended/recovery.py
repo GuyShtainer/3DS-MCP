@@ -116,6 +116,11 @@ class Recovery:
             return None
         return policy if served else None
 
+    def busy(self, ident: str) -> bool:
+        """True while a job of ``ident`` has not been taken, whichever host it was started for."""
+        state = self._consoles.get(ident)
+        return state is not None and state.job is not None
+
     def look(self) -> None:
         """Every ``LATCH_LOOK_S``: take the line of each job that ended, and start a job where one is due."""
         from threeds_mcp.unattended.keeper import LATCH_LOOK_S  # late: the keeper imports this module

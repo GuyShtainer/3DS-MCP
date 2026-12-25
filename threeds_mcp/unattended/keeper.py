@@ -43,6 +43,7 @@ from threeds_mcp.guard import (
     make_udp_sender,
 )
 from threeds_mcp.unattended import jobs, windowlock
+from threeds_mcp.unattended.housekeeping import Housekeeping
 from threeds_mcp.unattended.notify import notify_once, retry_notice, send_message
 from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, write_park
 from threeds_mcp.unattended.peer import read_peer
@@ -280,6 +281,7 @@ class Keeper:
         self.rebuild_due = False  # the console list is no longer what the engines serve
         self._next_console_look = 0.0
         self.recovery = Recovery(self)
+        self.housekeeping = Housekeeping(self)
 
     @property
     def error(self) -> BaseException | None:
@@ -607,6 +609,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
     while not parts.stop.is_set() and keeper.error is None:
         if windowlock.held(lock):
             keeper.recovery.terminate_all()  # signals only, so the last neutral is not held up
+            keeper.housekeeping.terminate_all()
             try:
                 if serving:
                     serving = False
@@ -615,6 +618,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
                     log("a guard window holds the console; stepped aside")
             finally:
                 keeper.recovery.end_all()
+                keeper.housekeeping.end_all()
         elif serving:
             assert keeper.server is not None
             if not keeper.server.listening():
@@ -625,6 +629,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
             keeper.retry_failed_sends()
             keeper.look_at_latches()
             keeper.recovery.look()
+            keeper.housekeeping.look()
             keeper.look_at_consoles()
             keeper.look_at_policy()
             assert keeper.engine is not None
@@ -690,10 +695,12 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     finally:
         try:
             keeper.recovery.terminate_all()  # before the last neutral, without a wait
+            keeper.housekeeping.terminate_all()
             keeper.close()
         finally:
             try:
                 keeper.recovery.end_all()
+                keeper.housekeeping.end_all()
             finally:
                 if uninstall is not None:
                     uninstall()

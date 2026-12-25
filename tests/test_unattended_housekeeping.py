@@ -6,7 +6,9 @@ The jobs run over the fake console of ``tests/link/conftest.py`` in this process
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 from dataclasses import replace
 
 import pytest
@@ -17,13 +19,14 @@ from tests.link.test_m5_1 import neutral_recorder, sent_frames  # noqa: F401 - f
 from tests.link.waitclock import WaitClock, wait_for_reply
 from tests.test_unattended_freeze import NO, WALL, status
 from tests.test_unattended_recover import Rig, latch, one_line
+from tests.test_unattended_recovery import Recovers
 from threeds_mcp.cli import main
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.server import radiorecord
 from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, read_entries
-from threeds_mcp.server.machinelock import MachineLock
+from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import jobs, maint
 
 TITLE = 0x000400000F3DE7E0  # a made-up id of tools/r14_fake_ids.txt
@@ -213,3 +216,205 @@ GOOD_LINE = {"job": "disarm", "console": "n1", "outcome": "done", "reason": "", 
 def test_a_line_that_is_not_of_the_jobs_form_is_dropped(change):
     assert jobs._parse_line(json.dumps(GOOD_LINE).encode(), "disarm", "n1") == GOOD_LINE
     assert jobs._parse_line(json.dumps({**GOOD_LINE, **change}).encode(), "disarm", "n1") is None
+
+
+
+
+# ---- the keeper's side -------------------------------------------------------------------------------------------------
+DEAD = {"pid": 2_000_000_000, "session_dir": "made-up", "since_wall": 1.0, "last_used_wall": 1.0}
+
+
+class Keeps(Recovers):
+    """``Recovers`` with the two short jobs: every look is followed by the housekeeping's, and ``short`` makes the next
+    child's line."""
+
+    def lock(self, record=DEAD, ident="n1"):
+        folder = self.world.folder(ident)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / LOCK_FILE).write_text("" if record is None else json.dumps(record), encoding="utf-8")
+
+    def short(self, job, outcome, *, boot_count=None, ident="n1", **child):
+        """A child of ``job``. As the real one, it has emptied the lock file when it ends."""
+        line = {"job": job, "console": ident, "outcome": outcome, "reason": "", "boot_count": boot_count,
+                "app": "not reported", "bits": 0, "started": 1.7e9, "ended": 1.7e9}  # fmt: skip
+        during = child.pop("during", lambda: self.lock(None, ident))
+        data = b"" if outcome == "no line" else json.dumps(line).encode()
+        return {"data": lambda: data, "during": during, **child}
+
+    def look(self, seconds=2, *, parks=True):
+        super().look(seconds, parks=parks)
+        housekeeping = self.keeper.housekeeping
+        housekeeping._next_look = 0.0  # its own pace of looks is the recovery's; a row may step one second
+        housekeeping.look()
+        if all(child.done.is_set() for child in self.children):
+            for state in housekeeping._consoles.values():
+                if state.job is not None:
+                    state.job._reader.join(5)
+
+    def ran(self, name):
+        return [start for start in self.started if start.job == name]
+
+    def close(self):
+        for child in self.children:
+            child.done.set()
+        if self.keeper is not None:
+            self.keeper.housekeeping.end_all()
+        super().close()
+
+
+@pytest.fixture
+def keeps(isolated_env, tmp_path, capsys, monkeypatch):
+    from threeds_mcp.unattended import notify
+
+    monkeypatch.setattr(notify, "_SENT_UNMARKED", set())
+    made = Keeps(tmp_path, capsys, monkeypatch)
+    yield made
+    made.close()
+    text = made.log()
+    assert "192.0.2." not in text and "/" not in text and str(os.getpid()) not in text, text
+
+
+def test_d1_a_killed_servers_switch_goes_off_once(keeps):
+    """Red when the timer is dropped, or when a ``done`` job leaves the console due."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.answers = [keeps.short("disarm", "done")]
+    keeps.look(599)
+    assert keeps.started == []
+    keeps.look(1)
+    assert [(s.job, s.ident, s.neutral) for s in keeps.started] == [("disarm", "n1", None)]
+    keeps.look()
+    for _ in range(20):
+        keeps.look(60)
+    assert len(keeps.started) == 1
+
+
+def test_d2_never_while_the_lock_is_held(keeps):
+    """The record names a dead process and the flock is held. Red when the pid is believed."""
+    keeps.build()
+    keeps.lock()
+    fd = os.open(keeps.world.folder("n1") / LOCK_FILE, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        keeps.look()
+        for _ in range(30):
+            keeps.look(60)
+        assert keeps.started == []
+    finally:
+        os.close(fd)
+    keeps.answers = [keeps.short("disarm", "done")]
+    keeps.look(600)
+    assert len(keeps.ran("disarm")) == 1
+
+
+def test_d3_a_record_that_is_renewed_starts_the_timer_anew(keeps):
+    """Red when the timer does not start anew."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.look(500)
+    keeps.lock({**DEAD, "last_used_wall": 2.0})
+    keeps.look(1)
+    keeps.look(99)  # 600 s after the first look; the new bytes are read here, so their 600 s run from here
+    assert keeps.started == []
+    keeps.look(500)
+    assert keeps.started == []
+    keeps.look(110)
+    assert len(keeps.ran("disarm")) == 1
+
+
+def test_d3_a_play_starts_the_timer_anew(keeps):
+    """Red when a play is not looked at."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    member = keeps.keeper.engine.member("n1")
+    member._play = object()
+    try:
+        keeps.look(500, parks=False)
+    finally:
+        member._play = None
+    keeps.look(100)  # 600 s after the first look
+    keeps.look(499)
+    assert keeps.started == []
+    keeps.look(1)
+    assert len(keeps.ran("disarm")) == 1
+
+
+@pytest.mark.parametrize("record", [None, "no file"])
+def test_without_a_record_nobody_was_killed(keeps, record):
+    """Red when an empty or a missing lock file counts."""
+    keeps.build()
+    if record is None:
+        keeps.lock(None)
+    keeps.look()
+    for _ in range(20):
+        keeps.look(60)
+    assert keeps.started == []
+
+
+def test_a_server_that_ended_and_said_so_switches_the_timer_off(keeps):
+    """Red when an emptied file leaves the timer running."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.look(300)
+    keeps.lock(None)
+    for _ in range(20):
+        keeps.look(60)
+    assert keeps.started == []
+
+
+def test_d8_a_latch_in_between_does_not_lose_the_switch_off(keeps):
+    """A recovery's job empties the file while the console is latched. Red when the emptied file ends the timer, or when
+    a latched console is disarmed."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.look(298)
+    keeps.latch_job()
+    keeps.answers = [{"outcome": "fail", "during": lambda: keeps.lock(None)}, {"outcome": "pass"}]
+    keeps.attempt()
+    keeps.look(600 - 2 * 2 - 100)
+    keeps.look(100)
+    assert keeps.latched() and keeps.ran("disarm") == []
+    keeps.answers.append(keeps.short("disarm", "done"))
+    keeps.attempt(wait=300)
+    assert not keeps.latched()
+    keeps.look(60)
+    assert len(keeps.ran("disarm")) == 1
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cannot_run", "no line"])
+def test_d7_a_disarm_that_does_not_get_through_is_tried_six_times(keeps, outcome):
+    """Red when it is given up at once, or goes on for ever."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.answers = [keeps.short("disarm", outcome) for _ in range(9)]
+    keeps.look(600)
+    for tries in range(1, 6):
+        keeps.look()  # takes the line
+        keeps.look(599)
+        assert len(keeps.started) == tries
+        keeps.look(1)
+        assert len(keeps.started) == tries + 1
+    for _ in range(30):
+        keeps.look(60)
+    assert len(keeps.started) == 6 and keeps.park("n1") is None
+    assert keeps.log().count("did not get through 6 times") == 1
+
+
+@pytest.mark.parametrize("outcome", ["done", "none", "latched", "lock_held"])
+def test_a_disarm_that_is_through_is_not_run_again(keeps, outcome):
+    """Red when that outcome counts as a try to repeat."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.answers = [keeps.short("disarm", outcome) for _ in range(3)]
+    keeps.look(600)
+    keeps.look()
+    for _ in range(30):
+        keeps.look(60)
+    assert len(keeps.started) == 1
