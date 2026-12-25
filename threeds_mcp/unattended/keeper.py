@@ -5,8 +5,9 @@
 claims the socket and starts, ``close`` ends neutral and frees the socket. While a guard window holds its lock the
 keeper is closed and waits; then it builds and serves again, the same way as at a start (3.2 point 5). A console that
 latches is parked and the owner is told once (3.2 point 6). A play the machine slept through is aborted and latched,
-and a changed console list rebuilds the keeper once no script plays (3.2 points 7 and 8). Log lines go to stderr with a
-time and never hold an address, a folder or a title id.
+and a changed console list rebuilds the keeper once no script plays (3.2 points 7 and 8). Where the policy says
+``latch.mode = "recover"``, ``recovery`` checks a latched console and clears it (3.7). Log lines go to stderr with a time
+and never hold an address, a folder or a title id.
 """
 
 from __future__ import annotations
@@ -41,11 +42,12 @@ from threeds_mcp.guard import (
     listener_mode,
     make_udp_sender,
 )
-from threeds_mcp.unattended import windowlock
+from threeds_mcp.unattended import jobs, windowlock
 from threeds_mcp.unattended.notify import notify_once, retry_notice, send_message
-from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, unpark_due, write_park
+from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, write_park
 from threeds_mcp.unattended.peer import read_peer
 from threeds_mcp.unattended.policy import Policy, PolicyError, load_installed, read_gateway_mac
+from threeds_mcp.unattended.recovery import Recovery
 from threeds_mcp.unattended.rules import Peer, PolicyRules
 
 EXIT_STOPPED = 0
@@ -65,6 +67,7 @@ POLICY_GONE_TEXT = (
     "3ds-mcp: the policy file cannot be used any more ({code}), so nothing plays. In Terminal, run: 3ds-mcp policy doctor"
 )
 REBUILD_LOOP_S = 0.01  # the main loop's sleep while a rebuild waits for the scripts to end
+_END_WITH_THE_LATCH = ("latched_wait", "recover_failed", "app_open", "recover_cap")
 SLEPT_REASON = "the Mac slept during a play: the end of the script is not proven"
 # What of a refusal may be logged: the op and the code. The rest can hold a pid, a folder or a client's own text.
 _REFUSED_OP = re.compile(r"REFUSED (hello|play|confirm)\b")
@@ -127,6 +130,7 @@ class KeeperParts:
     ``ticker_sleep_clock`` is the same clock as the ticker reads it, against ``clock``, to see a sleep (its own field, so
     that a fake can move the waits without saying the machine slept); ``peer_of(conn)`` says who connected;
     ``start_awake()`` keeps the machine up; ``notify(folder, id, argv)`` tells the owner about a park, once; ``stop`` ends ``run_keeper``.
+    ``start_job(job, id, neutral)`` starts ``maint <job>`` as a child; None (the default): no recovery, every latch waits.
     """
 
     load: Callable[[], Policy] = installed_policy
@@ -143,6 +147,12 @@ class KeeperParts:
     start_awake: Callable[[], None] = keep_awake
     notify: Callable[[Path, str, list[str]], object] = notify_once
     stop: threading.Event = field(default_factory=threading.Event)
+    start_job: Callable[[str, str, bool | None], subprocess.Popen[bytes]] | None = None
+
+
+def real_parts() -> KeeperParts:
+    """The parts of the program as it runs: every default, and the recovery's real child."""
+    return KeeperParts(start_job=jobs.start_child)
 
 
 # --- the keeper ------------------------------------------------------------------
@@ -180,6 +190,7 @@ class _WatchedSend:
         self.failed_at: float | None = None  # sleep clock of the last send, when it failed
         self.error: int | None = None
         self.held = False  # the last packet that left was not neutral
+        self.neutral_at: float | None = None  # sleep clock of the last neutral packet that left
 
     def __call__(self, packet: bytes) -> None:
         try:
@@ -188,6 +199,8 @@ class _WatchedSend:
             self.error, self.failed_at = exc.errno, self._sleep_clock()
             raise
         self.failed_at, self.held = None, not is_neutral(packet)
+        if not self.held:
+            self.neutral_at = self._sleep_clock()
 
 
 class KeeperTicker(Ticker):
@@ -266,6 +279,7 @@ class Keeper:
         self._next_look = 0.0
         self.rebuild_due = False  # the console list is no longer what the engines serve
         self._next_console_look = 0.0
+        self.recovery = Recovery(self)
 
     @property
     def error(self) -> BaseException | None:
@@ -401,7 +415,8 @@ class Keeper:
                 member.neutral_if_idle()
 
     def _judge_parks(self) -> None:
-        """Remove each ``latched_wait`` park whose console's latch files are gone (a person cleared it in the window)."""
+        """Remove the parks that end with the latch, where the console's latch files are gone (a person cleared it in the
+        window): ``latched_wait``, and the recovery's ``recover_failed``, ``app_open`` and ``recover_cap``."""
         assert self.engine is not None
         for engine in self.engine.all_engines():
             ident = engine.console_id
@@ -410,7 +425,7 @@ class Keeper:
                 self._parked.discard(ident)
             folder = self.parts.folder(ident)
             record = read_park(folder)
-            if record is None or record.reason != "latched_wait" or not unpark_due(record, latched=latched):
+            if latched or record is None or record.reason not in _END_WITH_THE_LATCH:
                 continue
             try:
                 clear_park(folder, only=record)
@@ -418,7 +433,8 @@ class Keeper:
                 self._log_once(f"the park of {ident} could not be removed (error {exc.errno})")
 
     def look_at_latches(self) -> None:
-        """Every ``LATCH_LOOK_S``: park a console that newly latched, and tell the owner about any park not yet told.
+        """Every ``LATCH_LOOK_S``: park a console that newly latched, and tell the owner about any park not yet told. A latch
+        that the recovery serves is not parked here: the recovery decides.
 
         The message goes out on its own thread, one at a time per console. A failure is logged and tried again at the
         next look; a phone message that failed is tried again after ``NOTICE_AGAIN_S``. A latched console counts as
@@ -435,7 +451,7 @@ class Keeper:
             try:
                 if not engine.latch_state()[0]:
                     self._parked.discard(ident)
-                elif ident not in self._parked:
+                elif ident not in self._parked and not self.recovery.serves(ident):
                     if write_park(folder, "latched_wait", clock=self.parts.wall).reason == "latched_wait":
                         self._parked.add(ident)
             except OSError as exc:
@@ -588,11 +604,15 @@ def _run(keeper: Keeper, serving: bool) -> None:
     # Not stop.wait(): a stop signal's handler runs in this thread, and set() needs the lock that wait() may hold.
     while not parts.stop.is_set() and keeper.error is None:
         if windowlock.held(lock):
-            if serving:
-                serving = False
-                keeper.log_refusals()
-                keeper.close()
-                log("a guard window holds the console; stepped aside")
+            keeper.recovery.terminate_all()  # signals only, so the last neutral is not held up
+            try:
+                if serving:
+                    serving = False
+                    keeper.log_refusals()
+                    keeper.close()
+                    log("a guard window holds the console; stepped aside")
+            finally:
+                keeper.recovery.end_all()
         elif serving:
             assert keeper.server is not None
             if not keeper.server.listening():
@@ -602,6 +622,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
             keeper.save_latches()
             keeper.retry_failed_sends()
             keeper.look_at_latches()
+            keeper.recovery.look()
             keeper.look_at_consoles()
             keeper.look_at_policy()
             assert keeper.engine is not None
@@ -627,7 +648,7 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     socket (or it cannot be claimed at all). With 2 and 3 nothing is sent. A guard window at the start is waited for. A wrong or unreadable router does not stop the start: the rules refuse until
     it is right.
     """
-    parts = parts or KeeperParts()
+    parts = parts or real_parts()
     try:
         parts.load()
     except PolicyError as exc:
@@ -666,10 +687,14 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
         _run(keeper, serving)
     finally:
         try:
+            keeper.recovery.terminate_all()  # before the last neutral, without a wait
             keeper.close()
         finally:
-            if uninstall is not None:
-                uninstall()
+            try:
+                keeper.recovery.end_all()
+            finally:
+                if uninstall is not None:
+                    uninstall()
     if keeper.error is not None:
         log(f"the tick thread failed ({type(keeper.error).__name__})")
         return EXIT_TICK_FAILED
