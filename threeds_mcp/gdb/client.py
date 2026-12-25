@@ -367,6 +367,11 @@ class GdbClient:
         self._attached = attached
 
     # ---- connection -------------------------------------------------------------------------------
+    @property
+    def _answer_owed(self) -> bool:
+        """True when a request on the control connection never got its answer: a late one would be read as the next request's."""
+        return self._conn is not None and self._conn.pending
+
     async def _drop(self) -> None:
         """Close the control connection (Luma detaches and resumes whatever it held) and forget its state."""
         self._conn_for("dropping the connection")
@@ -456,10 +461,11 @@ class GdbClient:
             raise Refused(Reason.LUMA_VERSION, f"Luma {check.version!r}; accepted: {', '.join(accepted)}")
 
     async def _ensure(self) -> RspStream:
-        """The checked control connection, opening one (and checking Luma) when there is none."""
+        """The checked control connection; a new one (with a new Luma check) when there is none or it still owes an answer."""
         self._conn_for("handing out the control connection")
         await self._renew_if_due()
-        check = self._check if self._conn is not None and self._check is not None else await self._open()
+        usable = self._conn is not None and self._check is not None and not self._answer_owed
+        check = self._check if usable else await self._open()
         self._require(check)
         assert self._conn is not None  # a passing check always has a connection  # noqa: S101
         return self._conn
@@ -473,7 +479,7 @@ class GdbClient:
                 self._note_processes(found)
                 return session.stream, found
             await self._renew_if_due()  # before ``reused``: a renewed connection is no lost link
-            reused = self._conn is not None
+            reused = self._conn is not None and not self._answer_owed  # one that owes an answer is replaced, not found dead
             conn = await self._ensure()
             try:
                 text = await conn.osdata("processes", self._rsp_timeout)
@@ -509,10 +515,12 @@ class GdbClient:
                 return self._check  # the reader owns the socket: a session's check is its cached one (a loss is the session's)
             await self._renew_if_due()
             if self._conn is not None and self._check is not None:
-                if not await self._conn.peer_closed(EDGE_PROBE_S):
+                closed = await self._conn.peer_closed(EDGE_PROBE_S)
+                if not closed and not self._answer_owed:
                     return self._check
-                await self._drop()  # the console went away (a reboot): the next check is a new one
-                self._event("link_lost")
+                await self._drop()  # the console went away (a reboot), or an answer is owed: the next check is a new one
+                if closed:
+                    self._event("link_lost")
             return await self._open()
 
     async def processes(self) -> list[ProcessInfo]:
@@ -698,7 +706,7 @@ class GdbClient:
         running_mode = self._calibration.flag("gdb_read_running")
         name = manifest.process_name
         await self._renew_if_due()  # a continued process is read over the kept connection, past ``_ensure`` and ``_list``
-        if self._attached is not None and not (running_mode and normalise(self._attached.name) == normalise(name)):
+        if self._attached is not None and (self._answer_owed or not (running_mode and normalise(self._attached.name) == normalise(name))):
             await self._drop()
         if self._attached is not None:
             return await self._read_running(name, address, length, build)
