@@ -354,7 +354,8 @@ class CatchSession:
         self._regions: tuple[int, list[Any], bool] | None = None
         self.disarm_owed = False
         self.loss_reported = False  # the loss's one UNKNOWN is its written latch (B1); set when the write failed and a tool raised it
-        self.stops_collected = 0
+        self._collects_started = 0  # the number of the newest collect: its ``stop-<n>.json``
+        self.stops_collected = 0  # collects that are done (explore waits for it); two can run at once, so it names no file
         self.hangs = 0  # K3: hang reports saved (hang-<n>.json)
         self.started = self.last_used = clock()
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
@@ -362,6 +363,7 @@ class CatchSession:
         # The packets that share the stub's one selected thread (``Hg`` then ``g`` or ``Pf=``; a ``c`` clears it) or its one place in the
         # thread list. Always taken BEFORE ``_send_lock``, never inside itself; the reader takes neither, so a stop inside a group is served.
         self._group_lock = anyio.Lock()
+        self._list_unfinished = False  # the stub may still hold the rest of a thread list (``_thread_info``)
         self._waiter: _Waiter | None = None
         self._owed = 0  # replies still to come for requests that ended without them: dropped in order, never the next request's answer
         self._interrupt_sent = False
@@ -881,11 +883,23 @@ class CatchSession:
                 return [t.id for t in parse_threads_xml(unescape(reply[1:]).decode("ascii", "replace"))]
         except RspError:
             pass
+        return await self._thread_info()
+
+    async def _thread_info(self) -> list[str]:
+        """Thread ids from ``qfThreadInfo`` / ``qsThreadInfo``. Luma starts a new list only after it answered ``l`` to the last one
+        (gdb/thread.c GDB_SendThreadData): after a list that was left early its next ``qfThreadInfo`` gives the old rest, mostly nothing.
+        So such a list is read to its end first; a list that was read whole costs no extra packet."""
         ids: list[str] = []
-        packet = "qfThreadInfo"
         async with self._group_lock:
+            for _ in range(THREAD_LIST_MAX_PACKETS):
+                if not self._list_unfinished:
+                    break
+                self._list_unfinished = (await self.request("qsThreadInfo", "any"))[:1] == b"m"
+            packet = "qfThreadInfo"
             for _ in range(THREAD_LIST_MAX_PACKETS):  # N4: qsThreadInfo continues the list until the stub answers "l"
+                self._list_unfinished = True  # before the send: a cancel or a stop can end the request with its packet out
                 reply = (await self.request(packet, "any")).decode("ascii", "replace")
+                self._list_unfinished = reply[:1] == "m"
                 found = _THREAD_LIST.match(reply)
                 if not found:
                     break
@@ -1140,7 +1154,8 @@ class CatchSession:
     async def collect(self, kind: str, stop: Stop) -> None:
         """R2.2 after a fault, ``svcBreak`` or breakpoint: the registers, the thread list, each thread's stack, then the file
         ``<run>/catch/stop-<n>.json`` (raw bytes stay in that local file, R7) and a summary in the log."""
-        number = self.stops_collected + 1
+        self._collects_started += 1  # before any await: after a continue the next stop's collect runs beside this one
+        number = self._collects_started
         threads = await self.read_threads(stop)
         frames = self.hook_frames(stop, threads, "symbolizing the stop failed") or []  # S4b: a raising hook must not cancel the server's task group
         self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
@@ -1149,7 +1164,7 @@ class CatchSession:
             with contextlib.suppress(OSError):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps({"kind": kind, "signal": stop.signal, "registers": stop.registers, "threads": threads}), encoding="utf-8")
-        self.stops_collected = number
+        self.stops_collected += 1
         self.log.add("stop", f"{kind} collected: {len(threads)} thread(s), pc {stop.registers.get('pc', 0):#x}")
 
     async def read_threads(self, stop: Stop, *, halt_on_stop: bool = False) -> list[dict[str, Any]]:
@@ -1195,7 +1210,7 @@ class CatchSession:
     # -- the profiler's sample (B3-S1a) -------------------------------------------------------------------------------------
     async def _sample_threads(self) -> list[str]:
         """Thread ids for a sample: ``qXfer:threads`` unless the stub already said it has none (remembered for the session), else
-        ``qfThreadInfo`` / ``qsThreadInfo``. ``_threads`` is left as it is."""
+        ``qfThreadInfo`` / ``qsThreadInfo``."""
         if not self._no_xfer_threads:
             reply = await self.request("qXfer:threads:read::0,fff", "xfer")
             if reply[:1] in (b"m", b"l"):
@@ -1207,18 +1222,7 @@ class CatchSession:
                     return found[:64]
             else:
                 self._no_xfer_threads = True
-        ids: list[str] = []
-        packet = "qfThreadInfo"
-        async with self._group_lock:
-            for _ in range(THREAD_LIST_MAX_PACKETS):
-                found = _THREAD_LIST.match((await self.request(packet, "any")).decode("ascii", "replace"))
-                if not found:
-                    break
-                ids += found.group(1).rstrip(",").split(",")
-                packet = "qsThreadInfo"
-                if len(ids) >= 64:
-                    break
-        return ids[:64]
+        return await self._thread_info()
 
     async def _sample_regions(self) -> list[Any] | None:
         """The mappings for a sample: ``qXfer:memory-map`` unless the stub already said it has none (remembered), else ``getmemregions``."""
