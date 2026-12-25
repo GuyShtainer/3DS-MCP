@@ -245,6 +245,10 @@ CFILES		:=	$(filter-out test_%.c,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(
 ifneq ($(KITCMDS),1)
 CFILES		:=	$(filter-out kitrun.c kitcmd.c,$(CFILES))
 endif
+# NH-A3: the microphone meter ("mic=1") is in the probe build alone
+ifneq ($(MCPPROBE),1)
+CFILES		:=	$(filter-out kitlevel.c kitmic.c,$(CFILES))
+endif
 ifneq ($(FIXTURE),1)
 CFILES		:=	$(filter-out fixture.c,$(CFILES))
 endif

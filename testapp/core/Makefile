@@ -1,17 +1,19 @@
-# Host tests for the pure-C core:  make -C testapp/core test   (test_edges, test_kitcmd, test_peer, then test_netcfg)
+# Host tests for the pure-C core:  make -C testapp/core test   (test_edges, test_kitcmd, test_peer, test_netcfg, test_kitlevel)
 CC ?= cc
 CFLAGS ?= -std=c99 -O1 -g -Wall -Wextra -Werror -pedantic
 OUT := build/test_edges
 KITOUT := build/test_kitcmd
 OUT_PEER := build/test_peer
 OUT_NETCFG := build/test_netcfg
+OUT_LEVEL := build/test_kitlevel
 
 .PHONY: test clean
-test: $(OUT) $(KITOUT) $(OUT_PEER) $(OUT_NETCFG)
+test: $(OUT) $(KITOUT) $(OUT_PEER) $(OUT_NETCFG) $(OUT_LEVEL)
 	./$(OUT)
 	./$(KITOUT)
 	./$(OUT_PEER)
 	./$(OUT_NETCFG)
+	./$(OUT_LEVEL)
 
 $(OUT): test_edges.c edges.c edges.h ../source/buttons.h
 	@mkdir -p build
@@ -28,6 +30,10 @@ $(OUT_PEER): test_peer.c peer.c peer.h
 $(OUT_NETCFG): test_netcfg.c netcfg.c netcfg.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) test_netcfg.c netcfg.c -o $(OUT_NETCFG)
+
+$(OUT_LEVEL): test_kitlevel.c kitlevel.c kitlevel.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) test_kitlevel.c kitlevel.c -lm -o $(OUT_LEVEL)
 
 clean:
 	rm -rf build
