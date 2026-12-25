@@ -88,7 +88,7 @@ AccessControlInfo:
   # Accessible SVCs, <Name>:<ID>
   # Least privilege: exactly the svc instructions present in the linked 0MCPTEST.elf
   # (arm-none-eabi-objdump -d 0MCPTEST.elf | grep svc). Re-check this list when code or libctru changes.
-  # This file: the MCPPROBE=1 ELF of NH-A3; 30, 42 and 53 are what it uses beyond app.rsf.
+  # This file: the MCPPROBE=1 ELF with the lid and microphone switches on; 30, 42, 53 and 84 (the fed microphone) are what it uses beyond app.rsf.
   SystemCallAccess: 
     ControlMemory: 1
     QueryMemory: 2
@@ -119,6 +119,7 @@ AccessControlInfo:
     GetResourceLimitLimitValues: 57
     GetResourceLimitCurrentValues: 58
     Break: 60
+    FlushProcessDataCache: 84
 
   # Service List: only what the code and its libctru init calls use.
   #   fs:USER   fsInit (sdmc: logs)            gsp::Gpu  gfxInit/gspInit (screens)

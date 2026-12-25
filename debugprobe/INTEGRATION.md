@@ -215,6 +215,8 @@ MCPPROBE build that links the helper's `ctr/` files and uses ndsp.
   them and needs no `__real_` symbol.
 - **What it costs.** `MCPPROBE_MIC_FEED_BYTES` of static memory (131072 holds 4 s), nothing on the heap. An unarmed app's
   microphone calls go straight to libctru. While armed, one copy per frame end of the samples that are due.
+- **System call.** The feed flushes the app's buffer with `svcFlushProcessDataCache`: an installed `.cia` must list `FlushProcessDataCache: 84`
+  in its RSF's `SystemCallAccess`, or the kernel stops the app at the first fed sample.
 - **What it needs.** `micInit` through the wrap (that is where the app's buffer is learned) and frame ends
   (`mcpprobe_frame_end`) or calls of `micGetLastSampleOffset`: the pump runs there, on the app's threads.
 - **The microphone event is not signalled by the feed.** An app that waits on `MICU_GetEventHandle` hears nothing.
