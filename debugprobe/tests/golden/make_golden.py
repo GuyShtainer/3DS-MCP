@@ -55,6 +55,10 @@ def counters():
 def pub(hd, ct):
     p = bytearray(0x920); put(p, 0, "II", 42, 123400); p[0x10:0x110] = hd; p[0x110:0x910] = ct; put(p, 0x910, "I", 42)
     return bytes(p)
+def mic_file(rate, data):
+    return struct.pack("<4sIIIII8x", b"MCPF", 1, 1, rate, len(data), zlib.crc32(data)) + data
+
+
 def request(cmd, nonce, sess, seq, arg, screen=0, eye=0):
     r = bytearray(64); r[0:4] = b"MCPQ"; put(r, 4, "BBBB", 1, cmd, screen, eye); put(r, 8, "IIII", nonce, sess, seq, arg)
     put(r, 0x3C, "I", zlib.crc32(bytes(r[:0x3C])) & 0xFFFFFFFF); return bytes(r)
@@ -101,6 +105,8 @@ files = {
     "header.hex": hd, "counters.hex": ct, "pub.hex": pub(hd, ct),
     "request-hello.hex": hello, "request-hush.hex": hush,
     "request-sense.hex": request(14, NONCE, SESS, 4, 2 | 2 << 2 | 10 << 8),  # 1.5: lid closed with sleep for 10 s, headset in
+    "request-feed.hex": request(15, NONCE, SESS, 5, 1 << 30 | 40),  # 1.6: the microphone, a 40-byte file
+    "feed-mic.hex": mic_file(16364, struct.pack("<4h", 0, 1000, -1000, 32767)),  # 1.6: that file
     "marker-names.hex": marker(hello, SESS, 1, 0) + marker(hush, SESS, 2, 0x0001E3A0),
     "response-hush.hex": response(3, 5, NONCE, SESS, 2, struct.pack("<II", 123456 + 30000, 0), 123460),
     "response-reset.hex": response(4, 0, NONCE, SESS, 3, struct.pack("<I", 1), 123900),

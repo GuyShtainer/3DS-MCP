@@ -319,6 +319,9 @@ int mcpprobe_core_init(mcpprobe_core *c, const mcpprobe_params *p)
 	if (p->sense != NULL) {
 		mcpprobe_sense_reset(p->sense);
 	}
+	if (p->feed != NULL) {
+		mcpprobe_feed_reset(p->feed, p->feed->buf, p->feed->buf_bytes);
+	}
 	good = p->mailbox != NULL && p->mailbox_bytes >= MCPPROBE_HEADER_BYTES && (((uintptr_t)p->mailbox) & 7u) == 0u;
 	if (!good) {
 		return -1;
@@ -760,6 +763,9 @@ void mcpprobe_core_stop(mcpprobe_core *c)
 		if (c->p.sense != NULL) {
 			mcpprobe_sense_exit(c->p.sense);
 		}
+		if (c->p.feed != NULL) {
+			mcpprobe_feed_exit(c->p.feed);
+		}
 	}
 }
 
@@ -769,6 +775,9 @@ void mcpprobe_core_finish(mcpprobe_core *c)
 		mcpprobe_ovr_exit(&c->ovr); /* the probe thread is gone: a request it was applying when stop came is undone too */
 		if (c->p.sense != NULL) {
 			mcpprobe_sense_exit(c->p.sense);
+		}
+		if (c->p.feed != NULL) {
+			mcpprobe_feed_exit(c->p.feed);
 		}
 		mcpprobe_i_publish(c);      /* S-R1: single-threaded here, so the mailbox now reads no override (the tick no longer publishes) */
 	}

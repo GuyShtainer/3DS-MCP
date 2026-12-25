@@ -35,9 +35,12 @@ static void test_fuzz_request_parser(void)
 
 		/* a valid request to mutate from */
 		memset(&rq, 0, sizeof rq);
-		rq.cmd = (uint8_t)(rnd32() % 6);
+		rq.cmd = (uint8_t)(rnd32() % 7);
 		if (rq.cmd == 5) {
 			rq.cmd = MCPPROBE_CMD_SENSE;
+		}
+		if (rq.cmd == 6) {
+			rq.cmd = MCPPROBE_CMD_FEED;
 		}
 		rq.session = rnd32() | 1u;
 		rq.seq = rnd32() | 1u;
@@ -47,6 +50,9 @@ static void test_fuzz_request_parser(void)
 		}
 		if (rq.cmd == MCPPROBE_CMD_SENSE) {
 			rq.arg = 2u << 2; /* headset in */
+		}
+		if (rq.cmd == MCPPROBE_CMD_FEED) {
+			rq.arg = (uint32_t)MCPPROBE_FEED_MIC << MCPPROBE_FEED_KIND_SHIFT | (rnd32() % 0x20000u);
 		}
 		if (rq.cmd == MCPPROBE_CMD_FRAME) {
 			rq.screen = (uint8_t)(rnd32() % 4);
@@ -88,13 +94,14 @@ static void test_fuzz_request_parser(void)
 					CHECK(0 && "accepted request does not round-trip");
 				}
 			}
-			CHECK(parsed.session != 0 && parsed.seq != 0 && parsed.cmd <= MCPPROBE_CMD_SENSE);
+			CHECK(parsed.session != 0 && parsed.seq != 0 && parsed.cmd <= MCPPROBE_CMD_FEED);
 			CHECK(parsed.cmd == MCPPROBE_CMD_HUSH ? (parsed.arg >= 1 && parsed.arg <= 600)
 			: (parsed.cmd == MCPPROBE_CMD_IDLE || parsed.cmd == MCPPROBE_CMD_HASH_SCREENS) ? parsed.arg <= 1
 			: (parsed.cmd == MCPPROBE_CMD_DUMP_FRAMES || parsed.cmd == MCPPROBE_CMD_DUMP_TOUCHES) ? parsed.arg <= MCPPROBE_DUMP_MAX_ARG
 			: parsed.cmd == MCPPROBE_CMD_SOUND ? ((parsed.arg & 0xFFFFu) <= MCPPROBE_SND_SECONDS_MAX && (parsed.arg >> 16) <= 2u)
 			: (parsed.cmd == MCPPROBE_CMD_SCRIPT || parsed.cmd == MCPPROBE_CMD_RECORD) ? (parsed.arg >= 1 && parsed.arg <= 36000)
 			: parsed.cmd == MCPPROBE_CMD_SENSE ? sense_in_range(parsed.arg)
+			: parsed.cmd == MCPPROBE_CMD_FEED ? ((parsed.arg >> 30) == 1u || (parsed.arg >> 30) == 2u)
 			: parsed.arg == 0);
 			CHECK(parsed.cmd == MCPPROBE_CMD_FRAME || (parsed.screen == 0 && parsed.eye == 0));
 			CHECK(parsed.cmd != MCPPROBE_CMD_HELLO || parsed.nonce == 0);
@@ -273,7 +280,7 @@ static void test_names_and_paths_edges(void)
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_MAGIC);
 		b[0] = 'M'; b[4] = 2;
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_VERSION);
-		b[4] = 1; b[5] = 15;
+		b[4] = 1; b[5] = 16;
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_CMD);
 		b[5] = 1; b[0x3B] = 1;
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_PAD);

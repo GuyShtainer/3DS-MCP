@@ -250,6 +250,25 @@ static void test_sense_request_golden(void)
 	free(gold);
 }
 
+/* 1.6: the request and the feed file it names (the server's writer is compared with the same bytes) */
+static void test_feed_golden(void)
+{
+	size_t n, nf;
+	uint8_t *gold = read_hex("request-feed.hex", &n), *file = read_hex("feed-mic.hex", &nf), buf[64];
+	mcpprobe_req rq;
+	CHECK_EQ(n, 64);
+	CHECK_EQ(mcpprobe_req_parse(gold, n, &rq), MCPPROBE_REQ_OK);
+	CHECK_EQ(rq.cmd, MCPPROBE_CMD_FEED);
+	CHECK_EQ(rq.seq, 5);
+	CHECK_EQ(rq.arg, 0x40000028u);
+	CHECK_EQ(rq.arg & MCPPROBE_FEED_SIZE_MASK, nf);
+	CHECK_EQ(mcpprobe_feed_check(file, (uint32_t)nf, (uint32_t)nf, MCPPROBE_FEED_MIC), MCPPROBE_OVR_OK);
+	mcpprobe_req_build(buf, &rq);
+	CHECK(memcmp(buf, gold, 64) == 0);
+	free(gold);
+	free(file);
+}
+
 static void test_responses_built(void)
 {
 	size_t n;
@@ -571,6 +590,7 @@ void run_golden(void)
 	RUN(test_layout_and_header_counters_pub);
 	RUN(test_requests_markers);
 	RUN(test_sense_request_golden);
+	RUN(test_feed_golden);
 	RUN(test_responses_built);
 	RUN(test_core_makes_golden_answers);
 }

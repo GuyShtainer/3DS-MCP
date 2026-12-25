@@ -5,6 +5,7 @@
 
 #include "mcpprobe_abi.h"
 #include "mcpprobe_crc.h"
+#include "mcpprobe_feed.h"
 #include "mcpprobe_override.h"
 #include "mcpprobe_sense.h"
 
@@ -82,9 +83,11 @@ int mcpprobe_name_parse(const char *name, mcpprobe_name *out)
 		} else if (name[1] == 's' && memcmp(name + 21, ".tmp", 4) == 0) {
 			n.kind = MCPPROBE_NAME_TMP;
 		}
-	} else if (len == 25 && (has_prefix(name, "scr-") || has_prefix(name, "rec-")) && name[12] == '-' &&
+	} else if (len == 25 && (has_prefix(name, "scr-") || has_prefix(name, "rec-") || has_prefix(name, "mic-") ||
+	                         has_prefix(name, "cam-")) && name[12] == '-' &&
 	           hex8(name + 4, &n.session) && hex8(name + 13, &n.seq) && memcmp(name + 21, ".bin", 4) == 0) {
-		n.kind = name[0] == 's' ? MCPPROBE_NAME_SCR : MCPPROBE_NAME_REC;
+		n.kind = name[0] == 's' ? MCPPROBE_NAME_SCR : name[0] == 'r' ? MCPPROBE_NAME_REC
+		       : name[0] == 'm' ? MCPPROBE_NAME_MIC : MCPPROBE_NAME_CAM;
 	} else if (len == 38 && has_prefix(name, "go-") && name[11] == '-' && name[20] == '-' && name[29] == '-' &&
 	           hex8(name + 3, &n.session) && hex8(name + 12, &n.seq) && hex8(name + 21, &n.exp) &&
 	           hex8(name + 30, &n.crc)) {
@@ -126,11 +129,13 @@ int mcpprobe_name_format(char *out, size_t cap, int kind, uint32_t session, uint
 		break;
 	case MCPPROBE_NAME_SCR:
 	case MCPPROBE_NAME_REC:
+	case MCPPROBE_NAME_MIC:
+	case MCPPROBE_NAME_CAM:
 		len = 25;
 		if (cap < len + 1) {
 			return -1;
 		}
-		memcpy(out, kind == MCPPROBE_NAME_SCR ? "scr-" : "rec-", 4);
+		memcpy(out, kind == MCPPROBE_NAME_SCR ? "scr-" : kind == MCPPROBE_NAME_REC ? "rec-" : kind == MCPPROBE_NAME_MIC ? "mic-" : "cam-", 4);
 		put_hex8(out + 4, session);
 		out[12] = '-';
 		put_hex8(out + 13, seq);
@@ -179,7 +184,7 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	if (buf[4] != 1) {
 		return MCPPROBE_REQ_E_VERSION;
 	}
-	if (buf[5] > MCPPROBE_CMD_SENSE) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2, 10 to 12 ABI 1.3, 13 ABI 1.4, 14 ABI 1.5; an older app (and a server that checks the hello's minor) never sees them */
+	if (buf[5] > MCPPROBE_CMD_FEED) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2, 10 to 12 ABI 1.3, 13 ABI 1.4, 14 ABI 1.5; an older app (and a server that checks the hello's minor) never sees them */
 		return MCPPROBE_REQ_E_CMD;
 	}
 	for (i = 0x18; i < 0x3C; i++) {
@@ -230,6 +235,10 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 		}
 	} else if (r.cmd == MCPPROBE_CMD_SENSE) {
 		if (!mcpprobe_sense_arg_ok(r.arg)) {
+			return MCPPROBE_REQ_E_FIELD;
+		}
+	} else if (r.cmd == MCPPROBE_CMD_FEED) { /* a known kind; a size that does not fit is answered by its status */
+		if ((r.arg >> MCPPROBE_FEED_KIND_SHIFT) != MCPPROBE_FEED_MIC && (r.arg >> MCPPROBE_FEED_KIND_SHIFT) != MCPPROBE_FEED_CAM) {
 			return MCPPROBE_REQ_E_FIELD;
 		}
 	} else if (r.cmd == MCPPROBE_CMD_SOUND) {
