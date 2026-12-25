@@ -46,6 +46,9 @@ void mcpprobe_sense_ctr_real_sleep(void);
 void mcpprobe_sense_ctr_hook(aptHookCookie *cookie, aptHookFn callback);
 void mcpprobe_sense_ctr_unhook(aptHookCookie *cookie);
 
+/* mcpprobe_feed_ctr.c (ABI 1.6): the microphone feed into the core's params (left NULL when MCPPROBE_MIC_FEED_BYTES is 0) */
+void mcpprobe_feed_ctr_params(mcpprobe_params *p);
+
 /* mcpprobe_stdout.c: stdout and stderr through svcOutputDebugString (MCPPROBE_STDOUT); no-ops when it is 0 */
 void mcpprobe_stdout_install(void);
 void mcpprobe_stdout_flush(void);

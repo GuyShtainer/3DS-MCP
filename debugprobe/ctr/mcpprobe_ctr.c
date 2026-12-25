@@ -190,6 +190,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	mcpprobe_override_ctr_params(&p);
 	mcpprobe_snd_ctr_params(&p);
 	mcpprobe_sense_ctr_params(&p);
+	mcpprobe_feed_ctr_params(&p);
 	p.lock.ctx = NULL;
 	p.lock.try_lock = l_try;
 	p.lock.unlock = l_unlock;
