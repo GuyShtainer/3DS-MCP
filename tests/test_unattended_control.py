@@ -3,6 +3,7 @@
 No keeper starts here against a real folder: the autouse fixture makes every way out raise. Ids are made up.
 """
 
+import functools
 import io
 import json
 import os
@@ -740,3 +741,73 @@ def test_ps_is_asked_for_one_process_in_the_c_locale(monkeypatch):
     argv, kw = seen[0]
     assert argv == ["/bin/ps", "-o", "lstart=", "-p", "4242"]
     assert kw["env"]["LC_ALL"] == "C" and kw["stdin"] == subprocess.DEVNULL and kw["timeout"] == 5
+
+
+# ---- the lines `off`, the life lock and `unpark` rest on --------------------------
+
+
+def off_after(*answers):
+    """``off`` against a keeper that gives ``answers`` and then is gone; returns (exit code, signals sent)."""
+    left, kills = iter(answers), []
+    made = parts(way=FakeWay(wanted=True), ask=lambda sock: next(left, None), kill=lambda *args: kills.append(args),
+                 alive=lambda pid: False)  # fmt: skip
+    return controlcmd.off(made), kills
+
+
+def test_off_second_answer_from_another_number():
+    """Red when the second number is not compared with the first."""
+    assert off_after(a_keeper(4242), a_keeper(5555)) == (0, [])
+
+
+def test_off_second_answer_from_a_window():
+    """Red when the second answer is not checked to be a keeper's. The window has the same number, so only that shows it."""
+    assert off_after(a_keeper(4242), controlcmd.Answer({"ok": True, "ids": {}}, 4242)) == (0, [])
+
+
+def test_life_lock_held_while_the_keeper_runs(monkeypatch):
+    """Red when the lock is freed before the keeper runs, or not freed after it."""
+    lock, seen = controlcmd.keeper_lock(guard_socket_path()), []
+    monkeypatch.setattr(keeper, "run_keeper", lambda sock: seen.append(windowlock.held(lock)) or 0)
+    assert controlcmd.run_unattended(guard_socket_path()) == 0
+    assert seen == [True] and not windowlock.held(lock)
+
+
+def test_life_lock_two_starts_at_once(monkeypatch):
+    """Red when both run. The one that runs stays until the other has returned."""
+    other_returned, ran, codes = threading.Event(), [], []
+
+    def run(sock):
+        ran.append(sock)
+        other_returned.wait(10)
+        return 0
+
+    def start():
+        codes.append(controlcmd.run_unattended(guard_socket_path()))
+        other_returned.set()
+
+    monkeypatch.setattr(keeper, "run_keeper", run)
+    threads = [threading.Thread(target=start) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert sorted(codes) == [0, 3] and len(ran) == 1
+
+
+def test_unpark_only_the_named_console(pty_fds, monkeypatch):
+    """Red when `--console` does not reach the command: the park of the one-console id would go."""
+    for ident in (cli.ONE_CONSOLE_ID, "o3"):
+        write_park(console_state_dir(ident), "debugger_stopped")
+    monkeypatch.setattr(controlcmd, "Parts", functools.partial(controlcmd.Parts, fds=pty_fds, read_line=lambda: "y\n"))
+    assert cli.main(["unpark", "--console", "o3"]) == 0
+    assert read_park(console_state_dir("o3")) is None
+    assert read_park(console_state_dir(cli.ONE_CONSOLE_ID)) is not None
+
+
+def test_unpark_a_pending_latch_is_spoken_of(pty_fds):
+    """Red when only `latch.json` is read: a latch that could not be saved there is in `latch-pending.json`."""
+    folder, _ = parked()
+    (folder / "latch-pending.json").write_text(json.dumps({"reason": "made-up reason"}))
+    made = unpark_parts(pty_fds)
+    assert controlcmd.unpark(made, "n1") == 0
+    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; open 3ds-mcp guard and press c"
