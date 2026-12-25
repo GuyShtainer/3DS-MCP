@@ -155,6 +155,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.LOOK_FIRST: ('Look at the lower screen (n3ds_screen which="bottom" scale=1), then ask again; if still refused, report it and a person looks.', R_ONLY),
     Reason.NOT_PROVEN_YET: ("Report it and go on with other work; a person runs it attended until it is proven.", R_ONLY),
     Reason.SWITCHED_OFF: ("Report it and go on with other work; a person switches it on in the policy file if they want it.", R_ONLY),
+    Reason.SWITCH_FORBIDDEN: ("Report it and go on with other work; a person allows agents in the menu bar icon.", R_ONLY),
     Reason.QUIET_HOURS: ("Go on with other work and ask again after the quiet hours; a person may change them in the policy file.", R_ONLY),
     Reason.NOT_REGISTERED: ("That tool is not registered on this server; check its name and the tool group the server started with, then ask again.", R_ONLY),
     Reason.INERT: ("The server is inert; fix the console setting its start-up report names, restart it, then ask again.", R_ONLY),  # no raise site today

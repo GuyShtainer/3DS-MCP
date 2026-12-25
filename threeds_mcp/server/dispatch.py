@@ -42,6 +42,7 @@ NO_CONSOLE_TOOLS = frozenset({
     "n3ds_stopwatch", "n3ds_cia_inspect", "n3ds_camera_frame", "n3ds_run_diff",
     "n3ds_show_picture", "n3ds_play_sound", "n3ds_recipe_check", "n3ds_stereo_depth",
     "n3ds_soak_summary", "n3ds_record_video", "n3ds_group",
+    "n3ds_unattended_switch",  # this Mac's keeper, not a console's
 })  # fmt: skip
 #: S5: the folder-copy job tools take ``console`` and, without it, find the slot whose ``TreeJobs`` holds the job id.
 JOB_TOOLS = frozenset({"n3ds_job_status", "n3ds_job_cancel"})
@@ -349,8 +350,10 @@ class Dispatcher:
                     per[cid] = (await slot.registry.invoke("n3ds_now", {})).data
             first = next(iter(per.values()))
             return ok("host and console clocks", host_utc=first.get("host_utc"), consoles=per)
+        from threeds_mcp.unattended import switch  # noqa: PLC0415 - deferred, as in tools.py
+
         lines = [self._status_line(cid) for cid in self.configured]
-        return ok(f"{len(self.configured)} consoles", consoles=lines, problems=self.problems)
+        return ok(f"{len(self.configured)} consoles", consoles=lines, problems=self.problems, unattended=switch.status_fields())
 
     def _status_line(self, cid: str) -> dict[str, Any]:
         slot = self.slots.get(cid)

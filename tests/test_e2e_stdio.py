@@ -202,6 +202,10 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
             assert text.startswith("REFUSED probe_hushed"), (tool, text)
         text = await rig.call("n3ds_audio_capture", input="room")  # K14: refused before any ffmpeg start (no yes for this run)
         assert text.startswith("REFUSED room_mic_not_allowed"), text
+        text = await rig.call("n3ds_unattended_switch", on=True)  # no rules file here: nothing starts, nothing latches
+        assert text.startswith("FAILED: the policy file cannot be used (absent)") and data_of(text)["on"] is True, text
+        # the SDK sends a print to sys.stdout on to stderr, so a `tee` of the switch's lines shows up there
+        assert "the policy file cannot be used" not in rig.errlog.read_text(encoding="utf-8")
         assert (await rig.call("n3ds_neutral")).startswith("OK")
         assert (await rig.call("n3ds_stop")).startswith("OK")
         text = await rig.call("n3ds_emu_vs_hw", recipe="smoke")  # K13-BIND bound it to the recipe tools: a name without <app>/ is refused before either run (mac_busy if another heavy job holds the Mac)
