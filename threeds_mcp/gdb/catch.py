@@ -358,7 +358,10 @@ class CatchSession:
         self.hangs = 0  # K3: hang reports saved (hang-<n>.json)
         self.started = self.last_used = clock()
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
-        self._send_lock = anyio.Lock()
+        self._send_lock = anyio.Lock()  # one packet and its reply
+        # The packets that share the stub's one selected thread (``Hg`` then ``g`` or ``Pf=``; a ``c`` clears it) or its one place in the
+        # thread list. Always taken BEFORE ``_send_lock``, never inside itself; the reader takes neither, so a stop inside a group is served.
+        self._group_lock = anyio.Lock()
         self._waiter: _Waiter | None = None
         self._owed = 0  # replies still to come for requests that ended without them: dropped in order, never the next request's answer
         self._interrupt_sent = False
@@ -628,8 +631,10 @@ class CatchSession:
     async def continue_(self) -> None:
         """``c`` on the session's channel (the caller is the launch handover, a read, or a tool); records the running state."""
         self._interrupt_sent = False
-        previous = self.state
-        async with self._send_lock:
+        async with self._group_lock, self._send_lock:
+            if self.ended is not None:  # lost while this waited: an ended session never says "running" or "stopped" again
+                raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
+            previous = self.state
             self._waiter = None
             self.state = "running"  # before the send, so a stop that comes at once is not overwritten; a send that fails undoes it (N2)
             self._record("running")
@@ -878,15 +883,16 @@ class CatchSession:
             pass
         ids: list[str] = []
         packet = "qfThreadInfo"
-        for _ in range(THREAD_LIST_MAX_PACKETS):  # N4: qsThreadInfo continues the list until the stub answers "l"
-            reply = (await self.request(packet, "any")).decode("ascii", "replace")
-            found = _THREAD_LIST.match(reply)
-            if not found:
-                break
-            ids += found.group(1).rstrip(",").split(",")
-            packet = "qsThreadInfo"
-            if len(ids) >= 64:
-                break
+        async with self._group_lock:
+            for _ in range(THREAD_LIST_MAX_PACKETS):  # N4: qsThreadInfo continues the list until the stub answers "l"
+                reply = (await self.request(packet, "any")).decode("ascii", "replace")
+                found = _THREAD_LIST.match(reply)
+                if not found:
+                    break
+                ids += found.group(1).rstrip(",").split(",")
+                packet = "qsThreadInfo"
+                if len(ids) >= 64:
+                    break
         return ids[:64]
 
     async def _mapping_end(self, sp: int) -> int | None:
@@ -943,17 +949,18 @@ class CatchSession:
             return dict(stop.registers)
         if not _THREAD_ID.fullmatch(thread):
             raise Refused(Reason.BAD_ARGUMENT, "that is not a thread id")
-        await self.request(f"Hg{thread}", "ok")
-        try:
-            return await self.g_registers()
-        finally:
-            if stop is not None and _THREAD_ID.fullmatch(stop.thread):
-                with contextlib.suppress(Unknown, Refused, RspError):
-                    await self.request(f"Hg{stop.thread}", "ok")
+        async with self._group_lock:
+            await self.request(f"Hg{thread}", "ok")
+            try:
+                return await self.g_registers()
+            finally:
+                if stop is not None and _THREAD_ID.fullmatch(stop.thread):
+                    with contextlib.suppress(Unknown, Refused, RspError):
+                        await self.request(f"Hg{stop.thread}", "ok")
 
     async def g_registers(self) -> dict[str, int]:
         """``g`` for the selected thread, decoded little-endian (the same rule as the stop reply's registers); never the stop-reply
-        shortcut. ``RspError`` when the reply is short or not hex."""
+        shortcut. The caller holds ``_group_lock`` since its ``Hg``. ``RspError`` when the reply is short or not hex."""
         text = (await self.request("g", "hex")).decode("ascii", "replace")
         try:
             words = [int.from_bytes(bytes.fromhex(text[i : i + 8]), "little") for i in range(0, min(len(text), G_HEX_CHARS), 8)]
@@ -990,22 +997,23 @@ class CatchSession:
         if code != (SVC_THUMB if thumb else SVC_ARM):
             raise Failed(Reason.CATCH_STOPPED, "an unknown break (the instruction at the pc is not a svc 0x3c): the app stays stopped")  # H1-4: the m went out
         new_pc = pc + width
-        if await self.request(f"Hg{stop.thread}", "ok") != b"OK":
-            raise Failed(Reason.CATCH_STOPPED, "the stub did not select the stopped thread; nothing was changed, the app stays stopped")
-        self._pc_write = True
-        try:
-            written = await self.request(f"Pf={new_pc.to_bytes(4, 'little').hex()}", "ok")
-        finally:
-            self._pc_write = False
-        if written != b"OK":
-            raise Failed(Reason.CATCH_STOPPED, f"the stub refused the pc write ({written[:8]!r}); nothing was changed, the app stays stopped")
-        await self.request(f"Hg{stop.thread}", "ok")
-        try:
-            seen = (await self.g_registers()).get("pc")
-        except RspError as exc:
-            seen, why = None, f"the read-back failed ({exc})"
-        else:
-            why = f"the read-back showed pc {seen:#x}, not {new_pc:#x}"
+        async with self._group_lock:  # the write goes to the SELECTED thread: no other task's Hg may come between
+            if await self.request(f"Hg{stop.thread}", "ok") != b"OK":
+                raise Failed(Reason.CATCH_STOPPED, "the stub did not select the stopped thread; nothing was changed, the app stays stopped")
+            self._pc_write = True
+            try:
+                written = await self.request(f"Pf={new_pc.to_bytes(4, 'little').hex()}", "ok")
+            finally:
+                self._pc_write = False
+            if written != b"OK":
+                raise Failed(Reason.CATCH_STOPPED, f"the stub refused the pc write ({written[:8]!r}); nothing was changed, the app stays stopped")
+            await self.request(f"Hg{stop.thread}", "ok")
+            try:
+                seen = (await self.g_registers()).get("pc")
+            except RspError as exc:
+                seen, why = None, f"the read-back failed ({exc})"
+            else:
+                why = f"the read-back showed pc {seen:#x}, not {new_pc:#x}"
         if seen != new_pc:
             await self.lose(f"the pc write to step past a svcBreak is unconfirmed: {why}", force_latch=True)
             raise Unknown(Reason.CATCH_LOST_STOPPED, f"the pc of the stopped app is unknown ({why})")
@@ -1032,7 +1040,7 @@ class CatchSession:
         other reply (``E01``, empty, ``OK``) is never fed to ``on_stop``: ``kind`` and ``last_stop`` stay, the state goes back to what
         it was (the app did not run) and ``(None, reply)`` comes back. No reply in time is the session's loss (UNKNOWN)."""
         self._mark_used()
-        async with self._send_lock:
+        async with self._group_lock, self._send_lock:
             if self.ended is not None:
                 raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
             previous = self.state
@@ -1161,8 +1169,9 @@ class CatchSession:
                 continue
             try:
                 if tid != stop.thread:
-                    await self.request(f"Hg{tid}", "ok")
-                    regs_text = (await self.request("g", "hex")).decode("ascii", "replace")
+                    async with self._group_lock:
+                        await self.request(f"Hg{tid}", "ok")
+                        regs_text = (await self.request("g", "hex")).decode("ascii", "replace")
                     words = [int.from_bytes(bytes.fromhex(regs_text[i : i + 8]), "little") for i in range(0, min(len(regs_text), G_HEX_CHARS), 8)]
                     regs = dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
                 else:
@@ -1179,7 +1188,8 @@ class CatchSession:
             threads.append(entry)
         if len(ids) > 1 and _THREAD_ID.fullmatch(stop.thread):
             with contextlib.suppress(Unknown, Refused, RspError):
-                await self.request(f"Hg{stop.thread}", "ok")  # N4: the stub's current thread goes back to the one that stopped
+                async with self._group_lock:  # never between another task's Hg and its g or P
+                    await self.request(f"Hg{stop.thread}", "ok")  # N4: the stub's current thread goes back to the one that stopped
         return threads
 
     # -- the profiler's sample (B3-S1a) -------------------------------------------------------------------------------------
@@ -1199,14 +1209,15 @@ class CatchSession:
                 self._no_xfer_threads = True
         ids: list[str] = []
         packet = "qfThreadInfo"
-        for _ in range(THREAD_LIST_MAX_PACKETS):
-            found = _THREAD_LIST.match((await self.request(packet, "any")).decode("ascii", "replace"))
-            if not found:
-                break
-            ids += found.group(1).rstrip(",").split(",")
-            packet = "qsThreadInfo"
-            if len(ids) >= 64:
-                break
+        async with self._group_lock:
+            for _ in range(THREAD_LIST_MAX_PACKETS):
+                found = _THREAD_LIST.match((await self.request(packet, "any")).decode("ascii", "replace"))
+                if not found:
+                    break
+                ids += found.group(1).rstrip(",").split(",")
+                packet = "qsThreadInfo"
+                if len(ids) >= 64:
+                    break
         return ids[:64]
 
     async def _sample_regions(self) -> list[Any] | None:
@@ -1323,13 +1334,14 @@ class CatchSession:
                     break
                 switched = True
                 try:
-                    if await self.request(f"Hg{tid}", "ok") != b"OK":
-                        raise RspReplyError("the stub did not select the thread")
-                    if not may_read():
-                        cut = True
-                        break
-                    read_count += 1
-                    reply = await self.request("g", "hex")
+                    async with self._group_lock:
+                        if await self.request(f"Hg{tid}", "ok") != b"OK":
+                            raise RspReplyError("the stub did not select the thread")
+                        if not may_read():
+                            cut = True
+                            break
+                        read_count += 1
+                        reply = await self.request("g", "hex")
                     if reply[:1] == b"E":
                         refresh_threads = True
                         lost += 1
@@ -1341,7 +1353,8 @@ class CatchSession:
             self._sample_cursor += read_count
             if switched and not cut and _THREAD_ID.fullmatch(stop_id) and may_read():
                 with contextlib.suppress(RspReplyError):
-                    await self.request(f"Hg{stop_id}", "ok")
+                    async with self._group_lock:
+                        await self.request(f"Hg{stop_id}", "ok")
         out: list[ThreadSample] = []
         for tid, regs, error in taken:
             keep = _sample_registers(regs)
