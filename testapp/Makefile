@@ -231,7 +231,7 @@ LDFLAGS	+=	$(foreach s,hidScanInput hidKeysHeld hidKeysDown hidKeysUp hidTouchRe
 LDFLAGS	+=	$(foreach s,PTMU_GetShellState aptHook aptUnhook aptMainLoop,-Wl,--wrap=$(s))
 LDFLAGS	+=	$(foreach s,micInit micExit MICU_StartSampling MICU_StopSampling MICU_IsSampling MICU_AdjustSampling \
 		micGetLastSampleOffset,-Wl,--wrap=$(s))
-LDFLAGS	+=	$(foreach s,CAMU_StartCapture CAMU_StopCapture CAMU_IsBusy CAMU_ClearBuffer CAMU_SetReceiving \
+LDFLAGS	+=	$(foreach s,camInit camExit CAMU_StartCapture CAMU_StopCapture CAMU_IsBusy CAMU_ClearBuffer CAMU_SetReceiving \
 		CAMU_IsFinishedReceiving CAMU_SetOutputFormat CAMU_SetSize CAMU_SetDetailSize CAMU_Activate,-Wl,--wrap=$(s))
 endif
 

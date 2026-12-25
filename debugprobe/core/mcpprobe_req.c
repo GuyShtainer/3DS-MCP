@@ -1081,7 +1081,7 @@ void mcpprobe_i_ovr_publish(mcpprobe_core *c)
 	done = MP_LD_ACQ(&o->rec_done) & 3u;
 	state = (MP_LD(&o->nframes) > 0u ? 1u : 0u) | (mcpprobe_ovr_script_playing(o) ? 2u : 0u) | (MP_LD(&o->finished) == 1u ? 4u : 0u) |
 	        (MP_LD(&o->rec_on) == 1u ? 8u : 0u) | (done << 4);
-	if (c->p.sense != NULL && mcpprobe_sense_sleep_asked(c->p.sense, mcpprobe_core_now_ms(c))) {
+	if (c->p.sense != NULL && mcpprobe_sense_sleep_held(c->p.sense, mcpprobe_core_now_ms(c))) {
 		state |= MCPPROBE_OVR_ST_LID_SLEEP;
 	}
 	mask = ovr_in_force(c);

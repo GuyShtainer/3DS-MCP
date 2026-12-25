@@ -21,7 +21,8 @@ enum { MCPPROBE_SENSE_LID_NONE = 0, MCPPROBE_SENSE_LID_CLOSED = 1, MCPPROBE_SENS
 /* the bits the senses add to ovr_mask (cmd 6 keeps refusing them: they are not in MCPPROBE_OVR_M_ALL) */
 #define MCPPROBE_SENSE_M_LID 0x100u
 #define MCPPROBE_SENSE_M_HEADSET 0x200u
-/* and the bit they add to ovr_state: a closed lid with sleep was asked, so a still frame counter is not a hang */
+/* and the bit they add to ovr_state: the app is held asleep now, so a still frame counter is not a hang. Asked but not held
+   (sleep not allowed, or the app hangs before its next aptMainLoop) does not set it. */
 #define MCPPROBE_OVR_ST_LID_SLEEP 0x40u
 
 /* the hook events the hold runs: APT_HookType's APTHOOK_ONSLEEP and APTHOOK_ONWAKEUP */
@@ -48,6 +49,7 @@ typedef struct mcpprobe_sense {
 	uint32_t lid;        /* generation << 2 | MCPPROBE_SENSE_LID_NONE, _CLOSED or _SLEEP */
 	uint32_t until_ms;   /* when the lid reopens by itself */
 	uint32_t headset;    /* 0 not overridden, 1 out, 2 in */
+	uint32_t holding;    /* the app thread is inside the hold */
 	uint32_t real_sleep; /* the console really slept since the hold began */
 	uint32_t full;       /* more app hooks than the table holds: sleep is refused from then on */
 	uint32_t full_logged;
@@ -74,6 +76,8 @@ uint32_t mcpprobe_sense_mask(mcpprobe_sense *s, uint32_t now_ms);
 /* the bits that will be in force once arg is applied */
 uint32_t mcpprobe_sense_mask_after(mcpprobe_sense *s, uint32_t arg, uint32_t now_ms);
 int mcpprobe_sense_sleep_asked(mcpprobe_sense *s, uint32_t now_ms);
+/* 1: the app is inside the hold and its time is not up (a hook that hangs on the way out is a hang) */
+int mcpprobe_sense_sleep_held(mcpprobe_sense *s, uint32_t now_ms);
 
 /* app side */
 int mcpprobe_sense_lid_closed(mcpprobe_sense *s, uint32_t now_ms);

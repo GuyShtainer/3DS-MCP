@@ -12,7 +12,7 @@
 static struct {
 	char log[64];
 	uint32_t now, steps, steps_at_wake;
-	int allowed, asleep_calls_closed;
+	int allowed, asleep_calls_closed, held_steps, held_at_sleep_hook, held_at_wake_hook;
 	uint32_t act_at; /* the step at which on_step runs */
 	void (*on_step)(mcpprobe_sense *s);
 	mcpprobe_sense *s;
@@ -37,6 +37,7 @@ static void p_hook(void *ctx, mcpprobe_sense_fn fn, void *param, int ev)
 {
 	(void)ctx;
 	(void)param;
+	*(ev == MCPPROBE_SENSE_EV_WAKE ? &w.held_at_wake_hook : &w.held_at_sleep_hook) += mcpprobe_sense_sleep_held(w.s, w.now);
 	say((char)((fn == fn_a ? 'a' : 'b') - (ev == MCPPROBE_SENSE_EV_WAKE ? 'a' - 'A' : 0)));
 }
 
@@ -46,6 +47,7 @@ static int p_step(void *ctx)
 	w.now += 20u;
 	w.steps++;
 	w.asleep_calls_closed += mcpprobe_sense_lid_closed(w.s, w.now);
+	w.held_steps += mcpprobe_sense_sleep_held(w.s, w.now);
 	if (w.steps == w.act_at) {
 		w.on_step(w.s);
 	}
@@ -72,7 +74,13 @@ static void test_sense_sleep_in_full_order(void)
 {
 	mcpprobe_sense s;
 	asked(&s);
+	CHECK_EQ(mcpprobe_sense_sleep_asked(&s, w.now), 1);
+	CHECK_EQ(mcpprobe_sense_sleep_held(&s, w.now), 0); /* a hang before the next aptMainLoop is a hang */
 	mcpprobe_sense_hold(&s, &PORT);
+	CHECK_EQ(w.held_at_sleep_hook, 2);
+	CHECK_EQ(w.held_steps, 49);
+	CHECK_EQ(w.held_at_wake_hook, 0);
+	CHECK_EQ(mcpprobe_sense_sleep_held(&s, w.now), 0);
 	CHECK(strcmp(w.log, "DbaWBA") == 0); /* dsp, the newest hook first, ..., dsp, the hooks again */
 	CHECK_EQ(w.steps_at_wake, 50);       /* 1 s of 20 ms steps */
 	CHECK_EQ(w.asleep_calls_closed, 49); /* closed all along, open at the step the time ran out */
@@ -112,6 +120,8 @@ static void test_sense_sleep_not_allowed(void)
 	mcpprobe_sense_hold(&s, &PORT);
 	CHECK(strcmp(w.log, "") == 0);
 	CHECK_EQ(w.steps, 0);
+	CHECK_EQ(mcpprobe_sense_sleep_asked(&s, w.now), 1);
+	CHECK_EQ(mcpprobe_sense_sleep_held(&s, w.now), 0); /* a hang now is a hang */
 	CHECK_EQ(mcpprobe_sense_lid_closed(&s, w.now), 1); /* only the shell state changed */
 	CHECK_EQ(mcpprobe_sense_lid_closed(&s, w.now + 1000u), 0); /* and it reopens by itself */
 }
@@ -198,6 +208,9 @@ static void test_sense_cmd14_through_the_core(void)
 	rig_tick_adv(&r);
 	mcpprobe_core_pub_copy(&r.core, rig_ms(&r));
 	CHECK_EQ(v->ovr_mask, 0x300);
+	CHECK_EQ(v->ovr_state, 0); /* asked, not held yet */
+	s.holding = 1u;            /* as inside the hold */
+	mcpprobe_core_pub_copy(&r.core, rig_ms(&r));
 	CHECK_EQ(v->ovr_state, MCPPROBE_OVR_ST_LID_SLEEP);
 	CHECK(v->v2_present & MCPPROBE_V2_G_OVR);
 	CHECK_EQ(ask14(&r, 3, MCPPROBE_CMD_OVERRIDE_CLEAR, 0, &st, &val), 0);

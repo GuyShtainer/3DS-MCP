@@ -558,6 +558,30 @@ static void test_cam_falls_back(void)
 	CHECK_EQ(mcpprobe_cam_mask(&g_cam), 0);
 }
 
+/* camExit without CAMU_StopCapture: a later clear starts no camera the app did not ask for */
+static void test_cam_closed_while_fed(void)
+{
+	int out = 9;
+	cam_fresh();
+	cam_setup();
+	cam_load(0x1234);
+	CHECK_EQ(mcpprobe_cam_start(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	mcpprobe_cam_closed(&g_cam);
+	CHECK_EQ(mcpprobe_cam_busy(&g_cam, MCPPROBE_CAM_PORT_1, &out), 0);
+	CHECK_EQ(mcpprobe_cam_finished(&g_cam, MCPPROBE_CAM_PORT_1, &out), 0);
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	mcpprobe_feed_clear(&g_cam.f);
+	mcpprobe_cam_pump(&g_cam);
+	CHECK_EQ(g_cp.starts, 0);
+	/* opened again: the picture still answers once the app has set its camera up */
+	cam_load(0x1234);
+	cam_setup();
+	CHECK_EQ(mcpprobe_cam_start(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	CHECK_EQ(g_cp.starts, 0);
+}
+
 static void cam_ready(rig *r)
 {
 	rig_opts o;
@@ -646,5 +670,6 @@ void run_feed(void)
 	RUN(test_cam_takes_over);
 	RUN(test_cam_never_opens);
 	RUN(test_cam_falls_back);
+	RUN(test_cam_closed_while_fed);
 	RUN(test_cam_command);
 }

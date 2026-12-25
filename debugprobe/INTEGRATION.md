@@ -229,8 +229,8 @@ MCPPROBE build that links the helper's `ctr/` files and uses ndsp.
 
 `n3ds_probe_override` with `camera_file` gives the app a picture of the Mac as its outer camera (ABI.md, "The microphone's and the camera's file").
 
-- **Turn it on** (MCPPROBE builds only): `-DMCPPROBE_CAM_FEED_BYTES=192064` in `CFLAGS`, and on the `LDFLAGS` line all ten of
-  `-Wl,--wrap=CAMU_StartCapture -Wl,--wrap=CAMU_StopCapture -Wl,--wrap=CAMU_IsBusy -Wl,--wrap=CAMU_ClearBuffer
+- **Turn it on** (MCPPROBE builds only): `-DMCPPROBE_CAM_FEED_BYTES=192064` in `CFLAGS`, and on the `LDFLAGS` line all twelve of
+  `-Wl,--wrap=camInit -Wl,--wrap=camExit -Wl,--wrap=CAMU_StartCapture -Wl,--wrap=CAMU_StopCapture -Wl,--wrap=CAMU_IsBusy -Wl,--wrap=CAMU_ClearBuffer
   -Wl,--wrap=CAMU_SetReceiving -Wl,--wrap=CAMU_IsFinishedReceiving -Wl,--wrap=CAMU_SetOutputFormat -Wl,--wrap=CAMU_SetSize
   -Wl,--wrap=CAMU_SetDetailSize -Wl,--wrap=CAMU_Activate`. With the switch at 0 (the default) the helper defines none of them
   and needs no `__real_` symbol.

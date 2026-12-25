@@ -9,6 +9,7 @@
    answers "unsupported".
 
    The camera has its own switch, off by default too: -DMCPPROBE_CAM_FEED_BYTES=192064, with
+     -Wl,--wrap=camInit -Wl,--wrap=camExit
      -Wl,--wrap=CAMU_StartCapture -Wl,--wrap=CAMU_StopCapture -Wl,--wrap=CAMU_IsBusy -Wl,--wrap=CAMU_ClearBuffer
      -Wl,--wrap=CAMU_SetReceiving -Wl,--wrap=CAMU_IsFinishedReceiving -Wl,--wrap=CAMU_SetOutputFormat
      -Wl,--wrap=CAMU_SetSize -Wl,--wrap=CAMU_SetDetailSize -Wl,--wrap=CAMU_Activate
@@ -129,6 +130,8 @@ _Static_assert((int)SELECT_OUT1 == MCPPROBE_CAM_SELECT_OUT1 && (int)SELECT_IN1 =
 
 #define FRAME_NS (1000000000LL / MCPPROBE_CAM_FPS)
 
+extern Result __real_camInit(void);
+extern void __real_camExit(void);
 extern Result __real_CAMU_StartCapture(u32 port);
 extern Result __real_CAMU_StopCapture(u32 port);
 extern Result __real_CAMU_IsBusy(bool *busy, u32 port);
@@ -159,6 +162,23 @@ static uint8_t g_picture[MCPPROBE_CAM_FEED_BYTES];
 static mcpprobe_camfeed g_cam = { .f = { .buf = g_picture, .buf_bytes = sizeof g_picture, .port = &g_cam_load },
                                   .port = &g_cam_port };
 
+static u32 g_cam_inits; /* camInit counts: the service closes at the last camExit */
+
+Result __wrap_camInit(void)
+{
+	Result res = __real_camInit();
+	if (R_SUCCEEDED(res)) {
+		(void)AtomicPostIncrement(&g_cam_inits);
+	}
+	return res;
+}
+void __wrap_camExit(void)
+{
+	if (g_cam_inits != 0u && AtomicDecrement(&g_cam_inits) == 0) {
+		mcpprobe_cam_closed(&g_cam);
+	}
+	__real_camExit();
+}
 Result __wrap_CAMU_StartCapture(u32 port)
 {
 	return mcpprobe_cam_start(&g_cam, port);

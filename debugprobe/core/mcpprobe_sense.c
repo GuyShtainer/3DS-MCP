@@ -88,6 +88,11 @@ int mcpprobe_sense_sleep_asked(mcpprobe_sense *s, uint32_t now_ms)
 	return MP_LD(&s->off) == 0u && MODE(lid_now(s, now_ms)) == MCPPROBE_SENSE_LID_SLEEP;
 }
 
+int mcpprobe_sense_sleep_held(mcpprobe_sense *s, uint32_t now_ms)
+{
+	return MP_LD_ACQ(&s->holding) != 0u && mcpprobe_sense_sleep_asked(s, now_ms);
+}
+
 int mcpprobe_sense_headset(const mcpprobe_sense *s)
 {
 	uint32_t h = MP_LD_ACQ(&s->headset);
@@ -162,6 +167,7 @@ void mcpprobe_sense_hold(mcpprobe_sense *s, const mcpprobe_sense_port *port)
 		return; /* with sleep not allowed only the shell state changes, as on a real console */
 	}
 	MP_ST_REL(&s->real_sleep, 0u);
+	MP_ST_REL(&s->holding, 1u);
 	dsp = port->dsp_sleep(port->ctx);
 	run_hooks(s, port, MCPPROBE_SENSE_EV_SLEEP);
 	for (;;) {
@@ -171,6 +177,7 @@ void mcpprobe_sense_hold(mcpprobe_sense *s, const mcpprobe_sense_port *port)
 			break;
 		}
 	}
+	MP_ST_REL(&s->holding, 0u); /* a wake-up that hangs is the app's own hang */
 	if (dsp) {
 		port->dsp_wake(port->ctx);
 	}

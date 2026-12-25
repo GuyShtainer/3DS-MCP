@@ -336,7 +336,7 @@ reader reports them absent.
 | 0x4D0 | u8[32] | self-test results: 0 none, 1 pass, 2 fail |
 | 0x4F0 | u64 | idle_until_ticks (ABI 1.2; ticks since the probe's start at the moment the idle counting was stopped; 0 while it counts, and 0 when it never ran; a reader uses it as the window end in place of the snapshot time, so a stopped window reads right) |
 | 0x4F8 | u32 | ovr_mask (ABI 1.2, group bit 7, present once any of cmds 6 to 9 was handled or cmd 14 set something: the overrides in force, bits as in cmd 6 plus 0x100 lid and 0x200 headset (1.5) 0x400 a fed microphone (1.6) and 0x800 a fed camera (1.7); 0 when none) |
-| 0x4FC | u32 | ovr_state (bit 0 script loaded, 1 script playing, 2 script finished, 3 recording on, bits 4-5 the recording's done state: 1 buffer full, 2 written, 3 write failed, 6 (1.5) a closed lid with sleep is in force) |
+| 0x4FC | u32 | ovr_state (bit 0 script loaded, 1 script playing, 2 script finished, 3 recording on, bits 4-5 the recording's done state: 1 buffer full, 2 written, 3 write failed, 6 (1.5) the app is held asleep by a closed lid with sleep: set only while it is held, not from the moment it was asked) |
 | 0x500 | u32 u32 | ovr_script_frames, ovr_script_played |
 | 0x508 | u32 u32 | ovr_rec_want, ovr_rec_n |
 | 0x510 | | reserved to 0x800 |

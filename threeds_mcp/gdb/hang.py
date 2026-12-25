@@ -85,7 +85,7 @@ def _int(counters: dict[str, Any], key: str) -> int | None:
 
 
 async def watch_probe(deps: HangDeps, session: Any, name: str, seconds: int) -> Verdict:
-    """Two counter reads ``seconds`` apart. A frame counter that stayed put while the app reports a closed lid with sleep (cmd 14) is the
+    """Two counter reads ``seconds`` apart. A frame counter that stayed put while the app says it is held asleep by a closed lid (cmd 14) is the
     override, not a hang. Else hung when the frame counter stayed put, or when the helper's GPU-hang count rose and its last hang
     is at the newest frame (stuck now). A count that rose with frames still coming after it is a stall the app recovered from: alive, said so (S3)."""
     if deps.counters is None:
@@ -99,9 +99,9 @@ async def watch_probe(deps: HangDeps, session: Any, name: str, seconds: int) -> 
     c0, c1 = _int(first, "gpu_hang_count"), _int(second, "gpu_hang_count")
     last = _int(second, "gpu_hang_frame")
     rose = c1 is not None and c1 > (c0 or 0)
-    if f1 == f0 and not rose and (_int(second, "overrides_active") or 0) & LID_OVERRIDE and second.get("lid_sleep_asked"):
-        return Verdict(True, "probe", f"asleep by override: the frame counter stayed at {f1} for {seconds} s while a closed lid with sleep "
-                       "is in force, so this is not a hang; n3ds_probe_override_clear ends it")  # fmt: skip
+    if f1 == f0 and not rose and (_int(second, "overrides_active") or 0) & LID_OVERRIDE and second.get("lid_sleep_held"):
+        return Verdict(True, "probe", f"asleep by override: the frame counter stayed at {f1} for {seconds} s while the app is held "
+                       "asleep by a closed lid, so this is not a hang; n3ds_probe_override_clear ends it")  # fmt: skip
     if f1 == f0:
         gpu = ""
         if c1:

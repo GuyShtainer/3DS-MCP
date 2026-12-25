@@ -154,6 +154,8 @@ uint32_t mcpprobe_cam_mask(const mcpprobe_camfeed *c);
 void mcpprobe_cam_pump(mcpprobe_camfeed *c);
 /* what the app set, per camera: every camera in `select` */
 void mcpprobe_cam_activate(mcpprobe_camfeed *c, uint32_t select);
+/* the app closes the camera service (before its last camExit): nothing is captured any more, so nothing is restarted later */
+void mcpprobe_cam_closed(mcpprobe_camfeed *c);
 void mcpprobe_cam_size(mcpprobe_camfeed *c, uint32_t select, uint32_t width, uint32_t height);
 void mcpprobe_cam_format(mcpprobe_camfeed *c, uint32_t select, uint32_t format);
 /* 1: the feed answers for this port: one port, one outer camera active, and that camera set to 400x240 RGB565 */

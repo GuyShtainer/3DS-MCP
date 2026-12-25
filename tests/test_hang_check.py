@@ -611,7 +611,7 @@ async def test_a_process_that_ended_mid_snapshot_is_failed_not_refused(isolated_
     [(0x100, True, False), (0x100, False, True), (0x200, False, True), (0, True, True)],
     ids=["lid-asleep", "lid-closed-only", "headset-only", "no-lid-bit"],
 )
-async def test_a_still_counter_is_asleep_only_with_the_lid_bit_and_sleep_asked(isolated_env, tmp_path, mask, sleep, hung) -> None:
+async def test_a_still_counter_is_asleep_only_with_the_lid_bit_and_sleep_held(isolated_env, tmp_path, mask, sleep, hung) -> None:
     """ABI 1.5: the override's own sleep is not a hang; a counter standing still without it still is."""
     probe = ProbeRig(minor=5)
     probe.app.frozen_at = probe.world.t - 1.0

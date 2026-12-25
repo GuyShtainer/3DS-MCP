@@ -387,6 +387,14 @@ void mcpprobe_cam_activate(mcpprobe_camfeed *c, uint32_t select)
 	unlock(&c->f);
 }
 
+void mcpprobe_cam_closed(mcpprobe_camfeed *c)
+{
+	lock_wait(&c->f);
+	c->active = 0u;
+	memset(c->st, 0, sizeof c->st);
+	unlock(&c->f);
+}
+
 void mcpprobe_cam_size(mcpprobe_camfeed *c, uint32_t select, uint32_t width, uint32_t height)
 {
 	int i;
