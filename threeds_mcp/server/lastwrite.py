@@ -17,10 +17,12 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from threeds_mcp.config import console_state_dir, current_console_id
-from threeds_mcp.link import client as link
+
+if TYPE_CHECKING:
+    from threeds_mcp.link import client as link
 
 LAST_WRITE_FILE = "last-write.json"
 FILE_SLOT, TITLE_SLOT = "file", "title"
@@ -99,6 +101,8 @@ def _note(folder: Path, changed: dict[str, dict[str, Any]]) -> None:
 
 def before_word(found: link.Settled) -> str:
     """What a stat of a put's target says: only the console's ``not_found`` is "no", anything that is no answer is not known."""
+    from threeds_mcp.link import client as link  # late: ``consoles`` imports this module, and the hook must stay light
+
     if found.kind is link.ResultKind.OK:
         return BEFORE_YES
     if found.kind is link.ResultKind.FAILED and found.code == "not_found":
