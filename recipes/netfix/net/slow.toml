@@ -5,9 +5,9 @@ name = "api"
 kind = "http"
   [[service.route]]
   method = "GET"
-  path = "/hang"
+  path = "/ping"
   replies = [{ fault = "timeout" }]
   [[service.route]]
   method = "GET"
-  path = "/slow"
+  path = "/data"
   replies = [{ status = 200, body = "late", fault = "slow", first_byte_ms = 4000, rate_bps = 256 }]

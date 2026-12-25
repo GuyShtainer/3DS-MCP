@@ -1,4 +1,4 @@
-# H3: a route that never answers and a slow one (net/slow.toml). The app's own deadline is 5 s for each wait.
+# H3: a route that never answers (/ping) and a slow one (/data), the two paths the app asks for (net/slow.toml). The app's own deadline is 5 s for each wait.
 format = 1
 name = "net-slow"
 revision = 1
@@ -27,12 +27,12 @@ seconds = 15
 [[step]]
 do = "expect_net"
 service = "api"
-route = "GET /hang"
+route = "GET /ping"
 faults_served = { op = "ge", value = 1 }
 
 [[step]]
 do = "expect_net"
 service = "api"
-route = "GET /slow"
+route = "GET /data"
 count = 1
 op = "ge"

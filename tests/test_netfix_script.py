@@ -91,3 +91,10 @@ def test_replay_lines_load_in_order_and_a_bad_line_is_refused_with_its_number(tm
     with pytest.raises(Refused) as caught:
         script.load_replay(path)
     assert "line 2" in caught.value.text
+
+
+def test_every_http_path_a_script_serves_is_one_the_app_asks_for():
+    source = (NET.parents[2] / "testapp" / "source" / "netfix.c").read_text()
+    for name in ("basic.toml", "slow.toml"):
+        paths = [route["path"] for service in script.load(NET / name)["services"] for route in service.get("routes", ())]
+        assert paths and all(f'"http", "{path}"' in source for path in paths), name

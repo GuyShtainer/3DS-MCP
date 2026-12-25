@@ -112,7 +112,7 @@ def test_t27_net_recipe_plans_the_fixture_calls_in_order():
 def test_t27_slow_recipe_plans_the_slow_script():
     calls = _calls(_plan(_shipped("net-slow"), name="net-slow"))
     assert calls[:2] == _start("slow")
-    assert [a["check"]["route"] for t, a in calls[2:]] == ["GET /hang", "GET /slow"]
+    assert [a["check"]["route"] for t, a in calls[2:]] == ["GET /ping", "GET /data"]
 
 
 def test_t27_the_put_path_is_the_manifests_address_file():
