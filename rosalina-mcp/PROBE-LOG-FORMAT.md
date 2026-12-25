@@ -118,6 +118,21 @@ codec `page * 256 + register`. `wrote` and every value are in hex (the slider's 
 `first` are left out when nothing changed, `v1s`/`v10s`/`v60s` when the look ended before that time. The module cannot
 see who wrote: the reader judges from the time and the value.
 
+The verdict lines of a probe also end in `phase=` (0 first). Its other lines:
+
+| Kind | Keys | Meaning |
+|---|---|---|
+| `orig` | `reg value` | read before any write |
+| `call` | `reg wrote res us` | one write call: its result code and time in microseconds (0 for the shared page) |
+| `calls` | `reads failed min_us max_us avg_us` | the read calls of the probe |
+| `fixed` | `reg fixed orig differs` | `loudness` only: what Luma writes with no menu override, against the original |
+| `menu` | `override` | `loudness` only: the menu's saved volume (-1: none). Read, never written |
+| `open` | `res` | the probe's own cdc:CHK session; a failure ends the probe |
+| `restored` | `reg orig now ok` | after the restore, on every way out |
+| `end` | `stopped write_failed rewrites` | `stopped=1`: the module was told to end |
+
+The probes and their rows: `slider` and `headset` N5, `loudness` and `route` N6.
+
 ## Unchanged (H0)
 
 `H0-6 mem`, `H0-7 threads`, `H0-8 services`, `H0-9 net`, `H0-11 hold` lines are as in H0. New in this build: `H0-9 net

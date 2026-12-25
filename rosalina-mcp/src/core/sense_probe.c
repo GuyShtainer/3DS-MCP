@@ -511,3 +511,140 @@ void sense_held_line(SenseLine *l, char *buf, uint32_t cap, const char *row, con
         if ((h->at_set & (1u << i)) != 0u)
             sense_line_hex(l, at_key[i], h->at[i]);
 }
+
+/* ---- one hold probe ---- */
+static void hold_emit(const SenseHoldIo *io, SenseLine *l)
+{
+    const char *s = sense_line_end(l);
+    if (s != NULL)
+        io->line(io->ctx, s);
+}
+
+int sense_hold_orig(const SenseHoldIo *io, const SenseHoldPlan *p, uint32_t orig[SENSE_HOLD_REGS])
+{
+    char buf[SENSE_LINE_MAX + 24u];
+    SenseLine l;
+    uint32_t r;
+    int bad = 0;
+    for (r = 0; r < p->regs && r < SENSE_HOLD_REGS; r++) {
+        orig[r] = 0;
+        if (io->read(io->ctx, r, &orig[r]) != 0) {
+            bad = -1;
+            continue;
+        }
+        sense_line_begin(&l, buf, sizeof buf, p->row, p->name, "orig");
+        sense_line_hex(&l, "reg", p->reg_id[r]);
+        sense_line_hex(&l, "value", orig[r]);
+        hold_emit(io, &l);
+    }
+    return bad;
+}
+
+typedef struct {
+    uint32_t stopped, write_failed, rewrites;
+} HoldEnd;
+
+/* One look at every register. The slider's one rewrite is made here, at the first change. */
+static void hold_look(const SenseHoldIo *io, const SenseHoldPlan *p, const SenseHoldPhase *ph, SenseHeld *held,
+                      uint32_t ms, HoldEnd *end)
+{
+    uint32_t r, v;
+    for (r = 0; r < p->regs && r < SENSE_HOLD_REGS; r++) {
+        if (io->read(io->ctx, r, &v) != 0)
+            continue;
+        if (sense_held_look(&held[r], ms, v) == 0 || p->rewrite_once == 0 || end->rewrites != 0u)
+            continue;
+        end->rewrites = 1u;
+        if (io->write(io->ctx, r, ph->val[r]) == 0)
+            sense_held_wrote(&held[r], ph->val[r]);
+        else
+            end->write_failed = 1u;
+    }
+}
+
+static void hold_phase(const SenseHoldIo *io, const SenseHoldPlan *p, uint32_t k, HoldEnd *end)
+{
+    const SenseHoldPhase *ph = &p->phase[k];
+    SenseHeld held[SENSE_HOLD_REGS];
+    char buf[SENSE_LINE_MAX + 24u];
+    SenseLine l;
+    uint32_t r, i, t0, ms;
+    if (io->stop(io->ctx) != 0) {
+        end->stopped = 1u;
+        return;
+    }
+    memset(held, 0, sizeof held);
+    for (r = 0; r < p->regs && r < SENSE_HOLD_REGS; r++) {
+        if (io->write(io->ctx, r, ph->val[r]) != 0) {
+            end->write_failed = 1u;
+            return;
+        }
+        sense_held_wrote(&held[r], ph->val[r]);
+    }
+    t0 = io->ms(io->ctx);
+    for (i = 0; i < ph->look_ms; i++) { /* a bound: every wait takes more than a millisecond */
+        if (io->stop(io->ctx) != 0) {
+            end->stopped = 1u;
+            break;
+        }
+        io->wait(io->ctx);
+        ms = io->ms(io->ctx) - t0;
+        hold_look(io, p, ph, held, ms, end);
+        if (ms >= ph->look_ms)
+            break;
+    }
+    for (r = 0; r < p->regs && r < SENSE_HOLD_REGS; r++) {
+        sense_held_line(&l, buf, sizeof buf, p->row, p->name, &held[r], p->reg_id[r], ph->val[r]);
+        sense_line_dec(&l, "phase", k);
+        hold_emit(io, &l);
+    }
+}
+
+uint32_t sense_hold_run(const SenseHoldIo *io, const SenseHoldPlan *p, const uint32_t orig[SENSE_HOLD_REGS])
+{
+    HoldEnd end = {0u, 0u, 0u};
+    char buf[SENSE_LINE_MAX + 24u];
+    SenseLine l;
+    uint32_t k, r, now, ok, bad = 0;
+    for (k = 0; k < p->phases && k < SENSE_HOLD_PHASES && end.stopped == 0u && end.write_failed == 0u; k++)
+        hold_phase(io, p, k, &end);
+    /* the restore: on every way out, every register, also after a failed write */
+    for (r = 0; r < p->regs && r < SENSE_HOLD_REGS; r++)
+        if (io->write(io->ctx, r, orig[r]) != 0)
+            end.write_failed = 1u;
+    for (r = 0; r < p->regs && r < SENSE_HOLD_REGS; r++) {
+        now = 0;
+        ok = io->read(io->ctx, r, &now) == 0 && now == orig[r];
+        bad += ok ? 0u : 1u;
+        sense_line_begin(&l, buf, sizeof buf, p->row, p->name, "restored");
+        sense_line_hex(&l, "reg", p->reg_id[r]);
+        sense_line_hex(&l, "orig", orig[r]);
+        sense_line_hex(&l, "now", now);
+        sense_line_dec(&l, "ok", ok);
+        hold_emit(io, &l);
+    }
+    sense_line_begin(&l, buf, sizeof buf, p->row, p->name, "end");
+    sense_line_dec(&l, "stopped", end.stopped);
+    sense_line_dec(&l, "write_failed", end.write_failed);
+    sense_line_dec(&l, "rewrites", end.rewrites);
+    hold_emit(io, &l);
+    return bad;
+}
+
+void sense_loud_values(uint32_t percent, uint32_t mux116, uint32_t mux49, uint32_t out[SENSE_HOLD_REGS])
+{
+    uint32_t pc = percent > 100u ? 100u : percent;
+    int32_t raw = (int32_t)(127u - (71u * pc + 50u) / 100u);
+    int32_t vol = raw <= 90 ? 36 - raw : raw <= 126 ? 126 - 2 * raw : -128;
+    out[0] = out[1] = out[2] = (uint32_t)vol & 0xFFu;
+    out[3] = mux116 & 0x7Fu;
+    out[4] = (mux49 | 0x20u) & 0xFFu;
+}
+
+void sense_loud_fixed(uint32_t mux116, uint32_t mux49, uint32_t out[SENSE_HOLD_REGS])
+{
+    out[0] = out[1] = 0xFDu; /* -3: -1.5 dB */
+    out[2] = 0xECu;          /* -20: -10 dB */
+    out[3] = (mux116 | 0x80u) & 0xFFu;
+    out[4] = mux49 & 0xDFu;
+}

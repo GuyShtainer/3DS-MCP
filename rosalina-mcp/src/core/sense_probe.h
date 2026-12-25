@@ -144,4 +144,43 @@ int sense_held_verdict(const SenseHeld *h);
 void sense_held_line(SenseLine *l, char *buf, uint32_t cap, const char *row, const char *name, const SenseHeld *h,
                      uint32_t reg, uint32_t wrote);
 
+/* ---- one hold probe: write, look, restore (the order is here so the host test runs it) ---- */
+#define SENSE_HOLD_REGS 5u
+#define SENSE_HOLD_PHASES 4u
+
+typedef struct {
+    uint32_t val[SENSE_HOLD_REGS]; /* written in index order */
+    uint32_t look_ms;
+} SenseHoldPhase;
+
+typedef struct {
+    const char *row, *name;
+    uint32_t regs, phases;
+    uint32_t reg_id[SENSE_HOLD_REGS]; /* for the log: an address, or page * 256 + register */
+    SenseHoldPhase phase[SENSE_HOLD_PHASES];
+    int rewrite_once; /* write once more after the first change (the slider only) */
+} SenseHoldPlan;
+
+typedef struct {
+    void *ctx;
+    int (*read)(void *ctx, uint32_t i, uint32_t *v); /* 0 = read */
+    int (*write)(void *ctx, uint32_t i, uint32_t v); /* 0 = written */
+    uint32_t (*ms)(void *ctx);                       /* a millisecond clock */
+    void (*wait)(void *ctx);                         /* one look period (20 ms) */
+    int (*stop)(void *ctx);                          /* 1 = end now; the restore still runs */
+    void (*line)(void *ctx, const char *line);
+} SenseHoldIo;
+
+/* Reads and logs the originals (`orig reg= value=`). 0 = all read; else nothing may be written. */
+int sense_hold_orig(const SenseHoldIo *io, const SenseHoldPlan *p, uint32_t orig[SENSE_HOLD_REGS]);
+/* Each phase: write, look, one verdict line per register (with phase=). Then ALWAYS the restore and `restored reg= orig=
+ * now= ok=`, then `end stopped= write_failed= rewrites=`. Returns the registers that did not read back as before. */
+uint32_t sense_hold_run(const SenseHoldIo *io, const SenseHoldPlan *p, const uint32_t orig[SENSE_HOLD_REGS]);
+
+/* The five codec values in the write order 0/65, 0/66, 100/123, 0/116, 100/49. */
+/* percent 0 to 100, as Luma v13.4 SysConfigMenu_ApplyVolumeOverride computes it for a menu override */
+void sense_loud_values(uint32_t percent, uint32_t mux116, uint32_t mux49, uint32_t out[SENSE_HOLD_REGS]);
+/* what the same function writes with no menu override (fixed volumes, the two mux bits) */
+void sense_loud_fixed(uint32_t mux116, uint32_t mux49, uint32_t out[SENSE_HOLD_REGS]);
+
 #endif

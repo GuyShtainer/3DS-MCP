@@ -310,12 +310,116 @@ static void held(void)
     held_one("changes once at 12 s", series_once, 0u, "changed", 1u, 12000u);
 }
 
+/* A made console: five registers, a clock the wait moves on, a stop time, a system that puts register 0 back at every
+ * look, a write that fails once. */
+typedef struct {
+    uint32_t reg[SENSE_HOLD_REGS], ms, stop_at, writes0, fail_write, ok_lines, lines, rewritten_2;
+    int reverts;
+} Fake;
+
+static int f_read(void *c, uint32_t i, uint32_t *v) { *v = ((Fake *)c)->reg[i]; return 0; }
+static int f_write(void *c, uint32_t i, uint32_t v)
+{
+    Fake *f = c;
+    if (f->fail_write != 0u && --f->fail_write == 0u)
+        return -1;
+    f->writes0 += i == 0u ? 1u : 0u;
+    f->reg[i] = v;
+    return 0;
+}
+static uint32_t f_ms(void *c) { return ((Fake *)c)->ms; }
+static void f_wait(void *c)
+{
+    Fake *f = c;
+    f->ms += 20u;
+    if (f->reverts)
+        f->reg[0] = 11u;
+}
+static int f_stop(void *c) { return ((Fake *)c)->ms >= ((Fake *)c)->stop_at; }
+static void f_line(void *c, const char *s)
+{
+    Fake *f = c;
+    SenseParsed p;
+    int64_t v = 0;
+    if (sense_line_parse(s, &p) != 0)
+        return;
+    f->lines++;
+    if (strcmp(p.kind, "restored") == 0 && sense_line_get(&p, "ok", &v) == 0 && v == 1)
+        f->ok_lines++;
+    if (strcmp(p.kind, "rewritten") == 0 && sense_line_get(&p, "changes", &v) == 0 && v == 2)
+        f->rewritten_2++;
+}
+
+static uint32_t fake_run(Fake *f, uint32_t regs, int rewrite_once)
+{
+    SenseHoldIo io = {f, f_read, f_write, f_ms, f_wait, f_stop, f_line};
+    SenseHoldPlan p;
+    uint32_t orig[SENSE_HOLD_REGS], r, k;
+    memset(&p, 0, sizeof p);
+    p.row = "N6";
+    p.name = "loudness";
+    p.regs = regs;
+    p.phases = 2u;
+    p.rewrite_once = rewrite_once;
+    for (r = 0; r < regs; r++) {
+        f->reg[r] = 11u + r;
+        p.reg_id[r] = r;
+        for (k = 0; k < p.phases; k++)
+            p.phase[k].val[r] = 100u + r;
+    }
+    p.phase[0].look_ms = 200u;
+    p.phase[1].look_ms = 200u;
+    if (sense_hold_orig(&io, &p, orig) != 0)
+        return 99u;
+    return sense_hold_run(&io, &p, orig);
+}
+
+static void hold_runs(void)
+{
+    Fake f;
+    uint32_t r, back;
+    memset(&f, 0, sizeof f);
+    f.stop_at = 60u; /* stopped in the first phase */
+    check("an early stop still restores", fake_run(&f, 5u, 0) == 0u && f.ok_lines == 5u);
+    for (r = 0, back = 0; r < 5u; r++)
+        back += f.reg[r] == 11u + r ? 1u : 0u;
+    expect_u32("  every register reads as before", back, 5u);
+    expect_u32("  no second phase was written", f.writes0, 2u);
+
+    memset(&f, 0, sizeof f);
+    f.stop_at = 100000u;
+    f.fail_write = 3u;
+    check("a failed write still restores", fake_run(&f, 5u, 0) == 0u && f.ok_lines == 5u);
+
+    memset(&f, 0, sizeof f);
+    f.stop_at = 100000u;
+    f.reverts = 1;
+    check("put back at every look: one rewrite only", fake_run(&f, 1u, 1) == 0u && f.rewritten_2 == 1u);
+    expect_u32("  writes: two phases, one rewrite, one restore", f.writes0, 4u);
+}
+
+static void loud(void)
+{
+    static const uint32_t pct[3] = {10u, 50u, 100u}, vol[3] = {0x8Eu, 0xC8u, 0xECu};
+    uint32_t out[SENSE_HOLD_REGS], i;
+    for (i = 0; i < 3u; i++) {
+        sense_loud_values(pct[i], 0x83u, 0x01u, out);
+        check("loudness values as Luma computes them",
+              out[0] == vol[i] && out[1] == vol[i] && out[2] == vol[i] && out[3] == 0x03u && out[4] == 0x21u);
+    }
+    sense_loud_fixed(0x03u, 0x21u, out);
+    check("the fixed values with no menu override",
+          out[0] == 0xFDu && out[1] == 0xFDu && out[2] == 0xECu && out[3] == 0x83u && out[4] == 0x01u);
+}
+
 int main(void)
 {
     lines();
     holder();
     numbers();
     held();
+    hold_runs();
+    loud();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
