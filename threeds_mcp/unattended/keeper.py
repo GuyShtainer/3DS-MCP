@@ -416,7 +416,8 @@ class Keeper:
 
     def _judge_parks(self) -> None:
         """Remove the parks that end with the latch, where the console's latch files are gone (a person cleared it in the
-        window): ``latched_wait``, and the recovery's ``recover_failed``, ``app_open`` and ``recover_cap``."""
+        window): ``latched_wait``, and the recovery's ``recover_failed``, ``app_open`` and ``recover_cap``. Run at each
+        build and at each look at the latches, so that a park that could not be removed once goes at a later look."""
         assert self.engine is not None
         for engine in self.engine.all_engines():
             ident = engine.console_id
@@ -445,6 +446,7 @@ class Keeper:
         if now < self._next_look:
             return
         self._next_look = now + LATCH_LOOK_S
+        self._judge_parks()
         for engine in self.engine.all_engines():
             ident = engine.console_id
             folder = self.parts.folder(ident)

@@ -5,6 +5,7 @@ The children are small real Python processes that print a made-up line. Each tes
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from typing import Any
 import pytest
 
 from tests.test_guard_engine import FakeClock
-from threeds_mcp.unattended import jobs
+from threeds_mcp.unattended import jobs, maint
 
 LINE = {"job": "recover", "console": "n1", "outcome": "pass", "park": "", "reason": "", "serials": ["cefa52a361c05007"],
         "ledger_ids": [], "ledger": "ok", "classes": ["input"], "checks": [], "started": 1700000000.0,
@@ -132,3 +133,35 @@ def test_k18a_the_command(monkeypatch, neutral, tail):
     assert jobs.start_child("recover", "o3", neutral) == "child"
     assert seen == [([sys.executable, "-m", "threeds_mcp", "maint", "recover", "--console", "o3", *tail],
                      {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL})]
+
+
+def test_r4_only_a_job_that_did_not_start_may_name_no_console(tmp_path):
+    """Red when the empty name is refused, or is allowed on every line."""
+
+    def load() -> Any:
+        raise maint.unattended_policy.PolicyError("absent", "made up")
+
+    unused: Any = None  # a refusal comes before the guard's socket, its mode and the parts
+    sources = maint.Sources(load=load, enabled_ids=lambda: ("n1",), connect=unused, mode=unused, parent=os.getpid,
+                            folder=lambda _ident: tmp_path, parts=unused)  # fmt: skip
+    text = maint.recover_console("n1", True, sources).line()
+    taken = jobs._parse_line(text.encode(), "recover", "n1")  # noqa: SLF001
+    assert taken is not None and taken["console"] == "" and taken["reason"] == "policy_absent"
+    assert jobs._parse_line(line(console="").encode(), "recover", "n1") is None  # noqa: SLF001
+
+
+def test_r11_the_programs_own_child_answers_in_the_line_form(isolated_env, monkeypatch):
+    """Red when the command or the line form changes. No policy is installed here, so the job does not start."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1]))
+    process = jobs.start_child("recover", "n1", True)
+    job = job_of(process)
+    try:
+        deadline = time.monotonic() + 20
+        while job.running():
+            assert time.monotonic() < deadline, "the job did not end"
+            time.sleep(0.01)
+        taken = job.line  # read before ``end``, which drops it
+    finally:
+        job.end()
+    assert taken is not None and taken["outcome"] == maint.NOT_STARTED and process.returncode == 2
+

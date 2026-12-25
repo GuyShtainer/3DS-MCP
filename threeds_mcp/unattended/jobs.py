@@ -32,6 +32,13 @@ def start_child(job: str, console_id: str, neutral: bool | None = None) -> subpr
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
+def _names_console(line: dict[str, Any], console_id: str) -> bool:
+    """A job that did not start may name no console (``""``): it refused before it took up the id. Every other line
+    must name this console."""
+    allowed = (console_id, "") if line.get("outcome") == maint.NOT_STARTED else (console_id,)
+    return line.get("console") in allowed
+
+
 def _parse_line(data: bytes, job: str, console_id: str) -> dict[str, Any] | None:
     """The line, or None unless ``data`` is one JSON object of the job's form, of this job and this console."""
     try:
@@ -41,7 +48,7 @@ def _parse_line(data: bytes, job: str, console_id: str) -> dict[str, Any] | None
     if not isinstance(line, dict):
         return None
     park, boot_count = line.get("park"), line.get("boot_count", False)  # a missing count is not None
-    good = (line.get("job") == job and line.get("console") == console_id and line.get("outcome") in _OUTCOMES
+    good = (line.get("job") == job and _names_console(line, console_id) and line.get("outcome") in _OUTCOMES
             and isinstance(park, str) and (park == "" or park in HAND_STEPS)
             and (boot_count is None or type(boot_count) is int)
             and all(isinstance(line.get(name), list) for name in _LISTS))

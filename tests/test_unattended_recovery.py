@@ -677,3 +677,174 @@ def test_k21_a_history_that_cannot_be_read_is_no_try(told, monkeypatch):
     assert len(reads) == 1
     told.look(2)
     assert len(reads) == 2 and told.started == [] and told.state().fails == 0
+
+
+# ---- R1 to R9: the cure of the as-built review (brief UN-U3c-2c) ----------------------
+
+
+def test_r1_a_job_of_another_console_behind_the_id_is_dropped(told):
+    """Red when the console's host is not kept with its job."""
+    told.answers = [{"outcome": "pass", "hang": True}]
+    told.build()
+    told.latch_job()
+    told.begin()
+    told.ident_of["192.0.2.77"] = "n1"
+    told.world.consoles = {**told.world.consoles, "n1": "192.0.2.77"}
+    told.world.clock.advance(60)
+    told.awake.advance(60)
+    told.keeper.look_at_consoles()
+    assert told.keeper.rebuild_due
+    told.keeper.close()
+    assert told.keeper.build()
+    told.children[0].done.set()
+    told.look()
+    assert told.latched() and told.clears() == [] and told.state().fails == 0 and told.park("n1") is None
+
+
+def _checks(restart, ok=None):
+    return [{"class": "input", "name": "no_debugger", "value": "a debugger", "ok": False},
+            {"class": "input", "name": "restart", "value": restart, "ok": ok}]  # fmt: skip
+
+
+def test_r2_nothing_was_sent_so_power_would_not_help(told):
+    """Red when the value of the ``restart`` check is not read. A later try that did restart still says POWER."""
+    told.answers = [{"outcome": "cannot_run", "checks": _checks("not sent")}] * 6 + [
+        {"outcome": "fail", "checks": _checks("restarted", True)}]  # fmt: skip
+    told.build()
+    told.latch_job()
+    for _ in range(6):
+        told.attempt(wait=600)
+    assert told.reason() == "latched_wait"
+    told.attempt(wait=600)
+    assert told.reason() == "recover_failed"
+
+
+@pytest.mark.parametrize("case", ["cannot_start", "no_line"])
+def test_r3_a_job_that_never_ran_parks_no_power(told, case):
+    """Red when a try without a line parks ``recover_failed``, or the log does not say there was no line."""
+    if case == "cannot_start":
+
+        def broken(*_args):
+            raise OSError(2, "made up")
+
+        told.parts.start_job = broken
+    else:
+        told.answers = [{"data": lambda: b""}] * 6
+    told.build()
+    told.latch_job()
+    for _ in range(6):
+        told.attempt(wait=600)
+    assert told.reason() == "latched_wait" and "(6 in a row; no line)" in told.log()
+
+
+def test_r3b_only_a_code_word_of_the_line_is_logged(told):
+    """Red when the reason is logged as it is, or not at all."""
+    told.answers = [{"outcome": "not_started", "reason": "policy_expired"}, {"outcome": "fail", "reason": "made up/words"}]
+    told.build()
+    told.latch_job()
+    told.attempt()
+    told.attempt(wait=600)
+    log = told.log()
+    assert "(1 in a row; not_started policy_expired)" in log and "(2 in a row; fail)" in log and "made up" not in log
+
+
+def test_r5_all_passed_and_the_clear_failed_is_no_case_for_power(told):
+    """Red when a ``pass`` that could not clear parks ``recover_failed``."""
+    told.answers = [{"outcome": "pass"}] * 6
+    told.build()
+    told.latch_job()
+    _unwritable_history(told)
+    for _ in range(6):
+        told.attempt(wait=600)
+    assert told.latched() and told.reason() == "latched_wait"
+
+
+def test_r6_a_park_that_could_not_be_removed_goes_at_a_later_look(told, monkeypatch):
+    """Red when the parks are judged only at a build."""
+    told.answers = [{"outcome": "fail"}] * 6 + [{"outcome": "pass"}]
+    told.build()
+    told.latch_job()
+    for _ in range(6):
+        told.attempt(wait=600)
+    assert told.reason() == "recover_failed"
+    failed = []
+
+    def once(folder, **kwargs):
+        if not failed:
+            failed.append(folder)
+            raise OSError(60, "made up")
+        return clear_park(folder, **kwargs)
+
+    monkeypatch.setattr(recovery_module, "clear_park", once)
+    told.attempt(wait=600)
+    assert failed and not told.latched() and told.reason() == "recover_failed"
+    told.look()
+    assert told.park("n1") is None
+
+
+def _persons_clear(told, ident="n1"):
+    """As a person's clear in the guard window: the keeper steps aside, the latch files go, and it builds again."""
+    told.keeper.close()
+    for name in (GUARD_LATCH_FILE, PENDING_LATCH_FILE):
+        (told.world.folder(ident) / name).unlink(missing_ok=True)
+    assert told.keeper.build()
+
+
+@pytest.mark.parametrize("case", ["in_a_row", "another_line", "latch_gone"])
+def test_r7_a_lock_held_for_an_hour_is_said(told, case):
+    """Red when the time is not counted, or is not started again by another line or by the latch's end."""
+    held = {"outcome": "lock_held", "boot_count": None}
+    told.answers = [held] * 57 + ([{"outcome": "fail"}] if case == "another_line" else []) + [held] * 5
+    told.build()
+    told.latch_job()
+    told.attempt()
+    since = told.world.clock()
+    for _ in range(56):
+        told.attempt(wait=60)
+    assert 59 * 60 < told.world.clock() - since < 3600 and told.park("n1") is None
+    if case == "another_line":
+        told.attempt(wait=60)  # the fail
+        told.attempt(wait=600)  # held again: the hour starts anew
+    elif case == "latch_gone":
+        _persons_clear(told)
+        told.look()
+        assert not told.latched()
+        told.latch_job(text="another")
+    for _ in range(4):
+        told.attempt(wait=60)
+    if case == "in_a_row":
+        assert told.world.clock() - since > 61 * 60 and told.reason() == "latched_wait"
+    else:
+        assert told.park("n1") is None
+
+
+def test_r8_a_second_day_is_logged_again(told):
+    """Red when a failed try or a clear is logged only once in the keeper's life."""
+    told.answers = [{"outcome": "fail"}, {"outcome": "pass"}] * 2
+    told.build()
+    for day in (0, 1):
+        told.day_offset = day * 86400.0
+        told.latch_job(text=f"day {day}")
+        told.attempt(wait=600)
+        told.attempt(wait=600)
+        assert not told.latched()
+        told.look()
+    log = told.log()
+    assert log.count("did not clear the latch (1 in a row; fail)") == 2
+    assert log.count("was cleared after its checks passed (1 today)") == 2
+
+
+def test_r9_a_new_latch_does_not_wait_for_the_old_ones_retry(told):
+    """Red when ``due`` outlives the latch."""
+    told.answers = [{"outcome": "fail"}]
+    told.build()
+    told.latch_job()
+    told.attempt()
+    _persons_clear(told)
+    told.look()
+    assert not told.latched()
+    told.latch_job(text="another")
+    since = told.world.clock()
+    told.attempt()
+    assert len(told.started) == 2 and told.started[1].at - since <= 10
+

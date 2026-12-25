@@ -9,6 +9,7 @@ does anything. Log lines name the id, a code word and a count.
 
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from datetime import date
@@ -40,17 +41,28 @@ FAILED_TRIES = 6
 _TRY_UNDER = ("latched_wait", "recover_failed", "app_open", "console_silent")  # other parks wait for hands
 _ENDED_BY_COUNT = ("console_silent", "app_open", "recover_failed")
 _EVIDENCE = ("classes", "checks", "started", "ended", "ledger_ids")
+_CODE_WORD = re.compile(r"[A-Za-z_]{1,40}")  # only such a word of a job's line is logged
 
+
+def _in_words(line: dict[str, Any] | None) -> str:
+    """A failed try for the log: the outcome and the reason of its line, each only when it is a code word; for no line,
+    ``no line``."""
+    if line is None:
+        return "no line"
+    words = (line["outcome"], line.get("reason"))
+    return " ".join(word for word in words if isinstance(word, str) and _CODE_WORD.fullmatch(word))
 
 @dataclass
 class _Console:
     """What the recovery remembers of one console; in memory only."""
 
     job: Job | None = None
+    host: str = ""  # the console's when the job was started
     due: float = 0.0  # no new try before this
     fails: int = 0  # failed tries in a row
     person: frozenset[str] | None = None  # the serials a job answered ``needs_person`` for
     held_since: float | None = None  # not reachable from here since
+    busy_since: float | None = None  # every job since then answered ``lock_held``
     asked: tuple[float, _WatchedSend] | None = None  # when neutral was asked for, and of which sender
 
 
@@ -109,9 +121,10 @@ class Recovery:
             if state.job.running():
                 return
             job, state.job = state.job, None
-            self._take(member, folder, state, job, now)
+            if member.host == state.host:  # else the id names another console now, and the line is not about it
+                self._take(member, folder, state, job, now)
         if not member.latch_state()[0]:
-            state.fails, state.held_since = 0, None
+            state.fails, state.due, state.held_since, state.busy_since = 0, 0.0, None, None
             return
         policy = self._policy(ident)
         if policy is None:
@@ -173,16 +186,22 @@ class Recovery:
             self._keeper._log_once(f"the check of {ident} could not be started (error {exc.errno})")
             self._failed(folder, ident, state, None, now)
             return
+        state.host = member.host
         state.job = Job(process, parts.clock, parts.sleep_clock, job=JOB, console_id=ident)
 
     def _take(self, member: GuardEngine, folder: Path, state: _Console, job: Job, now: float) -> None:
         """What the line of an ended job means. The park that stands comes first, then the one the line asks for."""
         ident, line = member.console_id, job.line
+        if line is not None and line["outcome"] == maint.LOCK_HELD:  # somebody holds the console: no try
+            state.due = now + LOCK_HELD_S
+            if state.busy_since is None:
+                state.busy_since = now
+            elif now - state.busy_since >= HELD_BACK_S:
+                self._park(folder, ident, "latched_wait")
+            return
+        state.busy_since = None
         if line is None:
             self._failed(folder, ident, state, None, now)
-            return
-        if line["outcome"] == maint.LOCK_HELD:  # somebody holds the console: no try
-            state.due = now + LOCK_HELD_S
             return
         self._end_park_by_count(folder, ident, state, line["boot_count"])
         person = line.get("reason") == "needs_person"
@@ -219,7 +238,9 @@ class Recovery:
         evidence = {name: line.get(name) for name in _EVIDENCE}
         if not member.clear_checked(serials, evidence):
             return False
-        self._keeper._log_once(f"the latch of {ident} was cleared after its checks passed ({done + 1} today)")
+        from threeds_mcp.unattended.keeper import log  # late: the keeper imports this module
+
+        log(f"the latch of {ident} was cleared after its checks passed ({done + 1} today)")
         if line["ledger_ids"]:  # only now: an unknown call stays listed until its latch is gone
             try:
                 UnknownLedger(folder).recover(line["ledger_ids"], evidence)
@@ -233,14 +254,20 @@ class Recovery:
 
     def _failed(self, folder: Path, ident: str, state: _Console, line: dict[str, Any] | None, now: float) -> None:
         """Count a failed try; the next is ``RETRY_S`` later. From the ``FAILED_TRIES``th in a row the console is parked."""
+        from threeds_mcp.unattended.keeper import log  # late: the keeper imports this module
+
         state.due = now + RETRY_S
         state.fails += 1
-        self._keeper._log_once(f"the check of {ident} did not clear the latch ({state.fails} in a row)")
+        log(f"the check of {ident} did not clear the latch ({state.fails} in a row; {_in_words(line)})")
         if state.fails < FAILED_TRIES:
             return
         checks = [] if line is None else [check for check in line["checks"] if isinstance(check, dict)]
-        # Off and on again does not help a check of a class that no restart serves: a person has to look.
-        if any(check.get("class") not in RESTARTING and check.get("ok") is not True for check in checks):
+        # Off and on again does not help a check of a class that no restart serves, nor when no restart was tried, nor when
+        # every check passed and the clear itself failed: a person has to look.
+        other = any(check.get("class") not in RESTARTING and check.get("ok") is not True for check in checks)
+        tried = any(check.get("name") == "restart" and check.get("value") != "not sent" for check in checks)
+        passed = line is not None and line["outcome"] == maint.PASS
+        if other or not tried or passed:
             self._park(folder, ident, "latched_wait")
         else:
             self._park(folder, ident, "recover_failed", boot_count=self._count(folder, line))
