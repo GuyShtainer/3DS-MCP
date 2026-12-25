@@ -51,7 +51,7 @@ static void test_setup_and_boot_block(void)
 			fclose(fp);
 		}
 		CHECK(strstr((char *)b->data, "build_id=0123456789ab+probe\n") == (char *)b->data);
-		CHECK(strstr((char *)b->data, "mcpprobe_abi=1.4\n") != NULL);
+		CHECK(strstr((char *)b->data, "mcpprobe_abi=1.6\n") != NULL);
 		CHECK_EQ(b->data[b->len - 1], '\n');
 		CHECK_EQ(b->data[b->len - 2], '\n'); /* the blank line that closes a block */
 	}

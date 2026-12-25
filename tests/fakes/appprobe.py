@@ -121,7 +121,7 @@ def _counters(app: FakeApp, t: float) -> bytes:
         struct.pack_into("<II", c, 0x4A0, *app.gpu_hang)
     if app.minor >= 2 and app.ovr_seen:  # K9b's ABI 1.2 group 7: the override state the helper publishes once cmds 6 to 9 ran
         present |= 1 << 7
-        struct.pack_into("<IIIIII", c, 0x4F8, app.ovr_mask, 2 if app.ovr_playing else 0, 0, 0, 0, 0)
+        struct.pack_into("<IIIIII", c, 0x4F8, app.ovr_mask, (2 if app.ovr_playing else 0) | (0x40 if app.lid_sleep else 0), 0, 0, 0, 0)
     if present:
         struct.pack_into("<I", c, 0x440, present)
     c[0x340:0x346] = b"render"
@@ -191,8 +191,11 @@ class FakeApp:
         self.commands: list[tuple[int, int, bytes]] = []  # (cmd, arg, field bytes) of every cmd 5 to 9 the app acted on
         self.dumps: dict[int, Callable[[int], bytes]] = {}  # K9c: cmd 10 / 11 -> the dump payload for arg
         self.screen_slots = False
-        self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False  # K9b: what the app would publish about cmds 6 to 9
+        self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False
+        self.sense_status, self.lid_sleep = 0, False  # ABI 1.5: cmd 14's status word, and whether a closed lid with sleep is in force  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
+        self.mic_files: list[bytes] = []  # the mic- file each cmd 15 found
+        self.feed_status = 0  # ABI 1.6: cmd 15's status word
         self.write_rec = True  # a cmd 9 makes the app write its rec- file (a test sets False for an app that never finishes)
         self.build_id = "0123456789ab+probe"
         self.poll_ms = int(poll_s * 1000)
@@ -405,9 +408,28 @@ class FakeApp:
                 if cmd == 6:
                     self.ovr_mask |= struct.unpack_from("<I", raw_fields, 0)[0]
                 elif cmd == 7:
-                    self.ovr_mask, self.ovr_playing = 0, False
+                    self.ovr_mask, self.ovr_playing, self.lid_sleep = 0, False, False
                 elif cmd == 8:
                     self.ovr_playing = True
+        elif cmd == 14:  # ABI 1.5: lid, sleep and headset
+            self.commands.append((cmd, arg, b""))
+            self.ovr_seen = True
+            if self.sense_status == 0:
+                lid = arg & 3
+                if lid:
+                    self.ovr_mask = self.ovr_mask & ~0x100 | (0x100 if lid != 3 else 0)
+                    self.lid_sleep = lid == 2
+                if arg & 0xC:
+                    self.ovr_mask |= 0x200
+            payload = struct.pack("<II", self.sense_status, self.ovr_mask)
+        elif cmd == 15:  # ABI 1.6: the microphone's file; answered with its size, then deleted by the app
+            name = f"mic-{cand.session:08x}-{cand.seq:08x}.bin"
+            self.mic_files.append(self.sd.names.get(name, b""))
+            self.commands.append((cmd, arg, b""))
+            self.ovr_seen = True
+            if self.feed_status == 0:
+                self.ovr_mask |= 0x400
+            payload = struct.pack("<II", self.feed_status, arg & 0x3FFFFFFF if self.feed_status == 0 else 0)
         data = response(cmd, result, self.nonce, cand.session, cand.seq, payload, self.app_ms(sample_t))
         # the answer file in chunks, the expiry checked before each
         self.sd.names[tmp] = b""
@@ -453,7 +475,7 @@ class FakeApp:
         return self.log_head - total, self.log_head, len(self.log), b"".join(lines)
 
     def _parse(self, raw: bytes, cand: Candidate) -> tuple[int, int, int, int, int] | None:
-        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (12 if self.minor >= 3 else 9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
+        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (15 if self.minor >= 6 else 14 if self.minor >= 5 else 12 if self.minor >= 3 else 9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
             return None
         if any(raw[0x34:0x3C] if raw[5] == 6 else raw[0x18:0x3C]) or zlib.crc32(raw[:0x3C]) & 0xFFFFFFFF != struct.unpack_from("<I", raw, 0x3C)[0]:
             return None
@@ -534,7 +556,7 @@ class FakeProbeFiles:
 
     async def put_new(self, path, data, *, time_cap_s, session, seq, proc8, on_sent=None):  # type: ignore[no-untyped-def]
         name = path.rsplit("/", 1)[-1]
-        kind = "go" if name.startswith("go-") else "scr" if name.startswith("scr-") else "req"
+        kind = "go" if name.startswith("go-") else "scr" if name.startswith(("scr-", "mic-")) else "req"
         if kind == "go":
             self.marker_calls.append(self.world.t)
         self._step(f"{kind}_stat", 0.02, name)

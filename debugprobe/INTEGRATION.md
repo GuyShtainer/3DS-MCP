@@ -153,6 +153,11 @@ call to a libctru function goes to the probe's `__wrap_<name>`, which answers fr
   HIDUSER_GetSoundVolume CFGU_GetSystemLanguage CFGU_SecureInfoGetRegion osGetTime time`, each as `-Wl,--wrap=<name>` in
   `LDFLAGS` (the test app's Makefile shows it). `hidScanInput` is wrapped too: the script and the recording advance by one
   frame at each call.
+- **Lid, sleep and headset** (ABI 1.5, cmd 14; off by default): build with `-DMCPPROBE_SENSES=1` and add four more flags in the
+  same `LDFLAGS` line: `-Wl,--wrap=PTMU_GetShellState -Wl,--wrap=aptHook -Wl,--wrap=aptUnhook -Wl,--wrap=aptMainLoop`. An app
+  that already wraps `aptMainLoop` itself has to chain the two. An app that wants the headset overridable calls
+  `mcpprobe_get_headset()` instead of the inline `osIsHeadsetConnected()`. With the switch 0 nothing changes in the link line and
+  cmd 14 answers "unsupported". The console itself never sleeps: only the app is told (limits: `ABI.md`).
 - **3D slider** (`osGet3DSliderState`) is `static inline` in libctru and cannot be wrapped. An app that wants it overridden
   calls `mcpprobe_get_3d_slider()` instead (it returns the real value when none is set).
 - **Not overridden**: values the app reads straight from the HID shared memory or from a service the list above does not
@@ -199,6 +204,24 @@ MCPPROBE build that links the helper's `ctr/` files and uses ndsp.
   the pointer first) or calls `mcpprobe_snd_attach()` right after `ndspInit`. A release build must wrap the call in `MCPPROBE(...)`.
 - **Settings** (`mcpprobe_cfg.h`): `MCPPROBE_SND`, `MCPPROBE_SND_RING_FRAMES` (a multiple of 160), `MCPPROBE_SND_KEEP`, `MCPPROBE_SND_DRAIN_MS`.
 - **Threads.** The drain thread runs at the probe thread's priority and core; it never takes a lock and makes no FS call.
+
+## 5e. The microphone's file (ABI 1.6)
+
+`n3ds_probe_override` with `mic_file` gives the app a sound of the Mac as its microphone (ABI.md, "The microphone's file").
+
+- **Turn it on** (MCPPROBE builds only): `-DMCPPROBE_MIC_FEED_BYTES=131072` in `CFLAGS`, and on the `LDFLAGS` line all seven of
+  `-Wl,--wrap=micInit -Wl,--wrap=micExit -Wl,--wrap=MICU_StartSampling -Wl,--wrap=MICU_StopSampling -Wl,--wrap=MICU_IsSampling
+  -Wl,--wrap=MICU_AdjustSampling -Wl,--wrap=micGetLastSampleOffset`. With the switch at 0 (the default) the helper defines none of
+  them and needs no `__real_` symbol.
+- **What it costs.** `MCPPROBE_MIC_FEED_BYTES` of static memory (131072 holds 4 s), nothing on the heap. An unarmed app's
+  microphone calls go straight to libctru. While armed, one copy per frame end of the samples that are due.
+- **What it needs.** `micInit` through the wrap (that is where the app's buffer is learned) and frame ends
+  (`mcpprobe_frame_end`) or calls of `micGetLastSampleOffset`: the pump runs there, on the app's threads.
+- **The microphone event is not signalled by the feed.** An app that waits on `MICU_GetEventHandle` hears nothing.
+- **The room.** While armed the real capture is stopped; `override_clear` or the probe's exit starts it again if the app was
+  sampling. No recording of the room is made or kept.
+- **Time.** The probe thread reads the whole file in one call; for that time it answers nothing (`op_us_max` in the header shows
+  the longest). `mcpprobe_exit` waits 1.25 s for that thread.
 
 ## 6. Things to know
 

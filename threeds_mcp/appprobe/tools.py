@@ -16,11 +16,12 @@ from typing import Any
 
 from threeds_mcp.appprobe.frame import FORMAT_NAMES
 from threeds_mcp.appprobe.ring import dump_bytes
-from threeds_mcp.appprobe.request import CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, RING_MAX_LAST, CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_RECORD, CMD_SCRIPT, RECORD_MAX_FRAMES, SCRIPT_MAX_BYTES
+from threeds_mcp.appprobe.request import CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, RING_MAX_LAST, CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_RECORD, CMD_SCRIPT, CMD_SENSE, CMD_FEED, MIC_FILE_MAX_BYTES, OVERRIDE_KEYS, SENSE_KEYS, RECORD_MAX_FRAMES, SCRIPT_MAX_BYTES
 from threeds_mcp.appprobe.service import DEFAULT_LOG_BYTES, ProbeService
 from threeds_mcp.appprobe.transport_files import PRE_MARKER_SLACK_S, Effect, ProbeFailed, Timing
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
 from threeds_mcp.files.service import PROBE_DELETE_CAP_S
+from threeds_mcp.screens.mic import MIC_CONVERT_TIMEOUT_S
 from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.server.deadlines import (
     ToolBudget,
@@ -98,7 +99,15 @@ def build_probe_tools(
         return probe_memory_budget(cal, service, str(args.get("what", "status")), args.get("app"))
 
     def override_budget(args: Mapping[str, Any]) -> ToolBudget:
-        return probe_command_budget(cal, CMD_OVERRIDE)
+        values = args.get("values")
+        keys = set(values) if isinstance(values, dict) else set()
+        cmds = [cmd for cmd, names in ((CMD_OVERRIDE, OVERRIDE_KEYS), (CMD_SENSE, SENSE_KEYS)) if keys & set(names)]
+        budgets = [probe_command_budget(cal, cmd) for cmd in cmds or [CMD_OVERRIDE]]  # both halves: two requests
+        if "mic_file" not in keys:
+            return budgets[0] if len(budgets) == 1 else ToolBudget.of(sum(b.deadline_s for b in budgets))
+        feed = probe_command_budget(cal, CMD_FEED, upload_bytes=MIC_FILE_MAX_BYTES)
+        others = sum(b.deadline_s for b in budgets) if cmds else 0.0
+        return ToolBudget.of(others + feed.deadline_s + MIC_CONVERT_TIMEOUT_S)
 
     def clear_budget(args: Mapping[str, Any]) -> ToolBudget:
         return probe_command_budget(cal, CMD_OVERRIDE_CLEAR)
@@ -141,7 +150,9 @@ def build_probe_tools(
 
     def pre_override(args: Mapping[str, Any]) -> None:
         service.check_hush(service.manifest_of(str(args.get("app", ""))))
-        service.override_fields(args.get("values"))  # type: ignore[arg-type]  # REFUSED bad_argument for a value out of range
+        _fields, _sense, mic_path = service.override_values(args.get("values"))  # type: ignore[arg-type]  # REFUSED bad_argument for a value out of range
+        if mic_path is not None:
+            service.mic.check(mic_path)  # no ffmpeg, or a path the file rule refuses: REFUSED before anything
 
     def pre_clear(args: Mapping[str, Any]) -> None:
         service.check_hush(service.manifest_of(str(args.get("app", ""))))
@@ -241,7 +252,14 @@ def build_probe_tools(
         """Make the app see other values than the console has (ABI 1.2 app, MCPPROBE build): values is an object with any of
         accel [x, y, z] and gyro [x, y, z] (each -32768 to 32767), slider 0 to 100 (the 3D slider, percent; read through
         mcpprobe_get_3d_slider), volume 0 to 63, language 0 to 11, region 0 to 6, time_offset_ms (the clock the app reads through osGetTime
-        and time moves by that many ms, within 10 years). Keys not named keep their value. The run is tagged "inputs overridden".
+        and time moves by that many ms, within 10 years). Keys not named keep their value.
+        Also lid "open", "closed" (the app only reads a closed shell) or "sleep" (closed, and the app goes through its sleep and wake-up code), lid_seconds 1 to 120
+        (default 10; the lid then reopens by itself) and headset "in" or "out" (read through mcpprobe_get_headset()): these need an ABI 1.5 app built with
+        MCPPROBE_SENSES. The app was told; the console did not sleep. Two limits: the app's worker threads keep running here but stop in a real sleep, and an app
+        that calls aptHandleSleep itself, without aptMainLoop, never sees the sleep. The run is tagged "inputs overridden".
+        mic_file, an absolute path to a sound in the run folder or a put_sources folder: an ABI 1.6 app built with MCPPROBE_MIC_FEED_BYTES records
+        that sound, looped by the app's own sampling settings, instead of the room. It is converted with ffmpeg (without ffmpeg the call is
+        refused) to 16-bit mono at 16364 Hz, at most 4 s. The app's microphone buffer event is not signalled by the feed.
         The slider takes effect only in an app that reads it through mcpprobe_get_3d_slider(); accel, gyro, volume, language, region
         and the clock only where the app was linked with the wrap flags (INTEGRATION.md). An app below ABI 1.2 is refused (probe_abi);
         a value out of range is refused (bad_argument). n3ds_probe_override_clear undoes it; n3ds_run_end says when one is still on; it does not clear it.

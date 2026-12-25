@@ -604,3 +604,22 @@ async def test_a_process_that_ended_mid_snapshot_is_failed_not_refused(isolated_
         result = await specs["n3ds_hang_check"](None, 5, "probe")
         assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED
         assert "ended while the threads were read (exited)" in result.text
+
+
+@pytest.mark.parametrize(
+    "mask,sleep,hung",
+    [(0x100, True, False), (0x100, False, True), (0x200, False, True), (0, True, True)],
+    ids=["lid-asleep", "lid-closed-only", "headset-only", "no-lid-bit"],
+)
+async def test_a_still_counter_is_asleep_only_with_the_lid_bit_and_sleep_asked(isolated_env, tmp_path, mask, sleep, hung) -> None:
+    """ABI 1.5: the override's own sleep is not a hang; a counter standing still without it still is."""
+    probe = ProbeRig(minor=5)
+    probe.app.frozen_at = probe.world.t - 1.0
+    probe.app.ovr_seen, probe.app.ovr_mask, probe.app.lid_sleep = True, mask, sleep
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        rig.g.stub.set_threads(session.pid, [SPIN_PC])
+        result = await specs["n3ds_hang_check"](None, 5, "probe")
+        assert result.data["hung"] is hung
+        assert ("asleep by override" in result.text) is not hung
+        assert ("interrupt" in [n for n, _ in rig.g.stub.events]) is hung

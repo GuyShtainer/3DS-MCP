@@ -260,8 +260,8 @@ static int scan_cb(const char *name, void *ctx)
 		return 0;
 	}
 	kind = mcpprobe_name_parse(name, &n);
-	if (kind == MCPPROBE_NAME_BOOT || kind == MCPPROBE_NAME_SCR || kind == MCPPROBE_NAME_REC) {
-		return 0; /* a script or a recording is the probe's own file, never a request: not listed, not foreign */
+	if (kind == MCPPROBE_NAME_BOOT || kind == MCPPROBE_NAME_SCR || kind == MCPPROBE_NAME_REC || kind == MCPPROBE_NAME_MIC || kind == MCPPROBE_NAME_CAM) {
+		return 0; /* a script, a recording or a feed's file is the probe's own file, never a request: not listed, not foreign */
 	}
 	if (kind == MCPPROBE_NAME_FOREIGN && mcpprobe_snd_name_parse(name, NULL, NULL, NULL, NULL)) {
 		return 0; /* ABI 1.4: a sound chunk (snd-<s>-<q>-<n>.bin or .tmp) is the probe's own file too */
@@ -634,6 +634,13 @@ static void ovr_answer(mcpprobe_core *c, uint32_t status, uint32_t value, int *s
 	*st = answer(c, MCPPROBE_RES_OK, pl, sizeof pl);
 }
 
+/* the overrides in force, the senses' two bits and the feed's included (all zero in a build without them) */
+static uint32_t ovr_in_force(mcpprobe_core *c)
+{
+	return mcpprobe_ovr_mask(&c->ovr) | (c->p.sense != NULL ? mcpprobe_sense_mask(c->p.sense, mcpprobe_core_now_ms(c)) : 0u) |
+	       (c->p.feed != NULL ? mcpprobe_feed_mask(c->p.feed) : 0u);
+}
+
 static void cmd_override(mcpprobe_core *c, const mcpprobe_req *rq)
 {
 	mcpprobe_ovr_vals v;
@@ -646,7 +653,7 @@ static void cmd_override(mcpprobe_core *c, const mcpprobe_req *rq)
 	}
 	if (rq->cmd == MCPPROBE_CMD_OVERRIDE) {
 		status = (uint32_t)mcpprobe_ovr_fields_parse(rq->fields, &v);
-		ovr_answer(c, status, status == 0u ? (mcpprobe_ovr_mask(&c->ovr) | v.mask) : mcpprobe_ovr_mask(&c->ovr), &st);
+		ovr_answer(c, status, status == 0u ? (ovr_in_force(c) | v.mask) : ovr_in_force(c), &st);
 		if (st == ANS_OK) {
 			if (status == 0u) {
 				mcpprobe_ovr_apply(&c->ovr, &v);
@@ -657,11 +664,95 @@ static void cmd_override(mcpprobe_core *c, const mcpprobe_req *rq)
 		}
 		return;
 	}
-	ovr_answer(c, 0u, mcpprobe_ovr_mask(&c->ovr), &st); /* override_clear: the value is the mask that was active */
+	ovr_answer(c, 0u, ovr_in_force(c), &st); /* override_clear: the value is the mask that was active */
 	if (st == ANS_OK) {
 		(void)mcpprobe_ovr_clear(&c->ovr);
+		if (c->p.sense != NULL) {
+			mcpprobe_sense_clear(c->p.sense);
+		}
+		if (c->p.feed != NULL) {
+			mcpprobe_feed_clear(c->p.feed);
+		}
 		cleanup(c);
 	} else {
+		account(c, st);
+	}
+}
+
+/* ABI 1.5, cmd 14: the answer says the mask that will be in force; the change is applied after the rename, like cmd 6. */
+static void cmd_sense(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	mcpprobe_sense *s = c->p.sense;
+	uint32_t t, status, value;
+	int ck, st;
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	status = s == NULL || mcpprobe_sense_refused(s, rq->arg) ? (uint32_t)MCPPROBE_OVR_E_UNSUPPORTED : (uint32_t)MCPPROBE_OVR_OK;
+	value = status == 0u ? mcpprobe_ovr_mask(&c->ovr) | (c->p.feed != NULL ? mcpprobe_feed_mask(c->p.feed) : 0u) |
+	                       mcpprobe_sense_mask_after(s, rq->arg, mcpprobe_core_now_ms(c)) : ovr_in_force(c);
+	ovr_answer(c, status, value, &st);
+	if (st == ANS_OK) {
+		if (status == 0u) {
+			mcpprobe_sense_apply(s, rq->arg, mcpprobe_core_now_ms(c));
+		}
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+/* ABI 1.6, cmd 15: the feed's file is carried like a script. Loaded unarmed, checked, armed once the answer is renamed.
+   The value is the file's size when OK, the largest size the buffer takes when RANGE, else 0. */
+static void cmd_feed(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	char path[MCPPROBE_PATH_MAX];
+	uint32_t t, got = 0, status = MCPPROBE_OVR_OK, value = 0;
+	uint32_t kind = rq->arg >> MCPPROBE_FEED_KIND_SHIFT, size = rq->arg & MCPPROBE_FEED_SIZE_MASK;
+	int ck, st, rc;
+	mcpprobe_feed *f = c->p.feed;
+	path[0] = '\0';
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	if (kind != MCPPROBE_FEED_MIC || f == NULL || f->buf == NULL) {
+		status = MCPPROBE_OVR_E_UNSUPPORTED;
+	} else if (size > mcpprobe_feed_cap(f)) {
+		status = MCPPROBE_OVR_E_RANGE;
+		value = mcpprobe_feed_cap(f);
+	} else if (seq_path(c, MCPPROBE_NAME_MIC, c->cur.session, c->cur.seq, path, sizeof path) < 0) {
+		status = MCPPROBE_OVR_E_READ;
+	} else if (!mcpprobe_feed_load_begin(f)) {
+		status = MCPPROBE_OVR_E_BUSY;
+		mcpprobe_feed_load_end(f, 0u);
+	} else {
+		rc = mcpprobe_i_fs_read(c, path, f->buf, f->buf_bytes, &got);
+		if (rc == MCPPROBE_FS_SKIPPED) {
+			mcpprobe_feed_load_end(f, 0u);
+			account(c, ANS_SKIPPED);
+			return;
+		}
+		status = rc != MCPPROBE_FS_OK ? (uint32_t)MCPPROBE_OVR_E_READ : (uint32_t)mcpprobe_feed_check(f->buf, got, size, kind);
+		value = status == MCPPROBE_OVR_OK ? size : 0u;
+		mcpprobe_feed_load_end(f, status == MCPPROBE_OVR_OK ? got : 0u);
+	}
+	ovr_answer(c, status, value, &st);
+	if (st == ANS_OK) {
+		if (status == MCPPROBE_OVR_OK) {
+			(void)mcpprobe_feed_arm(f); /* right after the rename */
+		}
+		if (path[0] != '\0') {
+			(void)mcpprobe_i_fs_delete(c, path);
+		}
+		cleanup(c);
+	} else {
+		if (status == MCPPROBE_OVR_OK) {
+			mcpprobe_feed_load_end(f, 0u); /* nobody was told of it: the file is dropped */
+		}
 		account(c, st);
 	}
 }
@@ -972,7 +1063,7 @@ void mcpprobe_i_ovr_publish(mcpprobe_core *c)
 {
 	mcpprobe_ovr *o = &c->ovr;
 	mcpprobe_counters_v2 *v;
-	uint32_t state, done;
+	uint32_t state, done, mask;
 	if (!c->ok || c->ctr == NULL) {
 		return;
 	}
@@ -980,10 +1071,14 @@ void mcpprobe_i_ovr_publish(mcpprobe_core *c)
 	done = MP_LD_ACQ(&o->rec_done) & 3u;
 	state = (MP_LD(&o->nframes) > 0u ? 1u : 0u) | (mcpprobe_ovr_script_playing(o) ? 2u : 0u) | (MP_LD(&o->finished) == 1u ? 4u : 0u) |
 	        (MP_LD(&o->rec_on) == 1u ? 8u : 0u) | (done << 4);
-	if (state == 0u && mcpprobe_ovr_mask(o) == 0u && (MP_LD(&v->v2_present) & MCPPROBE_V2_G_OVR) == 0u) {
+	if (c->p.sense != NULL && mcpprobe_sense_sleep_asked(c->p.sense, mcpprobe_core_now_ms(c))) {
+		state |= MCPPROBE_OVR_ST_LID_SLEEP;
+	}
+	mask = ovr_in_force(c);
+	if (state == 0u && mask == 0u && (MP_LD(&v->v2_present) & MCPPROBE_V2_G_OVR) == 0u) {
 		return; /* nothing was ever set: the group stays absent, as in a 1.1 mailbox (and the frozen golden) */
 	}
-	MP_ST(&v->ovr_mask, mcpprobe_ovr_mask(o));
+	MP_ST(&v->ovr_mask, mask);
 	MP_ST(&v->ovr_state, state);
 	MP_ST(&v->ovr_script_frames, MP_LD(&o->nframes));
 	MP_ST(&v->ovr_script_played, MP_LD(&o->played));
@@ -1340,6 +1435,12 @@ static int handle(mcpprobe_core *c, const mcpprobe_scan_ent *e)
 		break;
 	case MCPPROBE_CMD_HASH_SCREENS:
 		cmd_hash_screens(c, &rq);
+		break;
+	case MCPPROBE_CMD_SENSE:
+		cmd_sense(c, &rq);
+		break;
+	case MCPPROBE_CMD_FEED:
+		cmd_feed(c, &rq);
 		break;
 	case MCPPROBE_CMD_SOUND:
 		cmd_sound(c, &rq);

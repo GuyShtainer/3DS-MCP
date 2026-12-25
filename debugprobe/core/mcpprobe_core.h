@@ -15,6 +15,8 @@
 #include "mcpprobe_fring.h"
 #include "mcpprobe_override.h"
 #include "mcpprobe_ring.h"
+#include "mcpprobe_feed.h"
+#include "mcpprobe_sense.h"
 #include "mcpprobe_snd.h"
 #include "mcpprobe_wire.h"
 
@@ -87,6 +89,12 @@ typedef struct {
 	uint32_t script_frames;
 	uint8_t *rec_buf;
 	uint32_t rec_frames;
+	/* ABI 1.5: the senses' state, owned by the caller because an app's hooks are recorded in it before the core exists.
+	   NULL (a build without MCPPROBE_SENSES) answers cmd 14 UNSUPPORTED. */
+	mcpprobe_sense *sense;
+	/* ABI 1.6: the microphone feed's state, owned by the caller with its buffer and port. NULL (a build with
+	   MCPPROBE_MIC_FEED_BYTES 0) answers cmd 15 UNSUPPORTED. */
+	mcpprobe_feed *feed;
 	/* ABI 1.3: the frame ring (a power of two, 256 to 4096 entries) and the touch log (a power of two). NULL / 0 leaves the
 	   hooks and cmds 10 and 11 inert (the dump says cap 0). */
 	mcpprobe_fr_entry *ring_buf;

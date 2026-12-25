@@ -79,7 +79,7 @@ def test_decode_request_rejects_like_the_app():
     bad = [
         good[:63], good + b"\0", b"MCPX" + good[4:],
         fix_crc(good[:4] + b"\x02" + good[5:]),  # version 2
-        fix_crc(good[:5] + b"\x0e" + good[6:]),  # cmd 14 (13 is sound since ABI 1.4)
+        fix_crc(good[:5] + b"\x10" + good[6:]),  # cmd 16 (15 is feed since ABI 1.6)
         fix_crc(good[:0x20] + b"\x01" + good[0x21:]),  # nonzero padding
         good[:0x10] + b"\x09" + good[0x11:],  # CRC no longer matches
         good[:0x3C] + b"\0\0\0\0",
@@ -259,6 +259,7 @@ def test_the_allowed_result_sets_are_exactly_the_plan_4_8_ones():
         rq.CMD_HELLO: {0}, rq.CMD_STATE: {0}, rq.CMD_RESET: {0}, rq.CMD_HUSH: {5}, rq.CMD_FRAME: {0, 1, 2, 3, 4}, rq.CMD_IDLE: {0},
         rq.CMD_OVERRIDE: {0}, rq.CMD_OVERRIDE_CLEAR: {0}, rq.CMD_SCRIPT: {0}, rq.CMD_RECORD: {0},
         rq.CMD_DUMP_FRAMES: {0}, rq.CMD_DUMP_TOUCHES: {0}, rq.CMD_HASH_SCREENS: {0}, rq.CMD_SOUND: {0},
+        rq.CMD_SENSE: {0}, rq.CMD_FEED: {0},
     }
     for cmd, allowed in rq.ALLOWED_RESULTS.items():
         for result in allowed:
@@ -336,3 +337,54 @@ def test_fuzz_accept_implies_exact_roundtrip():
             seen["mark"] += 1
             assert f"go-{m.session:08x}-{m.seq:08x}-{m.exp:08x}-{m.crc:08x}" == text
     assert all(v > 20 for v in seen.values()), seen
+
+
+# ---- cmd 14, sense (ABI 1.5) -------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "values,arg",
+    [({"lid": "closed"}, 0x0A01), ({"lid": "sleep", "lid_seconds": 120}, 0x7802), ({"headset": "in"}, 0x8), ({"headset": "out"}, 0x4),
+     ({"lid": "open"}, 0x3), ({"lid": "sleep", "lid_seconds": 10, "headset": "in"}, 0x0A0A)],
+)  # fmt: skip
+def test_sense_words_are_the_c_table(values, arg):
+    assert rq.pack_sense_arg(values) == arg and rq.sense_arg_ok(arg)
+    assert rq.encode_override_values(values) == (None, arg)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [{"lid": "sleep", "lid_seconds": 121}, {"lid": "sleep", "lid_seconds": 0}, {"lid": "shut"}, {"headset": True}, {"lid_seconds": 5},
+     {"lid": "open", "lid_seconds": 5}, {"headset": "in", "lid_seconds": 5}, {"lids": "open"}, {}],
+)  # fmt: skip
+def test_sense_values_that_change_nothing_or_are_out_of_range(values):
+    with pytest.raises(ValueError):
+        rq.encode_override_values(values)
+
+
+def test_one_call_splits_into_the_field_block_and_the_sense_word():
+    fields, arg = rq.encode_override_values({"slider": 7, "headset": "in"})
+    assert fields == rq.encode_override_fields({"slider": 7}) and arg == 0x8
+    assert rq.encode_override_values({"slider": 7}) == (fields, None)
+
+
+@pytest.mark.parametrize("arg", [0, 0x0001, 0x0A00, 0x0A03, 0x000C, 0x0010, 0x7902, 0x10008])
+def test_a_sense_word_the_app_refuses_is_not_encoded(arg):
+    assert not rq.sense_arg_ok(arg)
+    with pytest.raises(ValueError):
+        rq.encode_request(rq.CMD_SENSE, nonce=NONCE, session=SESS, seq=4, arg=arg)
+
+
+def test_sense_request_golden():
+    raw = golden("request-sense.hex")
+    req = rq.decode_request(raw)
+    assert (req.cmd, req.nonce, req.seq, req.arg) == (rq.CMD_SENSE, NONCE, 4, 0x0A0A)
+    assert rq.encode_request(rq.CMD_SENSE, nonce=NONCE, session=req.session, seq=4, arg=0x0A0A) == raw
+    assert rq.MIN_MINOR[rq.CMD_SENSE] == 5 and rq.ALLOWED_RESULTS[rq.CMD_SENSE] == {rq.RESULT_OK}
+
+
+def test_feed_request_and_mic_file_goldens():  # the same bytes the C helper is tested against
+    raw, file = golden("request-feed.hex"), golden("feed-mic.hex")
+    req = rq.decode_request(raw)
+    assert (req.cmd, req.arg) == (rq.CMD_FEED, rq.FEED_MIC << rq.FEED_KIND_SHIFT | len(file))
+    assert rq.encode_request(rq.CMD_FEED, nonce=req.nonce, session=req.session, seq=req.seq, arg=req.arg) == raw
+    assert rq.build_mic_file(rq.MIC_RATE, struct.pack("<4h", 0, 1000, -1000, 32767)) == file
+    assert rq.MIN_MINOR[rq.CMD_FEED] == 6

@@ -9,6 +9,7 @@ is a FAILED. Nothing here writes app memory, imports the guard, or sends input.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import functools
 import json
@@ -48,6 +49,13 @@ from threeds_mcp.appprobe.request import (
     CMD_RECORD,
     CMD_RESET,
     CMD_SCRIPT,
+    CMD_SENSE,
+    CMD_FEED,
+    FEED_KIND_SHIFT,
+    FEED_M_MIC,
+    FEED_MIC,
+    FEED_HEADER_BYTES,
+    MIC_RATE,
     CMD_SOUND,
     CMD_STATE,
     MIN_MINOR,
@@ -60,7 +68,9 @@ from threeds_mcp.appprobe.request import (
     RESULT_TOO_BIG,
     check_record,
     check_script,
-    encode_override_fields,
+    encode_override_values,
+    OVERRIDE_KEYS,
+    SENSE_KEYS,
     pack_sound_arg,
     parse_hush_payload,
     parse_idle_payload,
@@ -88,6 +98,7 @@ from threeds_mcp.files.savecopy import write_new_file
 from threeds_mcp.files.service import _PROBE_NAMES, PROBE_DELETE_CAP_S, FilesFailed
 from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.screens.mic import MicSource
 from threeds_mcp.screens.image import ImageError, Pixels, encode_png
 from threeds_mcp.server.facade import CalibrationFacade, Manifest, ManifestsFacade, ProcessInfo, RunFacade
 from threeds_mcp.server.results import Reason, Refused, Unknown
@@ -112,8 +123,10 @@ MAX_LOG_LINES = 2000
 HUSH_EPS_S = 1.0  # scheduling slack in the precautionary window
 U32 = 1 << 32
 CMD_NAME = {CMD_IDLE: "idle", CMD_OVERRIDE: "override", CMD_OVERRIDE_CLEAR: "override_clear", CMD_SCRIPT: "script", CMD_RECORD: "record",
-            CMD_DUMP_FRAMES: "dump_frames", CMD_DUMP_TOUCHES: "dump_touches", CMD_HASH_SCREENS: "hash_screens", CMD_SOUND: "sound"}
-INPUT_CMDS = frozenset({CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD})  # the ones that carry the run tag INPUTS_OVERRIDDEN
+            CMD_DUMP_FRAMES: "dump_frames", CMD_DUMP_TOUCHES: "dump_touches", CMD_HASH_SCREENS: "hash_screens", CMD_SOUND: "sound", CMD_SENSE: "sense",
+            CMD_FEED: "feed"}
+INPUT_CMDS = frozenset({CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD, CMD_SENSE, CMD_FEED})  # the ones that carry the run tag INPUTS_OVERRIDDEN
+SENSE_NOTE = "the app was told; the console did not sleep"
 SWEEP_TMPS_MAX = 4  # mirrors ``sweep_tmps(c, 4)`` in the core's ``answer()`` (pinned by tests/test_hostprobe_core.py)
 
 
@@ -246,8 +259,9 @@ class ProbeService:
 
     def __init__(
         self, *, files: Any, gdb: Any, manifests: ManifestsFacade, calibration: CalibrationFacade, run: RunFacade,
-        hush: HushWindows, timebase: Timebase | None = None, transport: FilesTransport | None = None,
+        hush: HushWindows, timebase: Timebase | None = None, transport: FilesTransport | None = None, mic: MicSource | None = None,
     ) -> None:  # fmt: skip
+        self.mic = mic or MicSource(run)
         self.files, self.gdb, self.manifests, self.cal, self.run = files, gdb, manifests, calibration, run
         self.time = timebase or RealTime()
         self.hush_windows = hush
@@ -489,6 +503,8 @@ class ProbeService:
         when this server never sent cmd 6 (an earlier run, another session, a restarted server)."""
         active = overrides_active(counters)
         data["overrides_active"] = active
+        if active and counters.ovr_state is not None and counters.ovr_state & LID_SLEEP_ASKED:
+            data["lid_sleep_asked"] = True  # the hang check: a still frame counter is the override, not a hang
         if active:
             self._pub_active.add(name)
         else:
@@ -737,7 +753,7 @@ class ProbeService:
         if ctx.state.clock_fault:
             raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no {CMD_NAME[cmd]} was requested")
         if cmd in INPUT_CMDS:
-            if cmd in (CMD_OVERRIDE, CMD_SCRIPT):
+            if cmd in (CMD_OVERRIDE, CMD_SCRIPT, CMD_SENSE, CMD_FEED):
                 self._ovr_set.add(manifest.name)  # B1: n3ds_run_end names it while it is on, whether or not the answer comes
             self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": CMD_NAME[cmd]})  # before the send: a lost answer may still have applied it
         try:
@@ -781,7 +797,7 @@ class ProbeService:
             raise
 
     def _override_status(self, answer: Answer, what: str) -> tuple[int, int]:
-        """(status, value) of a cmd 6 to 9 answer; a non-OK status is the matching FAILED (the request was sent)."""
+        """(status, value) of a cmd 6 to 9 or 14 answer; a non-OK status is the matching FAILED (the request was sent)."""
         try:
             payload = parse_override_payload(answer.response.payload)
         except ProbeDecodeError as exc:
@@ -790,6 +806,17 @@ class ProbeService:
         if status == 0:
             return status, value
         word = payload.status_name
+        if word == "UNSUPPORTED" and what == "sense":
+            raise ProbeFailed(
+                Reason.PROBE_ABI, "the app answered UNSUPPORTED to sense: it was built without MCPPROBE_SENSES, or lid \"sleep\" was asked "
+                "and it has more APT hooks than the helper's copy holds"
+            )  # fmt: skip
+        if word == "UNSUPPORTED" and what == "feed":
+            raise ProbeFailed(Reason.PROBE_ABI, "the app answered UNSUPPORTED to feed: it was built without MCPPROBE_MIC_FEED_BYTES")
+        if word == "RANGE" and what == "feed":
+            raise ProbeFailed(Reason.BAD_ARGUMENT, f"the app answered RANGE to feed: its buffer holds {value} bytes", capacity_bytes=value)
+        if word == "BUSY" and what == "feed":
+            raise ProbeFailed(Reason.BUSY, "the app answered BUSY to feed: it was still reading the earlier one; nothing is armed")
         if word == "UNSUPPORTED":
             raise ProbeFailed(Reason.PROBE_ABI, f"the app answered UNSUPPORTED to {what}: it was built without the override, script or record buffer")
         if word == "BUSY":
@@ -800,18 +827,59 @@ class ProbeService:
 
     @_scoped
     async def override(self, app: str, effect: Effect, values: dict[str, Any]) -> dict[str, Any]:
-        """cmd 6: set the overrides named in ``values`` (accel, gyro, slider, volume, language, region, time_offset_ms); the ones
-        not named keep what they had. REFUSED ``bad_argument`` for a value out of range, before anything is sent."""
-        fields = self.override_fields(values)
-        _ctx, answer = await self._send(app, effect, CMD_OVERRIDE, fields=fields)
-        _status, mask = self._override_result(answer, "override")
-        return {"overrides": sorted(values), "active_mask": mask, "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+        """cmd 6 for accel, gyro, slider, volume, language, region and time_offset_ms (the ones not named keep what they had),
+        cmd 14 for lid, lid_seconds and headset and cmd 15 for mic_file, in that order; an app too old for the last one gets
+        nothing. REFUSED ``bad_argument`` for a value out of range or a sound that cannot be converted, before anything is sent."""
+        fields, sense, mic_path = self.override_values(values)
+        sound = None if mic_path is None else await asyncio.to_thread(self.mic.load, mic_path)
+        tags = [Tag.INPUTS_OVERRIDDEN.value]
+        parts: list[tuple[int, list[str], dict[str, Any]]] = []
+        if fields is not None:
+            parts.append((CMD_OVERRIDE, [k for k in values if k in OVERRIDE_KEYS], {"fields": fields}))
+        if sense is not None:
+            parts.append((CMD_SENSE, [k for k in values if k in SENSE_KEYS], {"arg": sense}))
+        if sound is not None:
+            parts.append((CMD_FEED, ["mic_file"], {"arg": FEED_MIC << FEED_KIND_SHIFT | len(sound), "upload": sound}))
+        need = max((MIN_MINOR[cmd] for cmd, _keys, _kw in parts[1:]), default=None)  # REFUSED probe_abi before the first part is sent
+        mask, on = 0, []
+        for cmd, keys, kwargs in parts:
+            try:
+                _ctx, answer = await self._send(app, effect, cmd, need=need if not on else None, **kwargs)
+                _status, value = self._override_result(answer, CMD_NAME[cmd])
+            except (ProbeFailed, Refused, Unknown) as exc:
+                if not on:
+                    raise
+                text = (
+                    f"{exc.text}. The first part IS on: {', '.join(sorted(on))} (active_mask {mask:#x}); the {', '.join(sorted(keys))} part has "
+                    "no OK answer; n3ds_probe_override_clear drops what is on"
+                )
+                if isinstance(exc, Unknown):
+                    raise Unknown(exc.reason, text) from exc
+                raise ProbeFailed(exc.reason, text, **{**getattr(exc, "data", {}), "tags": tags}) from exc
+            # cmd 6 and 14 answer the whole mask; cmd 15 answers the file's size, and its bit is the feed's own
+            mask = mask | FEED_M_MIC if cmd == CMD_FEED else value
+            on += keys
+        data: dict[str, Any] = {"overrides": sorted(values), "active_mask": mask, "tags": tags}
+        if sense is not None:
+            data["note"] = SENSE_NOTE
+        if sound is not None:
+            data["mic_file"] = {"bytes": len(sound), "seconds": round((len(sound) - FEED_HEADER_BYTES) / 2 / MIC_RATE, 3)}
+        return data
 
     @staticmethod
-    def override_fields(values: dict[str, Any]) -> bytes:
-        """The field block of ``values``; REFUSED ``bad_argument`` when a value is out of range. No packet."""
+    def override_values(values: dict[str, Any]) -> tuple[bytes | None, int | None, str | None]:
+        """(cmd 6's field block, cmd 14's argument, the ``mic_file`` path) of ``values``; REFUSED ``bad_argument`` when a value is
+        wrong. No packet, and the file is not read here."""
+        rest, mic_path = values, None
+        if isinstance(values, dict) and "mic_file" in values:
+            rest = {k: v for k, v in values.items() if k != "mic_file"}
+            mic_path = values["mic_file"]
+            if not isinstance(mic_path, str) or not mic_path:
+                raise Refused(Reason.BAD_ARGUMENT, "mic_file is the absolute path of a sound file")
+            if not rest:
+                return None, None, mic_path
         try:
-            return encode_override_fields(values)
+            return (*encode_override_values(rest), mic_path)
         except ValueError as exc:
             raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
 
@@ -850,7 +918,7 @@ class ProbeService:
         data = self.script_bytes(file)
         frames = check_script(data)
         v2 = struct.unpack_from("<I", data, 4)[0] == 2  # a version-2 header (start tick, freeze) is ABI 1.3: never sent to an older app
-        _ctx, answer = await self._send(app, effect, CMD_SCRIPT, need=3 if v2 else None, arg=frames, script=data)
+        _ctx, answer = await self._send(app, effect, CMD_SCRIPT, need=3 if v2 else None, arg=frames, upload=data)
         _status, taken = self._override_result(answer, "script")
         return {"frames": taken, "bytes": len(data), "tags": [Tag.INPUTS_OVERRIDDEN.value]}
 
@@ -1195,7 +1263,8 @@ def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...]
     return tuple(min(1000, round(1000 * t / window)) for t in counters.idle_ticks)
 
 
-SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6)
+LID_SLEEP_ASKED = 0x40  # ovr_state: a closed lid with sleep is in force (MCPPROBE_OVR_ST_LID_SLEEP)
+SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6, lid 0x100, headset 0x200, a fed microphone 0x400)
 
 
 def overrides_active(counters: Counters) -> int | None:

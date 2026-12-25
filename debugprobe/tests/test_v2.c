@@ -43,7 +43,7 @@ static void test_v2_offsets(void)
 	OFF(step_name, 0x4B0);
 	OFF(selftest, 0x4D0);
 	CHECK_EQ((long)sizeof(mcpprobe_counters), 0x800);
-	CHECK_EQ(MCPPROBE_ABI_MINOR, 4);
+	CHECK_EQ(MCPPROBE_ABI_MINOR, 6);
 #undef OFF
 }
 
@@ -427,7 +427,7 @@ static void test_v2_v1_reader_unharmed(void)
 	CHECK_EQ(c->n_counters, before.n_counters);
 	CHECK_EQ(c->n_spans, before.n_spans);
 	CHECK_EQ(rig_hdr(&r)->abi_major, 1);
-	CHECK_EQ(rig_hdr(&r)->abi_minor, 4);
+	CHECK_EQ(rig_hdr(&r)->abi_minor, 6);
 	rig_free(&r);
 }
 

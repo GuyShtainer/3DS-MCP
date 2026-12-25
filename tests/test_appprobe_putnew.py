@@ -407,6 +407,15 @@ async def test_a_script_we_put_is_deleted_with_a_line_before_the_packet_and_a_re
         await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
 
 
+async def test_a_mic_file_over_a_requests_size_is_put_and_deleted_like_a_script(env):
+    sd, stub, _rig = env
+    mic = SCR.replace("/scr-", "/mic-")
+    await sd.put_new(mic, b"M" * 32760, time_cap_s=30.0, **OWN)  # over the 256 bytes of a request: the kind has its own limit
+    assert stub.files[mic] == b"M" * 32760
+    assert await sd.delete_probe_own(mic, cap_s=5.0, **DEL) is True
+    assert stub.unlinked == [mic] and mic not in stub.files
+
+
 async def test_the_deleting_line_is_on_the_transcript_before_the_unlink_packet(env):
     sd, stub, rig = env
     await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)

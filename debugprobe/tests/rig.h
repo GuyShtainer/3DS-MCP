@@ -119,6 +119,8 @@ typedef struct {
 	uint32_t script_frames, rec_frames; /* ABI 1.2: buffers for cmds 8 and 9 (0: none, the commands are unsupported) */
 	uint32_t ring_frames, touch_frames; /* ABI 1.3: the frame ring and the touch log (0: none; the dump then says cap 0) */
 	uint32_t snd_ring_frames, snd_keep; /* ABI 1.4: the sound tap's ring (0: none, cmd 13 answers unsupported) and the keep window */
+	mcpprobe_sense *sense; /* ABI 1.5: the senses' state (NULL: cmd 14 answers unsupported) */
+	mcpprobe_feed *feed;   /* ABI 1.6: the microphone feed's state and buffer (NULL: cmd 15 answers unsupported) */
 } rig_opts;
 
 /* the frame tests: the product default, room for a 400 x 240 BGR8 frame (288 000 bytes); the rig's default frame is
