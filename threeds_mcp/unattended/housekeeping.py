@@ -90,9 +90,11 @@ class Housekeeping:
         if state is None:  # the first look: a keeper before this one may still owe a switch-off
             owed = (folder / OWED_FILE).exists()
             state = self._consoles[ident] = _Console(host=member.host, armed=owed, owed=owed, since=now)
-        if state.host != member.host:  # another console behind the id: nothing remembered is about it, nor a job that runs
+        if state.host != member.host:  # maybe another console behind the id: nothing remembered is about it, nor a job that runs
+            # A switch-off still owed stays owed: the lock file may be empty by now, and ``disarm`` asks for the STATUS first.
             state = self._consoles[ident] = _Console(host=member.host, job=state.job, name=state.name,
-                                                     foreign=state.job is not None, owed=state.owed)  # fmt: skip
+                                                     foreign=state.job is not None, armed=state.owed, since=now,
+                                                     owed=state.owed)  # fmt: skip
         if state.job is not None:
             state.keeper_job = True
             if state.job.running():
@@ -223,8 +225,11 @@ class Housekeeping:
             member.set_latch("keeper: DISARM could not be proven", cls="other")
             state.armed, state.tries = False, 0
             return
-        if outcome in (maint.DONE, maint.NONE, maint.LATCHED, maint.LOCK_HELD):  # LOCK_HELD: the holder switches off itself
+        if outcome in (maint.DONE, maint.NONE, maint.LATCHED):
             state.armed, state.tries = False, 0
+            return
+        if outcome == maint.LOCK_HELD:  # the holder may be a command that switches nothing off: ask again when it was idle as long
+            state.since, state.tries = now, 0
             return
         # Again in ``RETRY_S``, though the file is empty now.
         state.since, state.tries = now + RETRY_S - IDLE_OFF_S, state.tries + 1
