@@ -27,7 +27,7 @@ async def test_exactly_one_mib_goes_to_the_console_and_one_byte_more_is_refused_
     t.source_file.write_bytes(b"x" * MIB)
     text = await t.text("n3ds_put", local=str(t.source_file), path="/3ds-mcp/big.bin")
     assert "largest put" not in text, text
-    assert seen == [frames.T_FS_WRITE_BEGIN]  # it passed the Mac's checks and began the write (this fake console then says no)
+    assert seen == [frames.T_FS_STAT, frames.T_FS_WRITE_BEGIN]  # it passed the Mac's checks, looked, began the write (this fake console says no)
     seen.clear()
     t.source_file.write_bytes(b"x" * (MIB + 1))
     text = await t.text("n3ds_put", local=str(t.source_file), path="/3ds-mcp/big.bin")
