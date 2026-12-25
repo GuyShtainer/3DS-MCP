@@ -55,6 +55,13 @@ def test_agent_id_denied_and_logged():
     assert entry["decision"] == "deny" and "agent_id" in entry["keys"]
 
 
+def test_a_sub_agent_is_denied_the_unattended_switch():
+    call = {**GOOD, "tool_name": "mcp__3ds__n3ds_unattended_switch", "tool_input": {"on": True}}
+    code, err = run_hook({**call, "agent_id": "a1"})
+    assert code == 2 and err.strip() == hook.DENY_SUB_AGENT
+    assert run_hook(call)[0] == 0
+
+
 def test_agent_type_alone_is_a_main_loop():
     assert run_hook({**GOOD, "agent_type": "my-agent"})[0] == 0
 

@@ -1,4 +1,4 @@
-"""The small tools: status, now, stopwatch, stop, neutral and release (the run tools are lane W2's ``run.tools``).
+"""The small tools: status, now, stopwatch, stop, neutral, release and the unattended switch (the run tools are lane W2's ``run.tools``).
 
 None of them sends to the console except ``n3ds_stop`` / ``n3ds_neutral`` (Kind.SAFETY, which
 use the guard's abort and the direct neutral path). ``n3ds_status`` NEVER connects to the
@@ -22,6 +22,10 @@ from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, 
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 STOP_BUDGET = ToolBudget(10.0, 0.0)  # abort + neutral; no lease is needed to stop
+
+
+SWITCH_BUDGET = ToolBudget(120.0, 0.0)  # `on` waits 30 s for the keeper's first answer, `off` 60 s for its end
+SWITCH_WAIT_S = 110.0  # inside the budget: a slower switch is answered, not cut off; its thread goes on
 
 
 def _iso(epoch: float) -> str:
@@ -76,6 +80,8 @@ def build_small_tools(
 
     async def n3ds_status() -> ToolResult:
         """Server state: latch first, then fence, lock, guard, lease, last-seen Luma, flags, run. Sends no frame to the console (one ICMP echo to its address, no TCP, only when the cached route code is no_route)."""
+        from threeds_mcp.unattended import switch  # noqa: PLC0415 - deferred: the keeper's modules load with their first use
+
         guard = await console.guard.status()
         record = gate.peek_latch()
         guard_latch = gate.status_latch(guard)  # this console's own (R2-S1)
@@ -101,6 +107,7 @@ def build_small_tools(
             "context": dataclasses.asdict(console.context.current()),
             "server": {"pid": identity.pid, "code": identity.code, "tools": tool_names()},
         }
+        data["unattended"] = switch.status_fields()
         if tools_status is not None:
             data["tools"] = dict(tools_status())
         if status_extras is not None:
@@ -143,6 +150,16 @@ def build_small_tools(
         """Abort whatever the guard is playing, then send neutral straight to the console. It does not stop a running folder copy (n3ds_job_cancel does)."""
         return await _send_neutral(console, abort=True, console_id=gate.console_id)
 
+    async def n3ds_unattended_switch(session: GateSession, on: bool) -> ToolResult:
+        """Switch unattended mode on or off: the keeper on this Mac that serves the console while nobody is there.
+
+        It needs no console. A person may forbid agents this switch (in the menu bar icon); then go on with other work.
+        Off is refused while something plays or when the keeper does not answer. The first on needs the person's rules file: the person installs it, never
+        an agent. A sub-agent does not call this; it asks its main agent. n3ds_status shows the setting, whether the
+        keeper is wanted and who switched last.
+        """
+        return await _switch_unattended(on)
+
     async def n3ds_release() -> ToolResult:
         """Release the machine-wide console lock (only when no console tool is running; the latch is untouched)."""
         return await gate.let_go()
@@ -154,7 +171,34 @@ def build_small_tools(
         ToolSpec("n3ds_release", n3ds_release, Kind.LOCAL, n3ds_release.__doc__ or "", read_only=False),
         ToolSpec("n3ds_neutral", n3ds_neutral, Kind.SAFETY, n3ds_neutral.__doc__ or "", STOP_BUDGET, inert_ok=True),
         ToolSpec("n3ds_stop", n3ds_stop, Kind.SAFETY, n3ds_stop.__doc__ or "", STOP_BUDGET, inert_ok=True),
+        ToolSpec("n3ds_unattended_switch", n3ds_unattended_switch, Kind.SAFETY, n3ds_unattended_switch.__doc__ or "",
+                 SWITCH_BUDGET, inert_ok=True, reasons=frozenset({Reason.SWITCH_FORBIDDEN})),
     ]
+
+
+async def _switch_unattended(on: bool) -> ToolResult:
+    """The unattended switch as an agent. REFUSED when the switch never reached ``on`` or ``off``; FAILED when they said
+    no or are still at work (no reason code fits, and none of it latches). An exception ends FAILED at the gate."""
+    from threeds_mcp.unattended import switch  # noqa: PLC0415 - deferred, as in n3ds_status
+    from threeds_mcp.unattended.caller import Caller  # noqa: PLC0415
+
+    done = None
+    with anyio.move_on_after(SWITCH_WAIT_S):
+        # never ``tee``: stdout belongs to the protocol
+        done = await anyio.to_thread.run_sync(
+            lambda: switch.switch(on, Caller.AGENT, folder=switch.folder_here()), abandon_on_cancel=True
+        )
+    data = {"on": on, "lines": [] if done is None else list(done.lines), **switch.status_fields()}
+    if done is None:
+        return ToolResult(ResultClass.FAILED, None, "still switching; look at n3ds_status", data)
+    text = "; ".join(done.lines)
+    if done.why == "":
+        return ok(text, **data)
+    if done.why == "refused":
+        return ToolResult(ResultClass.FAILED, None, text, data)
+    reason = Reason.SWITCH_FORBIDDEN if done.why == "forbidden" else Reason.BUSY  # "playing" or "busy"
+    result = refused(reason, text)
+    return dataclasses.replace(result, data=data)
 
 
 ABORT_TIMEOUT_S = 1.0  # a wedged guard must not delay the direct neutral

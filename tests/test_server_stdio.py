@@ -12,7 +12,8 @@ import pytest
 from mcp import ClientSession, StdioServerParameters, stdio_client
 
 ROOT = Path(__file__).resolve().parents[1]
-INERT = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_run_start", "n3ds_run_end", "n3ds_neutral", "n3ds_stop"}
+INERT = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_run_start", "n3ds_run_end", "n3ds_neutral",
+         "n3ds_stop", "n3ds_unattended_switch"}
 
 
 def server_env(isolated_env: Path) -> dict[str, str]:

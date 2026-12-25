@@ -23,7 +23,7 @@ import pytest
 from tests.test_unattended_keeper import harness  # noqa: F401 - the fixture
 from threeds_mcp import cli
 from threeds_mcp.config import console_state_dir, guard_socket_path, state_dir
-from threeds_mcp.unattended import controlcmd, keeper, windowlock
+from threeds_mcp.unattended import caller, controlcmd, keeper, windowlock
 from threeds_mcp.unattended.park import HAND_STEPS, read_park, write_park
 from threeds_mcp.unattended.policy import PolicyError
 from threeds_mcp.unattended.refused import note_refusal, read_refusal
@@ -147,6 +147,7 @@ class FakeWay:
 
     def start(self):
         self.calls.append("start")
+        self.is_wanted = True  # as the protocol says: `start` wants it
         if self.on_start:
             self.on_start()
 
@@ -936,6 +937,8 @@ def test_off_waits_for_a_keeper_that_does_not_answer_yet():
 
 def test_the_command_line_reaches_each_command(monkeypatch, capsys):
     """Red when a branch of ``main`` calls the wrong command. The loader is replaced; there is no way, so nothing starts."""
+    monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
+    monkeypatch.setattr(caller, "process_table", lambda: f"{os.getpid()} 1 /made/up/python3\n")  # who asks: a person
     monkeypatch.setattr(keeper, "installed_policy", refuses("absent"))
     monkeypatch.setattr(os, "isatty", lambda fd: False)
     for argv, code, first in (

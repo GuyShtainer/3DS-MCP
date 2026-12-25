@@ -52,7 +52,7 @@ AU_REASONS = frozenset({"module_update_off"})  # AU4d: the module update's reaso
 
 UNATTENDED_REASONS = frozenset({  # mcp-354: the keeper's reasons; the gate raises the first two, wave U2 the rest
     "parked", "policy_refused", "needs_human", "needs_adopt", "first_setup_missing", "one_way_screen", "look_first",
-    "not_proven_yet", "switched_off", "quiet_hours",
+    "not_proven_yet", "switched_off", "quiet_hours", "switch_forbidden",
 })  # fmt: skip
 
 
