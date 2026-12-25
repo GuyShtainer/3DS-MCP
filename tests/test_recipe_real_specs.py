@@ -112,7 +112,9 @@ def test_n8_every_built_kind_plans_against_the_real_wired_specs(real):
     smoke = run(real, SMOKE, name="smoke", inputs=INPUTS)
     carried = {p.step.do for p in smoke.steps}
     built = {d for d, t in STEP_TYPES.items() if t.built and not t.refused}
-    assert not (built - carried - set(EXTRA)) - {"script", "reset", "threedsx"}, built - carried - set(EXTRA)
+    # B5: the net kinds cannot plan until their tool registers (lane N3b1); once it does, this exclusion is empty.
+    waiting = set() if "n3ds_net_fixture" in real else {"net_fixture", "expect_net"}
+    assert not (built - carried - set(EXTRA) - waiting) - {"script", "reset", "threedsx"}, built - carried - set(EXTRA)
     for kind, (step, final) in EXTRA.items():
         got = run(real, MINI + f"[[step]]\n{step}\n{final}")
         assert got.main_steps[-1].budget_s >= 0 and got.tools_called, kind

@@ -1,0 +1,38 @@
+# H3: a route that never answers and a slow one (net/slow.toml). The app's own deadline is 5 s for each wait.
+format = 1
+name = "net-slow"
+revision = 1
+title = "Network: a timeout and a slow reply"
+app = "netfix"
+title_id = "000400000F3DEA00"
+
+[build]
+expect = "none"
+
+[[step]]
+do = "net_fixture"
+script = "slow"
+
+[[step]]
+do = "launch"
+
+[[step]]
+do = "press"
+buttons = ["A"]
+
+[[step]]
+do = "sleep"
+seconds = 15
+
+[[step]]
+do = "expect_net"
+service = "api"
+route = "GET /hang"
+faults_served = { op = "ge", value = 1 }
+
+[[step]]
+do = "expect_net"
+service = "api"
+route = "GET /slow"
+count = 1
+op = "ge"

@@ -76,6 +76,11 @@ ALTERNATIVE_CALLS = frozenset({"crash_check"})
 _BUILD_ID = re.compile(r"[0-9A-Za-z._+-]{1,64}")
 _CHAR_TYPE = re.compile(r"char\[[0-9]+\]")
 _INT_TYPES = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"})
+NET_TOOL = "n3ds_net_fixture"
+# The put's ``local`` at check time is only its shape; at run time the runner passes the run's own file.
+NET_LOCAL = "net/address.txt"
+_APP_STARTS = frozenset({"launch", "catch", "reset", "threedsx"})
+
 _PLACEHOLDERS = {"cia": "/placeholder/app.cia", "build_id": "placeholder-0", "text": "placeholder"}
 
 
@@ -270,6 +275,24 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
         raise RecipeError("hidden", f"{ctx.where(step)}: {kind.tools[0]} is not built in this server")
     if do == "sleep":
         return [], float(p["seconds"]) + 1.0
+    if do == "net_fixture":
+        if ("script" in p) == ("phase" in p):
+            raise RecipeError("invalid", f"{ctx.where(step)}: net_fixture takes exactly one of script or phase")
+        if "phase" in p:
+            return [(NET_TOOL, {"action": "phase", "phase": p["phase"]})], 0.0
+        if not ctx.manifest.net_address_file:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the manifest has no net key")
+        return [(NET_TOOL, {"action": "start", "app": app, "script": p["script"]}),
+                ("n3ds_put", {"local": NET_LOCAL, "path": ctx.manifest.net_address_file})], 0.0  # fmt: skip
+    if do == "expect_net":
+        if "route" in p and "exchange" in p:
+            raise RecipeError("invalid", f"{ctx.where(step)}: expect_net takes a route or an exchange, not both")
+        if "op" in p and "count" not in p:
+            raise RecipeError("invalid", f"{ctx.where(step)}: op needs a count")
+        check = _only(p, "service", "route", "exchange", "since", "unexpected_ok", "faults_served")
+        if "count" in p:
+            check["count"] = {"op": p.get("op", "ge"), "value": p["count"]}
+        return [(NET_TOOL, {"action": "check", "check": check})], 0.0
     if do == "ask_human":
         return _ask_calls(ctx, step), 0.0
     if do == "install":
@@ -379,6 +402,27 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
             raise RecipeError("mismatch", f"{ctx.where(step)}: the manifest declares no probe")
         return [(f"n3ds_probe_{p['what']}", {"app": app})], 0.0
     raise RecipeError("invalid", f"{ctx.where(step)}: no plan for this step type")  # pragma: no cover
+
+
+def _net_order(recipe: Recipe) -> None:
+    """B5: the fixture is started once, before the app first starts; a phase or a check needs it started; no start state
+    (the app of a saved state read no address file of this run)."""
+    started = launched = False
+    for step in recipe.all_steps:
+        if step.do in _APP_STARTS:
+            launched = True
+        if step.do not in ("net_fixture", "expect_net"):
+            continue
+        if recipe.emu_start is not None:
+            raise RecipeError("invalid", f"step {step.id}: a recipe with a net step takes no emu_start")
+        if step.do == "net_fixture" and "script" in step.params:
+            if started:
+                raise RecipeError("invalid", f"step {step.id}: a recipe has one net_fixture script step")
+            if launched:
+                raise RecipeError("invalid", f"step {step.id}: the net_fixture script step goes before the first launch")
+            started = True
+        elif not started:
+            raise RecipeError("invalid", f"step {step.id}: {step.do} needs a net_fixture script step before it")
 
 
 def _ask_calls(ctx: _Context, step: Step) -> list[tuple[str, dict[str, Any]]]:
@@ -607,6 +651,7 @@ def plan(
             notes.append(f"input {name!r} is not used by any step")
 
     ctx = _Context(recipe, manifest, specs, registered, validate, flags, values, parameters or tool_parameters)
+    _net_order(recipe)
 
     # the held-step rule, again with the flag as it stands now (a recipe parsed with the flag on is re-checked with it off)
     flag_on = bool(flags(LOG_READ_RUNNING))
@@ -637,6 +682,9 @@ def plan(
         if step.do == "ask_human" and step.params.get("drops_link"):  # N2: name the missing preflight before the catch_end
             ctx.spec(step, PREFLIGHT_TOOL)
         pairs, extra = _calls(ctx, step)
+        address = manifest.net_address_file
+        if address and any(tool == "n3ds_get" and path_key(args["path"]) == path_key(address) for tool, args in pairs):
+            raise RecipeError("invalid", f"{ctx.where(step)}: no step reads the net address_file")
         calls: list[PlannedCall] = []
         overrun = STEP_TYPES[step.do].overrun_s
         for tool, args in pairs:

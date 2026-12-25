@@ -75,7 +75,17 @@ WIDENING_FIELDS = (
     # AT1a: the longest the assistant may HOLD a button, the circle pad or the touch screen in this app (n3ds_hold). In the
     # snapshot ONLY when not 0, so manifests accepted before AT1a keep their digest and stay accepted.
     "max_hold_ms",
+    # B5: ``net`` lets the server start a stub network service on this computer and write its address into the app's own
+    # folder. In the snapshot ONLY when set, so manifests accepted before B5 keep their digest and stay accepted.
+    "net",
 )
+
+# B5 (legal gate L0): ``net`` is for our own builds only, by title id; a declared ``repo`` does not count. Pinned by test to
+# tools/own_title_ids.txt.
+OWN_TITLE_IDS = frozenset(
+    {"000400000F3DE700", "000400000F3DBA00", "000400000F3DE800", "000400000F3DE900", "000400000F3DEA00"}
+)
+NET_ADDRESS_MAX_CHARS = 96
 
 MIN_MAX_HOLD_MS = 200  # a hold key below the short cap's own 200 ms is never useful: 1..199 is refused
 MAX_MAX_HOLD_MS = 9800
@@ -87,7 +97,7 @@ _HOST_KEYS = frozenset({"kind", "title", "title_id", "process_name", "media"})  
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
      "symbols", "symbol", "build_id_symbol", "frame_symbol",
-     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at", "kind", "app_folder", "max_hold_ms"}  # fmt: skip
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at", "kind", "app_folder", "max_hold_ms", "net"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
 # title_list: after a link install, TITLE_LIST shows the title id with the TMD's version (request X7).
@@ -159,6 +169,7 @@ class ManifestModel:
     kind: str = ""  # K4b: "" an app, "hbldr_host" the title the loader runs a .3dsx in (no ELF, no regions)
     app_folder: str = ""  # HF-AF: "sdmc:/<Name>", the app's own top-level folder (reads only); "" = none
     max_hold_ms: int = 0  # AT1a: the longest n3ds_hold may hold in this app; 0 = no hold, else 200..9800
+    net_address_file: str = ""  # B5: ``net.address_file``, the file a net fixture's address is written to; "" = no network
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -370,6 +381,10 @@ def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
             if model["max_hold_ms"]:
                 snapshot["max_hold_ms"] = model["max_hold_ms"]
             continue
+        if key == "net":
+            if model["net_address_file"]:
+                snapshot["net"] = {"address_file": model["net_address_file"]}
+            continue
         value = model[key]
         if key in ("writable", "logs", "saves", "backup", "transient", "optional_saves"):
             value = sorted(value, key=lambda p: p.casefold())
@@ -459,6 +474,30 @@ def _repo(table: dict[str, Any]) -> str:
     if ".." in value.replace("\\", "/").split("/"):
         raise ManifestError("repo must not contain a .. segment")
     return value
+
+
+def _net(table: dict[str, Any], title_id: str, writable: tuple[str, ...]) -> str:
+    """``net = { address_file = "<path>" }`` (B5): a .txt file below one of this manifest's ``writable`` folders, outside the
+    probe tree. Only for our own builds (:data:`OWN_TITLE_IDS`). "" when the key is absent."""
+    if "net" not in table:
+        return ""
+    entry = _expect(table, "net", dict, required=True)
+    if set(entry) != {"address_file"}:
+        raise ManifestError("net takes exactly one key, address_file")
+    if title_id.upper() not in OWN_TITLE_IDS:
+        raise ManifestError("net_not_own_build: the net key is only for our own builds (tools/own_title_ids.txt)")
+    try:
+        path = _manifest_path(_expect(entry, "address_file", str, required=True))
+    except PathError as exc:
+        raise ManifestError(f"net.address_file: {exc}") from exc
+    if len(path) > NET_ADDRESS_MAX_CHARS or not path.endswith(".txt"):
+        raise ManifestError(f"net.address_file must be a .txt file path of at most {NET_ADDRESS_MAX_CHARS} characters")
+    folders = [path_key(folder).rstrip("/") for folder in writable]
+    if not any(is_under(path_key(path), folder) and path_key(path) != folder for folder in folders):
+        raise ManifestError("net.address_file must be below one of the manifest's writable folders")
+    if is_under(path_key(path), path_key(PROBE_TREE)):
+        raise ManifestError(f"net.address_file is in the probe folder tree ({PROBE_TREE}/), which only the probe may use")
+    return path
 
 
 def _digest(payload: dict[str, Any]) -> str:
@@ -564,6 +603,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "kind": kind,
         "app_folder": app_folder,
         "max_hold_ms": _max_hold_ms(table),
+        "net_address_file": _net(table, title_id, writable),
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
@@ -620,5 +660,6 @@ def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -
         "break_names": model.break_names,
         "kind": model.kind,
         "max_hold_ms": model.max_hold_ms,
+        "net_address_file": model.net_address_file,
         "symbols": model.symbols,  # SymbolSpec: name, address, size, type (the probe and n3ds_peek read name, size, type)
     }
