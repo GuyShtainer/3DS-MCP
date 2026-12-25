@@ -568,6 +568,22 @@ def test_n4_a_latch_that_could_not_be_written_refuses_pass(tmp_path, monkeypatch
     assert not (tmp_path / HISTORY_FILE).exists()
 
 
+def test_r10_a_serial_that_lands_as_the_run_starts_stays(tmp_path, monkeypatch):
+    """Red when the file is looked for after the read: the run's random serial then replaces a latch's."""
+    plain, reads = tr.read_last_latch, []
+
+    def landing(directory):
+        reads.append(directory)
+        if len(reads) > 1:
+            return plain(directory)
+        latchfiles.write_last_latch(directory, "of-a-latch")  # just after this read found no file
+        return None
+
+    monkeypatch.setattr(tr, "read_last_latch", landing)
+    passing(tmp_path)
+    assert reads and plain(tmp_path) == "of-a-latch"
+
+
 @pytest.mark.parametrize("damage", ["text", "dead link"])
 def test_n5_an_unreadable_last_latch_is_replaced_at_the_start(tmp_path, damage):
     """Red when a file that is there is left as it is."""
