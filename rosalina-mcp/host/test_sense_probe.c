@@ -264,11 +264,58 @@ static void numbers(void)
     expect_u32("box list: NULL", sense_cec_box_count(NULL, 100u), 0u);
 }
 
+/* One made series: the probe writes `wrote`, then looks at back(ms) every 16 ms for 60 s. */
+static uint32_t series_stays(uint32_t ms) { (void)ms; return 7u; }
+static uint32_t series_back(uint32_t ms) { (void)ms; return 3u; } /* back at every look, after each rewrite */
+static uint32_t series_once(uint32_t ms) { return ms >= 12000u ? 3u : 7u; }
+
+static void held_one(const char *what, uint32_t (*series)(uint32_t), uint32_t rewrites, const char *kind,
+                     uint32_t changes, uint32_t first_ms)
+{
+    char buf[SENSE_LINE_MAX + 24u];
+    SenseHeld h;
+    SenseLine l;
+    SenseParsed p;
+    int64_t v = -1;
+    uint32_t ms;
+    const char *s;
+    memset(&h, 0, sizeof h);
+    sense_held_wrote(&h, 7u);
+    for (ms = 16u; ms <= 60016u; ms += 16u) { /* 12,000 is a multiple of 16: one look lands on it */
+        if (sense_held_look(&h, ms, series(ms)) && rewrites > 0u) {
+            sense_held_wrote(&h, 7u);
+            rewrites--;
+        }
+    }
+    sense_held_line(&l, buf, sizeof buf, "N5", "slider", &h, 0x1FF81080u, 7u);
+    s = sense_line_end(&l);
+    check(what, s != NULL && sense_line_parse(s, &p) == 0 && strcmp(p.kind, kind) == 0 && strcmp(p.row, "N5") == 0 &&
+                    strcmp(p.name, "slider") == 0);
+    if (s == NULL || sense_line_parse(s, &p) != 0)
+        return;
+    check("  reg and wrote", sense_line_get(&p, "reg", &v) == 0 && v == 0x1FF81080 && sense_line_get(&p, "wrote", &v) == 0 && v == 7);
+    expect_u32("  changes", sense_line_get(&p, "changes", &v) == 0 ? (uint32_t)v : 999u, changes);
+    if (changes != 0u)
+        expect_u32("  first_ms", sense_line_get(&p, "first_ms", &v) == 0 ? (uint32_t)v : 999u, first_ms);
+    else
+        check("  no first_ms when nothing changed", sense_line_get(&p, "first_ms", &v) != 0);
+    check("  the values at 1, 10 and 60 s", sense_line_get(&p, "v1s", &v) == 0 && sense_line_get(&p, "v10s", &v) == 0 &&
+                                              sense_line_get(&p, "v60s", &v) == 0);
+}
+
+static void held(void)
+{
+    held_one("a written value that stays", series_stays, 0u, "stays", 0u, 0u);
+    held_one("back after 16 ms and again after the rewrite", series_back, 1u, "rewritten", 2u, 16u);
+    held_one("changes once at 12 s", series_once, 0u, "changed", 1u, 12000u);
+}
+
 int main(void)
 {
     lines();
     holder();
     numbers();
+    held();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

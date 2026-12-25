@@ -109,6 +109,15 @@ Fix notes (SN-1 line review):
   a kept mic arena is zeroed but cannot be unmapped later (the mic session is closed in this debug build).
 - `sense-light` and the light read use a private `qtm:s` session, never libctru's shared QTM handle.
 
+## Written values: does it stay? (NOHANDS-PLAN B1; the debug set `h1b-setsense` only)
+
+One line per written value, all values numbers: `<row> <name> <verdict> reg= wrote= changes= first_ms= first= v1s=
+v10s= v60s=`. The verdict is the line's kind word: `stays` (0 changes), `changed` (changed once, at `first_ms`
+milliseconds after the write, to `first`), `rewritten` (2 changes or more). `reg` is the shared page address, or for the
+codec `page * 256 + register`. `wrote` and every value are in hex (the slider's is the float's bits). `first_ms` and
+`first` are left out when nothing changed, `v1s`/`v10s`/`v60s` when the look ended before that time. The module cannot
+see who wrote: the reader judges from the time and the value.
+
 ## Unchanged (H0)
 
 `H0-6 mem`, `H0-7 threads`, `H0-8 services`, `H0-9 net`, `H0-11 hold` lines are as in H0. New in this build: `H0-9 net

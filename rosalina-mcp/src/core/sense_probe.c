@@ -448,3 +448,66 @@ uint32_t sense_cec_box_count(const uint8_t *list, uint32_t len)
     }
     return count;
 }
+
+/* ---- does a written value stay? ---- */
+void sense_held_wrote(SenseHeld *h, uint32_t v)
+{
+    if (h != NULL)
+        h->last = v;
+}
+
+int sense_held_look(SenseHeld *h, uint32_t ms, uint32_t v)
+{
+    static const uint32_t mark_ms[3] = {1000u, 10000u, 60000u};
+    uint32_t i;
+    int changed;
+    if (h == NULL)
+        return 0;
+    changed = v != h->last;
+    if (changed) {
+        if (h->changes == 0u) {
+            h->first_ms = ms;
+            h->first_val = v;
+        }
+        if (h->changes < UINT32_MAX)
+            h->changes++;
+        h->last = v;
+    }
+    for (i = 0; i < 3u; i++)
+        if (ms >= mark_ms[i] && (h->at_set & (1u << i)) == 0u) {
+            h->at[i] = v;
+            h->at_set |= 1u << i;
+        }
+    return changed;
+}
+
+int sense_held_verdict(const SenseHeld *h)
+{
+    if (h == NULL || h->changes == 0u)
+        return SENSE_HELD_STAYS;
+    return h->changes == 1u ? SENSE_HELD_CHANGED : SENSE_HELD_REWRITTEN;
+}
+
+void sense_held_line(SenseLine *l, char *buf, uint32_t cap, const char *row, const char *name, const SenseHeld *h,
+                     uint32_t reg, uint32_t wrote)
+{
+    static const char *const word[3] = {"stays", "changed", "rewritten"};
+    static const char *const at_key[3] = {"v1s", "v10s", "v60s"};
+    uint32_t i;
+    sense_line_begin(l, buf, cap, row, name, word[sense_held_verdict(h)]);
+    if (h == NULL) {
+        if (l != NULL)
+            l->bad = 1;
+        return;
+    }
+    sense_line_hex(l, "reg", reg);
+    sense_line_hex(l, "wrote", wrote);
+    sense_line_dec(l, "changes", h->changes);
+    if (h->changes != 0u) {
+        sense_line_dec(l, "first_ms", h->first_ms);
+        sense_line_hex(l, "first", h->first_val);
+    }
+    for (i = 0; i < 3u; i++)
+        if ((h->at_set & (1u << i)) != 0u)
+            sense_line_hex(l, at_key[i], h->at[i]);
+}

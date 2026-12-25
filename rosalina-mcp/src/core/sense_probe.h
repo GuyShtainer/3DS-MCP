@@ -120,4 +120,28 @@ int sense_any_nonzero16(const uint16_t *v, uint32_t n);
 /* the box list of cecd (MBoxList____): the number of non-empty 16-byte names from offset 0xC, at most 24 */
 uint32_t sense_cec_box_count(const uint8_t *list, uint32_t len);
 
+/* ---- does a written value stay? (NOHANDS-PLAN B1; the debug set h1b-setsense) ----
+ * The judge of one written value (a float's bits, a byte, a codec register): the probe writes it, looks every 20 ms and
+ * gives each sample here. A change is a sample unlike what the probe last wrote or saw. The module cannot see who wrote. */
+#define SENSE_HELD_STAYS 0
+#define SENSE_HELD_CHANGED 1   /* changed once: the log gives first_ms */
+#define SENSE_HELD_REWRITTEN 2 /* changed twice or more */
+
+typedef struct {
+    uint32_t last;     /* what the probe wrote or last saw */
+    uint32_t changes;
+    uint32_t first_ms, first_val; /* of the first change */
+    uint32_t at[3];    /* the value at 1, 10 and 60 s */
+    uint32_t at_set;   /* bit i: at[i] is set */
+} SenseHeld;
+
+/* The probe wrote v (the first write, on a zeroed struct, or its own write again): not a change. */
+void sense_held_wrote(SenseHeld *h, uint32_t v);
+/* One look, ms after the first write. 1 = this look found a change. */
+int sense_held_look(SenseHeld *h, uint32_t ms, uint32_t v);
+int sense_held_verdict(const SenseHeld *h);
+/* `<row> <name> stays|changed|rewritten reg= wrote= changes= [first_ms= first=] [v1s=] [v10s=] [v60s=]` */
+void sense_held_line(SenseLine *l, char *buf, uint32_t cap, const char *row, const char *name, const SenseHeld *h,
+                     uint32_t reg, uint32_t wrote);
+
 #endif
