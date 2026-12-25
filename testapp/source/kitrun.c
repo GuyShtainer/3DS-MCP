@@ -18,7 +18,9 @@
 #include "kitcmd.h"
 #include "kitrun.h"
 #ifdef THREEDS_MCP_PROBE
+#include "kitgray.h"
 #include "kitmic.h"
+#include "kitqr.h"
 #endif
 
 /* KIT-PLAN 2.K9a (review S7): in an MCPPROBE=1 build the tone's buffers go through the probe wrapper, so the sound group (queued,
@@ -55,6 +57,8 @@
 #define LAST_LINE_MAX 40
 #define LAST_LINE_ROW 28
 #define MIC_ROW 22       // NH-A3: under the edge counters, above the getters (rows 26 to 28)
+#define QR_ROW 23
+#define SENSE_LINE_MAX (MCP_QR_TEXT_MAX + 8u)   // the longest: "qr=" and the text
 #define PLANT_X 150u
 #define PLANT_Y 100u
 #define PLANT_SIZE 32u
@@ -98,6 +102,7 @@ static uint64_t g_tone_queue_end_ms;             // loop: no new buffer after th
 #ifdef THREEDS_MCP_PROBE
 static int g_sense;                  // MCP_KIT_SENSE_* bits from argv ("mic=1", "qr=1")
 static char g_mic_line[LAST_LINE_MAX];
+static char g_qr_line[LAST_LINE_MAX];
 #endif
 
 static void kit_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -136,12 +141,19 @@ static void kit_sense_start(uint64_t now) {
 		kitmic_start(now, line, sizeof(line));
 		kit_log("%s", line);
 	}
+	if ((g_sense & MCP_KIT_SENSE_QR) != 0) {
+		kitqr_start(line, sizeof(line));
+		kit_log("%s", line);
+	}
 }
 
 static void kit_sense_frame(uint64_t now) {
-	char line[LAST_LINE_MAX];
+	char line[SENSE_LINE_MAX];
 	if (kitmic_poll(now, line, sizeof(line))) {
 		kit_sense_line(g_mic_line, sizeof(g_mic_line), line);
+	}
+	if (kitqr_poll(line, sizeof(line))) {
+		kit_sense_line(g_qr_line, sizeof(g_qr_line), line);
 	}
 }
 #endif
@@ -574,6 +586,9 @@ void kit_draw_bottom(void) {
 	if (g_mic_line[0] != '\0') {
 		printf("\x1b[%d;1H%.39s\x1b[K", MIC_ROW, g_mic_line);
 	}
+	if (g_qr_line[0] != '\0') {
+		printf("\x1b[%d;1H%.39s\x1b[K", QR_ROW, g_qr_line);
+	}
 #endif
 	if (g_last_line[0] != '\0') {   // HK1-7: the app's last kit log line, one row at the bottom (the bottom console is selected)
 		printf("\x1b[%d;1Hkit: %.35s\x1b[K", LAST_LINE_ROW, g_last_line);
@@ -598,6 +613,7 @@ void kit_exit(void) {
 	tone_stop();
 #ifdef THREEDS_MCP_PROBE
 	kitmic_stop();
+	kitqr_stop();
 #endif
 	if (g_listen_fd >= 0) {
 		close(g_listen_fd);
