@@ -1,5 +1,5 @@
 """The ``3ds-mcp`` command: ``guard | neutral | stop | serve | stress [--folder F] [--steps N] | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
-setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | unattended on|off|status | unpark | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command, but only while at most one console is configured.
 ``--console <id>`` (MULTI-CONSOLE 2.1) picks one console's files on ``neutral``, ``stop``, ``unknowns``, ``pair``, ``grants`` and
@@ -58,6 +58,9 @@ def _build_parser() -> argparse.ArgumentParser:
     guard_parser = sub.add_parser("guard", help="run the guard (foreground TTY; you grant the lease here)")
     guard_parser.add_argument("--phase0", action="store_true",
                               help="Phase 0 sittings only: any local process may play until the first hello")
+    guard_parser.add_argument("--unattended", action="store_true",
+                              help="run the keeper of the unattended policy; a person does not type this "
+                                   "(`3ds-mcp unattended on` is the command for that)")
     for name, text in (("neutral", "send three neutral packets straight to the console (every configured console when "
                                    "there are several and no --console)"),
                        ("stop", "abort the guard (if up), then send neutral directly (every configured console when "
@@ -74,6 +77,11 @@ def _build_parser() -> argparse.ArgumentParser:
     policy_sub = policy.add_subparsers(dest="policy_cmd", required=True)
     policy_sub.add_parser("check", help="judge a draft and print the sudo lines (never runs them)").add_argument("file")
     policy_sub.add_parser("doctor", help="what the installed file allows")
+    unattended = sub.add_parser("unattended", help="the keeper of the unattended policy: on, off or status")
+    unattended.add_argument("unattended_cmd", choices=["on", "off", "status"])
+    unpark = sub.add_parser("unpark", help="after you have done a parked console's hand step: remove its park "
+                                           "(a terminal only, y/N; never a latch)")
+    unpark.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
     unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
     unknowns.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -312,6 +320,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _grants(args)
     if args.command == "doctor":
         return _doctor(args)
+    if args.command == "guard" and args.unattended:  # before resolve_host: the keeper reads its consoles itself
+        if args.phase0 or args.host:
+            parser.error("guard --unattended goes with neither --phase0 nor --host")
+        from threeds_mcp.unattended import controlcmd  # late: keeps the hook fast
+
+        return controlcmd.run_unattended(Path(guard_socket_path()))
+    if args.command == "unattended":
+        from threeds_mcp.unattended import controlcmd
+
+        command = {"on": controlcmd.on, "off": controlcmd.off, "status": controlcmd.status}[args.unattended_cmd]
+        return command(controlcmd.Parts())
+    if args.command == "unpark":
+        from threeds_mcp.unattended import controlcmd
+
+        try:
+            which = _scope(args) or ONE_CONSOLE_ID
+        except ConfigError as exc:
+            print(f"3ds-mcp: {exc}", file=sys.stderr)
+            return 2
+        return controlcmd.unpark(controlcmd.Parts(), which)
     if args.command == "policy":
         from datetime import date
 

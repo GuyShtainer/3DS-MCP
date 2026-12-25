@@ -37,13 +37,17 @@ HAND_STEPS: dict[str, str] = {
     "debugger_stopped": (
         "Hold POWER until the console turns off, then turn it on. If it is still parked 15 minutes later, do it once more."
     ),
-    # A module that waits for A does not start its link, so it looks silent too (plan §4.2).
+    # A module that waits for A does not start its link, so it looks silent too (plan §4.2). A on a running link turns it
+    # off, so both steps name the button the page shows before they ask for one.
     "console_silent": (
         "The console does not answer: check that it is on, charging, and that wireless is on in the HOME menu. If it "
-        "is on and wireless works: open the Rosalina menu, choose MCP, press A. If it is frozen, hold POWER, then "
-        "turn it on."
+        "is on and wireless works: open the Rosalina menu, choose MCP. If the page says A: start the link or A: turn "
+        "on, press A. If it says A: turn off, press B. If it is frozen, hold POWER, then turn it on."
     ),
-    "boot_paused": "Open the Rosalina menu, choose MCP, press A.",
+    "boot_paused": (
+        "Open the Rosalina menu, choose MCP. If the page says A: start the link or A: turn on, press A. If it says "
+        "A: turn off, press B."
+    ),
     "recover_failed": (
         "The check failed 6 times: hold POWER until the console turns off, then turn it on. It checks again by itself."
     ),

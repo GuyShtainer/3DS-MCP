@@ -8,7 +8,7 @@ Three layers, so the safety logic is testable without a terminal:
 * ``GuardServer`` is the Unix-socket front (mode 0600, JSON lines, ops ``status``, ``play``,
   ``abort`` and, since protocol 2, ``hello``, ``confirm`` and ``latch``: there is NO grant
   operation and NO socket op that clears the latch).
-* ``KeyHandler`` + ``run_loop`` + ``run_guard`` are the thin TTY layer (termios/select).
+* ``KeyHandler`` + ``run_loop`` + ``run_guard`` are the thin TTY layer (termios/poll).
 
 Safety properties (each has a test):
 
@@ -1668,8 +1668,9 @@ class TtyKeys:
 
     def poll(self, timeout: float) -> str | None:
         fd = self._stream.fileno()
-        ready, _, _ = select.select([fd], [], [], max(0.0, timeout))
-        if not ready:
+        poller = select.poll()  # not select.select: it raises for a descriptor past 1023
+        poller.register(fd, select.POLLIN)
+        if not poller.poll(max(0.0, timeout) * 1000):  # milliseconds
             return None
         try:
             data = os.read(fd, 1)

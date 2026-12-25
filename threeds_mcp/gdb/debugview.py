@@ -23,12 +23,7 @@ from threeds_mcp.gdb.unwind import CfiIndex
 from threeds_mcp.install import scan
 from threeds_mcp.manifests.elf import ElfError, ElfSymbols, parse_elf
 from threeds_mcp.server.results import Reason, Refused, Unknown
-from threeds_mcp.testapp import TEST_APP_TITLE_ID
-
-
-def own_checkout() -> Path:
-    """The folder this server runs from (the root of its checkout)."""
-    return Path(__file__).resolve().parents[2]
+from threeds_mcp.testapp import TEST_APP_TITLE_ID, own_checkout
 
 
 @dataclass(frozen=True)

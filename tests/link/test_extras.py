@@ -139,6 +139,50 @@ async def test_preflight_no_go_names_the_failed_check(make, isolated_env, payloa
     assert text.startswith("REFUSED no_go") and word in text, text
 
 
+def arm_status(input_arm: int, debugger_arm: int, battery: int = 80) -> bytes:
+    """A STATUS that carries the two arm bytes (110 and 111) behind the preflight's own readings."""
+    tail = {"battery_pct": battery, "charging": 0, "sd_free": 4096 * MB, "input_arm": input_arm, "debugger_arm": debugger_arm}
+    return status_payload(tail=tail)
+
+
+def read_now(text: str) -> tuple[str, str]:
+    """The two arm readings in the data of a preflight reply."""
+    data = json.loads(text[text.index("{") :])
+    return data["input"], data["debugger"]
+
+
+async def test_preflight_says_the_arm_state_of_the_status_it_just_read(make, isolated_env):
+    """F1. Red when: the words come from a STATUS remembered earlier, or a byte that was not read shows as off."""
+    served = [b""]
+    rig = rig_for(make(lambda conn: conn.serve({frames.T_STATUS: lambda c, f: c.ok(served[0])})), isolated_env)
+    cases = [
+        (arm_status(0, 0), "off", "off"),
+        (arm_status(1, 2), "on (by hand)", "on (by the link)"),
+        (arm_status(0xFF, 0xFF), "not reported", "not reported"),
+        (status_payload(), "not reported", "not reported"),  # the 72-byte STATUS carries neither byte
+    ]
+    for payload, input_word, debugger_word in cases:
+        served[0] = payload
+        text = await rig.text("n3ds_preflight")
+        assert f"read now: input {input_word}, debugger {debugger_word}" in text, text
+        assert read_now(text) == (input_word, debugger_word), text
+
+
+@pytest.mark.parametrize(
+    ("payload", "head", "words"),
+    [
+        (arm_status(2, 0), "OK: preflight: go; read now: ", "input on (by the link), debugger off"),
+        (arm_status(0, 0, battery=29), "REFUSED no_go: preflight: no-go: battery_low", "; read now: input off, debugger off"),
+    ],
+    ids=["armed_go", "low_battery_no_go"],
+)
+async def test_preflight_an_armed_input_is_no_new_verdict(make, isolated_env, payload, head, words):
+    """F2. Red when: an armed input counts as a problem, or a no-go loses the words."""
+    rig = rig_for(make(status_scenario(payload)), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert text.startswith(head) and words in text, text
+
+
 @pytest.mark.parametrize(
     ("payload", "head"), [(ext_status(boot=7), "OK"), (ext_status(battery=29, boot=9), "REFUSED no_go")]
 )

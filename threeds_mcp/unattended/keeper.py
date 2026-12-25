@@ -52,6 +52,7 @@ from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, writ
 from threeds_mcp.unattended.peer import read_peer
 from threeds_mcp.unattended.policy import Policy, PolicyError, in_quiet_hours, load_installed, read_gateway_mac
 from threeds_mcp.unattended.recovery import Recovery
+from threeds_mcp.unattended.refused import clear_refusal, note_refusal
 from threeds_mcp.unattended.rules import Peer, PolicyRules
 
 EXIT_STOPPED = 0
@@ -783,7 +784,7 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     try:
         parts.load()
     except PolicyError as exc:
-        log(f"not started: {exc.code}: {exc}")
+        note_refusal(exc.code, f"not started: {exc.code}: {exc}", log=log)
         return EXIT_NOT_STARTED
     if parts.consoles is paired_consoles:
         for problem in audit().problems:  # names ids only
@@ -792,7 +793,7 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     uninstall = None
     try:
         if not keeper.build():
-            log("not started: no console to serve")
+            note_refusal("no_console", "not started: no console to serve", log=log)
             return EXIT_NOT_STARTED
         uninstall = _stop_on_signals(parts.stop)
         serving = False
@@ -806,9 +807,11 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
             except AlreadyRunning as exc:
                 keeper.close()
                 if listener_mode(sock_path) in (None, "unattended"):  # nobody answers, or another keeper does
-                    log(f"not started: the socket could not be claimed ({exc}); is another guard running? Nothing was sent.")
+                    note_refusal("already_running", f"not started: the socket could not be claimed ({exc}); is another guard running? "
+                                 "Nothing was sent.", log=log)
                     return EXIT_ALREADY_RUNNING
                 log("a guard window owns the socket; waiting")
+        clear_refusal()
         try:
             parts.start_awake()
         except OSError as exc:
