@@ -48,10 +48,11 @@ def testing(tmp_path_factory) -> Path:
     return _compile(tmp_path_factory.mktemp("menu-test"), "menu-test", "-D", "MENU_TEST")
 
 
-def run(exe: Path, *arguments: str, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+def run(exe: Path, *arguments: str, timeout: float = 60,
+        more: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:  # fmt: skip
     """The app, started as an agent would start it: with variables no child of the app may see."""
     env = {**os.environ, "LANG": "en_US.UTF-8", "CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDECODE": "1",
-           "SECRET_TOKEN": "x"}  # fmt: skip
+           "SECRET_TOKEN": "x", **(more or {})}  # fmt: skip
     return subprocess.run([str(exe), *arguments], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, timeout=timeout, text=True, check=False)  # fmt: skip
 
@@ -151,17 +152,20 @@ def test_the_shipped_app_takes_dump_only(shipped, arguments):
 # --- the reader and the clicks (plan test 12) ------------------------------------
 
 STAND_IN = """#!{python}
-import json, os, sys, time
+import json, os, signal, sys, time
 with open({log!r}, "a") as log:
     log.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
 if sys.argv[1:] == ["-m", "threeds_mcp", "unattended", "watch"]:
+    if {deaf!r}:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     for wait, line in {script!r}:
         time.sleep(wait)
         print(line, flush=True)
     time.sleep({stays!r})
 else:
     print("output that nobody reads")
-    time.sleep(1)
+    time.sleep({takes!r})
+    sys.exit({code!r})
 """
 
 
@@ -169,12 +173,14 @@ class StandIn:
     """The program the app runs instead of Python. ``script``: (seconds to wait, line) pairs that its reader prints,
     after which it stays for ``stays`` seconds."""
 
-    def __init__(self, folder: Path, script: list[tuple[float, str]], stays: float = 60) -> None:
+    def __init__(self, folder: Path, script: list[tuple[float, str]], stays: float = 60, *, takes: float = 1,
+                 code: int = 0, deaf: bool = False) -> None:  # fmt: skip
         self.log = folder / "runs.jsonl"
         self.root = folder / "root"
         self.root.mkdir()
         program = folder / "python"
-        program.write_text(STAND_IN.format(python=sys.executable, log=str(self.log), script=script, stays=stays))
+        program.write_text(STAND_IN.format(python=sys.executable, log=str(self.log), script=script, stays=stays,
+                                           takes=takes, code=code, deaf=deaf))
         program.chmod(0o700)
         self.config = folder / "menubar.json"
         self.config.write_text(json.dumps({"v": 1, "python": str(program), "root": str(self.root), "source_sha": "x"}))
@@ -219,12 +225,50 @@ def test_click_on_a_greyed_row_runs_nothing(testing, tmp_path):
     assert [entry["argv"] for entry in stand_in.runs()] == [WATCH]
 
 
-def test_one_command_at_a_time(testing, tmp_path):
-    """Red when a second click starts a command while the first still runs."""
-    stand_in = StandIn(tmp_path, [(0, CLICKABLE)])
-    done = run(testing, "--click", "0,1", "--config", str(stand_in.config))
+SWITCH_AND_SETTING = Line("busy", "switching", (
+    Row("click", "Unattended mode", False, ("unattended", "on", "--by", "menu")),
+    Row("click", "Unattended mode", True, ("unattended", "off", "--by", "menu")),
+    Row("click", "Agents may use this switch", True, ("unattended", "agents", "forbid", "--by", "menu")),
+)).dumps()  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("clicks", "words"),
+    [("0,0", ["on"]), ("2,2", ["agents"]), ("0,2", ["agents", "on"]), ("0,1", ["off", "on"]),
+     ("2,1", ["agents", "off"])],
+)  # fmt: skip
+def test_one_command_at_a_time(testing, tmp_path, clicks, words):
+    """One of a kind at a time. Red when a second `on` or setting starts while the first runs, or `off` or the setting
+    waits for another command."""
+    stand_in = StandIn(tmp_path, [(0, SWITCH_AND_SETTING)])
+    done = run(testing, "--click", clicks, "--config", str(stand_in.config))
     assert done.returncode == 0, done.stdout + done.stderr
-    assert [entry["argv"][3] for entry in stand_in.runs()] == ["watch", "on"]
+    assert sorted(entry["argv"][3] for entry in stand_in.runs()[1:]) == words
+
+
+@pytest.mark.parametrize(("code", "said"), [(1, True), (0, False)])
+def test_a_command_that_fails_is_said(testing, tmp_path, code, said):
+    """Red when a click that did nothing leaves the menu as it was."""
+    stand_in = StandIn(tmp_path, [(0, CLICKABLE)], code=code)
+    done = run(testing, "--click", "0", "--config", str(stand_in.config))
+    last = json.loads(done.stdout.splitlines()[-1] if said else done.stdout.splitlines()[-2])
+    assert (last["rows"][0]["text"] == "The last click did not work.") is said, done.stdout
+    assert ("The last click did not work." in done.stdout) is said
+
+
+@pytest.mark.real_time
+@pytest.mark.parametrize("deaf", [False, True])
+def test_a_reader_that_hangs_is_ended_and_another_started(testing, tmp_path, deaf):
+    """Red when a silent reader stays: the question mark would be up for ever. ``deaf``: it ignores SIGTERM. The test
+    build ends it after 3 s of silence (the shipped app: 60), and kills it 5 s after that."""
+    stand_in = StandIn(tmp_path, [(0, CLICKABLE)], deaf=deaf)
+    seconds = 11 if deaf else 6
+    done = run(testing, "--watch", str(seconds), "--config", str(stand_in.config),
+               more={"MENU_SILENCE_END_S": "3"})  # fmt: skip
+    menus = drawn(done.stdout)
+    assert [shape for _, shape in menus][:4] == ["unknown", "off", "unknown", "off"], done.stdout
+    assert len(stand_in.runs()) >= 2
+    assert menus[2][0] >= (8 if deaf else 3)
 
 
 def drawn(output: str) -> list[tuple[float, str]]:

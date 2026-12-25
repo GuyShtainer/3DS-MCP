@@ -6,6 +6,16 @@ import AppKit
 
 private let notKnown = "Not known: the 3ds-mcp program does not answer. Run 3ds-mcp menubar."
 private let silenceLimit: UInt64 = 20_000_000_000  // ns without a line
+private let killAfter: Double = 5  // s after a silent reader was asked to end
+#if MENU_TEST
+private let silenceEnd = UInt64(ProcessInfo.processInfo.environment["MENU_SILENCE_END_S"] ?? "").map {
+    $0 * 1_000_000_000
+} ?? 60_000_000_000
+#else
+private let silenceEnd: UInt64 = 60_000_000_000  // ns without a line until the reader is ended
+#endif
+private let opposite = ["on": "off", "off": "on"]
+private let failedText = "The last click did not work."
 private let restartDelays: [Double] = [1, 5, 30]  // the last one repeats
 private let steadyAfter: UInt64 = 30_000_000_000  // a reader that lived this long starts the delays again
 private let maxLineBytes = 65_536
@@ -146,7 +156,10 @@ private final class Menu: NSObject {
     private var latest: Line?  // the last menu of this reader
     private var heardAt: UInt64 = 0
     private var stale = true  // the question mark is shown
-    private var clicking = false
+    private var running: [String: Int] = [:]  // the number of the command that runs, by its word
+    private var clicks = 0
+    private var failed = false  // the last click's command did not end with 0
+    private var ending = 0  // the reader that was asked to end
     private var ticker: Timer?
     /// Called after every menu that was drawn, and after a click's command has ended (the tests' build).
     var drawn: ((Menu) -> Void)?
@@ -173,7 +186,12 @@ private final class Menu: NSObject {
     }
 
     private func draw(_ line: Line) {
-        fill(menu, with: line, target: self)
+        var shown = line
+        if failed {
+            shown = Line(v: line.v, shape: line.shape, says: line.says,
+                         rows: [Row(kind: "text", text: failedText, tick: nil, run: nil)] + line.rows)
+        }
+        fill(menu, with: shown, target: self)
         if let button = statusItem?.button {
             button.image = image(for: line)
             button.title = button.image == nil ? "3ds?" : ""
@@ -183,14 +201,32 @@ private final class Menu: NSObject {
         drawn?(self)
     }
 
+    private func redraw() {
+        draw(stale ? Line.unknown : latest ?? Line.unknown)
+    }
+
     private func showUnknown() {
         if stale { return }
         stale = true
         draw(Line.unknown)
     }
 
+    /// A silent reader is not believed, and after `silenceEnd` it is ended, so that `readerEnded` starts another.
     private func checkSilence() {
-        if uptime() - heardAt >= silenceLimit { showUnknown() }
+        let silent = uptime() - heardAt
+        if silent >= silenceLimit { showUnknown() }
+        guard silent >= silenceEnd, ending != generation, let process = reader else { return }
+        ending = generation
+        let which = generation
+        process.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + killAfter) { [weak self] in
+            MainActor.assumeIsolated { self?.killReader(which) }
+        }
+    }
+
+    private func killReader(_ which: Int) {
+        guard which == generation, let process = reader, process.isRunning else { return }
+        kill(process.processIdentifier, SIGKILL)
     }
 
     // MARK: the reader
@@ -268,6 +304,7 @@ private final class Menu: NSObject {
             heardAt = uptime()
             latest = line
             stale = false
+            failed = false  // a new menu: it tells what holds now
             draw(line)
         } else {
             latest = nil
@@ -277,24 +314,40 @@ private final class Menu: NSObject {
 
     // MARK: clicks
 
-    /// One command at a time; its output is thrown away, the reader tells the result.
+    /// One command of a kind at a time, so `off` and the setting never wait for `on`. The output is thrown away, the
+    /// reader tells the result; a command that does not end with 0 is also said here, in case the reader cannot.
     @objc func clicked(_ item: NSMenuItem) {
-        guard !clicking, let row = item.representedObject as? Row,
-              let process = Config.read(configFile)?.process(row.run ?? [])
+        guard let row = item.representedObject as? Row, let run = row.run, run.count > 1, running[run[1]] == nil,
+              let process = Config.read(configFile)?.process(run)
         else { return }
-        process.terminationHandler = { @Sendable [weak self] _ in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.commandEnded() } }
+        let word = run[1]
+        clicks += 1
+        let number = clicks
+        process.terminationHandler = { @Sendable [weak self] ended in
+            let worked = ended.terminationStatus == 0
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.commandEnded(word, number, worked) } }
         }
-        clicking = true
+        running[word] = number
+        if let other = opposite[word] { running[other] = nil }  // what was asked before no longer counts
+        if failed {
+            failed = false
+            redraw()
+        }
         do {
             try process.run()
         } catch {
-            commandEnded()
+            commandEnded(word, number, false)
         }
     }
 
-    private func commandEnded() {
-        clicking = false
+    private func commandEnded(_ word: String, _ number: Int, _ worked: Bool) {
+        if running[word] == number {
+            running[word] = nil
+            if !worked {
+                failed = true
+                redraw()
+            }
+        }
         clickEnded?()
     }
 
@@ -311,7 +364,7 @@ private final class Menu: NSObject {
 #if MENU_TEST
     var described: String { describe(menu, stale ? Line.unknown : latest ?? Line.unknown) }
     var hasReaderLine: Bool { !stale }
-    var isClicking: Bool { clicking }
+    var isClicking: Bool { !running.isEmpty }
 
     /// Where the icon is, as `screencapture -R` counts: left, top, width, height; empty without an icon.
     var place: String {
@@ -391,7 +444,7 @@ private enum Main {
             guard !rows.isEmpty else { return }
             run(configFile, visible: false, only: false) { menu in
                 var done = false
-                menu.clickEnded = { menu.stop(0) }
+                menu.clickEnded = { if !menu.isClicking { menu.stop(0) } }
                 menu.drawn = { menu in
                     print(menu.described)
                     guard menu.hasReaderLine, !done else { return }
