@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define MCPPROBE_ABI_MAJOR 1
-#define MCPPROBE_ABI_MINOR 6 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a); 1.2: cmds 6 to 9 and idle_until_ticks (2.K9b); 1.3: cmds 10 to 12, the frame ring and the touch log (2.K9c); 1.4: cmd 13 and the sound tap counters (SOUND-WIFI-PLAN 3.4); 1.5: cmd 14, lid, sleep and headset as the app sees them (NOHANDS-PLAN A1); 1.6: cmd 15, a file as the app's microphone (NOHANDS-PLAN A2) */
+#define MCPPROBE_ABI_MINOR 7 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a); 1.2: cmds 6 to 9 and idle_until_ticks (2.K9b); 1.3: cmds 10 to 12, the frame ring and the touch log (2.K9c); 1.4: cmd 13 and the sound tap counters (SOUND-WIFI-PLAN 3.4); 1.5: cmd 14, lid, sleep and headset as the app sees them (NOHANDS-PLAN A1); 1.6: cmd 15, a file as the app's microphone (NOHANDS-PLAN A2); 1.7: cmd 15 kind 2, a picture as the app's camera (NOHANDS-PLAN A2) */
 
 /* 4.2 header state bits */
 #define MCPPROBE_ST_READY         (1u << 0)

@@ -59,6 +59,10 @@
 #ifndef MCPPROBE_MIC_FEED_BYTES
 #define MCPPROBE_MIC_FEED_BYTES 0 /* static bytes for the fed file, its header and one more (131072 holds 4 s); above 0, ctr/mcpprobe_feed_ctr.c compiles its wraps (the app's LDFLAGS then need the seven --wrap flags named at its head); 0 = none, cmd 15 answers "unsupported" */
 #endif
+/* ABI 1.7 (a picture as the app's camera; cmd 15). */
+#ifndef MCPPROBE_CAM_FEED_BYTES
+#define MCPPROBE_CAM_FEED_BYTES 0 /* static bytes for the fed picture's file and one more (192064 in the test app); above 0, ctr/mcpprobe_feed_ctr.c compiles its wraps (the app's LDFLAGS then need the ten --wrap flags named at its head); 0 = none, cmd 15 answers "unsupported" for it */
+#endif
 /* ABI 1.2 (helper v2 overrides and replay, KIT-PLAN 2.K9b). */
 #ifndef MCPPROBE_OVERRIDE
 #define MCPPROBE_OVERRIDE 1 /* 1 = the -Wl,--wrap overrides are compiled (the app's LDFLAGS then need every --wrap of INTEGRATION.md section 5b); 0 = none, cmds 8 and 9 answer "unsupported" */
@@ -98,6 +102,9 @@
 #endif
 #if MCPPROBE_SENSES != 0 && MCPPROBE_SENSES != 1
 #error "MCPPROBE_SENSES must be 0 or 1"
+#endif
+#if MCPPROBE_CAM_FEED_BYTES != 0 && (MCPPROBE_CAM_FEED_BYTES < 192033 || MCPPROBE_CAM_FEED_BYTES > 1048576)
+#error "MCPPROBE_CAM_FEED_BYTES is 0 or at least 192033 (one 400x240 RGB565 frame, its header and one byte)"
 #endif
 #if MCPPROBE_MIC_FEED_BYTES != 0 && (MCPPROBE_MIC_FEED_BYTES < 64 || MCPPROBE_MIC_FEED_BYTES > 1048576)
 #error "MCPPROBE_MIC_FEED_BYTES must be 0 or 64 to 1048576"

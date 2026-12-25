@@ -59,6 +59,12 @@ def mic_file(rate, data):
     return struct.pack("<4sIIIII8x", b"MCPF", 1, 1, rate, len(data), zlib.crc32(data)) + data
 
 
+def cam_header():
+    """The header of a 400x240 RGB565 picture that is 0xF800 everywhere."""
+    data = struct.pack("<H", 0xF800) * (400 * 240)
+    return struct.pack("<4sIIIII8x", b"MCPF", 1, 2, 400 | 240 << 16, len(data), zlib.crc32(data))
+
+
 def request(cmd, nonce, sess, seq, arg, screen=0, eye=0):
     r = bytearray(64); r[0:4] = b"MCPQ"; put(r, 4, "BBBB", 1, cmd, screen, eye); put(r, 8, "IIII", nonce, sess, seq, arg)
     put(r, 0x3C, "I", zlib.crc32(bytes(r[:0x3C])) & 0xFFFFFFFF); return bytes(r)
@@ -107,6 +113,8 @@ files = {
     "request-sense.hex": request(14, NONCE, SESS, 4, 2 | 2 << 2 | 10 << 8),  # 1.5: lid closed with sleep for 10 s, headset in
     "request-feed.hex": request(15, NONCE, SESS, 5, 1 << 30 | 40),  # 1.6: the microphone, a 40-byte file
     "feed-mic.hex": mic_file(16364, struct.pack("<4h", 0, 1000, -1000, 32767)),  # 1.6: that file
+    "request-feed-cam.hex": request(15, NONCE, SESS, 6, 2 << 30 | 192032),  # 1.7: the camera, a picture file
+    "feed-cam-header.hex": cam_header(),  # 1.7: that file's header
     "marker-names.hex": marker(hello, SESS, 1, 0) + marker(hush, SESS, 2, 0x0001E3A0),
     "response-hush.hex": response(3, 5, NONCE, SESS, 2, struct.pack("<II", 123456 + 30000, 0), 123460),
     "response-reset.hex": response(4, 0, NONCE, SESS, 3, struct.pack("<I", 1), 123900),

@@ -634,11 +634,16 @@ static void ovr_answer(mcpprobe_core *c, uint32_t status, uint32_t value, int *s
 	*st = answer(c, MCPPROBE_RES_OK, pl, sizeof pl);
 }
 
-/* the overrides in force, the senses' two bits and the feed's included (all zero in a build without them) */
+static uint32_t feeds_in_force(mcpprobe_core *c)
+{
+	return (c->p.feed != NULL ? mcpprobe_feed_mask(c->p.feed) : 0u) | (c->p.cam != NULL ? mcpprobe_cam_mask(c->p.cam) : 0u);
+}
+
+/* the overrides in force, the senses' two bits and the feeds' included (all zero in a build without them) */
 static uint32_t ovr_in_force(mcpprobe_core *c)
 {
 	return mcpprobe_ovr_mask(&c->ovr) | (c->p.sense != NULL ? mcpprobe_sense_mask(c->p.sense, mcpprobe_core_now_ms(c)) : 0u) |
-	       (c->p.feed != NULL ? mcpprobe_feed_mask(c->p.feed) : 0u);
+	       feeds_in_force(c);
 }
 
 static void cmd_override(mcpprobe_core *c, const mcpprobe_req *rq)
@@ -673,6 +678,9 @@ static void cmd_override(mcpprobe_core *c, const mcpprobe_req *rq)
 		if (c->p.feed != NULL) {
 			mcpprobe_feed_clear(c->p.feed);
 		}
+		if (c->p.cam != NULL) {
+			mcpprobe_feed_clear(&c->p.cam->f);
+		}
 		cleanup(c);
 	} else {
 		account(c, st);
@@ -691,7 +699,7 @@ static void cmd_sense(mcpprobe_core *c, const mcpprobe_req *rq)
 		return;
 	}
 	status = s == NULL || mcpprobe_sense_refused(s, rq->arg) ? (uint32_t)MCPPROBE_OVR_E_UNSUPPORTED : (uint32_t)MCPPROBE_OVR_OK;
-	value = status == 0u ? mcpprobe_ovr_mask(&c->ovr) | (c->p.feed != NULL ? mcpprobe_feed_mask(c->p.feed) : 0u) |
+	value = status == 0u ? mcpprobe_ovr_mask(&c->ovr) | feeds_in_force(c) |
 	                       mcpprobe_sense_mask_after(s, rq->arg, mcpprobe_core_now_ms(c)) : ovr_in_force(c);
 	ovr_answer(c, status, value, &st);
 	if (st == ANS_OK) {
@@ -704,7 +712,7 @@ static void cmd_sense(mcpprobe_core *c, const mcpprobe_req *rq)
 	}
 }
 
-/* ABI 1.6, cmd 15: the feed's file is carried like a script. Loaded unarmed, checked, armed once the answer is renamed.
+/* ABI 1.6, cmd 15 (kind 2 since 1.7): the feed's file is carried like a script. Loaded unarmed, checked, armed once the answer is renamed.
    The value is the file's size when OK, the largest size the buffer takes when RANGE, else 0. */
 static void cmd_feed(mcpprobe_core *c, const mcpprobe_req *rq)
 {
@@ -712,19 +720,21 @@ static void cmd_feed(mcpprobe_core *c, const mcpprobe_req *rq)
 	uint32_t t, got = 0, status = MCPPROBE_OVR_OK, value = 0;
 	uint32_t kind = rq->arg >> MCPPROBE_FEED_KIND_SHIFT, size = rq->arg & MCPPROBE_FEED_SIZE_MASK;
 	int ck, st, rc;
-	mcpprobe_feed *f = c->p.feed;
+	mcpprobe_feed *f = kind == MCPPROBE_FEED_MIC ? c->p.feed :
+	                   kind == MCPPROBE_FEED_CAM && c->p.cam != NULL ? &c->p.cam->f : NULL;
 	path[0] = '\0';
 	ck = check(c, c->cur.exp, &t);
 	if (ck != CK_OK) {
 		account(c, ck_to_ans(ck));
 		return;
 	}
-	if (kind != MCPPROBE_FEED_MIC || f == NULL || f->buf == NULL) {
+	if (f == NULL || f->buf == NULL) {
 		status = MCPPROBE_OVR_E_UNSUPPORTED;
 	} else if (size > mcpprobe_feed_cap(f)) {
 		status = MCPPROBE_OVR_E_RANGE;
 		value = mcpprobe_feed_cap(f);
-	} else if (seq_path(c, MCPPROBE_NAME_MIC, c->cur.session, c->cur.seq, path, sizeof path) < 0) {
+	} else if (seq_path(c, kind == MCPPROBE_FEED_CAM ? MCPPROBE_NAME_CAM : MCPPROBE_NAME_MIC, c->cur.session, c->cur.seq, path,
+	                    sizeof path) < 0) {
 		status = MCPPROBE_OVR_E_READ;
 	} else if (!mcpprobe_feed_load_begin(f)) {
 		status = MCPPROBE_OVR_E_BUSY;

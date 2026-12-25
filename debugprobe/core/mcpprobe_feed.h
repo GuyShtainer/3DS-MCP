@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* debugprobe core: the ABI 1.6 microphone feed, the pure part (cmd 15). Pure C11 + <stdint.h>: no libctru header. The
-   libctru side (../ctr/mcpprobe_feed_ctr.c) holds the -Wl,--wrap functions and fills the port below.
+/* debugprobe core: the microphone feed (ABI 1.6) and the camera feed (ABI 1.7), the pure part (cmd 15). Pure C11 +
+   <stdint.h>: no libctru header. The libctru side (../ctr/mcpprobe_feed_ctr.c) holds the -Wl,--wrap functions and fills
+   the ports below.
 
    A file from the server (header + signed 16-bit mono samples) is what the app's microphone records: nothing is read
-   from the room while it is armed.
+   from the room while it is armed. A picture file (header + one 400x240 RGB565 frame) is what the app's outer camera
+   gives it, in the same way.
 
    Threads: the probe thread loads, arms and clears (cmd 15, cmd 7). The pump runs on whichever app thread calls frame end
-   or asks for the offset, and only under a try-lock. */
+   or asks for the offset, and only under a try-lock. The camera has no pump of its own to fill frames: a frame is copied
+   on the app's thread when the app asks for it, under the same lock. */
 #ifndef MCPPROBE_FEED_H
 #define MCPPROBE_FEED_H
 
@@ -15,9 +18,10 @@
 /* cmd 15's argument word: bits 30-31 the kind, bits 0-29 the file's size in bytes */
 #define MCPPROBE_FEED_KIND_SHIFT 30
 #define MCPPROBE_FEED_SIZE_MASK 0x3FFFFFFFu
-enum { MCPPROBE_FEED_MIC = 1, MCPPROBE_FEED_CAM = 2 /* no camera feed in this version: answered unsupported */ };
+enum { MCPPROBE_FEED_MIC = 1, MCPPROBE_FEED_CAM = 2 };
 
-/* the file's 32-byte header: "MCPF", version, kind, rate in Hz, data bytes, CRC-32 of the data, 8 zero bytes */
+/* the file's 32-byte header: "MCPF", version, kind, rate in Hz, data bytes, CRC-32 of the data, 8 zero bytes.
+   A picture has its width (bits 0-15) and height (bits 16-31) where a sound has its rate. */
 #define MCPPROBE_FEED_HDR_BYTES 32u
 #define MCPPROBE_FEED_VERSION 1u
 #define MCPPROBE_FEED_RATE_MIN 8000u
@@ -25,6 +29,20 @@ enum { MCPPROBE_FEED_MIC = 1, MCPPROBE_FEED_CAM = 2 /* no camera feed in this ve
 
 /* the bit an armed microphone feed adds to ovr_mask (cmd 6 keeps refusing it: it is not in MCPPROBE_OVR_M_ALL) */
 #define MCPPROBE_FEED_M_MIC 0x400u
+#define MCPPROBE_FEED_M_CAM 0x800u
+
+/* the one picture the camera feed takes: 400x240 RGB565 */
+#define MCPPROBE_CAM_W 400u
+#define MCPPROBE_CAM_H 240u
+#define MCPPROBE_CAM_BYTES (MCPPROBE_CAM_W * MCPPROBE_CAM_H * 2u)
+#define MCPPROBE_CAM_FILE_BYTES (MCPPROBE_FEED_HDR_BYTES + MCPPROBE_CAM_BYTES)
+#define MCPPROBE_CAM_FPS 15u /* how long a fed frame takes to "arrive" */
+
+/* libctru's numbers: CAMU select bits, ports and the output format */
+enum { MCPPROBE_CAM_SELECT_OUT1 = 1, MCPPROBE_CAM_SELECT_IN1 = 2, MCPPROBE_CAM_SELECT_OUT2 = 4 };
+enum { MCPPROBE_CAM_PORT_1 = 1, MCPPROBE_CAM_PORT_2 = 2, MCPPROBE_CAM_PORT_BOTH = 3 };
+#define MCPPROBE_CAM_RGB565 1u
+#define MCPPROBE_CAM_COUNT 3 /* outer 1, inner, outer 2 */
 
 /* state */
 enum { MCPPROBE_FEED_OFF = 0, MCPPROBE_FEED_LOADING = 1, MCPPROBE_FEED_ARMED = 2 };
@@ -74,6 +92,39 @@ typedef struct mcpprobe_feed {
 	uint32_t noted;     /* and the core logged what that leaves out */
 } mcpprobe_feed;
 
+/* what the camera's side calls; every member is required */
+typedef struct {
+	void *ctx;
+	uint32_t tick_hz;
+	uint64_t (*ticks)(void *ctx);
+	void (*flush)(void *ctx, const void *p, uint32_t len);
+	int32_t (*real_start)(void *ctx, uint32_t port); /* the real camera's capture */
+	int32_t (*real_stop)(void *ctx, uint32_t port);
+} mcpprobe_cam_port;
+
+typedef struct {
+	uint16_t width, height; /* 0: never set */
+	uint16_t format;        /* the output format + 1; 0: never set */
+} mcpprobe_cam_conf;
+
+typedef struct {
+	uint8_t capturing; /* the app started it and did not stop it */
+	uint8_t faking;    /* what the app is told comes from here: the real camera is not capturing */
+	uint8_t fed;       /* the last frame asked for came from the file */
+	uint64_t due;      /* the tick at which it has "arrived" */
+} mcpprobe_cam_state;
+
+typedef struct mcpprobe_camfeed {
+	mcpprobe_feed f; /* the file and its state. f.port only needs `wait` (the rest NULL-safe: it is never sampled) */
+	const mcpprobe_cam_port *port;
+	/* the app side, kept across mcpprobe_feed_reset; under f.lock */
+	mcpprobe_cam_conf conf[MCPPROBE_CAM_COUNT];
+	uint32_t active; /* the select bits last activated */
+	mcpprobe_cam_state st[2];
+	uint32_t missed; /* a feed was armed and the real camera answered */
+	uint32_t noted;  /* and the core logged it */
+} mcpprobe_camfeed;
+
 /* Disarms and forgets the file. */
 void mcpprobe_feed_reset(mcpprobe_feed *f, uint8_t *buf, uint32_t buf_bytes);
 /* 0 or MCPPROBE_OVR_E_SIZE, _MAGIC or _CRC: `len` bytes were read of a file said to be `want_len` long */
@@ -95,6 +146,27 @@ uint32_t mcpprobe_feed_mask(const mcpprobe_feed *f);
 /* Writes the samples due by now. Runs only when it gets the lock at once. A feed armed while the real device samples stops
    it first; a cleared one starts it again with the app's arguments. */
 void mcpprobe_feed_pump(mcpprobe_feed *f);
+
+/* the camera feed (load, check, arm and clear are the functions above, on &c->f) */
+void mcpprobe_cam_exit(mcpprobe_camfeed *c);
+uint32_t mcpprobe_cam_mask(const mcpprobe_camfeed *c);
+/* after a clear: starts the real capture again where the app had one. Runs only when it gets the lock at once. */
+void mcpprobe_cam_pump(mcpprobe_camfeed *c);
+/* what the app set, per camera: every camera in `select` */
+void mcpprobe_cam_activate(mcpprobe_camfeed *c, uint32_t select);
+void mcpprobe_cam_size(mcpprobe_camfeed *c, uint32_t select, uint32_t width, uint32_t height);
+void mcpprobe_cam_format(mcpprobe_camfeed *c, uint32_t select, uint32_t format);
+/* 1: the feed answers for this port: one port, one outer camera active, and that camera set to 400x240 RGB565 */
+int mcpprobe_cam_match(const mcpprobe_camfeed *c, uint32_t port);
+/* capture start and stop; the result is the call's */
+int32_t mcpprobe_cam_start(mcpprobe_camfeed *c, uint32_t port);
+int32_t mcpprobe_cam_stop(mcpprobe_camfeed *c, uint32_t port);
+/* 1: the frame is in dst and the caller gives the app a one-shot timer of 1/MCPPROBE_CAM_FPS s; 0: the real camera */
+int mcpprobe_cam_receive(mcpprobe_camfeed *c, void *dst, uint32_t port, uint32_t bytes);
+/* 1: the answer is *out (or, for clear_buffer, "done"), not the real camera's */
+int mcpprobe_cam_finished(mcpprobe_camfeed *c, uint32_t port, int *out);
+int mcpprobe_cam_busy(mcpprobe_camfeed *c, uint32_t port, int *out);
+int mcpprobe_cam_clear_buffer(mcpprobe_camfeed *c, uint32_t port);
 
 /* app side */
 void mcpprobe_feed_mic_buffer(mcpprobe_feed *f, uint8_t *buf, uint32_t bytes); /* after micInit; (NULL, 0) before micExit */

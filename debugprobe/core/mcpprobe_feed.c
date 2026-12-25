@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* debugprobe core: the ABI 1.6 microphone feed (mcpprobe_feed.h). */
+/* debugprobe core: the microphone and camera feeds (mcpprobe_feed.h). */
 #include <string.h>
 
 #include "mcpprobe_crc.h"
@@ -49,18 +49,19 @@ void mcpprobe_feed_reset(mcpprobe_feed *f, uint8_t *buf, uint32_t buf_bytes)
 
 int mcpprobe_feed_check(const uint8_t *file, uint32_t len, uint32_t want_len, uint32_t kind)
 {
-	uint32_t data, rate;
+	uint32_t data, word;
 	if (len != want_len || len < MCPPROBE_FEED_HDR_BYTES + 2u) {
 		return MCPPROBE_OVR_E_SIZE;
 	}
 	data = len - MCPPROBE_FEED_HDR_BYTES;
-	rate = mcpprobe_get_u32(file + 12);
+	word = mcpprobe_get_u32(file + 12); /* a sound's rate, a picture's width and height */
 	if (memcmp(file, "MCPF", 4) != 0 || mcpprobe_get_u32(file + 4) != MCPPROBE_FEED_VERSION || mcpprobe_get_u32(file + 8) != kind ||
-	    rate < MCPPROBE_FEED_RATE_MIN || rate > MCPPROBE_FEED_RATE_MAX || mcpprobe_get_u32(file + 24) != 0u ||
+	    (kind == MCPPROBE_FEED_CAM ? word != (MCPPROBE_CAM_W | MCPPROBE_CAM_H << 16)
+	                               : word < MCPPROBE_FEED_RATE_MIN || word > MCPPROBE_FEED_RATE_MAX) || mcpprobe_get_u32(file + 24) != 0u ||
 	    mcpprobe_get_u32(file + 28) != 0u) {
 		return MCPPROBE_OVR_E_MAGIC;
 	}
-	if (mcpprobe_get_u32(file + 16) != data || (data & 1u) != 0u) {
+	if (mcpprobe_get_u32(file + 16) != data || (data & 1u) != 0u || (kind == MCPPROBE_FEED_CAM && data != MCPPROBE_CAM_BYTES)) {
 		return MCPPROBE_OVR_E_SIZE;
 	}
 	if (mcpprobe_crc32(0, file + MCPPROBE_FEED_HDR_BYTES, data) != mcpprobe_get_u32(file + 20)) {
@@ -370,4 +371,208 @@ void mcpprobe_feed_exit(mcpprobe_feed *f)
 uint32_t mcpprobe_feed_mask(const mcpprobe_feed *f)
 {
 	return MP_LD(&f->state) == MCPPROBE_FEED_ARMED ? MCPPROBE_FEED_M_MIC : 0u;
+}
+
+/* ---------------------------------------------------------------- the camera (ABI 1.7; conf, active and st under f.lock) */
+
+static int port_index(uint32_t port)
+{
+	return port == MCPPROBE_CAM_PORT_1 ? 0 : port == MCPPROBE_CAM_PORT_2 ? 1 : -1;
+}
+
+void mcpprobe_cam_activate(mcpprobe_camfeed *c, uint32_t select)
+{
+	lock_wait(&c->f);
+	c->active = select;
+	unlock(&c->f);
+}
+
+void mcpprobe_cam_size(mcpprobe_camfeed *c, uint32_t select, uint32_t width, uint32_t height)
+{
+	int i;
+	lock_wait(&c->f);
+	for (i = 0; i < MCPPROBE_CAM_COUNT; i++) {
+		if ((select & (1u << i)) != 0u) {
+			c->conf[i].width = (uint16_t)width;
+			c->conf[i].height = (uint16_t)height;
+		}
+	}
+	unlock(&c->f);
+}
+
+void mcpprobe_cam_format(mcpprobe_camfeed *c, uint32_t select, uint32_t format)
+{
+	int i;
+	lock_wait(&c->f);
+	for (i = 0; i < MCPPROBE_CAM_COUNT; i++) {
+		if ((select & (1u << i)) != 0u) {
+			c->conf[i].format = (uint16_t)(format + 1u);
+		}
+	}
+	unlock(&c->f);
+}
+
+int mcpprobe_cam_match(const mcpprobe_camfeed *c, uint32_t port)
+{
+	const mcpprobe_cam_conf *k;
+	if (port_index(port) < 0 || (c->active != MCPPROBE_CAM_SELECT_OUT1 && c->active != MCPPROBE_CAM_SELECT_OUT2)) {
+		return 0;
+	}
+	k = &c->conf[c->active == MCPPROBE_CAM_SELECT_OUT1 ? 0 : 2];
+	return k->width == MCPPROBE_CAM_W && k->height == MCPPROBE_CAM_H && k->format == MCPPROBE_CAM_RGB565 + 1u;
+}
+
+/* The real camera takes over again: its capture starts if the app had started one. */
+static void cam_restore(mcpprobe_camfeed *c, int i)
+{
+	mcpprobe_cam_state *s = &c->st[i];
+	if (s->faking == 0u) {
+		return;
+	}
+	s->faking = 0u;
+	if (s->capturing != 0u && c->port->real_start(c->port->ctx, 1u << i) < 0) {
+		s->capturing = 0u;
+	}
+}
+
+static void cam_restore_cleared(mcpprobe_camfeed *c)
+{
+	if (MP_LD_ACQ(&c->f.state) == MCPPROBE_FEED_OFF) {
+		cam_restore(c, 0);
+		cam_restore(c, 1);
+	}
+}
+
+void mcpprobe_cam_pump(mcpprobe_camfeed *c)
+{
+	if (!try_lock(&c->f)) {
+		return;
+	}
+	cam_restore_cleared(c);
+	unlock(&c->f);
+}
+
+void mcpprobe_cam_exit(mcpprobe_camfeed *c)
+{
+	mcpprobe_feed_exit(&c->f); /* off and cleared */
+	lock_wait(&c->f);
+	cam_restore_cleared(c); /* no frame end may follow: the real camera comes back now */
+	unlock(&c->f);
+}
+
+uint32_t mcpprobe_cam_mask(const mcpprobe_camfeed *c)
+{
+	return MP_LD(&c->f.state) == MCPPROBE_FEED_ARMED ? MCPPROBE_FEED_M_CAM : 0u;
+}
+
+int32_t mcpprobe_cam_start(mcpprobe_camfeed *c, uint32_t port)
+{
+	int i = port_index(port);
+	int32_t res = 0;
+	lock_wait(&c->f);
+	if (MP_LD_ACQ(&c->f.state) == MCPPROBE_FEED_ARMED && mcpprobe_cam_match(c, port)) {
+		if (c->st[i].capturing != 0u && c->st[i].faking == 0u) {
+			(void)c->port->real_stop(c->port->ctx, port);
+		}
+		c->st[i].capturing = 1u;
+		c->st[i].faking = 1u;
+	} else {
+		res = c->port->real_start(c->port->ctx, port);
+		for (i = 0; i < 2; i++) {
+			if ((port & (1u << i)) != 0u) {
+				c->st[i].capturing = res >= 0;
+				c->st[i].faking = 0u;
+			}
+		}
+	}
+	unlock(&c->f);
+	return res;
+}
+
+int32_t mcpprobe_cam_stop(mcpprobe_camfeed *c, uint32_t port)
+{
+	int32_t res = 0;
+	int i, real = 0;
+	lock_wait(&c->f);
+	for (i = 0; i < 2; i++) {
+		if ((port & (1u << i)) != 0u) {
+			real |= c->st[i].faking == 0u;
+			c->st[i].capturing = 0u;
+			c->st[i].faking = 0u;
+			c->st[i].fed = 0u;
+		}
+	}
+	if (real || (port & MCPPROBE_CAM_PORT_BOTH) == 0u) {
+		res = c->port->real_stop(c->port->ctx, port);
+	}
+	unlock(&c->f);
+	return res;
+}
+
+int mcpprobe_cam_receive(mcpprobe_camfeed *c, void *dst, uint32_t port, uint32_t bytes)
+{
+	int i = port_index(port), ours = 0;
+	uint32_t state;
+	lock_wait(&c->f);
+	state = MP_LD_ACQ(&c->f.state);
+	if (i >= 0 && state == MCPPROBE_FEED_ARMED && mcpprobe_cam_match(c, port) && dst != NULL && bytes == MCPPROBE_CAM_BYTES) {
+		if (c->st[i].capturing != 0u && c->st[i].faking == 0u) {
+			(void)c->port->real_stop(c->port->ctx, port); /* the takeover: no real frame is pending here */
+		}
+		c->st[i].faking = 1u;
+		memcpy(dst, c->f.buf + MCPPROBE_FEED_HDR_BYTES, MCPPROBE_CAM_BYTES);
+		c->port->flush(c->port->ctx, dst, MCPPROBE_CAM_BYTES);
+		ours = 1;
+	} else if (i >= 0 && state == MCPPROBE_FEED_LOADING && c->st[i].faking != 0u) {
+		ours = 1; /* the next file is being loaded: the app keeps the frame it has */
+	} else {
+		if (state == MCPPROBE_FEED_ARMED) {
+			c->missed = 1u;
+		}
+		for (i = 0; i < 2; i++) {
+			if ((port & (1u << i)) != 0u) {
+				cam_restore(c, i);
+				c->st[i].fed = 0u;
+			}
+		}
+	}
+	if (ours) {
+		c->st[i].fed = 1u;
+		c->st[i].due = c->port->ticks(c->port->ctx) + c->port->tick_hz / MCPPROBE_CAM_FPS;
+	}
+	unlock(&c->f);
+	return ours;
+}
+
+int mcpprobe_cam_finished(mcpprobe_camfeed *c, uint32_t port, int *out)
+{
+	int i = port_index(port), ours;
+	lock_wait(&c->f);
+	ours = i >= 0 && c->st[i].fed != 0u;
+	if (ours) {
+		*out = c->port->ticks(c->port->ctx) >= c->st[i].due;
+	}
+	unlock(&c->f);
+	return ours;
+}
+
+int mcpprobe_cam_busy(mcpprobe_camfeed *c, uint32_t port, int *out)
+{
+	int i = port_index(port), ours;
+	lock_wait(&c->f);
+	ours = i >= 0 && c->st[i].faking != 0u;
+	if (ours) {
+		*out = c->st[i].capturing != 0u;
+	}
+	unlock(&c->f);
+	return ours;
+}
+
+int mcpprobe_cam_clear_buffer(mcpprobe_camfeed *c, uint32_t port)
+{
+	int i = port_index(port), ours;
+	lock_wait(&c->f);
+	ours = i >= 0 && c->st[i].faking != 0u;
+	unlock(&c->f);
+	return ours;
 }
