@@ -3,17 +3,23 @@
 No keeper starts here against a real folder: the autouse fixture makes every way out raise. Ids are made up.
 """
 
+import io
+import json
 import os
+import socket
 import subprocess
 import sys
-from datetime import date
+import threading
+from datetime import date, timedelta
+from types import SimpleNamespace
 
 import pytest
 
 from tests.test_unattended_keeper import harness  # noqa: F401 - the fixture
 from threeds_mcp import cli
-from threeds_mcp.config import guard_socket_path, state_dir
+from threeds_mcp.config import console_state_dir, guard_socket_path, state_dir
 from threeds_mcp.unattended import controlcmd, keeper, windowlock
+from threeds_mcp.unattended.park import HAND_STEPS, write_park
 from threeds_mcp.unattended.policy import PolicyError
 from threeds_mcp.unattended.refused import note_refusal, read_refusal
 
@@ -106,3 +112,212 @@ def test_refused_a_start_that_serves_forgets_it(harness):  # noqa: F811
     harness.start()
     assert harness.end() == 0
     assert read_refusal() is None and not (state_dir() / "keeper-refused").exists()
+
+
+# ---- status ----------------------------------------------------------------------
+
+
+class FakeClock:
+    """``sleep`` moves the clock; nothing waits."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeWay:
+    """A start way that records its calls in ``calls``."""
+
+    def __init__(self, calls=None, *, wanted=False, note=("", True), on_start=None):
+        self.calls = [] if calls is None else calls
+        self.is_wanted, self.note, self.on_start = wanted, note, on_start
+
+    def wanted(self):
+        return self.is_wanted
+
+    def start(self):
+        self.calls.append("start")
+        if self.on_start:
+            self.on_start()
+
+    def unwant(self):
+        self.calls.append("unwant")
+        self.is_wanted = False
+
+    def job_note(self, pid):
+        self.calls.append(("job_note", pid))
+        return self.note
+
+
+class StatusServer:
+    """A Unix socket that answers every ``status`` with ``reply()``."""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(guard_socket_path()))
+        self.sock.listen()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                assert json.loads(conn.makefile("rb").readline()) == {"op": "status"}
+                conn.sendall(json.dumps(self.reply()).encode() + b"\n")
+
+    def close(self):
+        self.sock.close()
+
+
+@pytest.fixture
+def serve():
+    made = []
+
+    def start(reply):
+        made.append(StatusServer(reply))
+
+    yield start
+    for server in made:
+        server.close()
+
+
+def valid_policy():
+    return SimpleNamespace(expires=date.today() + timedelta(days=12))
+
+
+def refuses(code):
+    def load():
+        raise PolicyError(code, "made up text")
+
+    return load
+
+
+def ps_says(text, returncode=0):
+    return lambda pid: subprocess.CompletedProcess([], returncode, text.encode())
+
+
+def parts(**changes):
+    clock = changes.pop("clock", FakeClock())
+    given = {"way": None, "load": valid_policy, "consoles": lambda: ["n1", "o3"], "ps": ps_says("made-up time\n"),
+             "clock": clock, "sleep": clock.sleep, "out": io.StringIO()}
+    return controlcmd.Parts(**{**given, **changes})
+
+
+def said(made):
+    return made.out.getvalue().splitlines()
+
+
+def park_summary(reason=None):
+    return {"parked": reason is not None, "reason": reason, "hand_step": HAND_STEPS.get(reason)}
+
+
+def keeper_reply(errors=0, **n1):
+    entry = {"latched": False, "latch_reason": "", "send_errors": errors, "refused": "", "park": park_summary()}
+    return {"ok": True, "mode": "unattended", "policy": {"code": "", "days_left": 12, "warn": False},
+            "ids": {"n1": {**entry, **n1}, "o3": {**entry, "send_errors": 0}}}
+
+
+def test_status_run_the_truth_and_whose_number(serve):
+    """Red when the number comes from a file or the hand step is left out."""
+    reply = keeper_reply(park=park_summary("debugger_stopped"))
+    reply["ids"]["o3"] |= {"latched": True, "latch_reason": "made-up reason", "refused": "disabled: made up"}
+    serve(lambda: reply)
+    made = parts()
+    assert controlcmd.status(made) == 0
+    assert said(made) == [
+        "the keeper runs",
+        f"keeper: process {os.getpid()}, started made-up time",
+        "policy: valid, 12 days left",
+        f"n1: parked: {HAND_STEPS['debugger_stopped']}",
+        "o3: latched: made-up reason; refused: disabled: made up",
+        "log: keeper.log in the state folder",
+    ]
+
+
+def test_status_window_is_not_the_keeper(serve):
+    """Red when the window counts as a keeper."""
+    serve(lambda: {"ok": True, "ids": {"n1": {"latched": False, "send_errors": 0}}})
+    for wanted, code in ((False, 0), (True, 1)):
+        made = parts(way=FakeWay(wanted=wanted))
+        assert controlcmd.status(made) == code
+        assert said(made)[:3] == ["a guard window is open", "policy: valid, 12 days left", "n1: not latched, not parked"]
+        assert not any(line.startswith("keeper:") for line in said(made))
+
+
+@pytest.mark.parametrize("wanted, kept, code, sentence", [
+    (False, "expired", 0, None),
+    (True, "expired", 1, "the last start was refused by the policy (expired); see: 3ds-mcp policy doctor"),
+    (True, "no_console", 1,
+     "the last start was refused: no console to serve; pair one: 3ds-mcp pair <console-ip> <code>"),
+])
+def test_status_none_says_why_not(wanted, kept, code, sentence):
+    """Red when `wanted` alone is read."""
+    note_refusal(kept, "made up", log=lambda line: None)
+    write_park(console_state_dir("n1"), "debugger_stopped")
+    (console_state_dir("o3")).mkdir(parents=True)
+    (console_state_dir("o3") / "latch.json").write_text(json.dumps({"reason": "made-up reason"}))
+    made = parts(way=FakeWay(wanted=wanted), load=refuses("absent"))
+    assert controlcmd.status(made) == code
+    assert said(made) == [
+        f"the keeper does not run ({'wanted' if wanted else 'not wanted'})",
+        "policy: absent",
+        f"n1: parked: {HAND_STEPS['debugger_stopped']}",
+        "o3: latched: made-up reason",
+        *([sentence] if sentence else []),
+        "log: keeper.log in the state folder",
+    ]
+
+
+def test_status_none_with_the_lock_held():
+    """Red when a keeper that does not answer yet is not mentioned."""
+    fd = windowlock.take(controlcmd.keeper_lock(guard_socket_path()))
+    try:
+        made = parts(consoles=lambda: [])
+        assert controlcmd.status(made) == 0
+    finally:
+        windowlock.release(fd)
+    assert "a keeper is starting or stopping" in said(made)
+
+
+def test_job_note_another_keeper_answers(serve):
+    """Red when the answer of job_note is ignored."""
+    serve(keeper_reply)
+    way = FakeWay(wanted=True, note=("made-up job note", False))
+    made = parts(way=way)
+    assert controlcmd.status(made) == 1
+    assert said(made)[2] == "made-up job note"
+    assert way.calls == [("job_note", os.getpid())]
+
+
+def test_ps_no_start_time(serve):
+    """Red when the error of ps ends status."""
+    serve(keeper_reply)
+
+    def times_out(pid):
+        raise subprocess.TimeoutExpired("ps", 5)
+
+    for ps in (ps_says("", 1), times_out):
+        made = parts(ps=ps)
+        assert controlcmd.status(made) == 0
+        assert said(made)[1] == f"keeper: process {os.getpid()}, started not known"
+
+
+@pytest.mark.parametrize("first, later, hint", [(3, 4, True), (3, 3, False)])
+def test_hint_macos_or_the_console(serve, first, later, hint):
+    """Red when any number above 0 gives the hint."""
+    clock = FakeClock()
+    serve(lambda: keeper_reply(errors=later if clock.now >= 11 else first))
+    made = parts(clock=clock)
+    assert controlcmd.status(made) == 0
+    assert (controlcmd.NETWORK_HINT in said(made)) is hint
+    assert clock.now == 11
