@@ -4,7 +4,8 @@
 ``run_keeper`` is the whole program. ``Keeper`` is one life of it: ``build`` makes the engines new from disk, ``serve``
 claims the socket and starts, ``close`` ends neutral and frees the socket. While a guard window holds its lock the
 keeper is closed and waits; then it builds and serves again, the same way as at a start (3.2 point 5). A console that
-latches is parked and the owner is told once (3.2 point 6). A play the machine slept through is aborted and latched,
+latches is parked and the owner is told once (3.2 point 6). Once a day, after the quiet hours, the owner is told what the
+keeper did (4.3). A play the machine slept through is aborted and latched,
 and a changed console list rebuilds the keeper once no script plays (3.2 points 7 and 8). Where the policy says
 ``latch.mode = "recover"``, ``recovery`` checks a latched console and clears it (3.7). Log lines go to stderr with a time
 and never hold an address, a folder or a title id.
@@ -25,11 +26,11 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from functools import partial
 from pathlib import Path
 
-from threeds_mcp.config import console_state_dir, ir_port, read_console_config
+from threeds_mcp.config import console_state_dir, ir_port, read_console_config, state_dir
 from threeds_mcp.consoles import audit, host_of
 from threeds_mcp.guard import (
     EXIT_ALREADY_RUNNING,
@@ -43,12 +44,13 @@ from threeds_mcp.guard import (
     make_udp_sender,
 )
 from threeds_mcp.unattended import jobs, windowlock
-from threeds_mcp.unattended.digest import note_park
+from threeds_mcp.unattended.digest import Stopped, collect, note_park, read_sent, running_build, write_sent
+from threeds_mcp.unattended.digest import text as digest_text
 from threeds_mcp.unattended.housekeeping import Housekeeping
 from threeds_mcp.unattended.notify import notify_once, retry_notice, send_message
 from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, write_park
 from threeds_mcp.unattended.peer import read_peer
-from threeds_mcp.unattended.policy import Policy, PolicyError, load_installed, read_gateway_mac
+from threeds_mcp.unattended.policy import Policy, PolicyError, in_quiet_hours, load_installed, read_gateway_mac
 from threeds_mcp.unattended.recovery import Recovery
 from threeds_mcp.unattended.rules import Peer, PolicyRules
 
@@ -132,6 +134,7 @@ class KeeperParts:
     ``ticker_sleep_clock`` is the same clock as the ticker reads it, against ``clock``, to see a sleep (its own field, so
     that a fake can move the waits without saying the machine slept); ``peer_of(conn)`` says who connected;
     ``start_awake()`` keeps the machine up; ``notify(folder, id, argv)`` tells the owner about a park, once; ``stop`` ends ``run_keeper``.
+    ``digest_folder()`` is where the day's digest leaves its mark; ``wall`` gives its days and hours.
     ``start_job(job, id, neutral)`` starts ``maint <job>`` as a child; None (the default): no recovery, every latch waits.
     """
 
@@ -150,6 +153,7 @@ class KeeperParts:
     notify: Callable[[Path, str, list[str]], object] = notify_once
     stop: threading.Event = field(default_factory=threading.Event)
     start_job: Callable[[str, str, bool | None], subprocess.Popen[bytes]] | None = None
+    digest_folder: Callable[[], Path] = state_dir
 
 
 def real_parts() -> KeeperParts:
@@ -273,6 +277,10 @@ class Keeper:
         self._policy_code = ""
         self._policy_telling: threading.Thread | None = None
         self._next_policy_look = 0.0
+        self._next_digest_look = 0.0
+        self._digest_telling: threading.Thread | None = None  # collects and sends, or sends again
+        self._digest_again: _Again | None = None  # the last digest's message, until it is delivered
+        self._digest_message = ""
         try:
             self._phone = list(parts.load().notify_command)
             self._policy_good = True
@@ -546,6 +554,90 @@ class Keeper:
         self._policy_telling = threading.Thread(target=tell, name="keeper-notify-policy")  # not a daemon, as above
         self._policy_telling.start()
 
+    def look_at_digest(self) -> None:
+        """Once a day, at or after the end of the quiet hours, say what each served console did (``digest``).
+
+        Due is looked at every ``POLICY_LOOK_S``. Reading and sending are on a thread of their own. The day's mark is on disk
+        before the message goes out, so a crash loses one digest and never repeats one. A message that did not reach the
+        phone is tried again after ``NOTICE_AGAIN_S`` with the same text.
+        """
+        if self._digest_telling is not None and self._digest_telling.is_alive():
+            return
+        now = self.parts.sleep_clock()
+        again = self._digest_again
+        if again is not None and again.take(now):
+            self._start_digest(partial(self._send_digest, again))
+            return
+        if now < self._next_digest_look:
+            return
+        self._next_digest_look = now + POLICY_LOOK_S
+        due = self._digest_due()
+        if due is not None:
+            assert self.engine is not None
+            folders = {engine.console_id: self.parts.folder(engine.console_id) for engine in self.engine.all_engines()}
+            self._start_digest(partial(self._make_digest, *due, folders))
+
+    def _digest_due(self) -> tuple[Policy, date, float, int] | None:
+        """``(policy, today, since, until)`` when today's digest is due. With no readable mark, today is marked as said."""
+        try:
+            policy = self.parts.load()
+        except PolicyError:
+            return None  # look_at_policy tells the owner
+        except Exception as exc:  # noqa: BLE001 - not a refusal of the policy: log the type, look again
+            self._log_once(f"the policy could not be looked at ({type(exc).__name__})")
+            return None
+        until = int(self.parts.wall())  # whole seconds, as the lines are stamped: none falls between two spans
+        local = datetime.fromtimestamp(until)
+        folder = self.parts.digest_folder()
+        sent = read_sent(folder)
+        if sent is None:
+            try:
+                write_sent(folder, local.date(), until)
+            except OSError as exc:
+                self._log_once(f"the mark of the daily digest could not be written (error {exc.errno})")
+            return None
+        day, since = sent
+        if day >= local.date() or local.time() < policy.quiet_hours.end or in_quiet_hours(policy, local):
+            return None
+        self._phone = list(policy.notify_command)
+        return policy, local.date(), since, until
+
+    def _start_digest(self, work: Callable[[], None]) -> None:
+        # Not a daemon, as the other messages: a stop waits for a send that is on its way.
+        self._digest_telling = threading.Thread(target=work, name="keeper-digest")
+        self._digest_telling.start()
+
+    def _make_digest(self, policy: Policy, day: date, since: float, until: int, folders: Mapping[str, Path]) -> None:
+        """Read the evidence, mark the day, send. A stop before the mark leaves the digest for the next start."""
+        stopped = self.parts.stop.is_set
+        try:
+            counts = {ident: collect(folder, since, until, stopped) for ident, folder in folders.items()}
+            builds = {ident: running_build(folder) for ident, folder in folders.items()}
+            message = digest_text(day, counts, policy, builds)
+            if stopped():
+                return
+            try:
+                write_sent(self.parts.digest_folder(), day, until)
+            except OSError as exc:
+                self._log_once(f"the mark of the daily digest could not be written (error {exc.errno}); nothing was sent")
+                return
+        except Stopped:
+            return
+        except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, look again when due
+            self._log_once(f"the daily digest could not be made ({type(exc).__name__})")
+            return
+        self._digest_message = message
+        again = self._digest_again = _Again(self.parts.sleep_clock())
+        again.take(again.due)
+        self._send_digest(again)
+
+    def _send_digest(self, again: _Again) -> None:
+        """One try of the digest's message; the banner is shown at the first only."""
+        try:
+            again.delivered = send_message(self._digest_message, list(self._phone), banner=again.tries == 1)
+        except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, try again when due
+            self._log_once(f"the daily digest could not be sent ({type(exc).__name__})")
+
     def log_refusals(self) -> None:
         """Log each refused hello, play or confirm by its code, each line once, so that repeats cannot flood the log."""
         assert self.engine is not None
@@ -647,6 +739,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
             keeper.housekeeping.look()
             keeper.look_at_consoles()
             keeper.look_at_policy()
+            keeper.look_at_digest()
             assert keeper.engine is not None
             if keeper.rebuild_due and keeper.engine.close_if_idle():
                 serving, next_try = False, 0.0  # served again below the window check, at the next pass

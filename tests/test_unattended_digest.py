@@ -9,6 +9,7 @@ import os
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from datetime import time as clock_time
 
 import pytest
 
@@ -203,3 +204,185 @@ def test_a_park_log_that_cannot_be_written_is_logged_once_and_stops_nothing(told
     assert len(told.sends.phone) == 1
     assert told.log().count("the park of n1 could not be noted (error 28)") == 1
     clear_park(told.world.folder("n1"))
+
+
+# ---- the keeper's side: when it goes out ---------------------------------------------
+
+
+def moment(days, hour, minute=0):
+    """Epoch seconds of a local time, ``days`` after the policy fixture's day."""
+    day = TODAY + timedelta(days=days)
+    return datetime(day.year, day.month, day.day, hour, minute).timestamp()
+
+
+def serve(told, at):
+    """A keeper whose wall clock the test sets."""
+    told.wall = at
+    told.parts.wall = lambda: told.wall
+    told.build()
+
+
+def look(told, at, seconds=60):
+    """Set the wall clock, move the sleep clock, let the keeper look, and wait for its thread."""
+    told.wall = at
+    told.world.clock.advance(seconds)
+    told.keeper.look_at_digest()
+    if told.keeper._digest_telling is not None:
+        told.keeper._digest_telling.join(10)
+
+
+def marked(told):
+    return digest.read_sent(told.parts.digest_folder())
+
+
+QUIET_DAY = "3ds-mcp daily: n1: nothing; o3: nothing"
+
+
+def test_once_a_day_at_the_end_of_the_quiet_hours(told):
+    """Red when it goes out before the end of the quiet hours or in them, or the mark is kept only in memory."""
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    serve(told, moment(1, 7, 59))
+    look(told, moment(1, 7, 59))
+    assert told.sends.phone == []
+    look(told, moment(1, 8))
+    assert told.sends.phone == [QUIET_DAY]
+    for at in (moment(1, 12), moment(1, 23, 30)):
+        look(told, at)
+    told.keeper.close()
+    serve(told, moment(1, 9))
+    look(told, moment(1, 9))
+    assert len(told.sends.phone) == 1
+    look(told, moment(2, 8))
+    assert len(told.sends.phone) == 2
+    assert (told.parts.digest_folder() / digest.SENT_FILE).stat().st_mode & 0o777 == 0o600
+
+
+def test_a_day_that_is_due_inside_the_quiet_hours_waits_for_their_end(told):
+    """Red when only the end hour is asked, or only the quiet hours."""
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    serve(told, moment(1, 23, 30))
+    look(told, moment(1, 23, 30))
+    assert told.sends.phone == []
+    look(told, moment(2, 8))
+    assert len(told.sends.phone) == 1
+
+
+def test_quiet_hours_within_one_night_do_not_send_before_their_end(told):
+    """Red when only the quiet hours are asked: 00:30 is outside 01:00 to 07:00, and before their end."""
+    hours = replace(told.world.policy.quiet_hours, start=clock_time(1), end=clock_time(7))
+    told.world.policy = replace(told.world.policy, quiet_hours=hours)
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    serve(told, moment(1, 0, 30))
+    look(told, moment(1, 0, 30))
+    assert told.sends.phone == []
+    look(told, moment(1, 7))
+    assert len(told.sends.phone) == 1
+
+
+def test_an_hour_that_was_slept_through_gives_one_message_with_every_day_in_it(told):
+    """Red when there is a message per missed day, or the span starts at today."""
+    serve(told, moment(0, 9))
+    look(told, moment(0, 9))  # the first start marks the day
+    folder = told.world.folder("n1")
+    for days in (0, 1):
+        append_event(folder, {"t": moment(days, 10), "event": "clear", "by": "maint_recover"})
+    look(told, moment(2, 13), seconds=2 * 86400)
+    look(told, moment(2, 14))
+    assert told.sends.phone == ["3ds-mcp daily: n1: 2 recoveries, 0 parks, 0 policy answers, 0 refusals; o3: nothing"]
+
+
+@pytest.mark.parametrize("content", [None, "torn{", '{"day": "soon", "until": 1}\n', '{"day": "2027-01-15", "until": NaN}\n'])
+def test_a_first_start_says_nothing_until_the_next_day(told, content):
+    """Red when a missing or damaged mark sends at once, or is not written anew."""
+    if content is not None:
+        told.parts.digest_folder().mkdir(parents=True, exist_ok=True)
+        (told.parts.digest_folder() / digest.SENT_FILE).write_text(content, encoding="utf-8")
+    serve(told, moment(0, 14))
+    look(told, moment(0, 14))
+    assert told.sends.phone == [] and marked(told) == (TODAY, moment(0, 14))
+    look(told, moment(1, 8))
+    assert told.sends.phone == [QUIET_DAY]
+
+
+def test_a_clock_set_back_waits_until_the_marked_day_has_passed(told):
+    """Red when a day before the marked one counts as due."""
+    digest.write_sent(told.parts.digest_folder(), TODAY + timedelta(days=3), moment(3, 8))
+    serve(told, moment(1, 9))
+    for days in (1, 2, 3):
+        look(told, moment(days, 9))
+    assert told.sends.phone == []
+    look(told, moment(4, 9))
+    assert len(told.sends.phone) == 1
+
+
+def test_no_message_while_the_mark_cannot_be_written(told):
+    """Red when the message goes out before the mark, or the failure is logged at every look."""
+    folder = told.parts.digest_folder()
+    digest.write_sent(folder, TODAY, moment(0, 9))
+    serve(told, moment(1, 8))
+    folder.chmod(0o500)
+    try:
+        for _ in range(3):
+            look(told, moment(1, 8))
+    finally:
+        folder.chmod(0o700)
+    assert told.sends.phone == [] and told.sends.banners == []
+    assert told.log().count("the mark of the daily digest could not be written (error 13); nothing was sent") == 1
+
+
+def test_a_failed_send_is_tried_again_with_the_same_text_after_the_mark(told):
+    """Red when the message goes out before the mark, a try makes a new text, or there is no second try."""
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    seen = []
+    told.sends.during = lambda: seen.append(marked(told))
+    told.sends.phone_fails = 2
+    serve(told, moment(1, 8))
+    look(told, moment(1, 8))
+    append_event(told.world.folder("n1"), {"t": moment(1, 7), "event": "clear", "by": "maint_recover"})
+    for seconds in (29, 1, 120, 3600):
+        look(told, moment(1, 8, 5), seconds)
+    assert told.sends.phone == [QUIET_DAY] * 3
+    assert seen == [(TODAY + timedelta(days=1), moment(1, 8))] * 3
+    assert len(told.sends.banners) == 1
+
+
+def test_a_stop_between_two_files_leaves_the_day_for_the_next_start(told):
+    """Red when the stop is not looked at: the digest is then marked and sent while the keeper ends."""
+    digest.write_sent(told.parts.digest_folder(), TODAY, moment(0, 9))
+    log = told.world.folder("n1") / "runs" / "_norun.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text("", encoding="utf-8")
+    serve(told, moment(1, 8))
+    told.parts.stop.set()
+    look(told, moment(1, 8))
+    assert told.sends.phone == [] and marked(told) == (TODAY, moment(0, 9))
+
+
+def test_the_end_of_the_policy_and_proof_rows_of_another_build_are_said(told):
+    """Red when one of the two parts is dropped, or a console with no known build is named."""
+    proofs = told.world.policy.proofs
+    rows = {row: proofs.rows["W-H1"] for row in WIRELESS_ROWS}
+    told.world.policy = replace(told.world.policy, tools={**told.world.policy.tools, "wireless_off": True},
+                                proofs=replace(proofs, consoles=("n1", "o3"), rows=rows))  # fmt: skip
+    row = BuildRow(build=5005, sha256="ab" * 32, frozen_key="cd" * 32, set="made-up", at=1.0)
+    LedgerStore(told.world.folder("n1")).add_running(row)
+    last = (told.world.policy.expires - TODAY).days
+    digest.write_sent(told.parts.digest_folder(), TODAY + timedelta(days=last - 3), moment(last - 3, 9))
+    serve(told, moment(last - 2, 8))
+    look(told, moment(last - 2, 8))
+    assert told.sends.phone == [f"{QUIET_DAY}; policy ends in 2 days; proof rows of another build on n1: "
+                                f"{', '.join(sorted(WIRELESS_ROWS))}"]  # fmt: skip
+
+
+def test_a_keeper_that_starts_sends_nothing_and_marks_the_day(isolated_env, tmp_path, capsys, monkeypatch):
+    """Red when the main loop does not look, or a harness with no mark starts a message."""
+    sent = []
+    monkeypatch.setattr(keeper_module, "send_message", lambda *args, **kwargs: sent.append(args))
+    harness = Harness(tmp_path, capsys)
+    try:
+        harness.start()
+        assert wait_until(lambda: digest.read_sent(harness.parts.digest_folder()) is not None)
+        assert harness.end() == 0
+    finally:
+        harness.close()
+    assert sent == []
