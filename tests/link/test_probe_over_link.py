@@ -15,7 +15,7 @@ from tests.link.test_routing import SCALE, anyio_backend, det  # noqa: F401 - fi
 from threeds_mcp.appprobe import transport_link
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.records import OwnRecords, run_record_reader
-from threeds_mcp.files.service import PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, ProbeNameTaken
+from threeds_mcp.files.service import PUT_NEW_LIMITS, PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, ProbeNameTaken
 from threeds_mcp.link import client as link
 from threeds_mcp.link.detect import Detection
 from threeds_mcp.link.fsops import FsOps
@@ -151,6 +151,21 @@ async def test_a_script_goes_over_the_link_by_tmp_and_rename_and_the_size_cap_de
     assert caught.value.reason is Reason.BAD_ARGUMENT
     with pytest.raises(Refused):
         await r.files.put_new(SCR, b"S" * (PUT_NEW_SCRIPT_MAX_BYTES + 1), **KW)
+
+
+async def test_a_camera_picture_goes_whole_over_the_link_and_the_room_is_that_of_the_route(rig):
+    r = rig()
+    frame = b"C" * (32 + 2 * 400 * 240)
+    assert await r.files.put_new_room("cam") == len(frame) and await r.files.put_new_room("mic") == PUT_NEW_LIMITS["mic"]
+    done = await r.files.put_new(f"{FOLDER}/cam-{SESSION:08x}-{0x22:08x}.bin", frame, **{**KW, "time_cap_s": OPEN_BUDGET_S})
+    assert done.size == len(frame) and r.files.last_route == "link" and not r.stock.puts and r.records[-1]["kind"] == "cam"
+    off = rig(detection=False)
+
+    async def stock_room(kind: str) -> int:
+        return 7
+
+    off.stock.put_new_room = stock_room
+    assert await off.files.put_new_room("cam") == 7
 
 
 async def test_a_taken_name_is_never_overwritten(rig):

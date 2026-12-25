@@ -322,6 +322,9 @@ int mcpprobe_core_init(mcpprobe_core *c, const mcpprobe_params *p)
 	if (p->feed != NULL) {
 		mcpprobe_feed_reset(p->feed, p->feed->buf, p->feed->buf_bytes);
 	}
+	if (p->cam != NULL) {
+		mcpprobe_feed_reset(&p->cam->f, p->cam->f.buf, p->cam->f.buf_bytes);
+	}
 	good = p->mailbox != NULL && p->mailbox_bytes >= MCPPROBE_HEADER_BYTES && (((uintptr_t)p->mailbox) & 7u) == 0u;
 	if (!good) {
 		return -1;
@@ -674,6 +677,12 @@ void mcpprobe_core_frame_end(mcpprobe_core *c)
 			c->p.feed->noted = mcpprobe_core_log(c, "mic feed: the microphone event is not signalled by the feed") == 0;
 		}
 	}
+	if (c->p.cam != NULL) {
+		mcpprobe_cam_pump(c->p.cam); /* ABI 1.7: after a clear the real camera captures again */
+		if (MP_LD(&c->p.cam->missed) != 0u && c->p.cam->noted == 0u) {
+			c->p.cam->noted = mcpprobe_core_log(c, "cam feed: not 400x240 RGB565 on one outer port, the real camera answers") == 0;
+		}
+	}
 	t = mcpprobe_i_ticks(c);
 	mcpprobe_i_fring_frame_end(c, t); /* before last_frame_ticks moves: the entry's tick_delta is this frame's end minus the last one's */
 	if (c->have_last_frame) {
@@ -772,6 +781,9 @@ void mcpprobe_core_stop(mcpprobe_core *c)
 		if (c->p.feed != NULL) {
 			mcpprobe_feed_exit(c->p.feed);
 		}
+		if (c->p.cam != NULL) {
+			mcpprobe_cam_exit(c->p.cam);
+		}
 	}
 }
 
@@ -784,6 +796,9 @@ void mcpprobe_core_finish(mcpprobe_core *c)
 		}
 		if (c->p.feed != NULL) {
 			mcpprobe_feed_exit(c->p.feed);
+		}
+		if (c->p.cam != NULL) {
+			mcpprobe_cam_exit(c->p.cam);
 		}
 		mcpprobe_i_publish(c);      /* S-R1: single-threaded here, so the mailbox now reads no override (the tick no longer publishes) */
 	}

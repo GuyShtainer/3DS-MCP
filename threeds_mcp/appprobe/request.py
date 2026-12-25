@@ -23,13 +23,13 @@ CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD = range(6, 10)  # ABI 1
 CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, CMD_HASH_SCREENS = range(10, 13)  # ABI 1.3 only (K9c)
 CMD_SOUND = 13  # ABI 1.4 only (mcp-336): the sound tap
 CMD_SENSE = 14  # ABI 1.5 only: lid, sleep and headset as the app sees them
-CMD_FEED = 15  # ABI 1.6 only: a file as the app's microphone
+CMD_FEED = 15  # ABI 1.6: a file as the app's microphone; 1.7: as its camera too
 CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle", 6: "override", 7: "override_clear",
              8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens", 13: "sound", 14: "sense",
              15: "feed"}
 MIN_MINOR = {CMD_IDLE: 1, CMD_OVERRIDE: 2, CMD_OVERRIDE_CLEAR: 2, CMD_SCRIPT: 2, CMD_RECORD: 2,
              CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3, CMD_SOUND: 4, CMD_SENSE: 5,
-             CMD_FEED: 6}  # the ABI minor a command needs
+             CMD_FEED: 6}  # the ABI minor a command needs (a camera feed needs CAM_MIN_MINOR)
 FIELD_OFF, FIELD_BYTES = 0x18, 28  # cmd 6's field block: bytes 0x18-0x33 (0x34-0x3B stay zero)
 RING_MAX_LAST = 4096  # the wire's bound on ``arg`` of cmd 10 and 11
 SCRIPT_MAX_FRAMES, RECORD_MAX_FRAMES = 36000, 36000  # the wire's bound on ``arg`` of cmd 8 and 9
@@ -497,6 +497,18 @@ FEED_MAGIC, FEED_VERSION, FEED_HEADER_BYTES = b"MCPF", 1, 32
 MIC_RATE, MIC_MAX_S = 16364, 4
 MIC_SAMPLES_MAX = MIC_RATE * MIC_MAX_S
 MIC_FILE_MAX_BYTES = FEED_HEADER_BYTES + 2 * MIC_SAMPLES_MAX  # 130944
+FEED_M_CAM = 0x800  # the bit a fed camera adds to the override mask
+CAM_W, CAM_H = 400, 240  # the one frame a fed camera answers: the top screen's size, RGB565
+CAM_BYTES = 2 * CAM_W * CAM_H
+CAM_FILE_BYTES = FEED_HEADER_BYTES + CAM_BYTES  # 192032
+CAM_MIN_MINOR = 7  # the ABI minor a camera feed needs
+
+
+def build_cam_file(pixels: bytes) -> bytes:
+    """The ``cam-`` file: the 32-byte header (the width and height where a ``mic-`` file has its rate) and 400x240 RGB565 pixels."""
+    if len(pixels) != CAM_BYTES:
+        raise ValueError(f"a camera frame is {CAM_BYTES} bytes, got {len(pixels)}")
+    return struct.pack("<4sIIIII8x", FEED_MAGIC, FEED_VERSION, FEED_CAM, CAM_W | CAM_H << 16, len(pixels), crc32(pixels)) + pixels
 
 
 def build_mic_file(rate: int, pcm: bytes) -> bytes:
@@ -577,6 +589,12 @@ def mic_name(session: int, seq: int) -> str:
     """The file a ``feed`` request names."""
     _check_u32_pair(session, seq)
     return f"mic-{session:08x}-{seq:08x}.bin"
+
+
+def cam_name(session: int, seq: int) -> str:
+    """``cam-<s>-<q>.bin``: the picture a camera ``feed`` request names."""
+    _check_u32_pair(session, seq)
+    return f"cam-{session:08x}-{seq:08x}.bin"
 
 
 def record_name(session: int, seq: int) -> str:

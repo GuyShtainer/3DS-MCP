@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from threeds_mcp.appprobe import request as rq
-from threeds_mcp.files.service import FilesFailed, ProbeNameTaken, PutNewResult
+from threeds_mcp.files.service import PUT_NEW_LIMITS, FilesFailed, ProbeNameTaken, PutNewResult, SdFiles
 from threeds_mcp.server.results import Reason, Refused, Unknown
 
 MAILBOX_TOTAL = 0x100 + 0x800 + 0x920 + 16 + 16384 + 32 + 288000
@@ -195,6 +195,7 @@ class FakeApp:
         self.sense_status, self.lid_sleep = 0, False  # ABI 1.5: cmd 14's status word, and whether a closed lid with sleep is in force  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
         self.mic_files: list[bytes] = []  # the mic- file each cmd 15 found
+        self.cam_files: list[bytes] = []  # ... and the cam- file (ABI 1.7)
         self.feed_status = 0  # ABI 1.6: cmd 15's status word
         self.write_rec = True  # a cmd 9 makes the app write its rec- file (a test sets False for an app that never finishes)
         self.build_id = "0123456789ab+probe"
@@ -423,12 +424,13 @@ class FakeApp:
                     self.ovr_mask |= 0x200
             payload = struct.pack("<II", self.sense_status, self.ovr_mask)
         elif cmd == 15:  # ABI 1.6: the microphone's file; answered with its size, then deleted by the app
-            name = f"mic-{cand.session:08x}-{cand.seq:08x}.bin"
-            self.mic_files.append(self.sd.names.get(name, b""))
+            kind = "cam" if arg >> 30 == 2 else "mic"
+            name = f"{kind}-{cand.session:08x}-{cand.seq:08x}.bin"
+            (self.cam_files if kind == "cam" else self.mic_files).append(self.sd.names.get(name, b""))
             self.commands.append((cmd, arg, b""))
             self.ovr_seen = True
             if self.feed_status == 0:
-                self.ovr_mask |= 0x400
+                self.ovr_mask |= 0x800 if kind == "cam" else 0x400
             payload = struct.pack("<II", self.feed_status, arg & 0x3FFFFFFF if self.feed_status == 0 else 0)
         data = response(cmd, result, self.nonce, cand.session, cand.seq, payload, self.app_ms(sample_t))
         # the answer file in chunks, the expiry checked before each
@@ -499,6 +501,7 @@ class FakeProbeFiles:
     sd: Sd
     folder_exists: bool = True
     cap_bytes: int = 245760
+    link: bool = False  # True: ``put_new_room`` and ``put_new`` answer as the link route does (no half-cap rule)
     stalls: dict[str, float] = field(default_factory=dict)
     fail_next: dict[str, Exception] = field(default_factory=dict)
     drop_marker_reply: bool = False
@@ -554,9 +557,14 @@ class FakeProbeFiles:
             raise FileNotFoundError(path)
         return data[offset:] if count is None else data[offset : offset + count]
 
+    async def put_new_room(self, kind: str) -> int:
+        return PUT_NEW_LIMITS[kind] if self.link else await SdFiles.put_new_room(self, kind)  # type: ignore[arg-type]  # the real rule
+
     async def put_new(self, path, data, *, time_cap_s, session, seq, proc8, on_sent=None):  # type: ignore[no-untyped-def]
         name = path.rsplit("/", 1)[-1]
-        kind = "go" if name.startswith("go-") else "scr" if name.startswith(("scr-", "mic-")) else "req"
+        kind = "go" if name.startswith("go-") else "scr" if name.startswith(("scr-", "mic-", "cam-")) else "req"
+        if not self.link and name.startswith(("mic-", "cam-")) and 2 * len(data) > self.cap_bytes:  # SdFiles' half-cap rule
+            raise Refused(Reason.BAD_ARGUMENT, f"put_new takes at most half the transfer cap, got {len(data)}")
         if kind == "go":
             self.marker_calls.append(self.world.t)
         self._step(f"{kind}_stat", 0.02, name)

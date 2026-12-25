@@ -378,6 +378,258 @@ static void test_feed_armed_after_answer(void)
 	rig_free(&r);
 }
 
+/* ---------------------------------------------------------------- the camera (ABI 1.7) */
+#define CAM_BUF_BYTES (MCPPROBE_CAM_FILE_BYTES + 32u) /* 192064, as the test app has it */
+
+static uint8_t g_cam_buf[CAM_BUF_BYTES], g_pic[MCPPROBE_CAM_FILE_BYTES], g_frame[MCPPROBE_CAM_BYTES];
+static mcpprobe_camfeed g_cam;
+
+typedef struct {
+	uint64_t ticks;
+	int starts, stops, flushes;
+	uint32_t started, stopped;
+} cport;
+static cport g_cp;
+
+static uint64_t cp_ticks(void *ctx) { (void)ctx; return g_cp.ticks; }
+static void cp_flush(void *ctx, const void *p, uint32_t n) { (void)ctx; (void)p; (void)n; g_cp.flushes++; }
+static int32_t cp_start(void *ctx, uint32_t port) { (void)ctx; g_cp.starts++; g_cp.started = port; return 0; }
+static int32_t cp_stop(void *ctx, uint32_t port) { (void)ctx; g_cp.stops++; g_cp.stopped = port; return 0; }
+static const mcpprobe_cam_port g_cam_port = {NULL, HZ, cp_ticks, cp_flush, cp_start, cp_stop};
+static const mcpprobe_feed_port g_cam_load = {NULL, HZ, cp_ticks, NULL, cp_flush, NULL, NULL};
+
+/* a picture file whose pixels are all `pixel`; returns its length */
+static uint32_t make_picture(uint8_t *out, uint16_t pixel)
+{
+	uint32_t i;
+	memset(out, 0, MCPPROBE_FEED_HDR_BYTES);
+	memcpy(out, "MCPF", 4);
+	mcpprobe_put_u32(out + 4, MCPPROBE_FEED_VERSION);
+	mcpprobe_put_u32(out + 8, MCPPROBE_FEED_CAM);
+	mcpprobe_put_u32(out + 12, MCPPROBE_CAM_W | MCPPROBE_CAM_H << 16);
+	mcpprobe_put_u32(out + 16, MCPPROBE_CAM_BYTES);
+	for (i = 0; i < MCPPROBE_CAM_BYTES; i += 2u) {
+		mcpprobe_put_u16(out + MCPPROBE_FEED_HDR_BYTES + i, pixel);
+	}
+	mcpprobe_put_u32(out + 20, mcpprobe_crc32(0, out + MCPPROBE_FEED_HDR_BYTES, MCPPROBE_CAM_BYTES));
+	return MCPPROBE_CAM_FILE_BYTES;
+}
+
+static void cam_fresh(void)
+{
+	memset(&g_cp, 0, sizeof g_cp);
+	memset(&g_cam, 0, sizeof g_cam);
+	memset(g_frame, 0xAA, sizeof g_frame);
+	g_cam.port = &g_cam_port;
+	g_cam.f.port = &g_cam_load;
+	mcpprobe_feed_reset(&g_cam.f, g_cam_buf, CAM_BUF_BYTES);
+}
+
+/* the app sets its outer camera up as the feed takes it */
+static void cam_setup(void)
+{
+	mcpprobe_cam_size(&g_cam, MCPPROBE_CAM_SELECT_OUT1, 400, 240);
+	mcpprobe_cam_format(&g_cam, MCPPROBE_CAM_SELECT_OUT1, MCPPROBE_CAM_RGB565);
+	mcpprobe_cam_activate(&g_cam, MCPPROBE_CAM_SELECT_OUT1);
+}
+
+static void cam_load(uint16_t pixel)
+{
+	uint32_t len;
+	CHECK_EQ(mcpprobe_feed_load_begin(&g_cam.f), 1);
+	len = make_picture(g_cam_buf, pixel);
+	mcpprobe_feed_load_end(&g_cam.f, len);
+	CHECK_EQ(mcpprobe_feed_arm(&g_cam.f), 1);
+}
+
+static int cam_frame(uint32_t port)
+{
+	return mcpprobe_cam_receive(&g_cam, g_frame, port, MCPPROBE_CAM_BYTES);
+}
+
+static void test_cam_match(void)
+{
+	cam_fresh();
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_1), 0); /* never set */
+	mcpprobe_cam_activate(&g_cam, MCPPROBE_CAM_SELECT_OUT1);
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_1), 0); /* active, never set */
+	cam_setup();
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_1), 1);
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_BOTH), 0);
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, 0), 0);
+	mcpprobe_cam_size(&g_cam, MCPPROBE_CAM_SELECT_OUT1, 640, 480);
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	cam_setup();
+	mcpprobe_cam_format(&g_cam, MCPPROBE_CAM_SELECT_OUT1, 0); /* YUV */
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	cam_setup();
+	mcpprobe_cam_activate(&g_cam, MCPPROBE_CAM_SELECT_IN1); /* the inner camera */
+	mcpprobe_cam_size(&g_cam, MCPPROBE_CAM_SELECT_IN1, 400, 240);
+	mcpprobe_cam_format(&g_cam, MCPPROBE_CAM_SELECT_IN1, MCPPROBE_CAM_RGB565);
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	mcpprobe_cam_activate(&g_cam, MCPPROBE_CAM_SELECT_OUT2); /* size and format are per camera: the second is unset */
+	CHECK_EQ(mcpprobe_cam_match(&g_cam, MCPPROBE_CAM_PORT_2), 0);
+}
+
+/* a feed armed while the real camera captures takes over at the next frame; a clear starts the real one again */
+static void test_cam_takes_over(void)
+{
+	int done = 9, busy = 9;
+	cam_fresh();
+	cam_setup();
+	CHECK_EQ(mcpprobe_cam_start(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	CHECK_EQ(g_cp.starts, 1);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 0); /* not armed: the real camera */
+	CHECK_EQ(mcpprobe_cam_finished(&g_cam, MCPPROBE_CAM_PORT_1, &done), 0);
+	cam_load(0xF800);
+	CHECK_EQ(g_cp.stops, 0); /* arming alone leaves a frame the app may wait for */
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	CHECK_EQ(g_cp.stops, 1);
+	CHECK_EQ(g_frame[0], 0x00);
+	CHECK_EQ(g_frame[1], 0xF8);
+	CHECK_EQ(g_frame[MCPPROBE_CAM_BYTES - 1u], 0xF8);
+	CHECK_EQ(g_cp.flushes, 1);
+	CHECK_EQ(mcpprobe_cam_finished(&g_cam, MCPPROBE_CAM_PORT_1, &done), 1);
+	CHECK_EQ(done, 0);
+	g_cp.ticks += HZ / MCPPROBE_CAM_FPS;
+	CHECK_EQ(mcpprobe_cam_finished(&g_cam, MCPPROBE_CAM_PORT_1, &done), 1);
+	CHECK_EQ(done, 1);
+	CHECK_EQ(mcpprobe_cam_busy(&g_cam, MCPPROBE_CAM_PORT_1, &busy), 1);
+	CHECK_EQ(busy, 1);
+	CHECK_EQ(mcpprobe_cam_clear_buffer(&g_cam, MCPPROBE_CAM_PORT_1), 1);
+	mcpprobe_cam_pump(&g_cam);
+	CHECK_EQ(g_cp.starts, 1); /* still armed */
+	mcpprobe_feed_clear(&g_cam.f);
+	mcpprobe_cam_pump(&g_cam);
+	CHECK_EQ(g_cp.starts, 2);
+	CHECK_EQ(g_cp.started, MCPPROBE_CAM_PORT_1);
+	CHECK_EQ(mcpprobe_cam_busy(&g_cam, MCPPROBE_CAM_PORT_1, &busy), 0);
+	CHECK_EQ(mcpprobe_cam_finished(&g_cam, MCPPROBE_CAM_PORT_1, &done), 1); /* the frame already given still ends */
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 0);
+	CHECK_EQ(mcpprobe_cam_finished(&g_cam, MCPPROBE_CAM_PORT_1, &done), 0);
+	CHECK_EQ(mcpprobe_cam_stop(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	CHECK_EQ(g_cp.stops, 2);
+}
+
+/* started while armed: the real camera is never opened; one the app did not start is not started by a clear */
+static void test_cam_never_opens(void)
+{
+	cam_fresh();
+	cam_setup();
+	cam_load(0x07E0);
+	CHECK_EQ(mcpprobe_cam_start(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	CHECK_EQ(mcpprobe_cam_stop(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	mcpprobe_feed_clear(&g_cam.f);
+	mcpprobe_cam_pump(&g_cam);
+	CHECK_EQ(g_cp.starts, 0);
+	CHECK_EQ(g_cp.stops, 0);
+	cam_load(0x001F);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1); /* a frame asked for before any start */
+	mcpprobe_cam_exit(&g_cam);
+	CHECK_EQ(g_cp.starts, 0);
+}
+
+/* another size, a short buffer or both ports: the real camera answers, started again first; exit gives it back too */
+static void test_cam_falls_back(void)
+{
+	cam_fresh();
+	cam_setup();
+	cam_load(0x1234);
+	CHECK_EQ(mcpprobe_cam_start(&g_cam, MCPPROBE_CAM_PORT_1), 0);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	CHECK_EQ(g_cam.missed, 0);
+	CHECK_EQ(mcpprobe_cam_receive(&g_cam, g_frame, MCPPROBE_CAM_PORT_1, MCPPROBE_CAM_BYTES - 2u), 0);
+	CHECK_EQ(g_cp.starts, 1);
+	CHECK_EQ(g_cam.missed, 1);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_BOTH), 0);
+	CHECK_EQ(g_cp.starts, 2);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	/* the next file is being loaded: the frame stays as it was and the real camera stays shut */
+	memset(g_frame, 0x55, sizeof g_frame);
+	CHECK_EQ(mcpprobe_feed_load_begin(&g_cam.f), 1);
+	CHECK_EQ(cam_frame(MCPPROBE_CAM_PORT_1), 1);
+	CHECK_EQ(g_frame[0], 0x55);
+	CHECK_EQ(g_cp.starts, 2);
+	cam_load(0x1234);
+	mcpprobe_cam_exit(&g_cam);
+	CHECK_EQ(g_cp.starts, 3);
+	CHECK_EQ(mcpprobe_cam_mask(&g_cam), 0);
+}
+
+static void cam_ready(rig *r)
+{
+	rig_opts o;
+	cam_fresh();
+	memset(&g_feed, 0, sizeof g_feed);
+	g_feed.buf = g_buf;
+	g_feed.buf_bytes = CAP_BYTES;
+	rig_opts_default(&o);
+	o.feed = &g_feed;
+	o.cam = &g_cam;
+	CHECK_EQ(rig_init(r, &o), 0);
+	rig_set_ms(r, 1000);
+	rig_start(r);
+	rig_session(r, S1);
+	rig_advance(r, 250);
+}
+
+static void put_cam(rig *r, uint32_t seq, const uint8_t *b, uint32_t len)
+{
+	char name[64];
+	mcpprobe_name_format(name, sizeof name, MCPPROBE_NAME_CAM, S1, seq, 0, 0);
+	fake_put(&r->f, name, b, len);
+}
+
+static uint32_t cam_arg(uint32_t size)
+{
+	return (uint32_t)MCPPROBE_FEED_CAM << MCPPROBE_FEED_KIND_SHIFT | size;
+}
+
+static void test_cam_command(void)
+{
+	rig r;
+	uint8_t b[256];
+	int16_t s[4] = {1, -2, 3, -4};
+	uint32_t st, val, len = make_picture(g_pic, 0xF800), mic = make_feed(b, 16364, s, 4);
+	char name[64];
+	cam_ready(&r);
+	put_cam(&r, 2, g_pic, len);
+	CHECK_EQ(ask(&r, 2, MCPPROBE_CMD_FEED, cam_arg(len), &st, &val), 0);
+	CHECK_EQ(st, MCPPROBE_OVR_OK);
+	CHECK_EQ(val, len);
+	CHECK_EQ(mcpprobe_cam_mask(&g_cam), MCPPROBE_FEED_M_CAM);
+	mcpprobe_name_format(name, sizeof name, MCPPROBE_NAME_CAM, S1, 2, 0, 0);
+	CHECK(fake_find(&r.f, name) == NULL); /* served: removed */
+	put_mic(&r, 3, b, mic);
+	CHECK_EQ(ask(&r, 3, MCPPROBE_CMD_FEED, mic_arg(mic), &st, &val), 0);
+	CHECK_EQ(mcpprobe_feed_mask(&g_feed), MCPPROBE_FEED_M_MIC);
+	CHECK_EQ(ask(&r, 4, MCPPROBE_CMD_OVERRIDE_CLEAR, 0, &st, &val), 0);
+	CHECK_EQ(val, MCPPROBE_FEED_M_MIC | MCPPROBE_FEED_M_CAM);
+	CHECK_EQ(mcpprobe_cam_mask(&g_cam), 0);
+	CHECK_EQ(mcpprobe_feed_mask(&g_feed), 0);
+	/* bad files leave the feed off */
+	g_pic[MCPPROBE_FEED_HDR_BYTES] ^= 1;
+	put_cam(&r, 5, g_pic, len);
+	CHECK_EQ(ask(&r, 5, MCPPROBE_CMD_FEED, cam_arg(len), &st, &val), 0);
+	CHECK_EQ(st, MCPPROBE_OVR_E_CRC);
+	g_pic[MCPPROBE_FEED_HDR_BYTES] ^= 1;
+	put_cam(&r, 6, g_pic, len - 1u);
+	CHECK_EQ(ask(&r, 6, MCPPROBE_CMD_FEED, cam_arg(len), &st, &val), 0);
+	CHECK_EQ(st, MCPPROBE_OVR_E_SIZE);
+	CHECK_EQ(mcpprobe_cam_mask(&g_cam), 0);
+	CHECK_CLEAN(&r.f);
+	rig_free(&r);
+	/* another width and height, and a picture that is not one whole frame */
+	mcpprobe_put_u32(g_pic + 12, 640u | 480u << 16);
+	CHECK_EQ(mcpprobe_feed_check(g_pic, len, len, MCPPROBE_FEED_CAM), MCPPROBE_OVR_E_MAGIC);
+	mcpprobe_put_u32(g_pic + 12, MCPPROBE_CAM_W | MCPPROBE_CAM_H << 16);
+	mcpprobe_put_u32(g_pic + 16, 4u);
+	mcpprobe_put_u32(g_pic + 20, mcpprobe_crc32(0, g_pic + MCPPROBE_FEED_HDR_BYTES, 4u));
+	CHECK_EQ(mcpprobe_feed_check(g_pic, 36, 36, MCPPROBE_FEED_CAM), MCPPROBE_OVR_E_SIZE);
+}
+
 void run_feed(void)
 {
 	RUN(test_feed_command);
@@ -390,4 +642,9 @@ void run_feed(void)
 	RUN(test_pump_load_during_step);
 	RUN(test_pump_loser_skips);
 	RUN(test_pump_takes_over);
+	RUN(test_cam_match);
+	RUN(test_cam_takes_over);
+	RUN(test_cam_never_opens);
+	RUN(test_cam_falls_back);
+	RUN(test_cam_command);
 }

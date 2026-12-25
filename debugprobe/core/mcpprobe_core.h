@@ -95,6 +95,8 @@ typedef struct {
 	/* ABI 1.6: the microphone feed's state, owned by the caller with its buffer and port. NULL (a build with
 	   MCPPROBE_MIC_FEED_BYTES 0) answers cmd 15 UNSUPPORTED. */
 	mcpprobe_feed *feed;
+	/* ABI 1.7: the camera feed's, in the same way (MCPPROBE_CAM_FEED_BYTES) */
+	mcpprobe_camfeed *cam;
 	/* ABI 1.3: the frame ring (a power of two, 256 to 4096 entries) and the touch log (a power of two). NULL / 0 leaves the
 	   hooks and cmds 10 and 11 inert (the dump says cap 0). */
 	mcpprobe_fr_entry *ring_buf;

@@ -48,6 +48,8 @@ def convert_command(ffmpeg: str) -> list[str]:
 class MicSource:
     """``check`` reads the named file under the path rule and finds ffmpeg; ``load`` also converts it. Both raise ``Refused``."""
 
+    KEY, WHAT = "mic_file", "a sound"  # the value's name and the kind of file, for the refusals
+
     def __init__(
         self, run: object, *, runner: Runner = run_convert, which: Callable[[str], str | None] = shutil.which,
         sources: Callable[[], Sequence[str]] = default_put_sources, directory: Callable[[], Path] = state_dir,
@@ -57,16 +59,16 @@ class MicSource:
     def check(self, local: str) -> tuple[str, bytes]:
         """(ffmpeg's path, the file's bytes)."""
         if not isinstance(local, str) or not os.path.isabs(local):
-            raise Refused(Reason.BAD_ARGUMENT, "mic_file must be an absolute path (a sound in the run folder or a put_sources folder)")
+            raise Refused(Reason.BAD_ARGUMENT, f"{self.KEY} must be an absolute path ({self.WHAT} in the run folder or a put_sources folder)")
         ffmpeg = self.which("ffmpeg")
         if ffmpeg is None:
-            raise Refused(Reason.BAD_ARGUMENT, "ffmpeg is not installed: mic_file needs it; nothing was sent")
+            raise Refused(Reason.BAD_ARGUMENT, f"ffmpeg is not installed: {self.KEY} needs it; nothing was sent")
         current = self.run.current()  # type: ignore[attr-defined]
         folder = None if current is None else self.directory() / current.folder
         try:
             data = read_local(local, 2 * MIC_INPUT_MAX_BYTES, run_folder=folder, sources=self.sources())
         except OSError as exc:
-            raise Refused(Reason.PATH_POLICY, f"mic_file cannot be read: {exc.strerror}") from exc
+            raise Refused(Reason.PATH_POLICY, f"{self.KEY} cannot be read: {exc.strerror}") from exc
         return ffmpeg, data
 
     def load(self, local: str) -> bytes:
