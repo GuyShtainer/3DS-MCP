@@ -88,7 +88,7 @@ AccessControlInfo:
   # Accessible SVCs, <Name>:<ID>
   # Least privilege: exactly the svc instructions present in the linked 0MCPTEST.elf
   # (arm-none-eabi-objdump -d 0MCPTEST.elf | grep svc). Re-check this list when code or libctru changes.
-  # This file: the MCPPROBE=1 ELF with the lid and microphone switches on; 30, 42, 53 and 84 (the fed microphone) are what it uses beyond app.rsf.
+  # This file: the MCPPROBE=1 ELF with the lid and microphone switches on; 30, 42, 53 and 84 (the fed microphone) and 26 and 27 (the fed camera's timer) are what it uses beyond app.rsf.
   SystemCallAccess: 
     ControlMemory: 1
     QueryMemory: 2
@@ -101,6 +101,8 @@ AccessControlInfo:
     CreateEvent: 23
     SignalEvent: 24
     ClearEvent: 25
+    CreateTimer: 26
+    SetTimer: 27
     CreateMemoryBlock: 30
     MapMemoryBlock: 31
     UnmapMemoryBlock: 32
