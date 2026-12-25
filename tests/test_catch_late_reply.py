@@ -45,7 +45,7 @@ def hold_first_m(rig: Rig, stop: bytes | None = None, second_stop: bytes | None 
     rig.stub._answer = answer  # noqa: SLF001
 
 
-async def no_collect(kind: str, stop: Any) -> None:
+async def no_collect(kind: str, stop: Any, serial: int) -> None:
     """The background read of a stop, left out: the test's own request is then the next one."""
 
 
