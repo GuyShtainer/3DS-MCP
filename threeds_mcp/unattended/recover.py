@@ -314,7 +314,7 @@ def check_not_built(run: Run) -> list[Check]:
     return [Check("not_built", "no check for this class yet", None)]
 
 
-_RESTARTING = ("input", "catch_lost", "other")
+RESTARTING = ("input", "catch_lost", "other")
 _CHECKS = {"input": check_input, "catch_lost": check_input, "wireless": check_wireless, "group": check_group,
            "link_write": check_link_write, "install": check_install, "other": check_other}
 _SLOTS_OF = {"link_write": (lastwrite.FILE_SLOT,), "install": (lastwrite.TITLE_SLOT,),
@@ -332,8 +332,8 @@ def run_checks(run: Run, classes: list[str]) -> list[tuple[str, list[Check]]]:
     say, so nothing is restarted for them."""
     if any(_cannot_pass(run, cls) for cls in classes):
         run.input_checks = _input_parts(run, send=False)
-    done = {cls: _CHECKS.get(cls, check_not_built)(run) for cls in classes if cls not in _RESTARTING}
+    done = {cls: _CHECKS.get(cls, check_not_built)(run) for cls in classes if cls not in RESTARTING}
     if run.input_checks is None and any(check.ok is not True for checks in done.values() for check in checks):
         run.input_checks = _input_parts(run, send=False)
-    done |= {cls: _CHECKS.get(cls, check_not_built)(run) for cls in classes if cls in _RESTARTING}
+    done |= {cls: _CHECKS.get(cls, check_not_built)(run) for cls in classes if cls in RESTARTING}
     return [(cls, done[cls]) for cls in classes]

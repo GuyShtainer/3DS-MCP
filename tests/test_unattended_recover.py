@@ -847,3 +847,14 @@ def test_g2_a_forced_restart_looks_again_at_all_it_was_allowed_for(tmp_path, con
     report = rig.run()
     assert (checked(report)["restart"][0], reboots) == (kind, sent)
     assert report.outcome == ("pass" if sent else "cannot_run")
+
+
+def test_g1b_could_not_look_holds_the_restart_back(tmp_path):
+    """Red when only a check that is False holds it: the console does not say whether the off ended."""
+    rig = Rig(tmp_path, answer(None), status(), status(boot=8))
+    latch(rig)
+    latch(rig, "wireless: the off was not confirmed", "wireless")
+    report = rig.run()
+    assert checked(report, "wireless")["radio_end"] == ("not reported", None)
+    assert report.outcome == "cannot_run" and checked(report)["restart"] == ("not sent", None)
+    assert rig.fake.reboots == []
