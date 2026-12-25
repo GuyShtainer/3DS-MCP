@@ -44,7 +44,8 @@ from threeds_mcp.server.wiring import SETUP_HINT, _on_gdb_event, build_wiring
 
 pytestmark = pytest.mark.anyio
 
-INERT = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_run_start", "n3ds_run_end", "n3ds_neutral", "n3ds_stop"}
+INERT = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_run_start", "n3ds_run_end", "n3ds_neutral",
+         "n3ds_stop", "n3ds_unattended_switch"}
 CLEARED = 'cleared = "RESULTS.md 2026-10-25"'
 
 

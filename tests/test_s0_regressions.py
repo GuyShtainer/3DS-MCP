@@ -171,7 +171,7 @@ async def test_f07_an_unaccepted_calibration_leaves_the_server_inert(isolated_en
     monkeypatch.setattr(Registry, "serve_stdio", staticmethod(no_stdio))
     await app._serve_async()
     assert seen["names"] <= {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_run_start", "n3ds_run_end",
-                             "n3ds_neutral", "n3ds_stop"}, seen["names"]
+                             "n3ds_neutral", "n3ds_stop", "n3ds_unattended_switch"}, seen["names"]
 
 
 # ---------------------------------------------------------------- F08
