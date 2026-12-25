@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import plistlib
 import signal
 import subprocess
@@ -167,7 +168,7 @@ def test_same_source_is_not_built_again(mac):
     """Red when the app is rebuilt (a new identity to macOS) or keeps the old Python path."""
     installed(mac, menubar.source_sha())
     assert build.main(mac.parts()) == 0
-    assert mac.ran() == ["--find", "open"]
+    assert mac.ran() == ["ps", "open"]  # no compiler is asked for
     assert menubar.app_exe().read_text() == "old program"
     assert config()["python"] == "/made/up/venv/bin/python" and config()["root"] == str(mac.root)
     assert mac.killed == []
@@ -227,3 +228,52 @@ def test_the_real_run_hands_over_the_environment_it_is_given():
 def test_the_source_is_packaged():
     pyproject = (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
     assert 'threeds_mcp = ["menubar/*.swift"]' in pyproject
+
+
+@pytest.mark.parametrize("how", ["failing", "missing", "slow"])
+def test_no_compiler_is_needed_when_nothing_is_built(mac, how):
+    """Red when an installed app cannot be opened, or get a new Python path, after the compiler went away."""
+    installed(mac, menubar.source_sha())
+    getattr(mac, how).add("xcrun")
+    assert build.main(mac.parts()) == 0
+    assert mac.ran()[-1] == "open" and config()["python"] == "/made/up/venv/bin/python"
+
+
+def test_same_source_ends_the_running_copy(mac):
+    """Red when a copy that hangs is only brought up again."""
+    installed(mac, menubar.source_sha())
+    mac.table = f"11 {menubar.app_exe()}\n"
+    assert build.main(mac.parts()) == 0
+    assert mac.killed == [(11, signal.SIGTERM)] and mac.ran() == ["ps", "open"]
+
+
+def test_the_running_copy_is_found_through_a_link(mac, monkeypatch, tmp_path):
+    """Red when a link in the home folder hides the running copy, or ``ps`` gets no locale."""
+    real = tmp_path / "real é"
+    real.mkdir()
+    (tmp_path / "linked").symlink_to(real)
+    monkeypatch.setenv("HOME", str(tmp_path / "linked"))
+    installed(mac, None)
+    mac.table = f"11 {os.path.realpath(menubar.app_exe())}\n"
+    assert mac.table.strip() != f"11 {menubar.app_exe()}"
+    assert build.main(mac.parts()) == 0
+    assert mac.killed == [(11, signal.SIGTERM)]
+    env = next(env for argv, _timeout, env in mac.calls if argv[0] == "/bin/ps")
+    assert env["LC_ALL"] == "en_US.UTF-8"
+
+
+def test_a_failed_last_rename_puts_the_old_app_back(mac, monkeypatch):
+    """Red when the user is left without an app."""
+    installed(mac, None)
+    real = Path.rename
+
+    def rename(self, target):
+        if self.name == menubar.app_dir().name and self.parent != menubar.app_dir().parent:  # the new app
+            if Path(target) == menubar.app_dir() and (self / "Contents" / "Info.plist").exists():
+                raise OSError(13, "made up")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    assert build.main(mac.parts()) == 1
+    assert mac.lines()[-1] == "the menu bar icon could not be written (error 13)"
+    assert menubar.app_exe().read_text() == "old program"
