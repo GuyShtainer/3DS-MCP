@@ -58,6 +58,9 @@ def _build_parser() -> argparse.ArgumentParser:
     guard_parser = sub.add_parser("guard", help="run the guard (foreground TTY; you grant the lease here)")
     guard_parser.add_argument("--phase0", action="store_true",
                               help="Phase 0 sittings only: any local process may play until the first hello")
+    guard_parser.add_argument("--unattended", action="store_true",
+                              help="run the keeper of the unattended policy; a person does not type this "
+                                   "(`3ds-mcp unattended on` is the command for that)")
     for name, text in (("neutral", "send three neutral packets straight to the console (every configured console when "
                                    "there are several and no --console)"),
                        ("stop", "abort the guard (if up), then send neutral directly (every configured console when "
@@ -308,6 +311,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _grants(args)
     if args.command == "doctor":
         return _doctor(args)
+    if args.command == "guard" and args.unattended:  # before resolve_host: the keeper reads its consoles itself
+        if args.phase0 or args.host:
+            parser.error("guard --unattended goes with neither --phase0 nor --host")
+        from threeds_mcp.unattended import controlcmd  # late: keeps the hook fast
+
+        return controlcmd.run_unattended(Path(guard_socket_path()))
     if args.command == "policy":
         from datetime import date
 
