@@ -30,3 +30,5 @@ testapp/third_party/quirc/quirc.c 493def2ab8f270927c467e611ee4a83e7dcced2e conte
 testapp/third_party/quirc/quirc.h d8d250d4c01e7ef11cae48141aac990a3dec90f6 content
 testapp/third_party/quirc/quirc_internal.h 5274d35ed6a60523d1ec4e6312c0fea1fe42c5dd content
 testapp/third_party/quirc/version_db.c 6944db2eae43158d7d3db7bdc7e5f20affc64857 content
+# our own generated test picture: the QR code of MCP-QR-1 (testapp/core/test_qrchain.c reads it)
+tests/fixtures/qr-hello.png 079f1f28d2102c874dc43d77aa332d40af0a0492
