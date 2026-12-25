@@ -2,7 +2,8 @@
 
 ``maint disarm``: a server that was killed leaves its record in the console's lock file and may leave input or the debugger
 switched on by the link. When the same record stands for ``IDLE_OFF_S``, with no play and nobody holding the lock, the job
-switches off what the link switched on. Nothing here clears a latch, restarts or presses anything. All of it runs on the
+switches off what the link switched on. ``maint unpark-check``: a parked console that no recovery try looks at gets one
+read-only STATUS every ``PARK_LOOK_S``, so that a person's start of it ends the park by itself. Nothing here clears a latch, restarts or presses anything. All of it runs on the
 keeper's main loop, after the recovery's look. With ``KeeperParts.start_job`` None nothing here does anything. Log lines
 name the id, a code word and a count.
 """
@@ -14,9 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from threeds_mcp.server.gate import module_update_latch
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import maint
 from threeds_mcp.unattended.jobs import Job
+from threeds_mcp.unattended.park import ParkRecord, note_boot_count, read_park, unpark_due
+from threeds_mcp.unattended.recovery import without_our_restart
 
 if TYPE_CHECKING:
     from threeds_mcp.guard import GuardEngine
@@ -26,6 +30,10 @@ IDLE_OFF_S = 600.0  # a dead server's record that stood this long; all waits her
 READ_S = 60.0  # how often a console's lock file is read
 RETRY_S = 600.0  # after a ``disarm`` that did not get through
 TRIES = 6
+PARK_LOOK_S = 600.0  # between two looks at a parked console
+BUSY_S = 60.0  # after a look that could not be made
+_STARTS_END_IT = ("debugger_stopped", "boot_paused")  # no recovery try looks at these
+_TRIED = ("console_silent", "app_open", "recover_failed")  # the recovery's tries end these on a console it serves
 
 
 @dataclass
@@ -42,6 +50,9 @@ class _Console:
     armed: bool = False  # the timer runs
     since: float = 0.0  # and has run from here
     tries: int = 0  # ``disarm`` runs that did not get through
+    park: tuple[str, float] | None = None  # (reason, since) of the park seen
+    park_due: float = 0.0  # its next look
+    asked_park: tuple[str, float] | None = None  # the park the running ``unpark-check`` was started for
 
 
 class Housekeeping:
@@ -88,6 +99,8 @@ class Housekeeping:
             state.keeper_job = True
             return
         self._disarm(member, folder, state, now)
+        if state.job is None:
+            self._unpark_check(member, folder, state, now)
 
     def _disarm(self, member: GuardEngine, folder: Path, state: _Console, now: float) -> None:
         """Read the lock file and start ``disarm`` when a dead server's record stood long enough."""
@@ -115,6 +128,49 @@ class Housekeeping:
             return
         self._start(maint.DISARM, member.console_id, state)
 
+    def _unpark_check(self, member: GuardEngine, folder: Path, state: _Console, now: float) -> None:
+        """Start ``unpark-check`` for a park no recovery try looks at: at once, then every ``PARK_LOOK_S``."""
+        record = read_park(folder)
+        if record is None:
+            state.park = None
+            return
+        if (record.reason, record.since) != state.park:
+            state.park, state.park_due = (record.reason, record.since), now
+        if now < state.park_due:
+            return
+        if record.reason == "module_update_open":  # the console's own ledger says it; no job
+            state.park_due = now + PARK_LOOK_S
+            if module_update_latch(folder) is None:
+                self._keeper.recovery._unpark(folder, member.console_id, record)
+            return
+        if not self._looked_at(member, record):
+            return
+        if not self._may_start(member):
+            state.park_due = now + BUSY_S
+            return
+        state.park_due = now + PARK_LOOK_S
+        state.asked_park = state.park
+        self._start(maint.UNPARK_CHECK, member.console_id, state)
+
+    def _looked_at(self, member: GuardEngine, record: ParkRecord) -> bool:
+        """True when this park is the job's to look at, and not a recovery try's or the latch's."""
+        if record.reason in _STARTS_END_IT:
+            return True
+        if not member.latch_state()[0]:
+            return record.reason == "console_silent"
+        return record.reason in _TRIED and not self._keeper.recovery.serves(member.console_id)
+
+    def _seen(self, ident: str, folder: Path, asked: tuple[str, float] | None, count: int) -> None:
+        """The console answered with boot ``count``: end the park when that says a person was there, else remember the
+        first count of a park that has none."""
+        record = read_park(folder)
+        if record is None or (record.reason, record.since) != asked:
+            return
+        if unpark_due(record, boot_count=without_our_restart(folder, record.reason, count)):
+            self._keeper.recovery._unpark(folder, ident, record)
+        elif record.boot_count is None:
+            note_boot_count(folder, record, count)
+
     def _may_start(self, member: GuardEngine) -> bool:
         """True when a job may speak to the console now: reachable from here, and no rebuild is due."""
         engine = self._keeper.engine
@@ -135,6 +191,12 @@ class Housekeeping:
     def _take(self, ident: str, folder: Path, state: _Console, job: Job, now: float) -> None:
         """What the line of an ended job means."""
         line = job.line
+        if state.name == maint.UNPARK_CHECK:
+            if line is not None and line["outcome"] == maint.LOCK_HELD:  # no look was made
+                state.park_due = now + BUSY_S
+            elif line is not None and line["outcome"] == maint.SEEN and line["boot_count"] is not None:
+                self._seen(ident, folder, state.asked_park, line["boot_count"])
+            return
         # The job emptied the file at its end, or was cut off and left its own record: neither is news.
         state.record = _lock_bytes(folder)
         outcome = None if line is None else line["outcome"]

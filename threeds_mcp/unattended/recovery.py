@@ -234,7 +234,10 @@ class Recovery:
         self._end_park_by_count(folder, ident, state, line["boot_count"])
         person = line.get("reason") == "needs_person"
         if line["park"]:
-            self._park(folder, ident, line["park"], boot_count=self._count(folder, line))
+            # A stopped app's park is ended by a person's start alone. The count of an old restart note would make our own
+            # late restart look like one (UN-REVIEW-E, E9), so here the line's count is the only one.
+            count = line["boot_count"] if line["park"] == "debugger_stopped" else self._count(folder, line)
+            self._park(folder, ident, line["park"], boot_count=count)
         elif person:
             self._park(folder, ident, "latched_wait")
         if person:
@@ -308,9 +311,7 @@ class Recovery:
         record = read_park(folder)
         if count is None or record is None or record.reason not in _ENDED_BY_COUNT:
             return
-        # One above the count before our own last restart is that restart, late; no person was there.
-        if record.reason == "recover_failed" and (last := last_counted(folder)) is not None and count == last + 1:
-            count -= 1
+        count = without_our_restart(folder, record.reason, count)
         if unpark_due(record, boot_count=count) and self._unpark(folder, ident, record):
             state.fails = 0
 
@@ -361,6 +362,14 @@ class Recovery:
             wait.join()
         for state in self._consoles.values():
             state.job, state.asked = None, None
+
+
+def without_our_restart(folder: Path, reason: str, count: int) -> int:
+    """``count``, less one when it is our own last restart come late: under ``recover_failed``, a count one above the one
+    before that restart says nothing of a person."""
+    if reason == "recover_failed" and (last := last_counted(folder)) is not None and count == last + 1:
+        return count - 1
+    return count
 
 
 def _on_or_after(stamp: object, today: date) -> bool:

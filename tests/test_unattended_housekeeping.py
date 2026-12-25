@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import time
 from dataclasses import replace
 
 import pytest
@@ -20,6 +21,7 @@ from tests.link.waitclock import WaitClock, wait_for_reply
 from tests.test_unattended_freeze import NO, WALL, status
 from tests.test_unattended_recover import Rig, latch, one_line
 from tests.test_unattended_recovery import Recovers
+from tests.test_unattended_rules import OTHER_ROUTER, ROUTER
 from threeds_mcp.cli import main
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link import client as link
@@ -27,7 +29,9 @@ from threeds_mcp.link import frames
 from threeds_mcp.server import radiorecord
 from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, read_entries
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
-from threeds_mcp.unattended import jobs, maint
+from threeds_mcp.unattended import housekeeping, jobs, maint, restartbound
+from threeds_mcp.unattended.freeze import RestartNote, write_note
+from threeds_mcp.unattended.park import HAND_STEPS, read_park, write_park
 
 TITLE = 0x000400000F3DE7E0  # a made-up id of tools/r14_fake_ids.txt
 
@@ -418,3 +422,214 @@ def test_a_disarm_that_is_through_is_not_run_again(keeps, outcome):
     for _ in range(30):
         keeps.look(60)
     assert len(keeps.started) == 1
+
+
+
+
+# ---- P1 to P5: the parks no try looks at -------------------------------------------------------------------------------
+def _stopped_app_parked(keeps):
+    """An old restart note with count 6, the recovery's line that parks ``debugger_stopped``, and a stopped app's latch;
+    the looks then say boot 7, 7 and 8."""
+    keeps.build()
+    write_note(keeps.world.folder("n1"), RestartNote(1.0, 6))
+    keeps.latch_job()  # one the recovery tries; the lost catch comes while its job runs
+    lost = lambda: keeps.latch_job(cls="catch_lost_stopped", text="catch_lost_stopped: made up")  # noqa: E731
+    keeps.answers = [{"outcome": "fail", "reason": "needs_person", "park": "debugger_stopped", "boot_count": None,
+                      "during": lost}]  # fmt: skip
+    keeps.answers += [keeps.short("unpark-check", "seen", boot_count=count) for count in (7, 7, 8)]
+    keeps.attempt()
+
+
+def test_p1_hold_power_ends_the_park_and_a_person_is_still_asked(keeps):
+    """Red when the restart note's count is taken, the first count is not recorded, or an answer alone ends the park."""
+    _stopped_app_parked(keeps)
+    assert (keeps.reason(), keeps.park("n1").boot_count) == ("debugger_stopped", None)
+    keeps.look()
+    assert (keeps.reason(), keeps.park("n1").boot_count) == ("debugger_stopped", 7)
+    keeps.look(600)
+    keeps.look()
+    assert (keeps.reason(), len(keeps.ran("unpark-check"))) == ("debugger_stopped", 2)
+    keeps.look(600)
+    keeps.look()
+    assert keeps.reason() != "debugger_stopped" and keeps.latched() and keeps.clears() == []
+    keeps.look(600)
+    assert keeps.reason() == "latched_wait" and keeps.latched()
+
+
+def test_p2_each_park_is_told_once(keeps):
+    """Red when recording the first count loses the mark that the owner was told."""
+    _stopped_app_parked(keeps)
+    for _ in range(3):
+        keeps.look()
+        keeps.look()
+        keeps.look(600)
+    keeps.look()
+    keeps.look()
+    assert keeps.reason() == "latched_wait"
+    assert [HAND_STEPS["debugger_stopped"] in text for text in keeps.sends.phone] == [True, False], keeps.sends.phone
+    assert HAND_STEPS["latched_wait"] in keeps.sends.phone[1]
+
+
+def _silent_park(keeps, mode):
+    keeps.policy_latch(mode=mode)
+    keeps.build()
+    write_park(keeps.world.folder("n1"), "console_silent", clock=keeps.parts.wall)
+
+
+def test_p3_a_console_the_recovery_tries_is_left_to_it(keeps):
+    """Red when a latched console that is served is looked at too."""
+    _silent_park(keeps, "recover")
+    keeps.latch_job()
+    keeps.attempt()
+    for _ in range(3):
+        keeps.look(600)
+    assert keeps.ran("unpark-check") == [] and keeps.ran("recover")
+
+
+@pytest.mark.parametrize(("mode", "latched"), [("recover", False), ("human", True)], ids=["not-latched", "latched-human"])
+def test_p3_a_silent_console_no_try_looks_at_gets_the_look(keeps, mode, latched):
+    """Red when that case is left out."""
+    _silent_park(keeps, mode)
+    if latched:
+        keeps.latch_job()
+    keeps.answers = [keeps.short("unpark-check", "seen", boot_count=3)]
+    keeps.look()
+    assert len(keeps.ran("unpark-check")) == 1
+    keeps.look()
+    keeps.look()  # the answer ends this park; a latch that stands is then a person's
+    assert (keeps.reason(), keeps.latched()) == ("latched_wait" if latched else None, latched)
+
+
+def test_p3_not_while_a_recovery_job_of_before_still_runs(keeps):
+    """Red when both looks run on one console."""
+    _silent_park(keeps, "recover")
+    keeps.latch_job()
+    keeps.answers = [{"outcome": "cannot_run", "boot_count": None, "hang": True}, keeps.short("unpark-check", "silent")]
+    keeps.begin()
+    write_park(keeps.world.folder("n1"), "console_silent", clock=keeps.parts.wall)  # the park as it is while the job runs
+    keeps.policy_latch(mode="human")
+    keeps.look(60)
+    assert [start.job for start in keeps.started] == ["recover"]
+    keeps.children[0].done.set()
+    keeps.state().job._reader.join(5)
+    keeps.look()
+    assert [start.job for start in keeps.started] == ["recover", "unpark-check"]
+
+
+@pytest.mark.parametrize("reason", ["app_open", "recover_failed"])
+def test_a_park_of_the_recovery_that_it_no_longer_serves_gets_the_look(keeps, reason):
+    """Red when only ``console_silent`` is looked at."""
+    keeps.policy_latch(mode="human")
+    keeps.build()
+    keeps.latch_job()
+    write_park(keeps.world.folder("n1"), reason, clock=keeps.parts.wall, boot_count=7)
+    keeps.answers = [keeps.short("unpark-check", "seen", boot_count=8)]
+    keeps.look()
+    keeps.look()
+    assert len(keeps.ran("unpark-check")) == 1 and keeps.reason() != reason
+
+
+def test_our_own_late_restart_is_no_person(keeps):
+    """Under ``recover_failed`` one above the count before our last restart is that restart. Red when it ends the park."""
+    keeps.policy_latch(mode="human")
+    keeps.build()
+    keeps.latch_job()
+    folder = keeps.world.folder("n1")
+    restartbound._write(folder / restartbound.RECORD_FILE, restartbound._Record(keeps.serials("n1"), 7, 1))  # noqa: SLF001
+    write_park(folder, "recover_failed", clock=keeps.parts.wall, boot_count=7)
+    keeps.answers = [keeps.short("unpark-check", "seen", boot_count=count) for count in (8, 9)]
+    keeps.look()
+    keeps.look()
+    assert keeps.reason() == "recover_failed"
+    keeps.look(600)
+    keeps.look()
+    assert keeps.reason() != "recover_failed"
+
+
+def test_a_look_that_found_the_console_in_use_comes_again_after_a_minute(keeps):
+    """Red when ``lock_held`` counts as a look."""
+    _silent_park(keeps, "recover")
+    keeps.answers = [keeps.short("unpark-check", "lock_held"), keeps.short("unpark-check", "silent")]
+    keeps.look()
+    keeps.look()
+    keeps.look(59)
+    assert len(keeps.started) == 1
+    keeps.look(1)
+    assert len(keeps.started) == 2
+    keeps.look()
+    keeps.look(590)
+    assert len(keeps.started) == 2 and keeps.reason() == "console_silent"
+
+
+@pytest.mark.parametrize("between", [False, True], ids=["another-host-now", "one-in-between"])
+def test_a_line_for_another_host_is_dropped(keeps, between):
+    """Red when the line of a job is taken whatever console is behind the id by now."""
+    keeps.build()
+    write_park(keeps.world.folder("n1"), "debugger_stopped", clock=keeps.parts.wall, boot_count=5)
+    keeps.answers = [keeps.short("unpark-check", "seen", boot_count=9, hang=True)]
+    keeps.look()
+    member = keeps.keeper.engine.member("n1")
+    host = member.host
+    member.host = "192.0.2.77"
+    keeps.look()
+    if between:
+        member.host = host
+        keeps.look()
+    keeps.children[0].done.set()
+    keeps.keeper.housekeeping._consoles["n1"].job._reader.join(5)
+    keeps.look()
+    assert keeps.reason() == "debugger_stopped"
+    member.host = host
+
+
+def test_p4_an_update_that_was_settled_ends_its_park_without_a_job(keeps, monkeypatch):
+    """Red when the park waits for a login, or goes while the update is still open."""
+    row = ["open"]
+    monkeypatch.setattr(housekeeping, "module_update_latch", lambda folder: row[0])
+    keeps.build()
+    write_park(keeps.world.folder("n1"), "module_update_open", clock=keeps.parts.wall)
+    keeps.look()
+    keeps.look(600)
+    assert keeps.reason() == "module_update_open"
+    row[0] = None
+    keeps.look(599)
+    assert keeps.reason() == "module_update_open"
+    keeps.look(1)
+    assert keeps.park("n1") is None and keeps.started == []
+
+
+@pytest.mark.parametrize("away", ["router", "rebuild"])
+def test_p5_neither_job_starts_where_the_console_may_not_be_reached(keeps, away):
+    """Red when ``reachable`` is not asked, or a rebuild that is due is not waited for."""
+    keeps.build()
+    keeps.lock()
+    write_park(keeps.world.folder("o3"), "debugger_stopped", clock=keeps.parts.wall)
+    if away == "router":
+        keeps.world.router = OTHER_ROUTER
+    else:
+        keeps.keeper.rebuild_due = True
+    keeps.look()
+    for _ in range(12):
+        keeps.look(60)
+    assert keeps.started == []
+    keeps.world.router, keeps.keeper.rebuild_due = ROUTER, False
+    keeps.answers = [keeps.short("disarm", "done"), keeps.short("unpark-check", "silent", ident="o3")]
+    keeps.look(60)
+    assert sorted((start.job, start.ident) for start in keeps.started) == [("disarm", "n1"), ("unpark-check", "o3")]
+
+
+# ---- S3: stop ----------------------------------------------------------------------------------------------------------
+def test_s3_a_stop_ends_the_child_and_nothing_is_unparked(keeps):
+    """Red when ``housekeeping`` is not among what a stop ends."""
+    folder = keeps.world.folder("n1")
+    write_park(folder, "debugger_stopped", clock=keeps.parts.wall, boot_count=5)
+    keeps.answers = [keeps.short("unpark-check", "seen", boot_count=9, hang=True)]
+    keeps.start()
+    deadline = time.monotonic() + 10
+    while not keeps.children and time.monotonic() < deadline:
+        keeps.world.clock.advance(61)  # the router is read after the first look, so the next one finds it
+        time.sleep(0.2)
+    assert [start.job for start in keeps.started] == ["unpark-check"]
+    assert keeps.end() == 0
+    assert "terminate" in keeps.events and keeps.children[0].done.is_set()
+    assert read_park(folder).reason == "debugger_stopped"

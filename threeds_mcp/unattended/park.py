@@ -17,7 +17,7 @@ import secrets
 import stat
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +182,19 @@ def clear_park(directory: Path, *, only: ParkRecord | None = None) -> bool:
         except FileNotFoundError:
             return False
         _fsync_dir(folder)
+        return True
+
+
+def note_boot_count(directory: Path, record: ParkRecord, boot_count: int) -> bool:
+    """Give the park that stands its first boot count; True when it was written. Only when it is still ``record`` (the same
+    ``reason`` and ``since``) and has no count. Nothing else in it changes, so no second message goes out. Raises
+    ``OSError``."""
+    folder = Path(directory)
+    with park_lock(folder):
+        current = read_park(folder)
+        if current is None or (current.reason, current.since) != (record.reason, record.since) or current.boot_count is not None:
+            return False
+        save_park(folder, replace(current, boot_count=boot_count))
         return True
 
 
