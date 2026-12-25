@@ -281,6 +281,14 @@ class Restop(NamedTuple):
         return "the app re-stopped at the same svcBreak" if self.same else f"the app stopped again: {self.kind} at {where}"
 
 
+class _StopOver(Exception):  # noqa: N818 - no error: the app was let go
+    """The stop that a thread read belongs to is over. ``listed``: how many threads that stop had (0: not known)."""
+
+    def __init__(self, listed: int) -> None:
+        super().__init__(listed)
+        self.listed = listed
+
+
 class PointRefused(RspError):
     """The stub answered a ``Z`` or ``z`` with something but ``OK``; ``reply`` is its answer (``E10`` is Luma's -EBUSY)."""
 
@@ -343,7 +351,8 @@ class CatchSession:
         self.state = "running"  # running / stopped / ended
         self.kind: StopKind | None = None
         self.last_stop: Stop | None = None
-        self.last_summary: dict[str, Any] = {}
+        self.last_summary: dict[str, Any] = {}  # of the newest stop that was collected, whichever collect ended last
+        self._summary_number = 0  # the number of the collect that wrote it
         self.ended: Ended | None = None
         self.any_z = False
         self._pc_write = False  # C1-B: set only inside ``step_past_svcbreak``; the one ``Pf=`` packet goes only then
@@ -646,9 +655,9 @@ class CatchSession:
         self.log.add("stop", f"{kind}: signal {stop.signal if stop else '?'}")
         if kind in STAYS_STOPPED and stop is not None:
             if from_reader and self._spawn is not None:
-                self._spawn(self.collect, kind, stop)
+                self._spawn(self.collect, kind, stop, self._stop_serial)
             else:
-                await self.collect(kind, stop)
+                await self.collect(kind, stop, self._stop_serial)
         return kind
 
     async def end_exited(self, reply: bytes) -> None:
@@ -1182,33 +1191,61 @@ class CatchSession:
         self.any_z = bool(self.points)
         self._record(self.state)
 
-    async def collect(self, kind: str, stop: Stop) -> None:
+    async def collect(self, kind: str, stop: Stop, serial: int) -> None:
         """R2.2 after a fault, ``svcBreak`` or breakpoint: the registers, the thread list, each thread's stack, then the file
-        ``<run>/catch/stop-<n>.json`` (raw bytes stay in that local file, R7) and a summary in the log."""
+        ``<run>/catch/stop-<n>.json`` (raw bytes stay in that local file, R7) and a summary in the log. ``serial`` is the stop's
+        ``stop_serial``: an app let go before the reads were done ends them, and the file then holds the threads read at THIS stop and
+        says ``"partial"`` with the reason."""
         self._collects_started += 1  # before any await: after a continue the next stop's collect runs beside this one
         number = self._collects_started
-        threads = await self.read_threads(stop)
+        threads, partial = await self._read_threads_of(stop, serial)
         frames = self.hook_frames(stop, threads, "symbolizing the stop failed") or []  # S4b: a raising hook must not cancel the server's task group
-        self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
+        if number > self._summary_number:  # the collect of an older stop can end after a newer one's
+            self._summary_number = number
+            self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
         if self._run_dir is not None:
             path = self._run_dir / "catch" / f"stop-{number}.json"
+            record = {"kind": kind, "signal": stop.signal, "registers": stop.registers, "threads": threads}
+            if partial:
+                record["partial"] = partial
             with contextlib.suppress(OSError):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps({"kind": kind, "signal": stop.signal, "registers": stop.registers, "threads": threads}), encoding="utf-8")
+                path.write_text(json.dumps(record), encoding="utf-8")
         self.stops_collected += 1
-        self.log.add("stop", f"{kind} collected: {len(threads)} thread(s), pc {stop.registers.get('pc', 0):#x}")
+        self.log.add("stop", f"{kind} collected: {len(threads)} thread(s), pc {stop.registers.get('pc', 0):#x}" + (f"; partial: {partial}" if partial else ""))
 
-    async def read_threads(self, stop: Stop, *, halt_on_stop: bool = False) -> list[dict[str, Any]]:
+    async def _read_threads_of(self, stop: Stop, serial: int) -> tuple[list[dict[str, Any]], str]:
+        """``read_threads`` for the stop numbered ``serial``: the threads read while that stop still held the app, and why the rest is
+        missing ("" when nothing is)."""
+        threads: list[dict[str, Any]] = []
+        try:
+            await self.read_threads(stop, serial=serial, into=threads)
+        except _StopOver as over:
+            why = "the catch ended" if self.ended is not None else "the app was continued"
+            return threads, f"{why} while the threads were read; {len(threads)} of {over.listed or 'an unknown number of'} thread(s) are here"
+        return threads, ""
+
+    def _still_stop(self, serial: int | None) -> bool:
+        """The stop numbered ``serial`` still holds the app (None: the caller does not ask). Asked right after a reply, with no await
+        between: a ``c`` marks the session running before it is sent, also one that Luma then refuses."""
+        return serial is None or (self.state == "stopped" and self._stop_serial == serial)
+
+    async def read_threads(
+        self, stop: Stop, *, halt_on_stop: bool = False, serial: int | None = None, into: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
         """The registers and the stack above sp of every thread (R2.2); the caller holds the app stopped. Each entry is
         ``{"id", "registers", "stack" (hex)}`` or carries ``"error"``. ``halt_on_stop``: a ``Failed(catch_stopped)`` (a fault came in while
-        reading) ends the read and is raised, not recorded as one thread's error (N8)."""
-        threads: list[dict[str, Any]] = []
+        reading) ends the read and is raised, not recorded as one thread's error (N8). ``serial``: ``_StopOver`` once that stop no longer
+        holds the app; the threads read whole by then are in ``into``, and no byte that came later."""
+        threads: list[dict[str, Any]] = [] if into is None else into
         try:
             ids = await self._threads()
         except (Unknown, Refused, Failed) as exc:
             if halt_on_stop and isinstance(exc, (Refused, Failed)) and exc.reason is Reason.CATCH_STOPPED:
                 raise  # N-a: a fault while the list was read is the news, not an empty list
             ids = []
+        if not self._still_stop(serial):
+            raise _StopOver(0)  # the list may be the next stop's, so its length says nothing about this one
         for tid in ids or [stop.thread]:
             entry: dict[str, Any] = {"id": tid}
             if not _THREAD_ID.fullmatch(tid):
@@ -1218,6 +1255,8 @@ class CatchSession:
                     async with self._group_lock:
                         await self.request(f"Hg{tid}", "ok")
                         regs_text = (await self.request("g", "hex")).decode("ascii", "replace")
+                    if not self._still_stop(serial):
+                        raise _StopOver(len(ids))
                     words = [int.from_bytes(bytes.fromhex(regs_text[i : i + 8]), "little") for i in range(0, min(len(regs_text), G_HEX_CHARS), 8)]
                     regs = dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
                 else:
@@ -1231,6 +1270,8 @@ class CatchSession:
                 if halt_on_stop and isinstance(exc, (Refused, Failed)) and exc.reason is Reason.CATCH_STOPPED:
                     raise
                 entry["error"] = f"{type(exc).__name__}"
+            if not self._still_stop(serial):
+                raise _StopOver(len(ids))
             threads.append(entry)
         if len(ids) > 1 and _THREAD_ID.fullmatch(stop.thread):
             with contextlib.suppress(Unknown, Refused, RspError):
