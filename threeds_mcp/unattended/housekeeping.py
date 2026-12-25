@@ -2,7 +2,8 @@
 
 ``maint disarm``: a server that was killed leaves its record in the console's lock file and may leave input or the debugger
 switched on by the link. When the same record stands for ``IDLE_OFF_S``, with no play and nobody holding the lock, the job
-switches off what the link switched on. ``maint unpark-check``: a parked console that no recovery try looks at gets one
+switches off what the link switched on. While that is owed, an empty ``disarm-owed`` lies in the console's folder, so that a
+keeper that starts anew still does it. ``maint unpark-check``: a parked console that no recovery try looks at gets one
 read-only STATUS every ``PARK_LOOK_S``, so that a person's start of it ends the park by itself. Nothing here clears a latch, restarts or presses anything. All of it runs on the
 keeper's main loop, after the recovery's look. With ``KeeperParts.start_job`` None nothing here does anything. Log lines
 name the id, a code word and a count.
@@ -32,13 +33,14 @@ RETRY_S = 600.0  # after a ``disarm`` that did not get through
 TRIES = 6
 PARK_LOOK_S = 600.0  # between two looks at a parked console
 BUSY_S = 60.0  # after a look that could not be made
+OWED_FILE = "disarm-owed"  # in the console's folder while its timer is armed
 _STARTS_END_IT = ("debugger_stopped", "boot_paused")  # no recovery try looks at these
 _TRIED = ("console_silent", "app_open", "recover_failed")  # the recovery's tries end these on a console it serves
 
 
 @dataclass
 class _Console:
-    """What is remembered of one console; in memory only."""
+    """What is remembered of one console; in memory, but for ``armed``, which ``OWED_FILE`` keeps."""
 
     host: str = ""  # the console's all of this is about
     job: Job | None = None
@@ -48,6 +50,7 @@ class _Console:
     record: bytes = b""  # the lock file at the last read
     keeper_job: bool = False  # a job of this keeper ran since that read
     armed: bool = False  # the timer runs
+    owed: bool = False  # ``OWED_FILE`` is there, as far as this keeper knows
     since: float = 0.0  # and has run from here
     tries: int = 0  # ``disarm`` runs that did not get through
     park: tuple[str, float] | None = None  # (reason, since) of the park seen
@@ -82,11 +85,14 @@ class Housekeeping:
 
     def _look_at(self, member: GuardEngine, now: float) -> None:
         ident = member.console_id
-        state = self._consoles.setdefault(ident, _Console(host=member.host))
+        folder = self._keeper.parts.folder(ident)
+        state = self._consoles.get(ident)
+        if state is None:  # the first look: a keeper before this one may still owe a switch-off
+            owed = (folder / OWED_FILE).exists()
+            state = self._consoles[ident] = _Console(host=member.host, armed=owed, owed=owed, since=now)
         if state.host != member.host:  # another console behind the id: nothing remembered is about it, nor a job that runs
             state = self._consoles[ident] = _Console(host=member.host, job=state.job, name=state.name,
-                                                     foreign=state.job is not None)  # fmt: skip
-        folder = self._keeper.parts.folder(ident)
+                                                     foreign=state.job is not None, owed=state.owed)  # fmt: skip
         if state.job is not None:
             state.keeper_job = True
             if state.job.running():
@@ -94,13 +100,24 @@ class Housekeeping:
             job, state.job = state.job, None
             foreign, state.foreign = state.foreign, False
             if not foreign:  # else the line is not about this console
-                self._take(ident, folder, state, job, now)
+                self._take(member, folder, state, job, now)
         if self._keeper.recovery.busy(ident):  # its child writes the lock file and empties it: neither says anything
             state.keeper_job = True
             return
         self._disarm(member, folder, state, now)
         if state.job is None:
             self._unpark_check(member, folder, state, now)
+        self._keep_owed(folder, state)  # last: an ``OSError`` here costs nothing else and is tried again
+
+    def _keep_owed(self, folder: Path, state: _Console) -> None:
+        """Let ``OWED_FILE`` follow ``state.armed``. Raises ``OSError``."""
+        if state.armed == state.owed:
+            return
+        if state.armed:
+            (folder / OWED_FILE).touch(mode=0o600)
+        else:
+            (folder / OWED_FILE).unlink(missing_ok=True)
+        state.owed = state.armed
 
     def _disarm(self, member: GuardEngine, folder: Path, state: _Console, now: float) -> None:
         """Read the lock file and start ``disarm`` when a dead server's record stood long enough."""
@@ -188,18 +205,23 @@ class Housekeeping:
         state.name = name
         state.job = Job(process, parts.clock, parts.sleep_clock, job=name, console_id=ident)
 
-    def _take(self, ident: str, folder: Path, state: _Console, job: Job, now: float) -> None:
+    def _take(self, member: GuardEngine, folder: Path, state: _Console, job: Job, now: float) -> None:
         """What the line of an ended job means."""
-        line = job.line
+        ident, line = member.console_id, job.line
         if state.name == maint.UNPARK_CHECK:
             if line is not None and line["outcome"] == maint.LOCK_HELD:  # no look was made
                 state.park_due = now + BUSY_S
             elif line is not None and line["outcome"] == maint.SEEN and line["boot_count"] is not None:
                 self._seen(ident, folder, state.asked_park, line["boot_count"])
             return
-        # The job emptied the file at its end, or was cut off and left its own record: neither is news.
-        state.record = _lock_bytes(folder)
+        # A job without a line was cut off and left its own record, which is not news. One that gave its line emptied the
+        # file or never held it: a record there now is a server's, and is read as new.
+        state.record = _lock_bytes(folder) if line is None else b""
         outcome = None if line is None else line["outcome"]
+        if outcome == maint.UNPROVEN:  # the job could not write the latch; the engine holds it and writes it again
+            member.set_latch("keeper: DISARM could not be proven", cls="other")
+            state.armed, state.tries = False, 0
+            return
         if outcome in (maint.DONE, maint.NONE, maint.LATCHED, maint.LOCK_HELD):  # LOCK_HELD: the holder switches off itself
             state.armed, state.tries = False, 0
             return

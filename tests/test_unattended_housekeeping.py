@@ -90,12 +90,8 @@ def test_d4_what_a_person_switched_on_stays_on(tmp_path, fake, sent_frames):
 
 
 # ---- D5: not proven ----------------------------------------------------------------------------------------------------
-def test_d5_a_disarm_that_cannot_be_proven_latches(tmp_path, fake, monkeypatch):
-    """The reply is lost and the console is gone, so nothing can settle it. Red when it is only logged."""
-    device = fake("--arm")
-    console = Jobs(tmp_path, device)
-    with console.link() as lk:
-        assert lk.arm(1).kind is link.ResultKind.OK
+def _lose_the_disarm(monkeypatch, device):
+    """The DISARM goes out, its reply is lost and the console is gone."""
     original = link.LinkClient.call_s
 
     def lossy(self, frame_type, *args, **kwargs):
@@ -107,10 +103,41 @@ def test_d5_a_disarm_that_cannot_be_proven_latches(tmp_path, fake, monkeypatch):
         raise link.LinkLost("the reply was lost (test)")
 
     monkeypatch.setattr(link.LinkClient, "call_s", lossy)
+
+
+def test_d5_a_disarm_that_cannot_be_proven_latches(tmp_path, fake, monkeypatch):
+    """The reply is lost and the console is gone, so nothing can settle it. Red when it is only logged."""
+    device = fake("--arm")
+    console = Jobs(tmp_path, device)
+    with console.link() as lk:
+        assert lk.arm(1).kind is link.ResultKind.OK
+    _lose_the_disarm(monkeypatch, device)
     report = console.run("disarm")
     assert report.outcome == "latched", report
     (entry,) = console.waiting()
     assert entry.cls == "other" and entry.serial and entry.text.startswith("keeper: DISARM could not be proven: ")
+
+
+def test_an_unproven_disarm_whose_latch_cannot_be_written_says_so(tmp_path, fake, monkeypatch):
+    """Red when the error of the write ends as ``cannot_run``."""
+    device = fake("--arm")
+    console = Jobs(tmp_path, device)
+    with console.link() as lk:
+        assert lk.arm(1).kind is link.ResultKind.OK
+    _lose_the_disarm(monkeypatch, device)
+
+    def full(*args, **kwargs):
+        raise OSError(28, "no space")
+
+    monkeypatch.setattr(maint, "write_pending", full)
+    report = console.run("disarm")
+    assert (report.outcome, report.reason) == ("unproven", "OSError"), report
+
+
+def test_arm_bytes_that_cannot_be_read_are_not_done(tmp_path, fake):
+    """Red when a console that does not say what is armed counts as switched off."""
+    report = Jobs(tmp_path, fake("--arm", "--arm-byte-input", "255")).run("disarm")
+    assert (report.outcome, report.reason) == ("none", "arm_unreadable"), report
 
 
 def test_a_console_that_does_not_answer_is_a_failed_disarm_without_a_latch(tmp_path):
@@ -426,6 +453,51 @@ def test_a_disarm_that_is_through_is_not_run_again(keeps, outcome):
 
 
 
+def test_an_unproven_line_latches_the_console(keeps):
+    """Red when the keeper takes it as one more try, or drops the line."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    keeps.answers = [keeps.short("disarm", "unproven")]
+    keeps.look(600)
+    keeps.look()
+    assert keeps.latched()
+
+
+@pytest.mark.parametrize("outcome", ["lock_held", "done", "failed"])
+def test_a_server_record_written_during_the_job_is_news(keeps, outcome):
+    """A server that takes the lock then may be killed without another write. Red when the file as it is at the job's end
+    becomes the known record (``lock_held``, ``done``)."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    live = {**DEAD, "pid": 2_000_000_001, "since_wall": 5.0}
+    keeps.answers = [keeps.short("disarm", outcome, during=lambda: keeps.lock(live)), keeps.short("disarm", "done")]
+    keeps.look(600)
+    keeps.look()
+    for _ in range(30):
+        keeps.look(60)
+    assert len(keeps.ran("disarm")) == 2
+
+
+def test_a_new_keeper_still_owes_the_switch_off(keeps):
+    """The failed job emptied the lock file. Red when the timer is kept in memory only."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    owed = keeps.world.folder("n1") / housekeeping.OWED_FILE
+    assert owed.exists()
+    keeps.answers = [keeps.short("disarm", "failed"), keeps.short("disarm", "done")]
+    keeps.look(600)
+    keeps.look()
+    keeps.keeper.housekeeping.end_all()
+    keeps.keeper.close()
+    keeps.build()
+    for _ in range(30):
+        keeps.look(60)
+    assert len(keeps.ran("disarm")) == 2 and not owed.exists()
+
+
 # ---- P1 to P5: the parks no try looks at -------------------------------------------------------------------------------
 def _stopped_app_parked(keeps):
     """An old restart note with count 6, the recovery's line that parks ``debugger_stopped``, and a stopped app's latch;
@@ -454,6 +526,24 @@ def test_p1_hold_power_ends_the_park_and_a_person_is_still_asked(keeps):
     assert keeps.reason() != "debugger_stopped" and keeps.latched() and keeps.clears() == []
     keeps.look(600)
     assert keeps.reason() == "latched_wait" and keeps.latched()
+
+
+def test_a_hand_step_before_the_first_answer_is_ended_by_a_second(keeps):
+    """The start the person made is the first count seen. Red when the message does not ask for a second one."""
+    keeps.build()
+    write_park(keeps.world.folder("n1"), "debugger_stopped", clock=keeps.parts.wall)
+    keeps.answers = [keeps.short("unpark-check", "silent")]
+    keeps.answers += [keeps.short("unpark-check", "seen", boot_count=count) for count in (8, 8, 9)]
+    keeps.look()
+    keeps.look()
+    for count in (8, 8):
+        keeps.look(600)
+        keeps.look()
+        assert (keeps.reason(), keeps.park("n1").boot_count) == ("debugger_stopped", count)
+    keeps.look(600)
+    keeps.look()
+    assert keeps.park("n1") is None
+    assert "do it once more" in keeps.sends.phone[0], keeps.sends.phone
 
 
 def test_p2_each_park_is_told_once(keeps):

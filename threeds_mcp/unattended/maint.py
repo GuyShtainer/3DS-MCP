@@ -56,11 +56,12 @@ FAILED = "failed"  # disarm: the console said no, or could not be asked
 LATCHED = "latched"  # disarm: a DISARM that may or may not have run; the latch is written
 SEEN = "seen"  # unpark-check: the console answered
 SILENT = "silent"
+UNPROVEN = "unproven"  # disarm: a DISARM that may or may not have run, and its latch was not written: the keeper latches
 
 RECOVER, DISARM, UNPARK_CHECK = "recover", "disarm", "unpark-check"
 JOBS = (RECOVER, DISARM, UNPARK_CHECK)
 # The outcomes each short job's line may name.
-SHORT_OUTCOMES = {DISARM: (NOT_STARTED, LOCK_HELD, NONE, DONE, FAILED, LATCHED, CANNOT_RUN),
+SHORT_OUTCOMES = {DISARM: (NOT_STARTED, LOCK_HELD, NONE, DONE, FAILED, LATCHED, UNPROVEN, CANNOT_RUN),
                   UNPARK_CHECK: (NOT_STARTED, LOCK_HELD, NONE, SEEN, SILENT, CANNOT_RUN)}
 APPS = ("none", "an app", "not reported")
 DISARM_BUDGET_S = 10.0
@@ -305,7 +306,8 @@ def _disarm(sources: Sources, report: ShortReport) -> None:
 
     Nothing is sent for a latched console (the recovery's), a stopped app or Wi-Fi off on purpose (a person's). A job has
     no route table, so it cannot say that the console carries bytes 110 and 111: on a console that does not report them it
-    switches nothing off (``done``, bits 0). A ``DISARM`` that cannot be proven latches.
+    switches nothing off. Arm bytes that cannot be read after it are ``none`` (``arm_unreadable``), never ``done``. A
+    ``DISARM`` that cannot be proven latches; when the latch cannot be written, the outcome stays ``unproven``.
     """
     directory = sources.folder(report.console)
     facts = freeze.read_records(directory, report.console, needed=True, now=sources.wall())
@@ -320,12 +322,17 @@ def _disarm(sources: Sources, report: ShortReport) -> None:
     with opened as lk:
         lk.set_limit(lk.clock.now() + DISARM_BUDGET_S)  # the connect and both STATUS reads end with the budget too
         problem, report.bits = release_link_armed_bits(lk, DISARM_BUDGET_S, arm_carried=False)
-        _note_status(report, lk.last_status)
+        status = lk.last_status
+        _note_status(report, status)
+    if problem is None and status is not None and None in (status.input_arm, status.debugger_arm):
+        report.outcome, report.reason = NONE, "arm_unreadable"
+        return
     if problem is None:
         report.outcome = DONE
         return
     report.reason = problem.code
     if problem.kind is link.ResultKind.UNKNOWN:
+        report.outcome = UNPROVEN  # stays when the write below raises
         write_pending(f"keeper: DISARM could not be proven: {problem.code}", directory, console_id=report.console,
                       cls="other")
         report.outcome = LATCHED
@@ -370,7 +377,8 @@ def run_short_job(job: str, console_id: str | None, sources: Sources) -> ShortRe
                 finally:
                     lock.release()
     except Exception as exc:  # the name alone, it holds no text
-        report.outcome, report.reason = CANNOT_RUN, type(exc).__name__
+        report.outcome = UNPROVEN if report.outcome == UNPROVEN else CANNOT_RUN
+        report.reason = type(exc).__name__
         print(f"maint {job}: {type(exc).__name__}", file=sys.stderr)
     report.ended = sources.wall()
     return report
