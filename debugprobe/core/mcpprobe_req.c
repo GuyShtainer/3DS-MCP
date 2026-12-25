@@ -726,8 +726,10 @@ static void cmd_feed(mcpprobe_core *c, const mcpprobe_req *rq)
 		value = mcpprobe_feed_cap(f);
 	} else if (seq_path(c, MCPPROBE_NAME_MIC, c->cur.session, c->cur.seq, path, sizeof path) < 0) {
 		status = MCPPROBE_OVR_E_READ;
+	} else if (!mcpprobe_feed_load_begin(f)) {
+		status = MCPPROBE_OVR_E_BUSY;
+		mcpprobe_feed_load_end(f, 0u);
 	} else {
-		mcpprobe_feed_load_begin(f);
 		rc = mcpprobe_i_fs_read(c, path, f->buf, f->buf_bytes, &got);
 		if (rc == MCPPROBE_FS_SKIPPED) {
 			mcpprobe_feed_load_end(f, 0u);

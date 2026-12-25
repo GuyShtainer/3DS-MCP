@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ABI 1.6: the microphone feed (cmd 15 and the pump). */
+#include <math.h>
+
 #include "rig.h"
 
 #define S1 0x5E550001u
@@ -28,6 +30,7 @@ static uint32_t make_feed(uint8_t *out, uint32_t rate, const int16_t *s, uint32_
 static void ready(rig *r, mcpprobe_feed *f)
 {
 	rig_opts o;
+	memset(&g_feed, 0, sizeof g_feed);
 	rig_opts_default(&o);
 	o.feed = f;
 	if (f != NULL) {
@@ -81,6 +84,190 @@ static int ask(rig *r, uint32_t seq, int cmd, uint32_t arg, uint32_t *status, ui
 static uint32_t mic_arg(uint32_t size)
 {
 	return (uint32_t)MCPPROBE_FEED_MIC << MCPPROBE_FEED_KIND_SHIFT | size;
+}
+
+/* ---- the pump, on a fake port ---- */
+#define HZ 268111856u
+#define APP_BYTES 8192u
+#define TONE_N 2000u
+
+typedef struct {
+	uint64_t ticks;
+	int tick_calls, starts, stops;
+	mcpprobe_mic_args started;
+	void (*on_ticks)(void); /* one shot, from inside the pump */
+} fport;
+
+static fport g_fp;
+static int16_t g_tone[TONE_N];
+static uint8_t g_app[APP_BYTES + 16];
+
+static uint64_t fp_ticks(void *ctx)
+{
+	void (*hook)(void) = g_fp.on_ticks;
+	(void)ctx;
+	g_fp.tick_calls++;
+	g_fp.on_ticks = NULL;
+	if (hook != NULL) {
+		hook();
+	}
+	return g_fp.ticks;
+}
+static void fp_flush(void *ctx, const void *p, uint32_t n) { (void)ctx; (void)p; (void)n; }
+static int32_t fp_start(void *ctx, const mcpprobe_mic_args *a) { (void)ctx; g_fp.starts++; g_fp.started = *a; return 0; }
+static int32_t fp_stop(void *ctx) { (void)ctx; g_fp.stops++; return 0; }
+static const mcpprobe_feed_port g_port = {NULL, HZ, fp_ticks, NULL, fp_flush, fp_start, fp_stop};
+
+static void load(const int16_t *s, uint32_t n)
+{
+	uint32_t len;
+	CHECK_EQ(mcpprobe_feed_load_begin(&g_feed), 1);
+	len = make_feed(g_buf, 16364, s, n);
+	mcpprobe_feed_load_end(&g_feed, len);
+	CHECK_EQ(mcpprobe_feed_arm(&g_feed), 1);
+}
+
+/* a fresh feed with `bytes` of app buffer (filled with 0xAA), armed with a 440 Hz sine */
+static void pump_ready(uint32_t bytes)
+{
+	uint32_t i;
+	for (i = 0; i < TONE_N; i++) {
+		g_tone[i] = (int16_t)lround(30000.0 * sin(2.0 * 3.14159265358979 * 440.0 * i / 16364.0));
+	}
+	memset(&g_fp, 0, sizeof g_fp);
+	memset(&g_feed, 0, sizeof g_feed);
+	memset(g_app, 0xAA, sizeof g_app);
+	g_feed.port = &g_port;
+	mcpprobe_feed_reset(&g_feed, g_buf, CAP_BYTES);
+	mcpprobe_feed_mic_buffer(&g_feed, g_app, bytes);
+	load(g_tone, TONE_N);
+}
+
+static void after_ms(uint32_t ms)
+{
+	g_fp.ticks += (uint64_t)HZ * ms / 1000u + 1u;
+	mcpprobe_feed_pump(&g_feed);
+}
+
+static void start(uint32_t encoding, uint32_t rate, uint32_t offset, uint32_t size, uint32_t loop)
+{
+	mcpprobe_mic_args a = {encoding, rate, offset, size, loop};
+	CHECK_EQ(mcpprobe_feed_mic_start(&g_feed, &a), 0);
+}
+
+static void test_pump_plain(void)
+{
+	uint32_t i, bad = 0, word = 0, n;
+	pump_ready(APP_BYTES);
+	start(MCPPROBE_MIC_PCM16_SIGNED, 1, 0, APP_BYTES - 4u, 1);
+	after_ms(100);
+	CHECK_EQ(mcpprobe_feed_mic_offset(&g_feed, &word), 1);
+	n = word / 2u;
+	CHECK(n >= 1635u && n <= 1637u);
+	for (i = 0; i < n && i < TONE_N; i++) {
+		bad += mcpprobe_get_u16(g_app + 2u * i) != (uint16_t)g_tone[i];
+	}
+	CHECK_EQ(bad, 0);
+	CHECK_EQ(g_app[2u * n], 0xAA);
+	CHECK_EQ(g_fp.starts, 0); /* the real device was never started */
+}
+
+/* half the file's rate, signed 8-bit, a 512-byte buffer: every second sample, its high byte, wrapping before the word */
+static void test_pump_converted_wrapping(void)
+{
+	uint32_t i, bad = 0, n = 818, cap = 508;
+	pump_ready(512);
+	start(MCPPROBE_MIC_PCM8_SIGNED, 3, 0, 512, 1);
+	after_ms(100);
+	for (i = 0; i < cap; i++) {
+		uint32_t k = i < n - cap ? i + cap : i; /* the newest output sample at this place */
+		bad += g_app[i] != (uint8_t)((uint16_t)g_tone[2u * k] >> 8);
+	}
+	CHECK_EQ(bad, 0);
+	CHECK_EQ(mcpprobe_get_u32(g_app + 508), n - cap); /* the word holds the write position, never a sample */
+	CHECK_EQ(g_app[512], 0xAA);
+}
+
+static void test_pump_one_shot(void)
+{
+	int sampling = -1;
+	pump_ready(1024);
+	start(MCPPROBE_MIC_PCM16_SIGNED, 1, 64, 512, 0);
+	CHECK_EQ(mcpprobe_feed_mic_sampling(&g_feed, &sampling), 1);
+	CHECK_EQ(sampling, 1);
+	after_ms(100);
+	CHECK_EQ(mcpprobe_feed_mic_sampling(&g_feed, &sampling), 1);
+	CHECK_EQ(sampling, 0);
+	CHECK_EQ(mcpprobe_get_u16(g_app + 64 + 510), (uint16_t)g_tone[255]);
+	CHECK_EQ(g_app[63], 0xAA);
+	CHECK_EQ(g_app[64 + 512], 0xAA);
+	CHECK_EQ(mcpprobe_get_u32(g_app + 1020), 64 + 512);
+	after_ms(100);
+	CHECK_EQ(mcpprobe_get_u32(g_app + 1020), 64 + 512);
+}
+
+static int g_begin_inside;
+static void begin_inside_pump(void)
+{
+	g_begin_inside = mcpprobe_feed_load_begin(&g_feed); /* the pump holds the lock: the buffer must not be touched */
+}
+
+static void test_pump_load_during_step(void)
+{
+	static int16_t next[64];
+	uint32_t i, bad = 0;
+	for (i = 0; i < 64; i++) {
+		next[i] = (int16_t)(1000 + i);
+	}
+	pump_ready(APP_BYTES);
+	start(MCPPROBE_MIC_PCM16_SIGNED, 1, 0, 128, 1);
+	g_begin_inside = -1;
+	g_fp.on_ticks = begin_inside_pump;
+	after_ms(1);
+	CHECK_EQ(g_begin_inside, 0);
+	CHECK_EQ(g_app[0], 0xAA); /* it left without writing */
+	load(next, 64);
+	after_ms(1); /* 16 samples of the new file, from its first one */
+	for (i = 0; i < 16; i++) {
+		bad += mcpprobe_get_u16(g_app + 2u * i) != (uint16_t)next[i];
+	}
+	CHECK_EQ(bad, 0);
+}
+
+static void pump_inside_pump(void)
+{
+	mcpprobe_feed_pump(&g_feed); /* the other thread's */
+}
+
+static void test_pump_loser_skips(void)
+{
+	pump_ready(APP_BYTES);
+	start(MCPPROBE_MIC_PCM16_SIGNED, 1, 0, 128, 1);
+	g_fp.tick_calls = 0;
+	g_fp.on_ticks = pump_inside_pump;
+	after_ms(1);
+	CHECK_EQ(g_fp.tick_calls, 1);
+}
+
+/* a feed armed while the real device samples stops it first; a clear starts it again as the app had */
+static void test_pump_takes_over(void)
+{
+	pump_ready(APP_BYTES);
+	mcpprobe_feed_clear(&g_feed);
+	start(MCPPROBE_MIC_PCM8, 2, 32, 640, 1);
+	CHECK_EQ(g_fp.starts, 1);
+	mcpprobe_feed_pump(&g_feed);
+	CHECK_EQ(g_app[32], 0xAA); /* nothing armed: the app's buffer is the real device's */
+	load(g_tone, TONE_N);
+	after_ms(10); /* takes over */
+	CHECK_EQ(g_fp.stops, 1);
+	after_ms(10);
+	CHECK_EQ(g_app[32], 0x80); /* the sine's first sample, unsigned 8-bit */
+	mcpprobe_feed_clear(&g_feed);
+	after_ms(1);
+	CHECK_EQ(g_fp.starts, 2);
+	CHECK(g_fp.started.encoding == MCPPROBE_MIC_PCM8 && g_fp.started.rate == 2u && g_fp.started.offset == 32u &&
+	      g_fp.started.size == 640u && g_fp.started.loop == 1u);
 }
 
 /* ---- cmd 15 ---- */
@@ -197,4 +384,10 @@ void run_feed(void)
 	RUN(test_feed_bad_files);
 	RUN(test_feed_without_buffer);
 	RUN(test_feed_armed_after_answer);
+	RUN(test_pump_plain);
+	RUN(test_pump_converted_wrapping);
+	RUN(test_pump_one_shot);
+	RUN(test_pump_load_during_step);
+	RUN(test_pump_loser_skips);
+	RUN(test_pump_takes_over);
 }

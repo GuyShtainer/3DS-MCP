@@ -668,6 +668,12 @@ void mcpprobe_core_frame_end(mcpprobe_core *c)
 	if (!c->ok) {
 		return;
 	}
+	if (c->p.feed != NULL) {
+		mcpprobe_feed_pump(c->p.feed); /* ABI 1.6: the samples due by this frame */
+		if (MP_LD(&c->p.feed->faked) != 0u && c->p.feed->noted == 0u) {
+			c->p.feed->noted = mcpprobe_core_log(c, "mic feed: the microphone event is not signalled by the feed") == 0;
+		}
+	}
 	t = mcpprobe_i_ticks(c);
 	mcpprobe_i_fring_frame_end(c, t); /* before last_frame_ticks moves: the entry's tick_delta is this frame's end minus the last one's */
 	if (c->have_last_frame) {
