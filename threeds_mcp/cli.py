@@ -154,14 +154,26 @@ def _unattended(args: argparse.Namespace) -> int:
         allowed, problem = switch.agents_setting()
         print(f"agents: {'allowed' if allowed else 'forbidden'}{f' ({problem})' if problem else ''}")
         return 0
+    turns_on = command == "on" or (command == "agents" and args.setting == "allow")  # what a kept click records
     try:
         asker = caller.who(args.by == "menu")
     except caller.NotTheMenu:
         print("--by menu is for the menu bar icon", file=sys.stderr)
+        switch.keep_refused(turns_on, "the program did not take the click as this menu's; run 3ds-mcp menubar")
         return 2
+    except caller.CannotSee:
+        line = "could not see who asks; click again"
+        print(line)
+        switch.keep_refused(turns_on, line)
+        return 1
     if command == "agents":
         return _set_agents(asker is caller.Caller.AGENT, asker is caller.Caller.MENU, args.setting == "allow")
-    return switch.switch(command == "on", asker, folder=Path.cwd().name, tee=sys.stdout).code
+    try:
+        return switch.switch(turns_on, asker, folder=switch.folder_here(), tee=sys.stdout).code
+    except Exception as exc:
+        if asker is caller.Caller.MENU:  # the icon reads no output and no traceback
+            switch.keep_refused(turns_on, f"the switch failed ({type(exc).__name__})")
+        raise
 
 
 def _set_agents(by_agent: bool, by_menu: bool, allowed: bool) -> int:
@@ -181,7 +193,10 @@ def _set_agents(by_agent: bool, by_menu: bool, allowed: bool) -> int:
     try:
         switch.set_agents(allowed)
     except OSError as exc:
-        print(f"the setting could not be written (error {exc.errno})")
+        line = f"the setting could not be written (error {exc.errno})"
+        print(line)
+        if by_menu:
+            switch.keep_refused(allowed, line)
         return 1
     print(f"agents: {'allowed' if allowed else 'forbidden'}")
     return 0

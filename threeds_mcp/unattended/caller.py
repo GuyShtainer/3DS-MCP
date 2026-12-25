@@ -30,10 +30,14 @@ class NotTheMenu(Exception):
     """``--by menu`` came from a process whose parent is not the menu bar icon."""
 
 
+class CannotSee(Exception):
+    """``--by menu`` was given and the processes above this one cannot be seen: it is not known who asks."""
+
+
 def process_table() -> str:
     """One line ``pid ppid program`` per process, from ``ps``. Raises ``OSError`` or ``subprocess.SubprocessError``."""
     done = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          timeout=PS_TIMEOUT_S, check=True)  # fmt: skip
+                          env={**os.environ, **menubar.PS_LOCALE}, timeout=PS_TIMEOUT_S, check=True)  # fmt: skip
     return done.stdout.decode("utf-8", "replace")
 
 
@@ -62,20 +66,23 @@ def who(by_menu: bool, *, env: Mapping[str, str] | None = None, pid: int | None 
         table: str | None = None) -> Caller:  # fmt: skip
     """Who asks: process ``pid`` (this one) with variables ``env`` among the processes of ``table``.
 
-    A process table that cannot be had, or that does not hold ``pid``, makes it an agent. Raises ``NotTheMenu`` when
-    ``by_menu`` is given and the direct parent is not the installed menu bar app.
+    A process table that cannot be had, or that does not hold ``pid``, makes it an agent; with ``by_menu`` it raises
+    ``CannotSee``, so the click is nobody's. Raises ``NotTheMenu`` when ``by_menu`` is given and the direct parent is not
+    the installed menu bar app.
     """
     env = os.environ if env is None else env
     pid = os.getpid() if pid is None else pid
     try:
         processes = _parse(process_table() if table is None else table)
     except (OSError, subprocess.SubprocessError):
-        return Caller.AGENT
+        processes = {}
     if pid not in processes:
+        if by_menu:
+            raise CannotSee
         return Caller.AGENT
     ancestors = _ancestors(processes, pid)
     if by_menu:
-        if ancestors and ancestors[0] == str(menubar.app_exe()):
+        if ancestors and menubar.is_app(ancestors[0]):
             return Caller.MENU
         raise NotTheMenu
     if env.get(AGENT_VARIABLE) or any(program.rsplit("/", 1)[-1] == AGENT_PROGRAM for program in ancestors):

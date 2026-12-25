@@ -147,6 +147,7 @@ class FakeWay:
 
     def start(self):
         self.calls.append("start")
+        self.is_wanted = True  # as the protocol says: `start` wants it
         if self.on_start:
             self.on_start()
 

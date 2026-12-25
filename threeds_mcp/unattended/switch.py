@@ -5,10 +5,14 @@ Who asks, may they, ``controlcmd.on`` or ``off`` as they are, then keep who swit
 ``on`` and ``off`` exists there and only there. Three small files in the state folder, all 0600:
 ``switch-agents.json`` (the setting) and ``switch-last.json`` (the last switch and the last refused click), both
 replaced whole, and ``switch.lock``.
+
+A person's ``off`` never waits for that lock and is never refused because of it. So that a running ``on`` hears of it,
+every person's ``off`` also replaces ``switch-off.json``, which ``on`` compares with what it read before it began.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -26,13 +30,16 @@ from threeds_mcp.unattended.caller import Caller
 
 AGENTS_FILE = "switch-agents.json"
 LAST_FILE = "switch-last.json"
-SWITCH_LOCK = "switch.lock"  # held for the whole of one switch
+OFF_FILE = "switch-off.json"
+SWITCH_LOCK = "switch.lock"  # held for the whole of one switch, but never waited for by a person's `off`
+PERSON_OFF_TAKE_S = 0.1  # enough to get past another's look at the lock
 MAX_BYTES = 4096
 MAX_KEPT_LINES = 6  # of a refused click
 FORBIDDEN = (
     "agents may not use this switch; a person allows it in the menu bar or with 3ds-mcp unattended agents allow"
 )
 BUSY = "a switch is already running"
+NOT_ANSWERING_PLAY = "the keeper does not answer, so it is not known whether something plays; an agent may not switch it off"
 
 
 @dataclass(frozen=True)
@@ -110,6 +117,21 @@ def set_agents(allowed: bool) -> None:
     _replace_file(AGENTS_FILE, {"v": 1, "agents": "allowed" if allowed else "forbidden"})
 
 
+# --- a person's off --------------------------------------------------------------
+
+
+def _note_off() -> None:
+    with contextlib.suppress(OSError):  # without the folder no `on` can be running
+        _replace_file(OFF_FILE, {"v": 1, "at": time.time_ns()})
+
+
+def _off_note() -> dict[str, Any] | None:
+    try:
+        return _read_object(OFF_FILE)
+    except (OSError, ValueError):
+        return None
+
+
 # --- who switched last -----------------------------------------------------------
 
 
@@ -135,10 +157,27 @@ def last_switch() -> dict[str, Any]:
     return {"last": last, "refused": refused}
 
 
-def _keep(on: bool, caller: Caller, folder: str, changed: bool, code: int, lines: tuple[str, ...]) -> None:
-    """Keep who switched when the state changed, and a menu's refused click; any switch clears the older refusal."""
+def folder_here() -> str:
+    """The name of the folder this process works in; "" when it cannot be had (it may have been removed)."""
+    try:
+        return Path.cwd().name
+    except OSError:
+        return ""
+
+
+def keep_refused(on: bool, line: str) -> None:
+    """Keep ``line`` as the menu's refused click, for a click that reached no switch. Never raises ``OSError``."""
+    with contextlib.suppress(OSError):
+        _keep(on, Caller.MENU, "", False, 1, (line,), time.time())
+
+
+def _keep(on: bool, caller: Caller, folder: str, changed: bool, code: int, lines: tuple[str, ...],
+          began: float) -> None:  # fmt: skip
+    """Keep who switched when the state changed, and a menu's refused click; any switch clears a refusal that is older
+    than its own start at ``began``."""
     before = last_switch()
-    value: dict[str, Any] = {"last": before["last"], "refused": None}
+    newer = before["refused"] if before["refused"] and before["refused"]["at"] > began else None
+    value: dict[str, Any] = {"last": before["last"], "refused": newer}
     if changed:
         name = Path(folder).name if caller is Caller.AGENT else ""
         value["last"] = {"on": on, "by": caller.value, "at": time.time(), "folder": clean_text(name)}
@@ -152,10 +191,11 @@ def _keep(on: bool, caller: Caller, folder: str, changed: bool, code: int, lines
 
 
 def status_fields(parts: controlcmd.Parts | None = None) -> dict[str, Any]:
-    """``{"agents","wanted","last"}``, and ``agents_problem`` when the setting file is broken. Local files only."""
+    """``{"agents","wanted","switching","last"}``, and ``agents_problem`` when the setting file is broken. Local files only."""
     parts = controlcmd.Parts() if parts is None else parts
     allowed, problem = agents_setting()
-    fields = {"agents": "allowed" if allowed else "forbidden", "wanted": parts.wanted(), "last": last_switch()["last"]}
+    fields = {"agents": "allowed" if allowed else "forbidden", "wanted": parts.wanted(),
+              "switching": windowlock.taken(state_dir() / SWITCH_LOCK), "last": last_switch()["last"]}  # fmt: skip
     if problem:
         fields["agents_problem"] = problem
     return fields
@@ -181,11 +221,13 @@ class _Out(io.StringIO):
             self.tee.flush()
 
 
-def _playing_line(parts: controlcmd.Parts) -> str:
-    """Which consoles the keeper plays on and what each did last, as one line; "" when it plays nothing."""
-    answer = parts.ask(Path(guard_socket_path()))
+def _agent_may_not_stop(answer: controlcmd.Answer | None) -> str:
+    """Why an agent may not stop the keeper that gave ``answer`` (None: none): which consoles it plays on and what each
+    did last, or that this is not known. "" when it may."""
     if answer is None or not answer.is_keeper:
-        return ""
+        window = answer is not None and answer.is_window  # the keeper steps aside for a window: it plays nothing
+        silent = not window and windowlock.held(controlcmd.keeper_lock(Path(guard_socket_path())))
+        return NOT_ANSWERING_PLAY if silent else ""
     ids = answer.reply.get("ids", {})
     actions = answer.reply.get("last_actions", [])  # of all consoles together, "<id>: " in front when there are several
     notes = []
@@ -210,36 +252,66 @@ def switch(on: bool, caller: Caller, parts: controlcmd.Parts | None = None, *, f
     (never pass stdout where it belongs to a protocol). ``folder`` is where an agent works."""
     parts = controlcmd.Parts() if parts is None else parts
     out = _Out(tee)
+    began = time.time()
     if caller is Caller.AGENT and not agents_setting()[0]:
         return _early(out, "forbidden", FORBIDDEN)
     if caller is Caller.AGENT and not on:
-        line = _playing_line(parts)
+        line = _agent_may_not_stop(parts.ask(Path(guard_socket_path())))
         if line:
             return _early(out, "playing", line)
+    person_off = not on and caller is not Caller.AGENT
+    off_before = _off_note()  # before the lock: an `off` that then finds it held writes after this
+    fd, refusal = None, None
     try:
         state_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = windowlock.take(state_dir() / SWITCH_LOCK)
+        fd = windowlock.take(state_dir() / SWITCH_LOCK, PERSON_OFF_TAKE_S if person_off else windowlock.TAKE_S)
     except BlockingIOError:
-        return _early(out, "busy", BUSY)
+        refusal = ("busy", BUSY)
     except OSError as exc:
-        return _early(out, "refused", f"{SWITCH_LOCK} cannot be taken (error {exc.errno}); nothing was switched")
+        refusal = ("refused", f"{SWITCH_LOCK} cannot be taken (error {exc.errno}); nothing was switched")
+    if person_off:
+        _note_off()  # after the try for the lock, whatever came of it
+    elif refusal is not None:
+        if caller is Caller.MENU and refusal[0] != "busy":
+            keep_refused(on, refusal[1])
+        return _early(out, *refusal)
+    held: list[str] = []
+
+    def may_stop(answer: controlcmd.Answer | None) -> str:
+        line = _agent_may_not_stop(answer)
+        if line:
+            held.append(line)
+        return line
+
+    def may_start() -> str:
+        return FORBIDDEN if caller is Caller.AGENT and not agents_setting()[0] else ""
+
+    parts = replace(parts, out=out, may_start=may_start, called_off=lambda: _off_note() != off_before)
+    if caller is Caller.AGENT:
+        parts = replace(parts, may_stop=may_stop)
     try:
-        return _switch_locked(on, caller, replace(parts, out=out), folder, out)
+        code, changed = _run(on, parts)
+        try:
+            _keep(on, caller, folder, changed, code, tuple(out.getvalue().splitlines()), began)
+        except OSError as exc:  # the switch itself is done: say so, do not undo its result
+            parts.say(f"who switched could not be kept (error {exc.errno})")
     finally:
-        windowlock.release(fd)
+        if fd is not None:
+            windowlock.release(fd)
+    lines = tuple(out.getvalue().splitlines())
+    why = "" if code == 0 else "playing" if held else "forbidden" if FORBIDDEN in lines else "refused"
+    return Result(code, lines, why)
 
 
-def _switch_locked(on: bool, caller: Caller, parts: controlcmd.Parts, folder: str, out: _Out) -> Result:
-    """``on`` or ``off`` and what is kept of it, with ``switch.lock`` held."""
+def _run(on: bool, parts: controlcmd.Parts) -> tuple[int, bool]:
+    """``on`` or ``off``: its exit code, and whether it changed what there is."""
     sock = Path(guard_socket_path())
     answer = parts.ask(sock)  # before: what there is to change
     ran = answer is not None and answer.is_keeper
     if not on:
         ran = ran or windowlock.held(controlcmd.keeper_lock(sock)) or parts.wanted()
+    wanted = parts.wanted()
     code = controlcmd.on(parts) if on else controlcmd.off(parts)
-    changed = code == 0 and (not ran if on else ran)
-    try:
-        _keep(on, caller, folder, changed, code, tuple(out.getvalue().splitlines()))
-    except OSError as exc:  # the switch itself is done: say so, do not undo its result
-        parts.say(f"who switched could not be kept (error {exc.errno})")
-    return Result(code, tuple(out.getvalue().splitlines()), "refused" if code else "")
+    if on:  # also an `on` that gave up leaves the keeper wanted
+        return code, (code == 0 and not ran) or (not wanted and parts.wanted())
+    return code, (code == 0 and ran) or (wanted and not parts.wanted())  # also an `off` that got as far as `unwant`

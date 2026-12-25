@@ -41,7 +41,7 @@ OTHER = controlcmd.Answer({"ok": False}, 4244)
 # ---- 8: the states of the table --------------------------------------------------
 
 STATES = [  # name, facts, state, shape, first line, tick, the click's word
-    ("switching", {"switching": True}, 1, "busy", "Switching.", False, None),
+    ("switching", {"switching": True}, 1, "busy", "Switching.", False, "off"),
     ("off", {}, 2, "off", "Off.", False, "on"),
     ("off, window", {"answer": WINDOW}, 3, "off", "Off. A guard window is open.", False, "on"),
     ("wanted, not running", {"wanted": True, "refusal": "expired"}, 4, "needs", "Switched on, but not running.",
@@ -407,3 +407,19 @@ def test_main_runs_on_the_parent_it_started_under(monkeypatch):
     assert watch.main() == 0
     assert seen["parent"] == os.getppid()
     assert [seen["code_changed"](), seen["code_changed"]()] == [False, True]
+
+
+def test_reader_a_lock_that_cannot_be_opened_is_no_switch(monkeypatch):
+    """Red when the menu says "Switching." for ever and `off` cannot be clicked."""
+    (state_dir() / switch.SWITCH_LOCK).mkdir()
+    world = World(monkeypatch)
+    world.run(2)
+    assert world.shapes() == [(0.0, "off")]
+
+
+def test_reader_a_refused_setting_click_goes_with_the_setting(monkeypatch):
+    """Red when "not written" stays up after the setting was changed."""
+    world = World(monkeypatch)
+    world.at = {2.0: keep_click, 4.0: lambda: switch.set_agents(False)}
+    world.run(12)
+    assert [shape for _, shape in world.shapes()] == ["off", "needs", "off"]

@@ -95,11 +95,15 @@ def _refusal(parts: Parts) -> str:
     named = [name for name in PATH_VARIABLES if name in parts.env]
     if named:
         return f"unset {', '.join(named)} first: the app looks only in the usual folders"
+    return ""
+
+
+def _find_compiler(parts: Parts) -> None:
+    """Raises ``BuildError`` with the hint when there is no Swift compiler."""
     try:
         _tool(parts, "xcrun", [XCRUN, "--find", "swiftc"])
-    except BuildError:
-        return NO_COMPILER
-    return ""
+    except BuildError as exc:
+        raise BuildError(NO_COMPILER) from exc
 
 
 def _built_sha() -> str | None:
@@ -144,12 +148,12 @@ def _info_plist() -> bytes:
 
 def _running(parts: Parts) -> list[int]:
     """The process numbers of the copies whose program path is exactly the installed app's."""
-    table = _tool(parts, "ps", [PS, "-axo", "pid=,comm="]).decode("utf-8", "replace")
-    wanted = str(menubar.app_exe())
+    env = {**parts.env, **menubar.PS_LOCALE}
+    table = _tool(parts, "ps", [PS, "-axo", "pid=,comm="], env=env).decode("utf-8", "replace")
     found = []
     for line in table.splitlines():
         fields = line.split(maxsplit=1)  # the path holds spaces
-        if len(fields) == 2 and fields[0].isdigit() and fields[1].rstrip() == wanted:
+        if len(fields) == 2 and fields[0].isdigit() and menubar.is_app(fields[1].rstrip()):
             found.append(int(fields[0]))
     return found
 
@@ -203,8 +207,8 @@ def _build(parts: Parts) -> None:
 
 
 def main(parts: Parts | None = None) -> int:
-    """Build the app when its source changed, record where the program is, and open it. 0: opened; 1: not, and the
-    printed line says why."""
+    """Build the app when its source changed, record where the program is, end a running copy and open it. 0: opened;
+    1: not, and the printed line says why. A compiler is needed only when there is something to build."""
     parts = Parts() if parts is None else parts
     why = _refusal(parts)
     if why:
@@ -215,10 +219,14 @@ def main(parts: Parts | None = None) -> int:
         parts.say(f"{menubar.source_file().name} is missing from this installation")
         return 1
     try:
-        if _built_sha() != sha:
+        build = _built_sha() != sha
+        if build:
+            _find_compiler(parts)
             parts.say("building the menu bar icon")
             _build(parts)
         _write_config(parts, sha)
+        if not build:  # a copy that hangs would only be brought up again by `open`
+            _end_running(parts)
         env = {name: parts.env[name] for name in OPEN_VARIABLES if name in parts.env}
         _tool(parts, "open", [OPEN, str(menubar.app_dir())], env=env)
     except BuildError as exc:
