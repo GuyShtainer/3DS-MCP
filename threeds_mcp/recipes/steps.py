@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
-from threeds_mcp.appprobe.request import encode_override_fields
+from threeds_mcp.appprobe.request import encode_override_values
 from threeds_mcp.buttons import is_button
 from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.gdb.client import CLEANUP_BOUND_S
@@ -386,11 +386,11 @@ def _say(value: Any) -> str:
 
 
 def _override_values(value: Any) -> dict[str, Any]:
-    """``override``'s ``values``: the tool's own table and range check (``encode_override_fields``), run at parse time."""
+    """``override``'s ``values``: the tool's own table and range check (``encode_override_values``), run at parse time."""
     if type(value) is not dict:
         raise ParamError("must be a table of override values")
     try:
-        encode_override_fields(value)
+        encode_override_values(value)
     except ValueError as exc:
         raise ParamError(str(exc)) from exc
     return dict(value)

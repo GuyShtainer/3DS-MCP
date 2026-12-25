@@ -48,6 +48,7 @@ from threeds_mcp.appprobe.request import (
     CMD_RECORD,
     CMD_RESET,
     CMD_SCRIPT,
+    CMD_SENSE,
     CMD_SOUND,
     CMD_STATE,
     MIN_MINOR,
@@ -60,7 +61,9 @@ from threeds_mcp.appprobe.request import (
     RESULT_TOO_BIG,
     check_record,
     check_script,
-    encode_override_fields,
+    encode_override_values,
+    OVERRIDE_KEYS,
+    SENSE_KEYS,
     pack_sound_arg,
     parse_hush_payload,
     parse_idle_payload,
@@ -112,8 +115,9 @@ MAX_LOG_LINES = 2000
 HUSH_EPS_S = 1.0  # scheduling slack in the precautionary window
 U32 = 1 << 32
 CMD_NAME = {CMD_IDLE: "idle", CMD_OVERRIDE: "override", CMD_OVERRIDE_CLEAR: "override_clear", CMD_SCRIPT: "script", CMD_RECORD: "record",
-            CMD_DUMP_FRAMES: "dump_frames", CMD_DUMP_TOUCHES: "dump_touches", CMD_HASH_SCREENS: "hash_screens", CMD_SOUND: "sound"}
-INPUT_CMDS = frozenset({CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD})  # the ones that carry the run tag INPUTS_OVERRIDDEN
+            CMD_DUMP_FRAMES: "dump_frames", CMD_DUMP_TOUCHES: "dump_touches", CMD_HASH_SCREENS: "hash_screens", CMD_SOUND: "sound", CMD_SENSE: "sense"}
+INPUT_CMDS = frozenset({CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD, CMD_SENSE})  # the ones that carry the run tag INPUTS_OVERRIDDEN
+SENSE_NOTE = "the app was told; the console did not sleep"
 SWEEP_TMPS_MAX = 4  # mirrors ``sweep_tmps(c, 4)`` in the core's ``answer()`` (pinned by tests/test_hostprobe_core.py)
 
 
@@ -737,7 +741,7 @@ class ProbeService:
         if ctx.state.clock_fault:
             raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no {CMD_NAME[cmd]} was requested")
         if cmd in INPUT_CMDS:
-            if cmd in (CMD_OVERRIDE, CMD_SCRIPT):
+            if cmd in (CMD_OVERRIDE, CMD_SCRIPT, CMD_SENSE):
                 self._ovr_set.add(manifest.name)  # B1: n3ds_run_end names it while it is on, whether or not the answer comes
             self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": CMD_NAME[cmd]})  # before the send: a lost answer may still have applied it
         try:
@@ -781,7 +785,7 @@ class ProbeService:
             raise
 
     def _override_status(self, answer: Answer, what: str) -> tuple[int, int]:
-        """(status, value) of a cmd 6 to 9 answer; a non-OK status is the matching FAILED (the request was sent)."""
+        """(status, value) of a cmd 6 to 9 or 14 answer; a non-OK status is the matching FAILED (the request was sent)."""
         try:
             payload = parse_override_payload(answer.response.payload)
         except ProbeDecodeError as exc:
@@ -790,6 +794,11 @@ class ProbeService:
         if status == 0:
             return status, value
         word = payload.status_name
+        if word == "UNSUPPORTED" and what == "sense":
+            raise ProbeFailed(
+                Reason.PROBE_ABI, "the app answered UNSUPPORTED to sense: it was built without MCPPROBE_SENSES, or lid \"sleep\" was asked "
+                "and it has more APT hooks than the helper's copy holds"
+            )  # fmt: skip
         if word == "UNSUPPORTED":
             raise ProbeFailed(Reason.PROBE_ABI, f"the app answered UNSUPPORTED to {what}: it was built without the override, script or record buffer")
         if word == "BUSY":
@@ -800,18 +809,42 @@ class ProbeService:
 
     @_scoped
     async def override(self, app: str, effect: Effect, values: dict[str, Any]) -> dict[str, Any]:
-        """cmd 6: set the overrides named in ``values`` (accel, gyro, slider, volume, language, region, time_offset_ms); the ones
-        not named keep what they had. REFUSED ``bad_argument`` for a value out of range, before anything is sent."""
-        fields = self.override_fields(values)
-        _ctx, answer = await self._send(app, effect, CMD_OVERRIDE, fields=fields)
-        _status, mask = self._override_result(answer, "override")
-        return {"overrides": sorted(values), "active_mask": mask, "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+        """cmd 6 for accel, gyro, slider, volume, language, region and time_offset_ms (the ones not named keep what they had) and
+        cmd 14 for lid, lid_seconds and headset; with both, cmd 6 goes first and an app too old for cmd 14 gets neither.
+        REFUSED ``bad_argument`` for a value out of range, before anything is sent."""
+        fields, sense = self.override_values(values)
+        tags = [Tag.INPUTS_OVERRIDDEN.value]
+        mask = 0
+        if fields is not None:
+            need = MIN_MINOR[CMD_SENSE] if sense is not None else None  # REFUSED probe_abi before the first half is sent
+            _ctx, answer = await self._send(app, effect, CMD_OVERRIDE, need=need, fields=fields)
+            _status, mask = self._override_result(answer, "override")
+        if sense is not None:
+            try:
+                _ctx, answer = await self._send(app, effect, CMD_SENSE, arg=sense)
+                _status, mask = self._override_result(answer, "sense")
+            except (ProbeFailed, Refused, Unknown) as exc:
+                if fields is None:
+                    raise
+                on = ", ".join(sorted(k for k in values if k in OVERRIDE_KEYS))
+                rest = ", ".join(sorted(k for k in values if k in SENSE_KEYS))
+                text = (
+                    f"{exc.text}. The first part IS on: {on} (active_mask {mask:#x}); the {rest} part has no OK answer; "
+                    "n3ds_probe_override_clear drops what is on"
+                )
+                if isinstance(exc, Unknown):
+                    raise Unknown(exc.reason, text) from exc
+                raise ProbeFailed(exc.reason, text, **{**getattr(exc, "data", {}), "tags": tags}) from exc
+        data: dict[str, Any] = {"overrides": sorted(values), "active_mask": mask, "tags": tags}
+        if sense is not None:
+            data["note"] = SENSE_NOTE
+        return data
 
     @staticmethod
-    def override_fields(values: dict[str, Any]) -> bytes:
-        """The field block of ``values``; REFUSED ``bad_argument`` when a value is out of range. No packet."""
+    def override_values(values: dict[str, Any]) -> tuple[bytes | None, int | None]:
+        """(cmd 6's field block, cmd 14's argument) of ``values``; REFUSED ``bad_argument`` when a value is wrong. No packet."""
         try:
-            return encode_override_fields(values)
+            return encode_override_values(values)
         except ValueError as exc:
             raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
 
@@ -1195,7 +1228,7 @@ def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...]
     return tuple(min(1000, round(1000 * t / window)) for t in counters.idle_ticks)
 
 
-SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6)
+SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6, lid 0x100, headset 0x200)
 
 
 def overrides_active(counters: Counters) -> int | None:

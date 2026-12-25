@@ -22,10 +22,11 @@ CMD_HELLO, CMD_STATE, CMD_FRAME, CMD_HUSH, CMD_RESET, CMD_IDLE = range(6)  # idl
 CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD = range(6, 10)  # ABI 1.2 only (K9b)
 CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, CMD_HASH_SCREENS = range(10, 13)  # ABI 1.3 only (K9c)
 CMD_SOUND = 13  # ABI 1.4 only (mcp-336): the sound tap
+CMD_SENSE = 14  # ABI 1.5 only: lid, sleep and headset as the app sees them
 CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle", 6: "override", 7: "override_clear",
-             8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens", 13: "sound"}
+             8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens", 13: "sound", 14: "sense"}
 MIN_MINOR = {CMD_IDLE: 1, CMD_OVERRIDE: 2, CMD_OVERRIDE_CLEAR: 2, CMD_SCRIPT: 2, CMD_RECORD: 2,
-             CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3, CMD_SOUND: 4}  # the ABI minor a command needs
+             CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3, CMD_SOUND: 4, CMD_SENSE: 5}  # the ABI minor a command needs
 FIELD_OFF, FIELD_BYTES = 0x18, 28  # cmd 6's field block: bytes 0x18-0x33 (0x34-0x3B stay zero)
 RING_MAX_LAST = 4096  # the wire's bound on ``arg`` of cmd 10 and 11
 SCRIPT_MAX_FRAMES, RECORD_MAX_FRAMES = 36000, 36000  # the wire's bound on ``arg`` of cmd 8 and 9
@@ -47,6 +48,42 @@ def pack_sound_arg(seconds: int, mode: str | int = "mono") -> int:
         raise ValueError("sound seconds is 0 (stop) or 1..600")
     return (code << 16) | seconds
 
+# cmd 14's argument word, the same bits as core/mcpprobe_sense.h
+SENSE_LID = {"closed": 1, "sleep": 2, "open": 3}  # bits 0-1 (0: leave)
+SENSE_HEADSET = {"out": 1, "in": 2}  # bits 2-3 (0: leave)
+SENSE_MAX_S, SENSE_DEFAULT_S = 120, 10  # bits 8-15: the seconds a closed lid lasts
+SENSE_KEYS = ("lid", "lid_seconds", "headset")
+
+
+def sense_arg_ok(arg: int) -> bool:
+    """The app's accept rule for cmd 14: something to change, seconds only with a closed lid, no unknown bit."""
+    lid, headset, seconds = arg & 3, (arg >> 2) & 3, (arg >> 8) & 0xFF
+    if arg & ~0xFF0F or headset > 2 or not (lid or headset):
+        return False
+    return 1 <= seconds <= SENSE_MAX_S if lid in (1, 2) else seconds == 0
+
+
+def pack_sense_arg(values: dict[str, object]) -> int:
+    """The ``arg`` of cmd 14 from the keys of :data:`SENSE_KEYS`. Raises ``ValueError``."""
+    lid, headset = 0, 0
+    for name, table in (("lid", SENSE_LID), ("headset", SENSE_HEADSET)):
+        if name in values:
+            word = values[name]
+            if not isinstance(word, str) or word not in table:
+                raise ValueError(f"{name} is one of {', '.join(table)}")
+            if name == "lid":
+                lid = table[word]
+            else:
+                headset = table[word]
+    closed = lid in (SENSE_LID["closed"], SENSE_LID["sleep"])
+    if "lid_seconds" in values and not closed:
+        raise ValueError('lid_seconds goes with lid "closed" or "sleep"')
+    seconds = _int_in("lid_seconds", values.get("lid_seconds", SENSE_DEFAULT_S), 1, SENSE_MAX_S) if closed else 0
+    if not (lid or headset):
+        raise ValueError("name a lid or a headset state")
+    return lid | (headset << 2) | (seconds << 8)
+
+
 # The result codes a good answer may carry, per command (4.8). Anything else is a bad answer.
 ALLOWED_RESULTS = {
     CMD_HELLO: frozenset({RESULT_OK}),
@@ -63,6 +100,7 @@ ALLOWED_RESULTS = {
     CMD_DUMP_TOUCHES: frozenset({RESULT_OK}),
     CMD_HASH_SCREENS: frozenset({RESULT_OK}),
     CMD_SOUND: frozenset({RESULT_OK}),
+    CMD_SENSE: frozenset({RESULT_OK}),
 }
 
 
@@ -115,8 +153,11 @@ def validate_request(r: Request) -> None:
     elif r.cmd == CMD_SOUND:
         if r.arg & 0xFFFC0000 or (r.arg >> 16) == 3 or (r.arg & 0xFFFF) > SOUND_MAX_S:
             raise ValueError("sound arg is seconds 0..600 in bits 0-15 and a mode 0..2 in bits 16-17")
+    elif r.cmd == CMD_SENSE:
+        if not sense_arg_ok(r.arg):
+            raise ValueError("sense arg is a lid in bits 0-1, a headset in bits 2-3 and, for a closed lid, seconds 1..120 in bits 8-15")
     elif r.arg:
-        raise ValueError("arg is 0 except for hush, idle, script, record, dump, hash_screens and sound")
+        raise ValueError("arg is 0 except for hush, idle, script, record, dump, hash_screens, sound and sense")
     if r.cmd == CMD_OVERRIDE:
         if len(r.fields) != FIELD_BYTES:
             raise ValueError(f"override carries {FIELD_BYTES} field bytes")
@@ -411,10 +452,23 @@ def encode_override_fields(values: dict[str, object]) -> bytes:
     return bytes(buf)
 
 
+def encode_override_values(values: dict[str, object]) -> tuple[bytes | None, int | None]:
+    """``n3ds_probe_override``'s ``values`` as what goes on the wire: the field block of cmd 6 (:data:`OVERRIDE_KEYS`, None when
+    none is named) and the argument of cmd 14 (:data:`SENSE_KEYS`, None likewise). Raises ``ValueError``."""
+    if not isinstance(values, dict) or not values:
+        raise ValueError("values must be a non-empty object")
+    unknown = sorted(set(values) - set(OVERRIDE_KEYS) - set(SENSE_KEYS))
+    if unknown:
+        raise ValueError(f"unknown override {', '.join(map(str, unknown))}; the keys are {', '.join(OVERRIDE_KEYS + SENSE_KEYS)}")
+    old = {k: v for k, v in values.items() if k in OVERRIDE_KEYS}
+    new = {k: v for k, v in values.items() if k in SENSE_KEYS}
+    return (encode_override_fields(old) if old else None), (pack_sense_arg(new) if new else None)
+
+
 @dataclass(frozen=True)
 class OverridePayload:
     status: int
-    value: int  # cmd 6: the new mask; 7: the mask that was active; 8: the frames; 9: the frames (the buffer's size when refused)
+    value: int  # cmd 6: the new mask; 7: the mask that was active; 14: the mask; 8: the frames; 9: the frames (the buffer's size when refused)
 
     @property
     def status_name(self) -> str:
@@ -422,7 +476,7 @@ class OverridePayload:
 
 
 def parse_override_payload(payload: bytes) -> OverridePayload:
-    """The 8-byte answer of cmds 6 to 9: ``{u32 status; u32 value}``."""
+    """The 8-byte answer of cmds 6 to 9 and 14: ``{u32 status; u32 value}``."""
     if len(payload) != 8:
         raise _bad_answer(f"override payload is {len(payload)} bytes, expected 8")
     return OverridePayload(*struct.unpack("<II", payload))

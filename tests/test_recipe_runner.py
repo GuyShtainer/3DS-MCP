@@ -522,3 +522,17 @@ async def test_a_hold_whose_sample_times_are_estimated_is_failed():
         pass
     got = out.records[-1]
     assert got.cls is ResultClass.FAILED and "estimated" in got.text, got.text
+
+
+def test_an_override_step_takes_the_lid_keys_and_a_typing_error_fails_at_check_time() -> None:
+    """ABI 1.5: ``lid`` parses; ``lids`` is an error when the recipe is read, before anything runs."""
+    from threeds_mcp.recipes.schema import RecipeError, parse_recipe
+
+    def recipe(values: str):
+        text = MINI + f'[[step]]\ndo = "override"\nvalues = {{ {values} }}\n[[finally]]\ndo = "override_clear"\n'
+        return parse_recipe("mini", text.encode())
+
+    step = recipe('lid = "sleep", lid_seconds = 10').steps[-1]
+    assert step.params["values"] == {"lid": "sleep", "lid_seconds": 10}
+    with pytest.raises(RecipeError, match="unknown override lids"):
+        recipe('lids = "sleep"')
