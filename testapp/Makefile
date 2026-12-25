@@ -162,8 +162,9 @@ ifneq ($(filter-out 0 1,$(MCPPROBE_STDOUT)),)
 $(error MCPPROBE_STDOUT must be 0 or 1)
 endif
 CFLAGS		+=	-DMCPPROBE_STDOUT=$(MCPPROBE_STDOUT)
-# NOHANDS-PLAN A1 and A2: the lid, sleep and headset the app sees, and a microphone fed from a file (131072 bytes hold 4 s)
-CFLAGS		+=	-DMCPPROBE_SENSES=1 -DMCPPROBE_MIC_FEED_BYTES=131072
+# NOHANDS-PLAN A1 and A2: the lid, sleep and headset the app sees, a microphone fed from a file (131072 bytes hold 4 s) and
+# a camera fed from one (192064 bytes hold a 400x240 RGB565 frame)
+CFLAGS		+=	-DMCPPROBE_SENSES=1 -DMCPPROBE_MIC_FEED_BYTES=131072 -DMCPPROBE_CAM_FEED_BYTES=192064
 CFLAGS		+=	-DTHREEDS_MCP_PROBE -include $(TOPDIR)/$(DEBUGPROBE)/include/mcpprobe.h
 endif
 
@@ -230,6 +231,8 @@ LDFLAGS	+=	$(foreach s,hidScanInput hidKeysHeld hidKeysDown hidKeysUp hidTouchRe
 LDFLAGS	+=	$(foreach s,PTMU_GetShellState aptHook aptUnhook aptMainLoop,-Wl,--wrap=$(s))
 LDFLAGS	+=	$(foreach s,micInit micExit MICU_StartSampling MICU_StopSampling MICU_IsSampling MICU_AdjustSampling \
 		micGetLastSampleOffset,-Wl,--wrap=$(s))
+LDFLAGS	+=	$(foreach s,CAMU_StartCapture CAMU_StopCapture CAMU_IsBusy CAMU_ClearBuffer CAMU_SetReceiving \
+		CAMU_IsFinishedReceiving CAMU_SetOutputFormat CAMU_SetSize CAMU_SetDetailSize CAMU_Activate,-Wl,--wrap=$(s))
 endif
 
 LIBS	:= -lctru -lm
