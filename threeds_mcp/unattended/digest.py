@@ -1,16 +1,56 @@
-"""Once a day the keeper says what it did (UNATTENDED-PLAN 4.3).
+"""Once a day the keeper says what it did (UNATTENDED-PLAN 4.3): counts per console, read from the evidence on disk.
 
-``note_park`` leaves the one record of a park that lasts: ``parked.json`` is removed when the park ends.
+``note_park`` leaves the one record of a park that lasts: ``parked.json`` is removed when the park ends. ``digest-sent.json``
+holds the last day that was said and the second its span ended; the keeper decides when (``Keeper.look_at_digest``). ``collect`` only reads
+and changes nothing. A source that cannot be read gives ``None`` (not known), never 0; a missing file is 0. The text names only
+console ids, counts, code words, proof row names and the days the policy has left: never an app, a title id, a path, an
+address or a latch's words.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
+import tempfile
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 
+from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
+from threeds_mcp.run.transcript import NORUN_FILE, TRANSCRIPT
+from threeds_mcp.server.latchlog import HistoryUnreadable, read_history
+from threeds_mcp.server.results import Reason, ResultClass
+from threeds_mcp.unattended import policy as pol
+from threeds_mcp.unattended.park import HAND_STEPS
+
 PARK_LOG = "park-log.jsonl"
+INSTALL_LOG = "unattended-installs.log"  # the name server/wiring.py gives it
+SENT_FILE = "digest-sent.json"
+MAX_TEXT = 600
+MAX_CODES = 3
+OTHERS = "others"  # an empty or unknown code, and every code after the first ``MAX_CODES``
+_REASON_CODES = frozenset(reason.value for reason in Reason)
+_STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
+class Stopped(Exception):
+    """The reader was told to stop between two files: there are no counts."""
+
+
+@dataclass(frozen=True)
+class Counts:
+    """What one console did in a span; ``None`` where the source could not be read. ``parks`` and ``refusals`` are
+    ``{code word: number}``."""
+
+    recoveries: int | None
+    parks: Mapping[str, int] | None
+    answers: int | None
+    refusals: Mapping[str, int] | None
 
 
 def note_park(folder: Path, reason: str, since: float) -> None:
@@ -35,4 +75,186 @@ def note_park(folder: Path, reason: str, since: float) -> None:
         os.close(fd)
 
 
-__all__ = ["PARK_LOG", "note_park"]
+def _lines(path: Path) -> Iterator[dict]:
+    """The objects of a JSON-lines file, one by one; a line that is not a JSON object is skipped, a missing file is empty.
+    Raises ``OSError`` when the file cannot be read; a link is not followed."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError("not a regular file")
+        for raw in handle:
+            try:
+                entry = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+                continue
+            if isinstance(entry, dict):
+                yield entry
+
+
+def read_sent(folder: Path) -> tuple[date, float] | None:
+    """``(day, until)`` of the last digest, or None when the file is missing, cannot be read or is damaged."""
+    try:
+        with closing(_lines(folder / SENT_FILE)) as lines:
+            entry = next(lines, {})
+        day, until = date.fromisoformat(entry["day"]), entry["until"]
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return (day, until) if isinstance(until, int | float) and math.isfinite(until) else None
+
+
+def write_sent(folder: Path, day: date, until: float) -> None:
+    """Replace the mark whole (a 0600 temp file, fsync, rename). Raises ``OSError``."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f"{SENT_FILE}.", suffix=".part", dir=folder)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"day": day.isoformat(), "until": until}) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, folder / SENT_FILE)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _within(value: object, since: float, until: float) -> bool:
+    return isinstance(value, int | float) and since <= value < until
+
+
+def _stamped(value: object) -> float | None:
+    """Epoch seconds of a ``YYYY-MM-DDTHH:MM:SSZ`` text, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, _STAMP).replace(tzinfo=UTC).timestamp()
+    except ValueError:
+        return None
+
+
+def _code(value: object, known: Mapping[str, object] | frozenset[str]) -> str:
+    """``value`` when it is one of the ``known`` code words, else ``OTHERS``: no other text of a file is ever passed on."""
+    return value if isinstance(value, str) and value in known else OTHERS
+
+
+def _recoveries(folder: Path, since: float, until: float) -> int | None:
+    try:
+        events = read_history(folder)
+    except HistoryUnreadable:
+        return None
+    return sum(1 for e in events if e.get("event") == "clear" and e.get("by") == "maint_recover" and _within(e.get("t"), since, until))
+
+
+def _parks(folder: Path, since: float, until: float) -> Mapping[str, int] | None:
+    try:
+        seen = {(e["t"], _code(e.get("reason"), HAND_STEPS)) for e in _lines(folder / PARK_LOG) if _within(e.get("t"), since, until)}
+    except OSError:
+        return None
+    return Counter(reason for _, reason in seen)
+
+
+def _answers(folder: Path, since: float, until: float) -> int | None:
+    try:
+        return sum(1 for e in _lines(folder / INSTALL_LOG) if _within(_stamped(e.get("time")), since, until))
+    except OSError:
+        return None
+
+
+def _transcripts(folder: Path) -> list[Path]:
+    """Every transcript of the console's runs, and the side log. A run folder that is a link is left out. Raises ``OSError``."""
+    runs = folder / "runs"
+    try:
+        if not stat.S_ISDIR(os.lstat(runs).st_mode):
+            raise OSError("runs is not a folder")
+    except FileNotFoundError:
+        return []
+    with os.scandir(runs) as entries:
+        return [Path(e.path) if e.name == NORUN_FILE else Path(e.path) / TRANSCRIPT
+                for e in entries if e.name == NORUN_FILE or e.is_dir(follow_symlinks=False)]
+
+
+def _refusals(folder: Path, since: float, until: float, stopped: Callable[[], bool]) -> Mapping[str, int] | None:
+    """REFUSED lines by reason code, of the files changed since ``since``."""
+    found: Counter[str] = Counter()
+    try:
+        for path in _transcripts(folder):
+            if stopped():
+                raise Stopped
+            try:
+                changed = os.lstat(path).st_mtime
+            except FileNotFoundError:
+                continue
+            if changed < since:
+                continue
+            found.update(_code(e.get("reason"), _REASON_CODES) for e in _lines(path)
+                         if e.get("class") == ResultClass.REFUSED.value and _within(_stamped(e.get("_t")), since, until))
+    except OSError:
+        return None
+    return found
+
+
+def collect(folder: Path, since: float, until: float, stopped: Callable[[], bool] = lambda: False) -> Counts:
+    """What the console of state folder ``folder`` did with ``since <= t < until`` (epoch seconds). Reads only.
+
+    ``stopped`` is asked between two files; when it says yes, ``Stopped`` is raised.
+    """
+    return Counts(_recoveries(folder, since, until), _parks(folder, since, until), _answers(folder, since, until),
+                  _refusals(folder, since, until, stopped))
+
+
+def running_build(folder: Path) -> int | None:
+    """The module build this Mac last saw on the console of ``folder`` (its update ledger), or None."""
+    try:
+        row = LedgerStore(folder).read().running
+    except (LedgerError, OSError, ValueError):
+        return None
+    return None if row is None else row.build
+
+
+def _number(count: int | None, one: str, many: str) -> str:
+    return f"{many} not known" if count is None else f"{count} {one if count == 1 else many}"
+
+
+def _coded(found: Mapping[str, int] | None, one: str, many: str) -> str:
+    """``14 refusals (needs_human 9, parked 5)``: the most frequent codes first, then ``others``."""
+    if not found:
+        return _number(None if found is None else 0, one, many)
+    total = sum(found.values())
+    named = sorted((code for code in found if code != OTHERS), key=lambda code: (-found[code], code))[:MAX_CODES]
+    parts = [(code, found[code]) for code in named]
+    rest = total - sum(number for _, number in parts)
+    if rest:
+        parts.append((OTHERS, rest))
+    codes = parts[0][0] if total == 1 else ", ".join(f"{code} {number}" for code, number in parts)
+    return f"{_number(total, one, many)} ({codes})"
+
+
+def _console(counts: Counts) -> str:
+    if (counts.recoveries, counts.answers, counts.parks, counts.refusals) == (0, 0, {}, {}):
+        return "nothing"
+    return ", ".join((_number(counts.recoveries, "recovery", "recoveries"), _coded(counts.parks, "park", "parks"),
+                      _number(counts.answers, "policy answer", "policy answers"), _coded(counts.refusals, "refusal", "refusals")))
+
+
+def text(day: date, per_console: Mapping[str, Counts], policy: pol.Policy, builds: Mapping[str, int | None]) -> str:
+    """The message of ``day``: a part per console, then the policy's end when it is near and the proof rows that passed
+    on another build than ``builds`` names (an unknown build says nothing). At most ``MAX_TEXT`` characters."""
+    parts = [f"{ident}: {_console(counts)}" for ident, counts in per_console.items()]
+    if pol.warns(policy, day):
+        days = pol.days_left(policy, day)
+        parts.append("policy ends today" if days == 0 else f"policy ends in {_number(days, 'day', 'days')}")
+    for ident in per_console:
+        build = builds.get(ident)
+        if build is None or ident not in policy.proofs.consoles:
+            continue
+        other = pol.proofs_on_other_build(policy, build)
+        if other:
+            parts.append(f"proof rows of another build on {ident}: {', '.join(other)}")
+    return f"3ds-mcp daily: {'; '.join(parts)}"[:MAX_TEXT]
+
+
+__all__ = ["INSTALL_LOG", "PARK_LOG", "SENT_FILE", "Counts", "Stopped", "collect", "note_park", "read_sent", "running_build",
+           "text", "write_sent"]
