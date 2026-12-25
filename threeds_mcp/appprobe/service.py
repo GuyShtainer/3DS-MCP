@@ -54,6 +54,12 @@ from threeds_mcp.appprobe.request import (
     FEED_KIND_SHIFT,
     FEED_M_MIC,
     FEED_MIC,
+    FEED_CAM,
+    FEED_M_CAM,
+    CAM_H,
+    CAM_W,
+    CAM_MIN_MINOR,
+    build_mic_file,
     FEED_HEADER_BYTES,
     MIC_RATE,
     CMD_SOUND,
@@ -98,6 +104,7 @@ from threeds_mcp.files.savecopy import write_new_file
 from threeds_mcp.files.service import _PROBE_NAMES, PROBE_DELETE_CAP_S, FilesFailed
 from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.screens.camfeed import CamSource
 from threeds_mcp.screens.mic import MicSource
 from threeds_mcp.screens.image import ImageError, Pixels, encode_png
 from threeds_mcp.server.facade import CalibrationFacade, Manifest, ManifestsFacade, ProcessInfo, RunFacade
@@ -259,9 +266,10 @@ class ProbeService:
 
     def __init__(
         self, *, files: Any, gdb: Any, manifests: ManifestsFacade, calibration: CalibrationFacade, run: RunFacade,
-        hush: HushWindows, timebase: Timebase | None = None, transport: FilesTransport | None = None, mic: MicSource | None = None,
+        hush: HushWindows, timebase: Timebase | None = None, transport: FilesTransport | None = None, mic: MicSource | None = None, cam: CamSource | None = None,
     ) -> None:  # fmt: skip
         self.mic = mic or MicSource(run)
+        self.cam = cam or CamSource(run)
         self.files, self.gdb, self.manifests, self.cal, self.run = files, gdb, manifests, calibration, run
         self.time = timebase or RealTime()
         self.hush_windows = hush
@@ -811,6 +819,12 @@ class ProbeService:
                 Reason.PROBE_ABI, "the app answered UNSUPPORTED to sense: it was built without MCPPROBE_SENSES, or lid \"sleep\" was asked "
                 "and it has more APT hooks than the helper's copy holds"
             )  # fmt: skip
+        if word == "UNSUPPORTED" and what == "camera feed":
+            raise ProbeFailed(Reason.PROBE_ABI, "the app answered UNSUPPORTED to the camera feed: it was built without MCPPROBE_CAM_FEED_BYTES")
+        if word == "RANGE" and what == "camera feed":
+            raise ProbeFailed(Reason.BAD_ARGUMENT, f"the app answered RANGE to the camera feed: its buffer holds {value} bytes", capacity_bytes=value)
+        if word == "BUSY" and what == "camera feed":
+            raise ProbeFailed(Reason.BUSY, "the app answered BUSY to the camera feed: it was still reading the earlier one; nothing is armed")
         if word == "UNSUPPORTED" and what == "feed":
             raise ProbeFailed(Reason.PROBE_ABI, "the app answered UNSUPPORTED to feed: it was built without MCPPROBE_MIC_FEED_BYTES")
         if word == "RANGE" and what == "feed":
@@ -828,10 +842,15 @@ class ProbeService:
     @_scoped
     async def override(self, app: str, effect: Effect, values: dict[str, Any]) -> dict[str, Any]:
         """cmd 6 for accel, gyro, slider, volume, language, region and time_offset_ms (the ones not named keep what they had),
-        cmd 14 for lid, lid_seconds and headset and cmd 15 for mic_file, in that order; an app too old for the last one gets
-        nothing. REFUSED ``bad_argument`` for a value out of range or a sound that cannot be converted, before anything is sent."""
-        fields, sense, mic_path = self.override_values(values)
+        cmd 14 for lid, lid_seconds and headset and cmd 15 for mic_file, then for camera_file, in that order; an app too old for a
+        later one gets nothing. REFUSED ``bad_argument`` for a value out of range, a file that cannot be converted or a picture
+        the route cannot take, before anything is sent. A sound longer than the route takes is cut, and the answer says so."""
+        fields, sense, mic_path, camera_path = self.override_values(values)
         sound = None if mic_path is None else await asyncio.to_thread(self.mic.load, mic_path)
+        picture = None if camera_path is None else await asyncio.to_thread(self.cam.load, camera_path)
+        if sound is not None or picture is not None:
+            self.check_hush(self.manifest_of(app))  # asking the route may look for it: nothing may go out while the app is hushed
+        sound, picture, cut = await self._fit_route(sound, picture)
         tags = [Tag.INPUTS_OVERRIDDEN.value]
         parts: list[tuple[int, list[str], dict[str, Any]]] = []
         if fields is not None:
@@ -840,12 +859,17 @@ class ProbeService:
             parts.append((CMD_SENSE, [k for k in values if k in SENSE_KEYS], {"arg": sense}))
         if sound is not None:
             parts.append((CMD_FEED, ["mic_file"], {"arg": FEED_MIC << FEED_KIND_SHIFT | len(sound), "upload": sound}))
-        need = max((MIN_MINOR[cmd] for cmd, _keys, _kw in parts[1:]), default=None)  # REFUSED probe_abi before the first part is sent
+        if picture is not None:
+            parts.append((CMD_FEED, ["camera_file"], {"arg": FEED_CAM << FEED_KIND_SHIFT | len(picture), "upload": picture}))
+        # REFUSED probe_abi before the first part is sent: the first request asks for the highest minor of them all
+        minors = [CAM_MIN_MINOR if keys == ["camera_file"] else MIN_MINOR[cmd] for cmd, keys, _kw in parts]
+        need = max(minors) if len(parts) > 1 or picture is not None else None
         mask, on = 0, []
         for cmd, keys, kwargs in parts:
+            what = "camera feed" if keys == ["camera_file"] else CMD_NAME[cmd]
             try:
                 _ctx, answer = await self._send(app, effect, cmd, need=need if not on else None, **kwargs)
-                _status, value = self._override_result(answer, CMD_NAME[cmd])
+                _status, value = self._override_result(answer, what)
             except (ProbeFailed, Refused, Unknown) as exc:
                 if not on:
                     raise
@@ -857,29 +881,62 @@ class ProbeService:
                     raise Unknown(exc.reason, text) from exc
                 raise ProbeFailed(exc.reason, text, **{**getattr(exc, "data", {}), "tags": tags}) from exc
             # cmd 6 and 14 answer the whole mask; cmd 15 answers the file's size, and its bit is the feed's own
-            mask = mask | FEED_M_MIC if cmd == CMD_FEED else value
+            if cmd == CMD_FEED:
+                mask |= FEED_M_CAM if what == "camera feed" else FEED_M_MIC
+            else:
+                mask = value
             on += keys
         data: dict[str, Any] = {"overrides": sorted(values), "active_mask": mask, "tags": tags}
         if sense is not None:
             data["note"] = SENSE_NOTE
         if sound is not None:
             data["mic_file"] = {"bytes": len(sound), "seconds": round((len(sound) - FEED_HEADER_BYTES) / 2 / MIC_RATE, 3)}
+            if cut:
+                data["mic_file"]["cut"] = (
+                    f"only the first {data['mic_file']['seconds']} s were kept: that is what one upload holds on the stock file route "
+                    "(the link route takes 4 s)"
+                )
+        if picture is not None:
+            data["camera_file"] = {"bytes": len(picture), "width": CAM_W, "height": CAM_H}
         return data
 
+    async def _fit_route(self, sound: bytes | None, picture: bytes | None) -> tuple[bytes | None, bytes | None, bool]:
+        """(``sound``, ``picture``, whether the sound was cut) as one upload of the route can hold them, asked before the hello. A
+        picture cannot be cut: REFUSED before anything is sent. A route that falls back to stock after this is REFUSED by the
+        files layer before it writes."""
+        if picture is not None:
+            room = await self.transport.upload_room("cam")
+            if room is not None and len(picture) > room:
+                raise Refused(
+                    Reason.BAD_ARGUMENT,
+                    f"camera_file needs {len(picture)} bytes in one upload and the stock file route takes {room} (half its transfer cap); "
+                    "the link route (the console's module) takes it whole; nothing was sent",
+                )
+        if sound is None:
+            return sound, picture, False
+        room = await self.transport.upload_room("mic")
+        if room is None or len(sound) <= room:
+            return sound, picture, False
+        keep = (room - FEED_HEADER_BYTES) // 2 * 2
+        if keep <= 0:
+            raise Refused(Reason.BAD_ARGUMENT, f"mic_file does not fit: one upload on this route takes {room} bytes; nothing was sent")
+        return build_mic_file(MIC_RATE, sound[FEED_HEADER_BYTES:FEED_HEADER_BYTES + keep]), picture, True
+
     @staticmethod
-    def override_values(values: dict[str, Any]) -> tuple[bytes | None, int | None, str | None]:
-        """(cmd 6's field block, cmd 14's argument, the ``mic_file`` path) of ``values``; REFUSED ``bad_argument`` when a value is
-        wrong. No packet, and the file is not read here."""
-        rest, mic_path = values, None
-        if isinstance(values, dict) and "mic_file" in values:
-            rest = {k: v for k, v in values.items() if k != "mic_file"}
-            mic_path = values["mic_file"]
-            if not isinstance(mic_path, str) or not mic_path:
-                raise Refused(Reason.BAD_ARGUMENT, "mic_file is the absolute path of a sound file")
-            if not rest:
-                return None, None, mic_path
+    def override_values(values: dict[str, Any]) -> tuple[bytes | None, int | None, str | None, str | None]:
+        """(cmd 6's field block, cmd 14's argument, the ``mic_file`` path, the ``camera_file`` path) of ``values``; REFUSED
+        ``bad_argument`` when a value is wrong. No packet, and the files are not read here."""
+        rest = dict(values) if isinstance(values, dict) else values
+        paths: list[str | None] = []
+        for key, what in (("mic_file", "a sound file"), ("camera_file", "a picture file")):
+            path = rest.pop(key, None) if isinstance(rest, dict) else None
+            if isinstance(values, dict) and key in values and (not isinstance(path, str) or not path):
+                raise Refused(Reason.BAD_ARGUMENT, f"{key} is the absolute path of {what}")
+            paths.append(path)
+        if not rest and any(paths):
+            return None, None, *paths
         try:
-            return (*encode_override_values(rest), mic_path)
+            return (*encode_override_values(rest), *paths)
         except ValueError as exc:
             raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
 
@@ -1264,7 +1321,7 @@ def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...]
 
 
 LID_SLEEP_ASKED = 0x40  # ovr_state: a closed lid with sleep is in force (MCPPROBE_OVR_ST_LID_SLEEP)
-SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6, lid 0x100, headset 0x200, a fed microphone 0x400)
+SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6, lid 0x100, headset 0x200, a fed microphone 0x400, a fed camera 0x800)
 
 
 def overrides_active(counters: Counters) -> int | None:

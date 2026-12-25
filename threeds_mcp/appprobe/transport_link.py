@@ -9,7 +9,7 @@ never replaces (``plat_fs_rename`` returns EXISTS before it calls ``FSUSER_Renam
 ``<name>.tmp`` with the link's ordinary write and are then renamed onto the final name. A rename that finds the name taken
 lost a race: a request is FAILED ``probe_write_race`` (never a silent overwrite), a marker is ``ProbeNameTaken`` (the same
 marker name is the same request CRC, so the marker the transport wanted exists). Only the names of PLAN 3.2/3.3 (``req-*.bin``,
-``scr-*.bin`` (an input script, up to ``PUT_NEW_SCRIPT_MAX_BYTES``) and ``go-*`` for writes, ``rsp-*.bin`` and ``boot.txt`` for reads) in the caller's own probe folder pass; the generic file tools still
+``scr-*.bin`` (an input script, up to ``PUT_NEW_SCRIPT_MAX_BYTES``), ``mic-*.bin``, ``cam-*.bin`` and ``go-*`` for writes, ``rsp-*.bin`` and ``boot.txt`` for reads) in the caller's own probe folder pass; the generic file tools still
 may only STAT there.
 """
 
@@ -339,6 +339,12 @@ class LinkProbeFiles:
         raise AssertionError("unreachable")  # noqa: EM101
 
     # ---- put_new ---------------------------------------------------------------------------------------
+    async def put_new_room(self, kind: str) -> int:
+        """``SdFiles.put_new_room`` of the route the next ``put_new`` takes: the link has no half-cap rule."""
+        if await self._on_link():
+            return PUT_NEW_LIMITS.get(kind, PUT_NEW_MAX_BYTES)
+        return int(await self.fallback.put_new_room(kind))
+
     async def put_new(
         self, path: str, data: bytes, *, time_cap_s: float, session: int, seq: int, proc8: str,
         on_sent: Callable[[], None] | None = None,
@@ -346,7 +352,7 @@ class LinkProbeFiles:
         """Create a request (``req-``) or marker (``go-``) file that does not exist yet, over the link (see the module text).
         ``on_sent`` runs immediately before the rename packet goes out (from a worker thread; it only sets a flag)."""
         canon = self._canon(path)
-        kind = self._name(canon, ("req", "go", "scr", "mic"), proc8=proc8, session=session, seq=seq)
+        kind = self._name(canon, ("req", "go", "scr", "mic", "cam"), proc8=proc8, session=session, seq=seq)
         biggest = PUT_NEW_LIMITS.get(kind, PUT_NEW_MAX_BYTES)
         if not data or len(data) > biggest:
             raise Refused(Reason.BAD_ARGUMENT, f"put_new takes 1 to {biggest} bytes, got {len(data)}")

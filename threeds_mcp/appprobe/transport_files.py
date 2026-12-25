@@ -39,6 +39,9 @@ from threeds_mcp.appprobe.request import (
     request_name,
     response_name,
     mic_name,
+    cam_name,
+    FEED_CAM,
+    FEED_KIND_SHIFT,
     script_name,
 )
 from threeds_mcp.files.service import FilesFailed, ProbeNameTaken
@@ -206,7 +209,12 @@ class _Marker:
     record_error: RecordError | None = None  # the transcript line of the marker's put_new failed (re-raised after the verdict)
 
 
-UPLOAD_NAMES = {CMD_SCRIPT: script_name, CMD_FEED: mic_name}  # the file a request of this command names
+def upload_name(cmd: int, arg: int, session: int, seq: int) -> str:
+    """The name of the file a ``script`` or ``feed`` request names; a feed's kind is in its argument."""
+    if cmd == CMD_SCRIPT:
+        return script_name(session, seq)
+    assert cmd == CMD_FEED, cmd  # noqa: S101 - no other command carries a file
+    return (cam_name if arg >> FEED_KIND_SHIFT == FEED_CAM else mic_name)(session, seq)
 
 NO_ANSWER_TEXT = {
     "hello": "no answer to the hello",
@@ -284,7 +292,7 @@ class FilesTransport:
         expected end is FAILED ``PROBE_NO_ANSWER``; an answer would be a defect of the app (H10, H12).
 
         ``fields`` is cmd 6's 28-byte block. ``upload`` is the file a request names (a ``script``'s ``scr-<s>-<q>.bin``, a
-        ``feed``'s ``mic-<s>-<q>.bin``): it is put BEFORE the request (inert until the marker, like the request), so a request never names a file that is not there.
+        ``feed``'s ``mic-<s>-<q>.bin`` or ``cam-<s>-<q>.bin``): it is put BEFORE the request (inert until the marker, like the request), so a request never names a file that is not there.
 
         ``tidy`` (a ``state`` answer only: status, log, counters without a reset) deletes up to two finished uploaded files of
         this process AFTER the answer is built (SDL-A3, plan A.3 S3): see :meth:`_tidy`. It never changes the call's result."""
@@ -308,7 +316,7 @@ class FilesTransport:
                                  arg=arg, screen=screen, eye=eye, fields=fields)  # fmt: skip
         if cmd == CMD_RECORD:
             self._ask_fence(link, session, seq)  # before any packet of this request: the ``rec-`` the app will write is then ours to delete (SDL-A5)
-        sent = None if upload is None else UPLOAD_NAMES[cmd](session, seq)
+        sent = None if upload is None else upload_name(cmd, arg, session, seq)
         if upload is not None:
             await self._put_upload(link, sent, upload, session, seq, timing)
         try:
@@ -362,6 +370,11 @@ class FilesTransport:
         if tidy and cmd == CMD_STATE and not hostile:
             await self._tidy(link, effect, current_seq=seq)
         return answer
+
+    async def upload_room(self, kind: str) -> int | None:
+        """The most one uploaded ``kind`` file may hold on the route the next upload takes; None when the files layer does not say."""
+        room = getattr(self.files, "put_new_room", None)
+        return None if room is None else int(await room(kind))
 
     # ---- the tidy of finished scr- files (SDL-A3, plan A.3 S3) -----------------------------------------------------
     def _carry(self, link: AppLink, name: str | None, session: int, seq: int) -> None:
