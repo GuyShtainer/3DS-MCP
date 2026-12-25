@@ -21,13 +21,13 @@ def lock_path(sock_path: Path) -> Path:
     return Path(sock_path).with_name(LOCK_NAME)
 
 
-def take(path: Path) -> int:
+def take(path: Path, wait: float = TAKE_S) -> int:
     """Lock ``path`` (made 0600 when missing, a symlink refused) and return the descriptor for ``release``.
 
-    Tries for at most ``TAKE_S`` seconds. Raises ``OSError`` when it cannot.
+    Tries for at most ``wait`` seconds. Raises ``OSError`` when it cannot.
     """
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    deadline = time.monotonic() + TAKE_S
+    deadline = time.monotonic() + wait
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -59,5 +59,25 @@ def held(path: Path) -> bool:
         return False
     except OSError:
         return True
+    finally:
+        os.close(fd)
+
+
+def taken(path: Path) -> bool:
+    """True only when another's lock on ``path`` is seen. No file, or one that cannot be opened or locked: False. For
+    saying that something is at work; ``held`` is for deciding whether to go on."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
     finally:
         os.close(fd)

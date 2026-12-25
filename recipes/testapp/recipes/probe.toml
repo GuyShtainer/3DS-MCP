@@ -1,9 +1,10 @@
 format = 1
 name = "probe"
-revision = 1
+revision = 2
 title = "The probe build: status, counters, log"
 app = "testapp"
 title_id = "000400000F3DE700"
+catch = true  # nobody needs to be at the console: a crash is caught with its registers
 # Needs the MCPPROBE=1 build; its build id text ends in +probe, so the build_id input is that literal.
 
 [build]
@@ -30,5 +31,7 @@ what = "log"
 [[step]]
 do = "close"
 
+[[finally]]
+do = "catch_end"
 [[finally]]
 do = "close"

@@ -78,8 +78,8 @@ the same way for the server, the hook and the guard.
    wrong type, NaN/inf, missing source or value outside its safety range refuses the whole thing (exit 2) and writes
    nothing; `--dry-run` prints key / value / default / range / source. It never accepts the file: the server stays inert
    until `accept-calibration` (below). With no file the
-   server is **inert**: only `n3ds_status`, `n3ds_now`, `n3ds_stopwatch`, the run tools, `n3ds_neutral` and
-   `n3ds_stop` exist. A file that only repeats the defaults is used as is. Any change from the defaults, and any later
+   server is **inert**: only `n3ds_status`, `n3ds_now`, `n3ds_stopwatch`, the run tools, `n3ds_neutral`,
+   `n3ds_stop` and `n3ds_unattended_switch` exist. A file that only repeats the defaults is used as is. Any change from the defaults, and any later
    edit, is used only after `python -m threeds_mcp accept-calibration`: it connects to the guard, you bind its code
    with `g`, and you answer `y` to the list of changes shown in the guard window. Until then the server stays inert
    and `n3ds_status` says why. The record of that yes is a file you own, so any process running as you can write it:
@@ -87,6 +87,45 @@ the same way for the server, the hook and the guard.
    (the default RSP round trip, 5 s, is longer than the default halt budget, 2 s); Phase 0's numbers fix that.
 5. **The test app** `0MCPTEST` (`testapp/`, built with devkitARM) is the one app the tool may attach to without a
    manifest of yours. Its ELF must be in `testapp/` or in `<state>/elf/`, owned by you and not writable by others.
+
+## Unattended mode: the switch
+
+Unattended mode is a program on the Mac, the **keeper**, that serves the console while nobody sits at the guard window.
+It has a switch: a small icon in the Mac menu bar, the terminal, and one tool for agents.
+
+**Today the switch cannot start anything: nothing on a Mac can start the keeper yet** (that waits for a network probe).
+Until then an `on` that passes every other check ends with `nothing on this Mac can start the keeper yet: that waits for
+the network probe. Nothing was started.` The switch is tried in tests only; no part of it has run with a real keeper.
+
+`3ds-mcp menubar` builds the icon on your Mac into the Applications folder in your home folder and opens it. It needs
+Apple's Command Line Tools (`xcode-select --install`), and you run it from the main checkout, not from a git worktree.
+After an update of the program, or when the icon stays a question mark for more than a minute, run `3ds-mcp menubar`
+again: it also restarts an icon that is already there. macOS may hide the icon: System Settings, Menu Bar (*unverified*).
+
+| Icon | It means |
+|---|---|
+| filled controller | on: the keeper runs |
+| outline controller | off |
+| triangle with "!" | it needs you: open the menu and read the lines |
+| three dots | switching |
+| question mark | not known |
+
+A filled controller does not say that a console is switched on: the icon cannot see that, and the menu says so
+(`Not checked: whether the console is on.`). The tick `Unattended mode` switches. The tick `Agents may use this switch`
+is set at first (allowed); untick it and an agent's `on` and `off` are refused. While it is allowed, an agent's `off` is
+still refused while something plays, and when the keeper does not answer, so that this is not known. Your own `off`, by
+click or command, always goes through: it also ends an `on` that is still starting. `Quit this icon (the keeper goes on)` removes the icon and leaves the keeper as it
+is. The icon does not open at login; if you want that, add the app by hand in System Settings, General, Login Items
+(*unverified*).
+
+The same by command:
+
+- `3ds-mcp unattended on`, `3ds-mcp unattended off`, `3ds-mcp unattended status`;
+- `3ds-mcp unattended agents allow` or `forbid`, typed by a person at a terminal; without a word it shows the setting.
+
+`on` needs your rules file (the unattended policy) first. Check a draft with `3ds-mcp policy check <draft>`, which
+prints the commands that install it; [docs/user/unattended-policy.example.toml](docs/user/unattended-policy.example.toml)
+is an example. Install it yourself: an agent never does.
 
 ## Each time the console boots
 
@@ -117,6 +156,8 @@ neutral input straight to the console; `python -m threeds_mcp neutral` only send
   Use it only offline, on your own console, with software you own.
 - **Files:** `n3ds_get`, `n3ds_put`, `n3ds_exists`, `n3ds_rm` (only files this server created in this run), `n3ds_ls`
   (only while ftpd is the running app). A put is capped by the calibrated throughput (120 KB with the defaults).
+- **Unattended switch:** `n3ds_unattended_switch` switches the keeper of this Mac on or off; it needs no console (see
+  "Unattended mode: the switch" above).
 - **Runs and evidence:** `n3ds_run_start`, `n3ds_run_end` (PASS, FAIL or UNPROVEN), `n3ds_status`, `n3ds_now`,
   `n3ds_stopwatch`, `n3ds_manifest_accept`, `n3ds_release`. Every console call that passed the fence writes an HMAC-chained line to the
   run's `transcript.jsonl`, a cancelled or timed-out one included (a cancel after input may have been sent is an UNKNOWN line).
@@ -141,6 +182,10 @@ also counts against PASS until a person runs `python -m threeds_mcp unknowns --c
   real stop.
 - **Same-user files are not locks.** The calibration acceptance, the UNKNOWN list and the latch files are files you
   own; a process running as you can edit them.
+- **The agents' setting of the unattended switch stops accidents, and an agent that follows its instructions.** It does
+  not stop a sub-agent that uses the command, a second checkout or older code, a program that hides its variables and
+  its parent, another agent program without Claude Code's marks, an edit or removal of the setting file, or a script
+  that moves the mouse.
 - **A lost link owes a health check.** After the GDB link drops (a reboot, a Wi-Fi cut), input other than
   `n3ds_ir_health` and `n3ds_screenshot` is refused until one of them succeeds.
 

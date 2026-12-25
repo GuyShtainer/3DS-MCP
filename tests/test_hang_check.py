@@ -96,6 +96,20 @@ async def test_a_spin_is_found(isolated_env, tmp_path) -> None:
         assert session.state == "running"  # the app was let go again
 
 
+async def test_a_relaunch_in_the_same_run_folder_keeps_the_first_hangs_report(isolated_env, tmp_path) -> None:
+    """Two catch sessions, one run folder: the reply names the file that holds this hang, and the first one's report is still there."""
+    named = []
+    for pc in (SPIN_PC, SPIN_PC + 8):
+        probe = ProbeRig()
+        probe.app.frozen_at = probe.world.t - 1.0
+        async with catch_client(tmp_path) as rig:
+            specs, session = await caught(rig, probe=probe)
+            rig.g.stub.set_threads(session.pid, [pc])
+            named.append((await specs["n3ds_hang_check"](None, 5, "probe")).data["file"])
+    pcs = [json.loads((tmp_path / "run" / "catch" / name).read_text())["threads"][0]["registers"]["pc"] for name in named]
+    assert named == ["hang-1.json", "hang-2.json"] and pcs == [SPIN_PC, SPIN_PC + 8]
+
+
 async def test_a_deadlock_names_both_threads(isolated_env, tmp_path) -> None:
     probe = ProbeRig()
     probe.app.frozen_at = probe.world.t - 1.0

@@ -23,6 +23,7 @@ from typing import Any
 
 import anyio
 
+from threeds_mcp.gdb import catchfiles
 from threeds_mcp.run.diff import DEFAULT_SHOT_NOISE, NOISE_FACTOR, block_difference
 from threeds_mcp.screens.image import ImageError, decode_png
 from threeds_mcp.server.results import Reason, Refused
@@ -211,16 +212,14 @@ def format_report(verdict: Verdict, rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def save_report(run_dir: Any, number: int, verdict: Verdict, stop: Any, threads: list[dict[str, Any]], rows: list[dict[str, Any]]) -> str | None:
-    """``<run>/catch/hang-<n>.json`` (the raw stacks stay here, R7). Returns the file name, or ``None`` when there is no run folder or it
+def save_report(run_dir: Any, verdict: Verdict, stop: Any, threads: list[dict[str, Any]], rows: list[dict[str, Any]]) -> str | None:
+    """``<run>/catch/hang-<n>.json``, the number after the folder's last (the raw stacks stay here, R7). Returns the file's name, or ``None`` when there is no run folder or it
     cannot be written."""
     if run_dir is None:
         return None
-    path = run_dir / "catch" / f"hang-{number}.json"
+    folder = run_dir / "catch"
     body = {"source": verdict.source, "why": verdict.text, "gpu_hang": verdict.gpu_hang, "signal": getattr(stop, "signal", None),
             "threads": threads, "report": rows}  # fmt: skip
     with contextlib.suppress(OSError):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(body), encoding="utf-8")
-        return path.name
+        return catchfiles.write_new(folder, "hang", catchfiles.next_number(folder, "hang"), json.dumps(body))
     return None
