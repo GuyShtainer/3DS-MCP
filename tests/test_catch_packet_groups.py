@@ -275,40 +275,65 @@ async def test_a_continue_that_waited_through_a_loss_says_so_and_the_session_sta
         await until(lambda: bool(rig.latches))
 
 
-async def test_two_stops_collected_at_once_each_keep_their_own_record(tmp_path) -> None:
-    """A continue while the first stop is still being read, then a second stop whose shorter read ends first."""
+def collected(session: CatchSession) -> list[str]:
+    """The kind of each background read that ended, in the order they ended."""
+    return [row["text"].split()[0] for row in session.log.lines("stops") if " collected: " in row["text"]]
+
+
+async def test_a_read_that_a_continue_overtakes_keeps_only_its_own_stops_threads(tmp_path) -> None:
+    """A continue while the first stop is still being read, then a second stop. What the first read asks after that is answered from the
+    second stop, so it ends there and its file says so; each file holds the bytes of its own stop."""
     async with threads_rig(tmp_path) as (rig, stub, ids):
         session = rig.session
-        more = [f"p{session.pid:x}.{session.pid + n:x}" for n in range(16, 32)]
-        stub.pcs = {**dict.fromkeys(more, OTHER_PCS[0]), **stub.pcs}  # the first read has many threads to go through
+        at_the_first_stop = dict(stub.pcs)
 
         async def second_stop() -> None:
-            stub.list_left = ids[-1]  # the second read finds one thread
+            stub.pcs = {tid: pc + 0x100 for tid, pc in stub.pcs.items()}  # the app ran: every thread is elsewhere now
             await stub.stop(signal=0x0B)
-            await until(lambda: waiting(session) > 0)  # both reads are under way: one waits for this reply, one for its turn
 
         async def the_continue_waits() -> None:
-            stub.held = (f"Hg{more[1]}", second_stop)
+            stub.held = (f"Hg{ids[1]}", second_stop)  # the first read's next thread
             await until(lambda: waiting(session) > 0)
 
         mark = len(session.sent)
-        stub.held = (f"Hg{more[0]}", the_continue_waits)
+        stub.held = (f"Hg{ids[0]}", the_continue_waits)
         await stub.stop(signal=5, extra="watch:200000;")
-        await until(lambda: stub.held is not None and stub.held[0] == f"Hg{more[1]}")
+        await until(lambda: stub.held is not None and stub.held[0] == f"Hg{ids[1]}")
         await session.continue_()
-
-        def done() -> list[str]:
-            return [row["text"].split()[0] for row in session.log.lines("stops") if " collected: " in row["text"]]
-
-        await until(lambda: len(done()) == 2)
+        await until(lambda: len(collected(session)) == 2)
         sent = session.sent[mark:]
-        assert sent.index("c") < sent.index(f"Hg{more[1]}")  # the app ran again before its second stop
-        folder = tmp_path / "run" / "catch"
-        records = {path.name: json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("stop-*.json")}
-        assert done() == ["fault", "breakpoint"]  # the second stop's read ended first
-        assert {name: (r["kind"], len(r["threads"])) for name, r in records.items()} == {
-            "stop-1.json": ("breakpoint", len(stub.pcs)), "stop-2.json": ("fault", 1)}  # fmt: skip
+        assert sent.index("c") < sent.index(f"Hg{ids[1]}")  # the first read went on after the c: its packet was already in the queue
+        assert recorded_pcs(tmp_path, 1) == {ids[0]: at_the_first_stop[ids[0]]}
+        assert recorded_pcs(tmp_path, 2) == stub.pcs
+        first, second = (json.loads((tmp_path / "run" / "catch" / f"stop-{n}.json").read_text(encoding="utf-8")) for n in (1, 2))
+        assert (first["kind"], second["kind"]) == ("breakpoint", "fault")
+        assert "continued" in first["partial"] and "1 of 4" in first["partial"] and "partial" not in second
+        assert [("partial" in row["text"]) for row in session.log.lines("stops") if " collected: " in row["text"]] == [True, False]
         assert session.stops_collected == 2 and session.ended is None and rig.latches == []
+
+
+async def test_the_last_stop_is_the_newest_one_whichever_read_ends_last(tmp_path) -> None:
+    """The first stop's read is inside a long stack when the app goes on and stops again; the second read is short and ends first."""
+    async with threads_rig(tmp_path) as (rig, stub, ids):
+        session = rig.session
+        stub.pcs = {ids[-1]: SVC_PC}  # one thread, the stopped one: its registers come with the stop
+
+        async def second_stop() -> None:
+            await until(lambda: waiting(session) > 0)  # the first read's next packet is in the queue behind the c
+            await stub.stop(signal=0x0B)  # sp is 0: no stack to read
+
+        async def the_continue_waits() -> None:
+            stub.held = ("c", second_stop)
+            await until(lambda: waiting(session) > 0)
+
+        stub.held = (f"m{catch_support.STACK_BASE:x},{MEM_READ_MAX:x}", the_continue_waits)
+        await stub.stop(signal=5, extra="watch:200000;", sp=catch_support.STACK_BASE)
+        await until(lambda: stub.held is not None and stub.held[0] == "c")
+        await session.continue_and_wait()
+        await until(lambda: len(collected(session)) == 2)
+        assert collected(session) == ["fault", "breakpoint"]  # the older stop's read ended last
+        assert session.last_summary["kind"] == "fault"
+        assert recorded_pcs(tmp_path, 1) == {}  # its one thread was not whole when the app went on
 
 
 async def _cancelled_list(session: CatchSession, stub: ThreadStub) -> None:

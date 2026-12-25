@@ -571,7 +571,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             stop, threads = taken
             rows = thread_report(stop, threads, live.hook_frames)
             live.hangs += 1
-            name = save_report(live._run_dir, live.hangs, verdict, stop, threads, rows)  # noqa: SLF001 - the session's own run folder
+            name = save_report(live._run_dir, verdict, stop, threads, rows)  # noqa: SLF001 - the session's own run folder
             live.log.add("note", f"hang check: hung ({verdict.source}); {len(rows)} thread(s)")
             lines = [*format_report(verdict, rows), *verdict.notes]
             if live._symbolize is None or not any(row.get("frames") for row in rows):  # noqa: SLF001 - N6: no hook, or one still loading or failed

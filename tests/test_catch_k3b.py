@@ -60,7 +60,7 @@ async def test_a_fault_reply_after_a_cancel_is_collected_outside_the_shield(isol
         rig.g.stub.interrupt_reply = b"T0bthread:p1.1;"  # a fault, not our interrupt
         collected: list[str] = []
 
-        async def slow_collect(kind: str, _stop: Any) -> None:
+        async def slow_collect(kind: str, _stop: Any, _serial: int) -> None:
             collected.append(kind)
             await anyio.sleep(3.0)
 
