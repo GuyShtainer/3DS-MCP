@@ -1,0 +1,8 @@
+# The netfix title: the test app built with NETFIX=1 (netfixapp/Makefile). It reads the address file on A and talks only to
+# the stub service this computer runs for one recipe.
+title = "3DS-MCP netfix app"
+title_id = "000400000F3DEA00"
+process_name = "0MCPNET"
+writable = ["sdmc:/3ds-mcp/netfix/"]
+logs = ["sdmc:/3ds-mcp/netfix/net.csv"]
+net = { address_file = "sdmc:/3ds-mcp/netfix/net.txt" }
