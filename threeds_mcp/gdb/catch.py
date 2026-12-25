@@ -245,7 +245,8 @@ class ThreadSample:
 class SampleRead:
     """What ``CatchSession.sample_interrupted`` read (B3-S1a). ``outcome``: ``taken``, ``raced`` (a fault, svcBreak or breakpoint answered
     our interrupt or arrived mid-read; the stop is kept, no ``c``), ``no_thread`` (Luma answered with no current thread; halted on our
-    own interrupt, no ``c``), ``ended`` (the app exited) or ``skipped`` (nothing was sent). It does no symbolizing and no unwinding."""
+    own interrupt, no ``c``), ``ended`` (the app exited) or ``skipped`` (nothing was
+    read: no ``\\x03`` went out, or it found the app halted on its own F request). It does no symbolizing and no unwinding."""
 
     outcome: str
     threads: tuple[ThreadSample, ...] = ()
@@ -370,6 +371,9 @@ class CatchSession:
         self._deferred: list[bytes] = []
         self._interrupt_held = False  # K3: a hang snapshot holds the app on our interrupt, so its stack reads pass the fence
         self._hold_deferred = False  # a read holds the app halted: deferred F requests are served after it resumes it
+        # Our \x03 found the app already halted by its own F request. The answer to that request is then the only thing that resumes the
+        # app (Luma gdb/hio.c GDB_HANDLER(HioReply)); a c would run it on without the answer.
+        self._halted_on_request = False
         self._sample_n = 0  # B3: samples taken (the refresh clock)
         self._sample_cursor = 0  # B3: where the round-robin over the other threads goes on
         self._no_xfer_threads = False  # B3: the stub answered no ``qXfer:threads`` once; never asked again this session
@@ -529,8 +533,7 @@ class CatchSession:
             with anyio.CancelScope() as scope:
                 self._scope = scope
                 while self.ended is None:
-                    if self._deferred and not self._hold_deferred and self._waiter is None:
-                        await self._serve_deferred()  # only the reader reads the socket, so only it may serve an F request
+                    if self._deferred and self._may_serve() and await self._serve_on_own_turn():
                         continue
                     packet = await self.stream.poll_packet(READER_POLL_S)
                     if packet is None:
@@ -553,10 +556,7 @@ class CatchSession:
                 self.log.add("debug", parse_output(packet))
             return
         if head == b"F" and _is_hio_request(packet):
-            if self._waiter is not None or self._hold_deferred:  # N1: also between a read's last reply and its ``finally``
-                self._deferred.append(packet)
-            else:
-                await self._serve_hio(packet)
+            self._deferred.append(packet)  # served by ``_reader`` or ``_release`` as soon as ``_may_serve`` says so
             return
         if is_stop_reply(packet):
             await self._route_stop(packet)
@@ -576,10 +576,29 @@ class CatchSession:
             self.log.add("note", f"unexpected packet {packet[:24]!r} dropped")
 
     async def _release(self, waiter: _Waiter) -> None:
-        """Serve the F requests that arrived while a request waited, BEFORE the requester can send again, then wake it."""
-        if not self._hold_deferred:  # N-K1-4: while a read has the app halted, an F request waits for the read's ``finally``
+        """Serve the F requests that arrived while a request waited, BEFORE the requester can send again, then wake it. Never before a
+        stop reply is handled: the answer to an F request resumes the app, and the requester would record a stop that is over."""
+        if waiter.expect != "stop" and self._may_serve():
             await self._serve_deferred()
         waiter.event.set()
+
+    def _may_serve(self) -> bool:
+        """An F request may be answered now: the answer lets the app run, so not while a read holds it halted (N1, N-K1-4: also between
+        the read's last reply and its ``finally``) and not while the session says it is stopped."""
+        return self.state == "running" and not self._hold_deferred and not self._halted_on_request
+
+    async def _serve_on_own_turn(self) -> bool:
+        """The reader serves the waiting F requests with ``_send_lock`` held, so no ``\x03`` or request comes between the ``m`` of a write
+        and its answer. False when another task has the lock: the reader must go on reading, for that task waits for its reply."""
+        try:
+            self._send_lock.acquire_nowait()
+        except anyio.WouldBlock:
+            return False
+        try:
+            await self._serve_deferred()
+        finally:
+            self._send_lock.release()
+        return True
 
     async def _route_stop(self, reply: bytes) -> None:
         waiter = self._waiter
@@ -591,6 +610,9 @@ class CatchSession:
             return
         if waiter is not None and waiter.expect == "stop" and waiter.reply is None:
             waiter.reply = reply  # the request that wanted a stop takes it and handles it
+            # Luma answers a \x03 with a bare S02 when the app is already halted, and it sent the F request that halted it before
+            # (gdb/debug.c GDB_HANDLER(Break), GDB_HandleDebugEvents); with no F request the S02 stays a stop of unknown kind.
+            self._halted_on_request = self._interrupt_sent and self.state == "running" and bool(self._deferred) and reply == b"S02"
             await self._release(waiter)
             return
         if waiter is not None:
@@ -606,6 +628,9 @@ class CatchSession:
         wait on itself, so ``from_reader`` hands the collect to its own task (``bind_spawn``)."""
         interrupt = self._interrupt_sent
         kind, stop = classify(reply, entry=entry, interrupt_sent=interrupt)
+        self._halted_on_request = self._halted_on_request and kind == "other"
+        if self._halted_on_request:
+            kind = "interrupt"  # halted for us until ``continue_``, which lets the F answer resume it
         self._interrupt_sent = False  # S4: every stop answers the \x03 (Luma's S02 too), so a later svcBreak is not read as ours
         if kind == "other" and self.kind in STAYS_STOPPED and self.state == "stopped":  # B3 M3: a stray S02 never overwrites a fault's record
             self.log.add("note", "stray stop reply dropped: the app is already stopped")
@@ -631,7 +656,8 @@ class CatchSession:
         await self._finish(Ended("exited", self.kind or "", False, "ok"), remove_record=True)
 
     async def continue_(self) -> None:
-        """``c`` on the session's channel (the caller is the launch handover, a read, or a tool); records the running state."""
+        """``c`` on the session's channel (the caller is the launch handover, a read, or a tool); records the running state. An app that
+        is halted on its own F request gets no ``c``: from here on the reader may send the answer, and that resumes it."""
         self._interrupt_sent = False
         async with self._group_lock, self._send_lock:
             if self.ended is not None:  # lost while this waited: an ended session never says "running" or "stopped" again
@@ -640,6 +666,9 @@ class CatchSession:
             self._waiter = None
             self.state = "running"  # before the send, so a stop that comes at once is not overwritten; a send that fails undoes it (N2)
             self._record("running")
+            if self._halted_on_request:
+                self._halted_on_request = False
+                return
             try:
                 await self._send("c")  # Luma answers `c` with a stop reply only when the app stops; the ack is read by the reader
             except BaseException:
@@ -664,6 +693,8 @@ class CatchSession:
         async with self._send_lock:
             if require_live and (self.ended is not None or self.state != "running" or self._deferred):
                 return None
+            if self.ended is not None:  # lost while this waited for its turn
+                raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
             waiter = self._waiter = _Waiter("stop")
             self._interrupt_sent = True
             try:
@@ -1252,7 +1283,8 @@ class CatchSession:
         (it is also re-read every ``SAMPLE_REFRESH_EVERY`` samples). ``stack_bytes`` (0 for none) is the window read at each sampled
         thread's sp, clamped to the mapping that holds it. ``regions`` is the map kept from the last sample (None: read it).
         ``may_read`` is asked before every request after the interrupt; a False cuts the rest of the reads (the ``c`` still goes). A read
-        is never cancelled once sent. Nothing is sent when the session ended, is not running or has an F request waiting."""
+        is never cancelled once sent. Nothing is sent when the session ended, is not running or has an F request waiting; a ``\\x03`` that
+        finds the app halted on its own F request reads nothing and is ``skipped`` too, with no ``c`` (the F answer resumes the app)."""
         self._hold_deferred = True  # an F request that arrives during the halt is served after our c (Luma's HIO reply resumes the app)
         try:
             started = self._clock()
@@ -1271,6 +1303,9 @@ class CatchSession:
                 return SampleRead("no_thread")
             if kind != "interrupt":
                 return SampleRead("raced", kind=kind)
+            if self._halted_on_request:  # no stop thread and no registers came: as when the F request was seen before the \x03
+                await self._resume_after_interrupt()
+                return SampleRead("skipped")
             stop = self.last_stop
             self._interrupt_held = True
             read: SampleRead
@@ -1612,6 +1647,7 @@ class CatchSession:
                 raise Unknown(Reason.CATCH_LOST, "a break could not be cleared before the detach") from exc
         if self.mode == NEXT_APP:
             self._eof_expected = True
+        self._hold_deferred = True  # the D releases the app from an F request too (Luma gdb.c GDB_DetachFromProcess); an m after it has no process
         try:
             reply = await self.request(f"D;{self.pid:x}", "any")
         except Failed as exc:  # H1-6: a stop answered the D: whether the stub detached is unknown
@@ -1619,6 +1655,11 @@ class CatchSession:
                 raise
             await self.lose("a stop answered the detach: whether the stub detached is unknown", force_latch=True)
             raise Unknown(Reason.CATCH_LOST, "a stop answered the detach; the app may or may not be detached") from exc
+        finally:
+            self._hold_deferred = False
+        if self._deferred:
+            self.log.add("note", f"the app's file request {self._deferred[0][:24]!r} got no answer: the detach ended it")
+            self._deferred.clear()
         if reply != b"OK":
             await self.lose(f"detach not confirmed (answered {reply[:24]!r})", force_latch=True)
             raise Unknown(Reason.CATCH_LOST, "the detach was not confirmed")
