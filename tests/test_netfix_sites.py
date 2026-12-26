@@ -140,6 +140,28 @@ async def test_net_stop_is_offered_only_for_a_fixture_that_may_be_up(wired) -> N
     w.host.state = "stopped"
 
 
+async def test_a_fixture_that_is_still_starting_is_stopped_too(wired) -> None:
+    """The state reads idle until a start is done: a run that ends meanwhile must still stop what comes up."""
+    w = wired()
+    entered, go, real = threading.Event(), threading.Event(), w.host._start
+
+    def slow_start(*args, **kwargs):
+        entered.set()
+        assert go.wait(5.0)
+        return real(*args, **kwargs)
+
+    w.host._start = slow_start
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(anyio.to_thread.run_sync, w.start_alone)
+        assert await anyio.to_thread.run_sync(entered.wait, 5.0)
+        assert w.host.state == "idle"
+        stop = w.wiring.net_stop("run end")
+        assert stop is not None
+        threading.Timer(0.2, go.set).start()
+        assert (await stop()).stopped
+    assert w.host.state == "stopped" and w.wiring.net_stop("run end") is None
+
+
 # ---------------------------------------------------------------------------- T24: any latch
 
 async def test_t24_a_latch_from_a_thread_stops_the_fixture_from_a_helper_thread(wired) -> None:

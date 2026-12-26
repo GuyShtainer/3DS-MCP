@@ -202,6 +202,12 @@ class FixtureHost:
         return self.state == "up"
 
     @property
+    def may_be_up(self) -> bool:
+        """What a run's end or the server's exit asks before it stops: a start still under way counts, its state reads idle."""
+        with self._lock:
+            return self._starting or self.state in ("up", "stop_unconfirmed")
+
+    @property
     def stopping(self) -> bool:
         return self._stops > 0
 

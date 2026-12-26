@@ -251,9 +251,9 @@ class Wiring:
 
     def net_stop(self, reason: str) -> NetStop | None:
         """The stop of the fixture for a site that is not a tool call (a run's end, a recipe's end, the server's exit), or
-        None when no fixture can be up. ``stop_unconfirmed`` counts as up: asking again latches again."""
+        None when no fixture can be up. A start under way counts, and so does ``stop_unconfirmed``: asking again latches again."""
         host = self.net_host
-        if host is None or host.state not in ("up", "stop_unconfirmed"):
+        if host is None or not host.may_be_up:
             return None
         return partial(stop_async, host, self._gates[0], self.console_id, reason)
 
