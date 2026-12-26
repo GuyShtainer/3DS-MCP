@@ -613,6 +613,7 @@ class FenceToken:
     tool_use_id: str | None
     taken: int = 0
     by_client: bool = False  # set True only by ``Dispatcher.call(by_client=True)``; ``for_step`` tokens are always False
+    entered: float = 0.0  # ``time.monotonic`` when the gate that took it had its console's mutex (``n3ds_together``'s timing)
 
     def take(self, tool: str, tool_use_id: str | None) -> bool:
         """True when this token is for ``tool`` and ``tool_use_id``. A fan-out (one gate per console) takes it once each."""
@@ -630,8 +631,18 @@ class FenceToken:
         self.taken += 1
         return FenceToken(tool, self.tool_use_id)
 
+    def for_together_step(self, tool: str) -> FenceToken:
+        """``for_step`` for a step of ``n3ds_together``, which has its own frozen list."""
+        if tool not in TOGETHER_STEP_TOOLS:
+            raise ValueError(f"{tool} is not a step of n3ds_together")
+        self.taken += 1
+        return FenceToken(tool, self.tool_use_id)
+
 
 GROUP_STEP_TOOLS = frozenset({"n3ds_put", "n3ds_launch", "n3ds_kill", "n3ds_keep_awake", "n3ds_net_release", "n3ds_get", "n3ds_rm", "n3ds_preflight"})
+# mc-together: nothing here removes, installs, restarts, launches or nests another call
+TOGETHER_STEP_TOOLS = frozenset({"n3ds_screenshot", "n3ds_ls", "n3ds_exists", "n3ds_hash", "n3ds_get", "n3ds_put", "n3ds_title_list",
+                                 "n3ds_press", "n3ds_wait_for_change"})  # fmt: skip
 
 
 class GateBusy(Exception):
@@ -1020,6 +1031,8 @@ class Gate:
                 return turned_away
             self._after_new_lock()
             self._token = anyio.lowlevel.current_token()
+            if fence_token is not None:
+                fence_token.entered = time.monotonic()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
             try:
