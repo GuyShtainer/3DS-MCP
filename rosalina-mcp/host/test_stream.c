@@ -1289,6 +1289,36 @@ static void test_held_frame(void)
            "held: the newest frame goes out");
 }
 
+/* INSTALL-CRASH-359: reading free memory walks the kernel's lists without a lock. The check mcp_net calls every second reads
+ * at most every CMD_MEM_RENEW_MS and never during a job; the stream still stops on low memory, that much later. */
+static void test_mem_stored(void)
+{
+    const uint8_t start[4] = { 3, MJ_Q_HIGH, 1, 15 };
+    RFrame r;
+    int closed = 0;
+    unsigned long reads;
+    unsigned k;
+    expect(world(MCP_ROLE_STREAM) == 0, "mem: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "mem: START");
+    cmd_mem_tick(&g_c, px.now_ms);
+    reads = px.region_reads[PLAT_REGION_SYSTEM];
+    px.free_bytes[PLAT_REGION_SYSTEM] = g_c.sys_floor - 1u;
+    for (k = 1u; k < CMD_MEM_RENEW_MS / 1000u; k++) {
+        tick(1000);
+        cmd_mem_tick(&g_c, px.now_ms);
+    }
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads, "mem: no read inside the renew time");
+    expect(stream_running(&g_c), "mem: the stored value still says enough");
+    g_c.job.active = 1u;
+    tick(2u * CMD_MEM_RENEW_MS);
+    cmd_mem_tick(&g_c, px.now_ms);
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads && stream_running(&g_c), "mem: no read while a job runs");
+    g_c.job.active = 0u;
+    cmd_mem_tick(&g_c, px.now_ms);
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads + 1u, "mem: one read once the job is over");
+    expect(!stream_running(&g_c) && !g_arena_used && g_c.low_memory == 1u, "mem: low memory stops the stream");
+}
+
 static void test_newest_and_pins(void)
 {
     const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
@@ -1798,6 +1828,7 @@ int main(void)
     test_stop_while_sending();
     test_slow_network();
     test_held_frame();
+    test_mem_stored();
     test_newest_and_pins();
     test_modes();
     test_ring_ticks();

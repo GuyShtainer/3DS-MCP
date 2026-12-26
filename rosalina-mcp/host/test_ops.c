@@ -624,15 +624,19 @@ static void test_status94(void)
     g_c.link_start_ms = px.now_ms - 100000u;
     g_c.state_flags = 0u;
     g_c.last_error = 0u;
+    plat_unlock();
+    px.free_bytes[PLAT_REGION_SYSTEM] = 1000u;
+    px.free_bytes[PLAT_REGION_BASE] = 2000u;
+    px.free_bytes[PLAT_REGION_APPLICATION] = 3000u;
+    g_c.mem_have = 0u; /* STATUS reads nothing while a job runs: store the three values before the job */
+    (void)status94(&p);
+    plat_lock();
     g_c.job.active = 1;
     g_c.job.kind = 3u;
     g_c.job.done = 4096u;
     g_c.job.total = 8192u;
     g_c.job.call_start_ms = px.now_ms - 5000u;
     plat_unlock();
-    px.free_bytes[PLAT_REGION_SYSTEM] = 1000u;
-    px.free_bytes[PLAT_REGION_BASE] = 2000u;
-    px.free_bytes[PLAT_REGION_APPLICATION] = 3000u;
     px.rnd_source = 1u;
     px.ticks = 0x0807060504030201ull;
     if (status94(&p)) {

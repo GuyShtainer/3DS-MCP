@@ -656,6 +656,7 @@ int plat_region_free(unsigned region, uint64_t *bytes)
     if (region > 2u || bytes == NULL) {
         return PLAT_E_INVAL;
     }
+    px.region_reads[region]++;
     *bytes = px.free_bytes[region];
     return PLAT_OK;
 }

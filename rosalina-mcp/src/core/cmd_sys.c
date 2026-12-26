@@ -7,6 +7,7 @@
 
 #include "cmd.h"
 #include "cmd_fs.h"
+#include "cmd_stream.h"
 #include "plat.h"
 #include "sha256.h"
 #include "shot_timing.h"
@@ -106,6 +107,47 @@ static void status_tail(const CmdCtx *c, uint8_t *t)
 #endif
 }
 
+/* Renews stored region i when it is due and no job runs. A new SYSTEM value is acted on here, whoever asked for it: the
+ * low-memory line and a running stream's stop. mcp_net only. */
+static void mem_renew(CmdCtx *c, unsigned i, uint32_t now)
+{
+    uint64_t f = 0;
+    int job;
+    if ((c->mem_have & (1u << i)) != 0u && (uint32_t)(now - c->mem_ms[i]) < CMD_MEM_RENEW_MS) {
+        return;
+    }
+    plat_lock();
+    job = c->job.active;
+    plat_unlock();
+    if (job || plat_region_free(i, &f) != PLAT_OK) {
+        return; /* the stored value stays, and the next call tries again */
+    }
+    c->mem_free[i] = f;
+    c->mem_ms[i] = now;
+    c->mem_have |= (uint8_t)(1u << i);
+    if (i == PLAT_REGION_SYSTEM) {
+        c->low_memory = (f < c->sys_floor) ? 1u : 0u;
+        if (c->stream != NULL) {
+            stream_mem_poll(c, f);
+        }
+    }
+}
+
+void cmd_mem_tick(CmdCtx *c, uint32_t now_ms)
+{
+    unsigned i;
+    if (c == NULL) {
+        return;
+    }
+    if (c->mem_have == 0u) { /* the link's first round, before any job: all three, so no STATUS shows an empty value */
+        for (i = 0; i < 3u; i++) {
+            mem_renew(c, i, now_ms);
+        }
+        return;
+    }
+    mem_renew(c, PLAT_REGION_SYSTEM, now_ms);
+}
+
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
     uint8_t out[CMD_STATUS_LEN];
@@ -133,10 +175,10 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
     c = s->cmd;
+    now = plat_now_ms();
     for (i = 0; i < 3u; i++) {
-        if (plat_region_free(i, &fr[i]) != PLAT_OK) {
-            fr[i] = 0;
-        }
+        mem_renew(s->cmd, i, now);
+        fr[i] = s->cmd->mem_free[i]; /* mcp_net writes them and this is mcp_net */
     }
     plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
     job = c->job;
@@ -145,7 +187,6 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     run_title = c->running_title;
 #endif
     jline = (c->journal != NULL) ? journal_current_line(c->journal) : c->journal_line; /* the worker advances next_line under the lock */
-    now = plat_now_ms();
     tm[0] = timer_left(c->link.quiet_on, c->link.quiet_until_ms, now, CMD_STATUS_QUIET_MAX_MS);
     tm[1] = timer_left(c->link.keep_on, c->link.keep_until_ms, now, CMD_STATUS_KEEP_MAX_MS);
     tm[2] = timer_left(c->link.release_on, c->link.release_until_ms, now, CMD_STATUS_RELEASE_MAX_MS);

@@ -114,6 +114,7 @@ typedef struct {
     PlatFbRegs regs[3];
     uint8_t *vram; /* SHOT_VRAM_SIZE bytes at SHOT_VRAM_PA */
     uint64_t free_bytes[3];
+    unsigned long region_reads[3]; /* plat_region_free calls per region */
     int menu_open;
     int arena_fail; /* the next this-many plat_arena_take calls return NULL */
     int arena_live;

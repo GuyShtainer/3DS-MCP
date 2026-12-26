@@ -336,6 +336,35 @@ static void test_commands(void)
     }
 }
 
+/* one STATUS; 1 when its free-memory words are these */
+static int status_mem_is(uint32_t sys, uint32_t base, uint32_t app)
+{
+    RFrame f[2];
+    int closed;
+    int n = exchange(PT_STATUS, 0, NULL, 0, f, 2, &closed);
+    return n == 1 && f[0].h.len == CMD_STATUS_LEN && rd_u32(f[0].p + 34) == sys && rd_u32(f[0].p + 38) == base &&
+           rd_u32(f[0].p + 42) == app;
+}
+
+/* INSTALL-CRASH-359: STATUS serves a stored value, renewed at most every CMD_MEM_RENEW_MS and never while a job runs. */
+static void test_status_stored(void)
+{
+    unsigned long base_reads = px.region_reads[PLAT_REGION_BASE];
+    px.free_bytes[PLAT_REGION_SYSTEM] = 111u;
+    px.free_bytes[PLAT_REGION_BASE] = 222u;
+    px.free_bytes[PLAT_REGION_APPLICATION] = 333u;
+    px.now_ms += CMD_MEM_RENEW_MS - 1u;
+    expect(status_mem_is(0xFFFFFFFFu, 777u, 888u), "STATUS inside the renew time: the stored values");
+    expect(px.region_reads[PLAT_REGION_BASE] == base_reads, "and nothing read");
+    px.now_ms += 1u;
+    g_c.job.active = 1u;
+    expect(status_mem_is(0xFFFFFFFFu, 777u, 888u) && px.region_reads[PLAT_REGION_BASE] == base_reads,
+           "STATUS while a job runs: the stored values, nothing read");
+    g_c.job.active = 0u;
+    expect(status_mem_is(111u, 222u, 333u) && px.region_reads[PLAT_REGION_BASE] == base_reads + 1u,
+           "STATUS past the renew time: read once");
+}
+
 static void test_status(void)
 {
     RFrame f[2];
@@ -366,6 +395,7 @@ static void test_status(void)
     expect(p[50] == 0 && rd_u64(p + 51) == 0u && rd_u64(p + 59) == 0u && rd_u16(p + 67) == 0u, "no job");
     expect(p[69] == 1, "random source");
     expect(rd_u16(p + 70) == 0u, "no error yet");
+    test_status_stored();
     (void)exchange(0x55, 0, NULL, 0, f, 2, &closed);
     n = exchange(PT_STATUS, 0, NULL, 0, f, 2, &closed);
     expect(n == 1 && rd_u16(f[0].p + 70) == MCP_E_UNSUPPORTED, "last error code after an UNSUPPORTED");

@@ -196,6 +196,10 @@ typedef struct CmdCtx {
      * read by cmd_status (mcp_net): both under plat_lock. The rest is the worker's bookkeeping for when to read again. */
     uint64_t sd_free;
     uint32_t sd_read_ms;   /* plat_now_ms() of the last reading */
+    /* The stored free memory (cmd_mem_tick, STATUS), by PLAT_REGION_*; mcp_net only. mem_have: bit i set once read. */
+    uint64_t mem_free[3];
+    uint32_t mem_ms[3];
+    uint8_t mem_have;
 #ifdef MCP_LAUNCH
     /* LF-2B F1: the running application's title id STATUS byte 94 sends (all ones = not read, 0 = none). Written by cmd_title_poll
      * (the worker), read by cmd_status: both under plat_lock. */
@@ -271,6 +275,14 @@ void shot_jpeg_session_gone(CmdCtx *c, const Session *s);
 int shot_jpeg_quiesced(const CmdCtx *c);
 
 void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sys_floor, uint32_t link_start_ms);
+
+/* Free memory is stored, not read on a short period: the kernel walks its free lists for it without a lock, which crashed
+ * a console (INSTALL-CRASH-359). A stored value is renewed at most this often, and never while a job runs. */
+#define CMD_MEM_RENEW_MS 30000u
+
+/* mcp_net, about once a second: renews the stored SYSTEM value when due, and on a renewal sets CmdCtx.low_memory and
+ * stops a running stream that is under the floor. */
+void cmd_mem_tick(CmdCtx *c, uint32_t now_ms);
 
 /* Answer one authenticated frame (never HELLO, AUTH, PAIR_*, BYE or DATA: the session handles those). Returns 0 to keep
  * the connection, 1 to close it. A failed send is a close. */
