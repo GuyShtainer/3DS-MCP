@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_emu_batch import BOOT_SCRIPT, FakeWrapper, config
-from tests.test_netfix_steps import NETFIX_ID, _plan
+from tests.test_netfix_steps import NETFIX_ID, _plan, _shipped
 from threeds_mcp.recipes.backend_emu_batch import run_emulator_batch
 from threeds_mcp.server.results import Reason
 
@@ -88,9 +88,9 @@ class NetWrapper(FakeWrapper):
         return done
 
 
-async def _go(tmp_path, wrapper, text):
+async def _go(tmp_path, wrapper, text, name="net"):
     cfg = config(tmp_path, wrapper)
-    planned = _plan(text)
+    planned = _plan(text, name=name)
     return await run_emulator_batch(planned, tmp_path / "run", lambda: cfg, run_id="emu-n")
 
 
@@ -122,9 +122,30 @@ async def test_only_late_checks_can_pass_and_the_reply_says_emulator(tmp_path):
 
 async def test_a_missed_late_check_fails_as_a_net_check_not_as_an_internal_fault(tmp_path):
     after = '[[step]]\ndo = "sleep"\nseconds = 1\n'
-    got = await _go(tmp_path, NetWrapper(), _recipe(_expect("late", "api", 'route = "GET /ping"\ncount = 1\nop = "eq"'), after))
+    got = await _go(tmp_path, NetWrapper(), _recipe(after, _expect("late", "api", 'route = "GET /ping"\ncount = 1\nop = "eq"')))
     assert got.verdict == "FAIL" and "replay" not in got.reason
     assert _by_id(got)["late"].reason is Reason.NET_CHECK_FAILED and "requests is 2" in _by_id(got)["late"].text
+
+
+_PING = _expect("early", "api", 'route = "GET /ping"')
+_FIXTURE = _HEAD + '[[step]]\ndo = "net_fixture"\nscript = "basic"\n'
+
+
+@pytest.mark.parametrize("text", [
+    _FIXTURE + _PING + '[[step]]\ndo = "launch"\n[[step]]\ndo = "sleep"\nseconds = 5\n',
+    _FIXTURE + '[[step]]\ndo = "launch"\n' + _PRESS + _PING + '[[step]]\ndo = "sleep"\nseconds = 30\n',
+    _FIXTURE + _PING + '[[step]]\ndo = "launch"\n',
+    _FIXTURE + '[[step]]\ndo = "launch"\n' + _PRESS + _PING + '[[step]]\ndo = "audio"\nseconds = 5\n',
+], ids=["before-the-launch", "before-a-later-sleep", "only-a-launch-after", "only-audio-after"])
+async def test_a_check_before_later_guest_time_is_skipped(tmp_path, text):
+    got = await _go(tmp_path, NetWrapper(), text)
+    assert _by_id(got)["early"].skipped == "not on the emulator", _by_id(got)["early"]
+    assert got.verdict == "UNPROVEN"
+
+
+async def test_the_shipped_emulator_recipe_passes_on_the_recorded_job(tmp_path):
+    got = await _go(tmp_path, NetWrapper(), _shipped("net-late"), name="net-late")
+    assert got.verdict == "PASS" and got.skipped == (), (got.reason, got.skipped)
 
 
 async def test_a_request_off_the_script_fails_a_late_check(tmp_path):

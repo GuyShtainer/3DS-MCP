@@ -6,6 +6,7 @@ order of events (a stop returned while the stuck handler was still running), not
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import socket
 import stat
@@ -18,7 +19,7 @@ import pytest
 from threeds_mcp.netfix import host as host_mod
 from threeds_mcp.netfix import netlog
 from threeds_mcp.netfix import stub as stub_mod
-from threeds_mcp.netfix.api import NetRefused
+from threeds_mcp.netfix.api import BY_HAND, NetRefused
 
 ROOT = Path(__file__).resolve().parent.parent
 PLAN = json.loads((ROOT / "tests/data/netfix/plan_basic.json").read_text())
@@ -269,11 +270,41 @@ def test_counters_before_any_start_are_refused(made):
     assert caught.value.reason == "net_not_running"
 
 
-def test_replay_rows_are_passed_to_the_stub(made, tmp_path):
-    rows = [{"service": "api", "method": "GET", "path": "/once", "reply": {"status": 200, "body_b64": "b25jZQ=="}}]
+def test_the_loops_own_error_report_holds_no_address(made, tmp_path, caplog):
     host = made()
-    port = start(host, tmp_path, replay=rows).ports["api"]
-    assert b"once" in fetch(port, "/once")
+    start(host, tmp_path)
+    reported = threading.Event()
+    loop = host._fixture.loop  # noqa: SLF001
+
+    def report():  # what asyncio does when accept fails with no file handles left
+        loop.call_exception_handler({"message": f"socket.accept() out of system resource ({LOOPBACK})",
+                                     "exception": OSError(24, f"too many open files at {LOOPBACK}"),
+                                     "socket": f"<socket laddr=('{LOOPBACK}', 1)>"})  # fmt: skip
+        reported.set()
+
+    loop.call_soon_threadsafe(report)
+    assert reported.wait(PATIENCE_S)
+    assert "OSError" in caplog.text and LOOPBACK not in caplog.text
+
+
+def test_a_path_is_scrubbed_of_the_home_folder_and_an_email_before_it_is_logged(made, tmp_path):
+    email, home = "someone" + "@" + "example.com", str(Path.home().resolve())
+    host = made()
+    fetch(start(host, tmp_path).ports["api"], f"/x/{email}")
+    fetch(host.ports["api"], f"/y{home}/notes")
+    host.stop("end")
+    log = (tmp_path / "net" / "requests.jsonl").read_text()
+    assert log.count("\n") == 2 and email not in log and home not in log
+
+
+def test_a_bind_error_never_carries_its_text_out(made, tmp_path, monkeypatch):
+    async def no_bind(_self):
+        raise OSError(errno.EADDRNOTAVAIL, f"cannot assign {LOOPBACK}")
+
+    monkeypatch.setattr(stub_mod.Stub, "start", no_bind)
+    with pytest.raises(OSError) as caught:
+        start(made(), tmp_path)
+    assert caught.value.errno == errno.EADDRNOTAVAIL and LOOPBACK not in str(caught.value)
 
 
 # ---- stop ------------------------------------------------------------------------------------------------------
@@ -451,6 +482,7 @@ def test_a_failed_rebind_stops_the_fixture(made, tmp_path):
         with pytest.raises(NetRefused) as caught:
             host.phase("")
     assert caught.value.reason == "net_port_busy" and host.state == "stopped"
+    assert host.ended_by == "a failed phase change"  # a later check must not pass on what was never counted
 
 
 def test_a_failed_rebind_with_a_stuck_handler_is_unconfirmed(made, tmp_path, monkeypatch):
@@ -469,3 +501,39 @@ def test_a_failed_rebind_with_a_stuck_handler_is_unconfirmed(made, tmp_path, mon
         with pytest.raises(NetRefused) as caught:
             host.phase("")
         assert caught.value.reason == "net_stop_unconfirmed" and host.state == "stop_unconfirmed"
+        assert host.ended_by == "a failed phase change"
+
+
+def test_a_failed_restart_keeps_why_the_last_fixture_ended(made, tmp_path):
+    host = made()
+    start(host, tmp_path, lifetime_s=0.3)
+    wait_until(lambda: host.state == "stopped")
+    why = host.ended_by
+    assert why
+    with socket.socket() as taken:
+        taken.bind((LOOPBACK, 0))
+        taken.listen()
+        with pytest.raises(NetRefused):
+            start(host, tmp_path, two_services(free_port(), taken.getsockname()[1]))
+    assert host.ended_by == why  # its counters are still what a check reads
+    start(host, tmp_path)
+    assert host.ended_by == ""
+
+
+def test_only_the_tools_own_stop_leaves_no_reason(made, tmp_path):
+    host = made()
+    start(host, tmp_path)
+    assert host.stop(BY_HAND).stopped and host.ended_by == ""
+    start(host, tmp_path)
+    assert host.stop("run end").stopped and host.ended_by == "run end"
+
+
+def test_a_dead_server_thread_is_a_reason(made, tmp_path):
+    host = made()
+    start(host, tmp_path)
+    real = host._fixture.thread
+    host._fixture.thread = threading.Thread(target=lambda: None)  # never started: not alive
+    try:
+        assert host.state == "up" and host.ended_by == "its thread died"
+    finally:
+        host._fixture.thread = real

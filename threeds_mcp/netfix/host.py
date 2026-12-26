@@ -5,8 +5,8 @@ be called on an event loop. ``stop`` answers ``stopped=False`` when it cannot sh
 did not join, or a listener still accepts); that state is final for this object and ``start`` refuses ``busy``.
 
 Beyond the Protocol, ``start`` takes keywords with a default of None: ``latch_reason`` (polled once a second on the
-stub's loop, so it must not block; a reason stops the fixture), ``on_unconfirmed`` (told when a stop the fixture began
-itself, by latch or lifetime, was not confirmed) and ``replay`` (the rows of ``script.load_replay``).
+stub's loop, so it must not block; a reason stops the fixture) and ``on_unconfirmed`` (told when a stop the fixture began
+itself, by latch or lifetime, was not confirmed).
 
 No address goes into an exception text, a ``StopOutcome.detail`` or a log line.
 """
@@ -22,11 +22,11 @@ import os
 import secrets
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 
 from threeds_mcp.install.serve import _private
 from threeds_mcp.netfix import netlog
-from threeds_mcp.netfix.api import STOP_BOUND_S, NetRefused, StartOutcome, StopOutcome
+from threeds_mcp.netfix.api import BY_HAND, STOP_BOUND_S, NetRefused, StartOutcome, StopOutcome
 from threeds_mcp.netfix.stub import PlanError, Stub, StubFailed
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path, write_evidence
 from threeds_mcp.run.redact import Scrubber
@@ -40,16 +40,21 @@ _MARKER = "netfix.json"
 _logger = logging.getLogger(__name__)
 
 
+def _loop_error(_loop: asyncio.AbstractEventLoop, context: Mapping[str, Any]) -> None:
+    """The loop's error report. asyncio's own holds the socket's text, bind address included: only the type is logged."""
+    _logger.warning("the netfix loop reported an error: %s", type(context.get("exception")).__name__)
+
+
 class _Fixture:
     """One started stub with its thread, loop and log. A new one is made for every start."""
 
     def __init__(self, plan: Mapping[str, Any], *, bind_host: str, peer: str,
-                 replay: Sequence[Mapping[str, Any]] | None, on_lifetime: Callable[[], None],
+                 on_lifetime: Callable[[], None],
                  latch_reason: Callable[[], str | None] | None, on_latch: Callable[[str], None]) -> None:
         self.bind_host, self.peer = bind_host, peer
         self.writer: netlog.LogWriter | None = None
         self.marker = ""
-        self.stub = Stub(plan, bind_host=bind_host, peer=peer, log=self._log, replay=replay,
+        self.stub = Stub(plan, bind_host=bind_host, peer=peer, log=self._log,
                          on_lifetime=on_lifetime, latch_reason=latch_reason, on_latch=on_latch)
         self.ports: dict[str, int] = {}
         self.error: BaseException | None = None
@@ -88,6 +93,7 @@ class _Fixture:
     # ---- the thread -----------------------------------------------------------------------
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
+        self.loop.set_exception_handler(_loop_error)
         try:
             self.loop.run_until_complete(self._main())
         except BaseException as error:  # kept for the starting thread; a later failure shows as an unjoined stop
@@ -188,6 +194,7 @@ class FixtureHost:
     def __init__(self, note: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._note = note
         self.state = "idle"  # idle | up | stopped | stop_unconfirmed
+        self._ended_by = ""  # why the fixture stopped by itself ("lifetime", "latch"); "" after a stop by hand
         self.ports: Mapping[str, int] = {}
         self._fixture: _Fixture | None = None  # kept after a stop for counters()
         self._detail = ""
@@ -208,14 +215,24 @@ class FixtureHost:
             return self._starting or self.state in ("up", "stop_unconfirmed")
 
     @property
+    def ended_by(self) -> str:
+        """Why the fixture stopped serving without the tool's own stop. A stub that lost its port on a phase change says
+        so itself, even when the caller of that phase had timed out by then."""
+        fixture = self._fixture
+        if fixture is not None and fixture.stub.failed_reason:
+            return "a failed phase change"
+        if not self._ended_by and self.state == "up" and fixture is not None and not fixture.thread.is_alive():
+            return "its thread died"
+        return self._ended_by
+
+    @property
     def stopping(self) -> bool:
         return self._stops > 0
 
     # ---- start ----------------------------------------------------------------------------
     def start(self, run_folder: str, plan: Mapping[str, Any], *, bind_host: str, peer: str, lifetime_s: float,
               latch_reason: Callable[[], str | None] | None = None,
-              on_unconfirmed: Callable[[str], None] | None = None,
-              replay: Sequence[Mapping[str, Any]] | None = None) -> StartOutcome:  # fmt: skip
+              on_unconfirmed: Callable[[str], None] | None = None) -> StartOutcome:  # fmt: skip
         if not _private(bind_host) or not _private(peer):
             raise NetRefused("net_no_route", "the fixture binds and answers private IPv4 addresses only")
         if not self._op.acquire(blocking=False):
@@ -224,19 +241,24 @@ class FixtureHost:
             old = self._fixture
             if self.state in ("up", "stop_unconfirmed") or (old is not None and old.thread.is_alive()):
                 raise NetRefused("busy", "a fixture is up, or an earlier one was not confirmed stopped")
+            before, self._ended_by = self.ended_by, ""  # cleared first: a short lifetime may end inside _start
             with self._lock:
                 self._starting = True
-            return self._start(run_folder, plan, bind_host, peer, lifetime_s, latch_reason, on_unconfirmed, replay)
+            try:
+                return self._start(run_folder, plan, bind_host, peer, lifetime_s, latch_reason, on_unconfirmed)
+            except BaseException:
+                self._ended_by = self._ended_by or before  # the ended fixture's counters are still what a check reads
+                raise
         finally:
             with self._lock:
                 self._starting = False
             self._op.release()
 
     def _start(self, run_folder: str, plan: Mapping[str, Any], bind_host: str, peer: str, lifetime_s: float,
-               latch_reason: Callable[[], str | None] | None, on_unconfirmed: Callable[[str], None] | None,
-               replay: Sequence[Mapping[str, Any]] | None) -> StartOutcome:  # fmt: skip
+               latch_reason: Callable[[], str | None] | None,
+               on_unconfirmed: Callable[[str], None] | None) -> StartOutcome:  # fmt: skip
         try:
-            fixture = _Fixture(dict(plan, max_s=lifetime_s), bind_host=bind_host, peer=peer, replay=replay,
+            fixture = _Fixture(dict(plan, max_s=lifetime_s), bind_host=bind_host, peer=peer,
                                on_lifetime=lambda: self._stop_itself("lifetime"), latch_reason=latch_reason,
                                on_latch=lambda reason: self._stop_itself("latch"))
         except PlanError as error:
@@ -269,7 +291,7 @@ class FixtureHost:
             self._fixture, self.state = fixture, "stop_unconfirmed" if self.state == "stop_unconfirmed" else "stopped"
             raise
         fixture.marker = str(marker)
-        text = json.dumps([plan, list(replay or [])], sort_keys=True, separators=(",", ":"))
+        text = json.dumps(plan, sort_keys=True, separators=(",", ":"))
         outcome = StartOutcome(ports=dict(fixture.ports), address_file=str(address),
                                script_sha1=hashlib.sha1(text.encode("utf-8")).hexdigest())
         self._fixture, self.ports, self.state = fixture, dict(fixture.ports), "up"
@@ -315,6 +337,8 @@ class FixtureHost:
                 # whoever holds it writes the true state; this call only could not confirm
                 return StopOutcome(False, "another start or stop did not finish within the bound")
             try:
+                if self.state == "up" and reason != BY_HAND and not self._ended_by:
+                    self._ended_by = reason  # a run's end may be refused after this: the run is then open, the fixture not
                 return self._stop(timeout_s if starting else max(0.0, deadline - time.monotonic()))
             finally:
                 self._op.release()
@@ -354,6 +378,7 @@ class FixtureHost:
                     self._note({"event": "netfix", "what": "lifetime"})
                 except Exception as error:  # a broken transcript must not keep the fixture up
                     _logger.warning("the netfix lifetime line was not written: %s", type(error).__name__)
+            self._ended_by = reason
             try:
                 outcome = self.stop(reason, STOP_BOUND_S)
             except Exception as error:

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from tests.fakes.calibration import loaded
@@ -50,6 +51,7 @@ class SlowHost:
     def __init__(self, stopped: bool = False, bound_s: float = 0.5) -> None:
         self.stopped, self.bound_s = stopped, bound_s
         self.state, self.ports = "up", {"api": 1234}
+        self.ended_by = ""
         self.stops: list[str] = []
         self.threads: list[str] = []
         self.start_error: BaseException | None = None
@@ -299,6 +301,18 @@ async def test_a_start_that_did_not_roll_back_is_unknown_and_an_os_error_is_fail
     assert "UNKNOWN net_stop_unconfirmed" in reply and len(h.latches()) == 1
 
 
+@pytest.mark.parametrize(("kind", "params"), [
+    ("http", "first_byte_ms = 5"), ("http", "rate_bps = 5000"), ("udp", "first_byte_ms = 5"),
+], ids=["http-delay-only", "http-rate-only", "udp"])  # fmt: skip
+async def test_a_slow_fault_with_one_parameter_starts(made, kind, params):
+    route = '[[service.route]]\npath = "/x"\n' if kind == "http" else '[[service.exchange]]\nname = "x"\nexpect = "HELLO"\n'
+    reply = '{ fault = "slow", %s%s }' % (params, "" if kind == "http" else ', data = "y"')
+    state_script("one", f'format = 1\n[[service]]\nname = "a"\nkind = "{kind}"\n{route}replies = [{reply}]\n')
+    h = made()
+    text = await start(h, "one")
+    assert text.startswith("OK"), text
+
+
 # ---------------------------------------------------------------------------- phase and check
 
 async def test_check_counts_windows_and_faults(made):
@@ -324,6 +338,18 @@ async def test_check_counts_windows_and_faults(made):
     assert reply.startswith("OK"), reply
     await h.text(TOOL, action="stop")
     assert (await check(h, unexpected_ok=True)).startswith("OK")  # the counters are kept after the stop
+
+
+@pytest.mark.parametrize(("op", "result"), [("eq", "FAILED"), ("ge", "OK")], ids=["no-false-ok", "no-false-fail"])
+async def test_a_check_of_one_service_does_not_move_the_mark_of_another(made, op, result):
+    h = made()
+    ports = data(await start(h))["ports"]
+    assert tcp_hello(ports["raw"]) == b"OLLEH"
+    assert b"pong" in http(ports["api"], "/ping")
+    assert (await check(h, since="last")).startswith("OK")
+    keys = {"service": "raw", "since": "last", "count": {"op": op, "value": 0 if op == "eq" else 1}}
+    reply = await h.text(TOOL, action="check", check=keys)
+    assert reply.startswith(result), reply
 
 
 @pytest.mark.parametrize("keys", [
@@ -384,7 +410,70 @@ async def test_the_shipped_recipes_planned_calls_are_accepted(made, name):
         assert reply.startswith(("OK", "FAILED net_check_failed")), (args, reply)  # no traffic here: a check may fail
 
 
+async def test_a_check_fails_after_the_fixture_stopped_by_itself_and_not_after_a_stop_by_hand(made):
+    h = made()
+    real = h.host.start
+    h.host.start = lambda *args, **kwargs: real(*args, **{**kwargs, "lifetime_s": 0.5})
+    await start(h)
+    deadline = time.monotonic() + 20
+    while h.host.state != "stopped":
+        assert time.monotonic() < deadline, h.host.state
+        await anyio.sleep(0.02)
+    none = {"op": "eq", "value": 0}
+    reply = await check(h, count=none)
+    assert reply.startswith("FAILED net_check_failed") and "stopped by itself (lifetime)" in reply, reply
+    h.host.start = real
+    assert (await start(h)).startswith("OK")  # a new start forgets the old reason
+    await h.text(TOOL, action="stop")
+    reply = await check(h, count=none)
+    assert reply.startswith("OK"), reply
+
+
+# ---------------------------------------------------------------------------- a cancelled caller, a second start
+
+@pytest.mark.parametrize("through", ["stop_async", "tool"])
+async def test_a_caller_that_is_already_cancelled_still_stops_the_fixture(made, through):
+    h = made()
+    await start(h)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        if through == "tool":
+            await h.registry._specs[TOOL].fn(None, action="stop")  # noqa: SLF001
+        else:
+            await stop_async(h.host, h.gate, "n1", "server exit")
+    assert h.host.state == "stopped"
+
+
+async def test_a_second_start_counts_since_last_from_the_new_fixture(made):
+    h = made()
+    for _ in range(2):
+        ports = data(await start(h))["ports"]
+        assert b"pong" in http(ports["api"], "/ping")
+        reply = await check(h, since="last")
+        assert reply.startswith("OK"), reply
+        await h.text(TOOL, action="stop")
+
+
 # ---------------------------------------------------------------------------- the log read after the stop
+
+async def test_log_summary_says_how_many_lines_were_lost(made, monkeypatch):
+    real, failed_once = netlog.LogWriter.append, []
+
+    def append(self, record):
+        if not failed_once:
+            failed_once.append(True)
+            return "error"
+        return real(self, record)
+
+    monkeypatch.setattr(netlog.LogWriter, "append", append)
+    h = made()
+    ports = data(await start(h))["ports"]
+    http(ports["api"], "/ping")
+    http(ports["api"], "/ping")
+    await h.text(TOOL, action="stop")
+    reply = await h.text(TOOL, action="log_summary")
+    assert reply.startswith("OK: 1 log line(s), 1 lost") and data(reply)["lost"] == 1, reply
+
 
 async def test_a_torn_log_is_unknown_and_latches(made):
     h = made()

@@ -255,6 +255,31 @@ async def test_t28_the_console_half_of_an_emu_vs_hw_run_stops_the_fixture(tmp_pa
     calls: list[str] = []
 
     def net_stop(reason: str):
+        if calls:  # as the wiring's: nothing to stop after a confirmed stop
+            return None
+
+        async def stop() -> StopOutcome:
+            calls.append(reason)
+            return StopOutcome(True, "stopped")
+
+        return stop
+
+    rig.services.net_stop = net_stop
+    out = await hw(rig, binding)
+    assert out.cls is ResultClass.OK, out.text
+    assert calls == ["recipe end"]
+
+
+async def test_a_fixture_that_came_up_during_a_recipe_end_is_stopped_after_it(tmp_path: Path, monkeypatch) -> None:
+    rig, binding = make(tmp_path, monkeypatch)
+    asked: list[str] = []
+    calls: list[str] = []
+
+    def net_stop(reason: str):
+        asked.append(reason)
+        if len(asked) == 1:  # nothing was up when the end began
+            return None
+
         async def stop() -> StopOutcome:
             calls.append(reason)
             return StopOutcome(True, "stopped")
@@ -336,6 +361,56 @@ async def test_t23_a_run_with_no_fixture_asks_for_no_stop(wired) -> None:
     w = wired()
     out = await _run_end(w)(None, "UNPROVEN")
     assert out.cls is ResultClass.OK and w.stops == []
+
+
+# ---------------------------------------------------------------------------- a start that overlaps the run's end
+
+async def _start_call(w: Wired, out: list[Any]) -> None:
+    spec = next(s for s in w.wiring.specs if s.name == TOOL)
+    out.append(await spec.fn(None, action="start", app="netfix", script="basic"))
+
+
+async def test_a_start_during_the_run_end_leaves_no_fixture(wired) -> None:
+    w = wired()
+    real = w.guard.status
+
+    async def slow_status():
+        await anyio.sleep(0.6)
+        return await real()
+
+    w.guard.status = slow_status
+    started: list[Any] = []
+    ended: list[Any] = []
+
+    async def end() -> None:
+        ended.append(await _run_end(w)(None, "UNPROVEN"))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(end)
+        await anyio.sleep(0.1)  # the end found no fixture and waits for the guard
+        tasks.start_soon(_start_call, w, started)
+    assert ended[0].cls is ResultClass.OK and started, ended[0].text
+    assert w.wiring.console.run.current() is None
+    assert w.host.state != "up", started[0].text
+
+
+async def test_a_start_that_binds_after_the_run_closed_stops_itself(wired) -> None:
+    w = wired()
+    real = w.host.start
+
+    def slow_start(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.4)
+        return real(*args, **kwargs)
+
+    w.host.start = slow_start
+    started: list[Any] = []
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(_start_call, w, started)
+        await anyio.sleep(0.1)
+        out = await _run_end(w)(None, "UNPROVEN")
+    assert out.cls is ResultClass.OK, out.text
+    assert w.host.state != "up", started[0].text
+    assert started[0].reason is Reason.NET_NO_RUN, started[0].text
 
 
 # ---------------------------------------------------------------------------- T25: the server's exit
@@ -433,3 +508,14 @@ async def test_t26_the_stale_run_of_a_dead_server_says_the_fixture_ended_with_it
     end = json.loads((folder / "transcript.jsonl").read_text().splitlines()[-1])
     assert end["verdict"] == "UNPROVEN" and end["recovered"] is True
     assert ("network fixture ended with the server" in end["reason"]) is marker
+
+
+async def test_a_check_after_a_refused_run_end_fails(wired) -> None:
+    """The run stays open when its end is refused, but the fixture is gone: a zero count then proves nothing."""
+    w = wired()
+    await w.start_tool()
+    ended = await _run_end(w)(None, "PASS")
+    assert ended.cls is not ResultClass.OK and w.host.state == "stopped", ended.text
+    spec = next(s for s in w.wiring.specs if s.name == TOOL)
+    out = await spec.fn(None, action="check", check={"service": "api", "count": {"op": "eq", "value": 0}})
+    assert out.cls is ResultClass.FAILED and "run end" in out.text, out.text

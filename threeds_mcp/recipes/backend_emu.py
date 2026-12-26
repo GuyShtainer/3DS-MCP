@@ -52,6 +52,8 @@ MAX_QUIET_S = 600  # a quiet window longer than this is refused (it would run 36
 # only note a name and report OK for a check it never made (B4). ``home`` is left out on purpose (no HOME button on the harness).
 SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "screenshot", "sleep", "audio", "net_fixture", "expect_net"})
 SLEEP_TOOL = "emu_sleep"
+# B5: the steps that run guest time. The app may send requests in any of them, so a check is late only after the last one.
+GUEST_TIME_STEPS = INPUT_STEPS | {"launch", "sleep", "audio"}
 AUDIO_TOOL = "emu_audio"  # K13b ruling 2: an ``audio`` step with input "cable" runs ``seconds`` x 60 frames with the audio kept
 AUDIO_MARGIN_S = 60.0  # B1: the emulator keeps about this much audio each side of an audio step (the console's clip starts later than the step)
 EMU_CLIP_MAX_S = 600.0  # S2: a run's audio past this is not kept (the cable capture is 300 s; the rest is boot and slack)
@@ -68,14 +70,14 @@ class NetRun:
     why: str = ""
 
 
-def _net_skip(item: PlannedStep, after_inputs: bool, net: NetRun | None) -> str:
+def _net_skip(item: PlannedStep, late: bool, net: NetRun | None) -> str:
     """Why a net step is not run here, or "". The stub's counters are read once, after the job: only a check of the whole run
-    (``since`` "start") placed after the last input can be judged on them, and nothing can switch a phase while the job runs."""
+    (``since`` "start") placed after the last step that runs guest time can be judged on them, and nothing can switch a phase while the job runs."""
     if net is None:
         return SKIP_WHY
     if item.step.do == "net_fixture":
         return "" if "script" in item.step.params else SKIP_WHY
-    if not after_inputs or item.step.params.get("since", "start") != "start":
+    if not late or item.step.params.get("since", "start") != "start":
         return SKIP_WHY
     return f"the stub's result {net.why}" if net.why else ""
 
@@ -332,10 +334,10 @@ def skip_unsupported(plan: Plan, audio: bool = True, net: NetRun | None = None) 
     ``net`` is the job's stub (None: this back end has none, so every net step is skipped)."""
     skipped: list[str] = []
     steps = []
-    last_input = max((i for i, item in enumerate(plan.steps) if item.step.do in INPUT_STEPS), default=-1)
+    last_run = max((i for i, item in enumerate(plan.steps) if item.step.do in GUEST_TIME_STEPS), default=-1)
     for index, item in enumerate(plan.steps):
         do = item.step.do
-        if do in ("net_fixture", "expect_net") and not item.skipped and (why := _net_skip(item, index > last_input, net)):
+        if do in ("net_fixture", "expect_net") and not item.skipped and (why := _net_skip(item, index > last_run, net)):
             skipped.append(item.step.id)
             steps.append(dataclasses.replace(item, calls=(), skipped=why))
             continue

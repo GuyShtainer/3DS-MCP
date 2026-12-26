@@ -251,34 +251,57 @@ def test_t6_tcp_and_udp_faults_follow_their_columns(harness):
     assert item.stub.counters()["unexpected"] == 0
 
 
-REPLAY = ROOT / "tests/data/netfix/replay_basic.jsonl"
+def test_a_request_cut_off_in_its_body_is_answered_and_counted(harness):
+    seen = []
+    item = harness(log=seen.append)
+    with request(item.ports["api"], "/ping", "POST", extra=b"Content-Length: 10\r\n") as sock:
+        sock.sendall(b"abc")
+        sock.shutdown(socket.SHUT_WR)
+        assert read_all(sock).startswith(b"HTTP/1.1 400")
+    assert item.stub.counters()["unexpected"] == 1 and len(seen) == 1
 
 
-def test_t7_replay_serves_in_order_and_an_out_of_order_request_is_unexpected(harness):
-    rows = script.load_replay(REPLAY)
-    item = harness(PLAN, replay=rows)
-    api = item.ports["api"]
-    assert [fetch(api, "/ping")[0], fetch(api, "/data")[0], fetch(api, "/data", "POST")[0]] == [200, 200, 201]
-    assert item.stub.counters()["unexpected"] == 0
-    assert fetch(api, "/ping")[0] == 404                              # the file is used up
+def test_a_connection_closed_without_a_request_is_counted_apart(harness):
+    seen = []
+    item = harness(log=seen.append)
+    with socket.create_connection(("127.0.0.1", item.ports["api"]), timeout=5) as sock:
+        sock.shutdown(socket.SHUT_WR)
+        assert read_all(sock) == b""
+    counts = item.stub.counters()
+    assert (counts["empty"], counts["unexpected"], seen) == (1, 0, [])
+    with socket.create_connection(("127.0.0.1", item.ports["api"]), timeout=5) as sock:
+        sock.sendall(b"GET /pi")  # half a head is off the script
+        sock.shutdown(socket.SHUT_WR)
+        assert read_all(sock).startswith(b"HTTP/1.1 400")
     assert item.stub.counters()["unexpected"] == 1
-    assert tcp_talk(item.ports["raw"], b"HELLO") == b"OLLEH"          # tcp and udp replay too
-    assert udp_talk(item.ports["echo"], b"HELLO") == b"OLLEH"
-    assert item.stub.counters()["unexpected"] == 1
 
 
-def test_t7_swapped_replay_is_404_counted_and_does_not_advance(harness):
-    item = harness(PLAN, replay=script.load_replay(REPLAY))
-    api = item.ports["api"]
-    assert fetch(api, "/data")[0] == 404                              # second row asked first
-    assert item.stub.counters()["unexpected"] == 1
-    assert fetch(api, "/ping")[2] == b"pong"
-    assert fetch(api, "/data")[2] == b'{"items": [1, 2, 3]}'
+PONG = {"status": 200, "body_b64": base64.b64encode(b"pong-pong-pong").decode()}
 
 
-def test_replay_for_an_unknown_service_is_refused():
-    with pytest.raises(PlanError):
-        Stub(PLAN, replay=[{"service": "ghost", "seq": 0, "method": "GET", "path": "/", "reply": {"status": 200}}])
+def test_a_slow_phase_still_answers_with_the_scripted_reply(harness):
+    phase = {"name": "crawl", "service": "api", "fault": "slow", "first_byte_ms": 200, "rate_bps": 100000}
+    item = harness(one_service_plan([PONG], phases=[phase]))
+    item.stub.set_phase("crawl")
+    started = time.monotonic()
+    status, _, body = fetch(item.ports["api"], "/x")
+    assert (status, body) == (200, b"pong-pong-pong") and time.monotonic() - started >= 0.2
+    assert item.stub.counters()["routes"]["api/r"]["faults_served"] == 1
+
+
+def test_a_drop_phase_cuts_the_scripted_reply_after_its_bytes(harness):
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+    phase = {"name": "cut", "service": "api", "fault": "drop", "after_bytes": len(head) + 4}
+    item = harness(one_service_plan([PONG], phases=[phase]))
+    item.stub.set_phase("cut")
+    got, reset = b"", False
+    with request(item.ports["api"], "/x") as sock:
+        try:
+            while chunk := sock.recv(100):
+                got += chunk
+        except ConnectionResetError:
+            reset = True
+    assert got == head + b"pong" and reset
 
 
 def test_t8_a_non_allowed_peer_gets_no_bytes_and_is_counted_rejected(harness):

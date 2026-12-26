@@ -82,7 +82,8 @@ class _NetTool:
         self.latch_reason, self.on_unconfirmed, self.console_ip = latch_reason, on_unconfirmed, console_ip
         self.state_dir, self.recipes_dir, self.bind_host = state_dir, recipes_dir, bind_host
         self.folder: str | None = None
-        self.cursor: Mapping[str, Any] = {}
+        # Where ``since: last`` counts from, moved only by a check that judged it: route key -> its counters, "rejected", "unexpected".
+        self.cursor: dict[str, Any] = {}
 
     async def call(self, session: Any, action: Action, app: str = "", script: str = "", phase: str = "",
                    check: dict[str, Any] | None = None) -> ToolResult:  # fmt: skip
@@ -152,6 +153,12 @@ class _NetTool:
             outcome = self.host.start(folder, plan, bind_host=bind, peer=address, lifetime_s=plan["max_s"],
                                       latch_reason=self.latch_reason, on_unconfirmed=self.on_unconfirmed)  # fmt: skip
             self.folder, self.cursor = folder, {}  # in the thread: kept even when the call is cancelled meanwhile
+            now = self.console.run.current()  # the run may have closed while the fixture was coming up
+            if now is None or str(now.folder) != folder:
+                stop = self.host.stop("late start")
+                if not stop.stopped:
+                    raise api.NetRefused("net_stop_unconfirmed", stop.detail)
+                raise api.NetRefused("net_no_run", "the run ended while the fixture was starting; it was stopped")
             return outcome
 
         try:
@@ -202,6 +209,8 @@ class _NetTool:
         wanted = {"requests": _compare("count", check.get("count", {"op": "ge", "value": 1}))}
         if "faults_served" in check:
             wanted["faults_served"] = _compare("faults_served", check["faults_served"])
+        if self.host.ended_by:  # a stop it made itself: what the app asked after that was refused and never counted
+            return failed(Reason.NET_CHECK_FAILED, f"the fixture stopped by itself ({self.host.ended_by}) before this check")
         now = self.host.counters()
         item = check.get("route", check.get("exchange"))
         if item is None:
@@ -211,11 +220,13 @@ class _NetTool:
         else:
             raise _bad(f"service {service!r} has no such route or exchange")
         before = self.cursor if since == "last" else {}
-        counts = {name: sum(now["routes"][key][name] - before.get("routes", {}).get(key, {}).get(name, 0) for key in keys)
+        counts = {name: sum(now["routes"][key][name] - before.get(key, {}).get(name, 0) for key in keys)
                   for name in ("requests", "faults_served")}  # fmt: skip
         counts["unexpected"] = now["unexpected"] - before.get("unexpected", 0)
         counts["rejected"] = now["rejected"] - before.get("rejected", 0)
-        self.cursor = now
+        self.cursor.update({key: now["routes"][key] for key in keys}, rejected=now["rejected"])
+        if not unexpected_ok:  # a check that did not judge the off-script requests leaves them for the next one
+            self.cursor["unexpected"] = now["unexpected"]
         misses = [f"{name} is {counts[name]}, wanted {op} {value}" for name, (op, value) in wanted.items()
                   if not _met(counts[name], op, value)]  # fmt: skip
         if counts["unexpected"] and not unexpected_ok:
@@ -237,7 +248,7 @@ class _NetTool:
         was = self.host.state
         with anyio.CancelScope(shield=True):
             try:
-                outcome = await anyio.to_thread.run_sync(partial(self.host.stop, "tool"))
+                outcome = await anyio.to_thread.run_sync(partial(self.host.stop, api.BY_HAND))
             except Exception as error:  # noqa: BLE001 - whatever went wrong, the stop is not confirmed
                 raise Unknown(Reason.NET_STOP_UNCONFIRMED, f"the stop raised {type(error).__name__}") from None
         if not outcome.stopped:
@@ -254,8 +265,10 @@ class _NetTool:
         if not read.ok:
             what = "missing" if read.missing else f"unreadable at line {read.unreadable_line}"
             raise Unknown(Reason.NET_LOG_UNREADABLE, f"the request log is {what}")
-        capped = bool(self.host.counters().get("log_capped"))
-        return ok(f"{read.lines} log line(s)", lines=read.lines, torn=read.torn, capped=capped)
+        counters = self.host.counters()
+        capped, lost = bool(counters.get("log_capped")), counters.get("log_errors", 0)  # lost: lines that could not be written
+        text = f"{read.lines} log line(s)" + (f", {lost} lost" if lost else "")
+        return ok(text, lines=read.lines, torn=read.torn, capped=capped, lost=lost)
 
 
 def build_netfix_tools(console: Any, host: api.NetHost, *, latch_reason: Callable[[], str | None],

@@ -163,6 +163,9 @@ def build_run_tools(
             return refused(_REASONS.get(exc.code, Reason.BAD_ARGUMENT), exc.text)
         except RecordError as exc:
             return failed(Reason.INTERNAL, str(exc))
+        late = net_stop("run end") if net_stop is not None else None
+        if late is not None:
+            await late()  # a start that overlapped this end may have brought the fixture up after the stop above
         clear_flags()  # K15: the run's yes marks end with it (best effort, a flag names its run)
         wrote = _write_results(info.folder, results_context, info.verdict)
         text = f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)")
