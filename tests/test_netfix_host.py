@@ -482,6 +482,7 @@ def test_a_failed_rebind_stops_the_fixture(made, tmp_path):
         with pytest.raises(NetRefused) as caught:
             host.phase("")
     assert caught.value.reason == "net_port_busy" and host.state == "stopped"
+    assert host.ended_by == "a failed phase change"  # a later check must not pass on what was never counted
 
 
 def test_a_failed_rebind_with_a_stuck_handler_is_unconfirmed(made, tmp_path, monkeypatch):
@@ -500,3 +501,4 @@ def test_a_failed_rebind_with_a_stuck_handler_is_unconfirmed(made, tmp_path, mon
         with pytest.raises(NetRefused) as caught:
             host.phase("")
         assert caught.value.reason == "net_stop_unconfirmed" and host.state == "stop_unconfirmed"
+        assert host.ended_by == "a failed phase change"
