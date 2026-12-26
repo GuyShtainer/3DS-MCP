@@ -152,6 +152,12 @@ class _NetTool:
             outcome = self.host.start(folder, plan, bind_host=bind, peer=address, lifetime_s=plan["max_s"],
                                       latch_reason=self.latch_reason, on_unconfirmed=self.on_unconfirmed)  # fmt: skip
             self.folder, self.cursor = folder, {}  # in the thread: kept even when the call is cancelled meanwhile
+            now = self.console.run.current()  # the run may have closed while the fixture was coming up
+            if now is None or str(now.folder) != folder:
+                stop = self.host.stop("late start")
+                if not stop.stopped:
+                    raise api.NetRefused("net_stop_unconfirmed", stop.detail)
+                raise api.NetRefused("net_no_run", "the run ended while the fixture was starting; it was stopped")
             return outcome
 
         try:

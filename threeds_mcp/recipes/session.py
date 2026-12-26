@@ -388,8 +388,15 @@ async def end_recipe(services: RecipeServices, runner: Runner, note: str = "", *
     def end_run(verdict: Verdict, text: str) -> object:
         return hooks.end_run(verdict, f"{text} [note: {said}]" if said else text)
 
-    return await runner.end(in_flight=in_flight if in_flight is not None else (lambda: gate.in_flight), end_run=end_run, pass_refusal=hooks.pass_refusal,
-                            net_stop=services.net_stop("recipe end"))
+    outcome = await runner.end(in_flight=in_flight if in_flight is not None else (lambda: gate.in_flight), end_run=end_run, pass_refusal=hooks.pass_refusal,
+                               net_stop=services.net_stop("recipe end"))
+    # A start that overlapped this end may have brought the fixture up after the stop. Only with no run left: an end refused
+    # as busy leaves the recipe running, and its fixture with it.
+    if services.console.run.current() is None:
+        late = services.net_stop("recipe end")
+        if late is not None:
+            await late()
+    return outcome
 
 
 __all__ = ["RecipeServices", "Verdict", "end_recipe", "left_on_of", "local_state_check", "make_asker", "make_pins", "new_watch", "reason_for",
