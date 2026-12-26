@@ -21,6 +21,7 @@ import anyio
 
 from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, ir_port, resolve_host, state_dir
 from threeds_mcp.explore.tools import ExploreServices, build_explore_tools
+from threeds_mcp.netfix.api import NetStop
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.recipes.tools import build_recipe_tools
 from threeds_mcp.recipes.sheettool import build_sheet_tool
@@ -99,6 +100,7 @@ def assemble(
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
     console_id: str = ONE_CONSOLE_ID,
+    net_stop: Callable[[str], NetStop | None] | None = None,
 ) -> tuple[Registry, Gate]:
     """Wire a gate, a registry, the small tools and the run tools around ``console``. Lanes pass ``extra_specs``."""
     ident = identity or new_identity()
@@ -112,7 +114,7 @@ def assemble(
     registry = Registry(gate, console.calibration)
     registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
     registry.add(*build_run_tools(console, gate.latch_reason, overrides_left=overrides_left,
-                                  effects_left=effects_left, status_latch=gate.status_latch))
+                                  effects_left=effects_left, status_latch=gate.status_latch, net_stop=net_stop))
     registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
                                    lambda: console.calibration.param("shot_noise")))
     registry.add(*build_soak_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs"))
@@ -162,7 +164,7 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
     folder = None if wiring.console_id == ONE_CONSOLE_ID else console_state_dir(wiring.console_id)
     registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs, directory=folder,
                               status_extras=wiring.status_extras, link=wiring.link, overrides_left=wiring.overrides_left,
-                              effects_left=wiring.effects_left, console_id=wiring.console_id)  # fmt: skip
+                              effects_left=wiring.effects_left, console_id=wiring.console_id, net_stop=wiring.net_stop)  # fmt: skip
     wiring.bind_gate(gate)
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
     if wiring.emu_binding is not None:
@@ -256,6 +258,14 @@ async def _serve_async() -> None:
             await registry.serve_stdio(server)
         finally:
             with anyio.CancelScope(shield=True):
+                for slot in dispatcher.slots.values():  # B5: a network fixture ends first, while the gates can still latch
+                    with using_console(slot.console_id):
+                        try:
+                            stop = slot.wiring.net_stop("server exit")
+                            if stop is not None:
+                                await stop()
+                        except Exception as exc:  # noqa: BLE001 - the exit must go on; only the type: a socket error can name the host
+                            LOG.error("console %s: network fixture stop failed: %s", slot.console_id, type(exc).__name__)
                 disarm_left_s = EXIT_DISARM_TOTAL_S
                 for slot in dispatcher.slots.values():
                     with using_console(slot.console_id):

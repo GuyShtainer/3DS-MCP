@@ -567,13 +567,18 @@ class RunStore:
             except OSError:
                 return
             try:
-                self._end_stale_file(fd, owner)
+                try:  # B5: the fixture's marker is still there, so it ran in the server that died
+                    os.stat("net/netfix.json", dir_fd=dir_fd, follow_symlinks=False)
+                    fixture = True
+                except OSError:
+                    fixture = False
+                self._end_stale_file(fd, owner, fixture)
             finally:
                 os.close(fd)
         finally:
             os.close(dir_fd)
 
-    def _end_stale_file(self, fd: int, owner: int | None) -> None:
+    def _end_stale_file(self, fd: int, owner: int | None, fixture: bool = False) -> None:
         raw = b""
         while chunk := os.pread(fd, 1 << 20, len(raw)):
             raw += chunk
@@ -593,6 +598,8 @@ class RunStore:
             "_t": _utc(self._clock.wall()), "_seq": seq,
             "reason": f"the server ({who}) stopped without ending this run; closed UNPROVEN on the next start",
         }  # fmt: skip
+        if fixture:
+            end["reason"] += "; network fixture ended with the server"
         if raw and not raw.endswith(b"\n"):
             torn = True  # the owner died mid-line: start on a fresh row, say so
             end["torn_tail"] = True

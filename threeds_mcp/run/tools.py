@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+from threeds_mcp.netfix.api import NetStop
 from threeds_mcp.run.results import ResultsContext, write_results
 from threeds_mcp.run.transcript import RecordError, RunRefused
 from threeds_mcp.screens.consent import clear_flags
@@ -103,6 +104,7 @@ def build_run_tools(
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
     status_latch: Callable[[Any], str | None] | None = None,
+    net_stop: Callable[[str], NetStop | None] | None = None,
 ) -> list[ToolSpec]:
     """Return the two run tools bound to ``console``.
 
@@ -117,6 +119,8 @@ def build_run_tools(
     nothing. ``n3ds_run_end`` reports them in its text and data; PASS is not refused for them (the run is already tagged).
     ``effects_left`` (optional, K18) names the effects still on in a caught title, from local state only: the run end
     reports them and sends nothing (a catch's end clears them, K9b B-R1).
+    ``net_stop`` (optional, B5) returns the stop of this console's network fixture, or None when none may be up. A run
+    opened by hand is ended with it, before the latch is read, so an unconfirmed stop refuses PASS.
     """
 
     async def n3ds_run_start(session: GateSession, label: str = "run", consoles: list[str] | None = None) -> ToolResult:
@@ -145,6 +149,11 @@ def build_run_tools(
         if gid is not None:  # the dispatcher closes a group; reaching here means this server has none
             return refused(Reason.BAD_ARGUMENT, "no group run is open")
         left = _overrides_left(overrides_left)
+        current = console.run.current() if net_stop is not None else None
+        if current is not None and current.owner == "":  # a recipe's run is refused below and ended by its own tool
+            stop = net_stop("run end")
+            if stop is not None:
+                await stop()  # before the latch is read: a stop that is not confirmed latches
         try:
             latched, unreachable = await _latch_state(console, local_latch, status_latch)
             if verdict == "PASS" and unreachable:

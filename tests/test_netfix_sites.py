@@ -1,4 +1,4 @@
-"""B5 N3b2: the places outside the tool that end the network fixture (plan rows T24, T28's ``emu_bind`` case).
+"""B5 N3b2: the places outside the tool that end the network fixture (plan rows T23-T26, T28's ``emu_bind`` case).
 
 T24 runs on the real wiring (``build_wiring``, ``assemble_wiring``): the real gate, run store and fixture host on
 loopback. Only the guard is the fake one, so nothing talks to a guard process.
@@ -20,8 +20,10 @@ import pytest
 
 from tests.fakes.guard import FakeGuard
 from tests.fakes.manifests import TESTAPP, FakeManifests
+from tests.fakes.run import crash
 from tests.test_emu_bind_run import hw, make
 from tests.test_netfix_steps import _facade
+from tests.test_run_transcript import make as _store
 from threeds_mcp.config import ConsoleConfig, console_state_dir, state_dir, write_console_config
 from threeds_mcp.manifests import default_recipes_dir
 from threeds_mcp.netfix import script as scripts
@@ -29,9 +31,10 @@ from threeds_mcp.netfix.api import StopOutcome
 from threeds_mcp.netfix.host import HELPER_NAME
 from threeds_mcp.server import app
 from threeds_mcp.server.gate import ServerIdentity
-from threeds_mcp.server.latchfiles import write_pending
-from threeds_mcp.server.results import ResultClass
-from threeds_mcp.server.wiring import build_wiring
+from threeds_mcp.server.latchfiles import read_latch, write_pending
+from threeds_mcp.server.registry import Registry
+from threeds_mcp.server.results import Reason, ResultClass
+from threeds_mcp.server.wiring import Wiring, build_wiring
 
 pytestmark = pytest.mark.anyio
 
@@ -250,3 +253,161 @@ async def test_the_recipe_services_of_the_wiring_offer_the_wirings_stop(wired) -
     assert services.net_stop("recipe end") is None
     w.start_alone()
     assert services.net_stop("recipe end") is not None
+
+
+# ---------------------------------------------------------------------------- T23: a hand run's end
+
+def _run_end(w: Wired):
+    return w.registry._specs["n3ds_run_end"].fn  # noqa: SLF001
+
+
+def _watch_order(w: Wired) -> list[list[str]]:
+    """What the guard had been asked when each stop began."""
+    seen: list[list[str]] = []
+    held = w.host.stop
+
+    def stop(reason: str, timeout_s: float = 3.0) -> StopOutcome:
+        seen.append(list(w.guard.log))
+        return held(reason, timeout_s)
+
+    w.host.stop = stop
+    return seen
+
+
+async def test_t23_a_hand_run_end_stops_the_fixture_before_the_latch_is_read(wired) -> None:
+    w = wired()
+    w.start_alone()
+    seen = _watch_order(w)
+    out = await _run_end(w)(None, "UNPROVEN")
+    assert out.cls is ResultClass.OK, out.text
+    assert [reason for reason, _ in w.stops] == ["run end"] and w.host.state == "stopped"
+    assert "status" not in seen[0]
+
+
+async def test_t23_a_stop_that_is_not_confirmed_latches_and_refuses_pass(wired) -> None:
+    w = wired()
+    w.start_alone()
+
+    def unconfirmed(reason: str, timeout_s: float = 3.0) -> StopOutcome:
+        w.real_stop(reason, timeout_s)
+        w.host.state = "stop_unconfirmed"
+        return StopOutcome(False, "a thread did not join")
+
+    w.host.stop = unconfirmed
+    out = await _run_end(w)(None, "PASS")
+    assert out.cls is ResultClass.REFUSED and out.reason is Reason.LATCH_SET, out.text
+    assert w.guard.latch_calls == ["net_stop_unconfirmed: a thread did not join"]
+    assert w.wiring.console.run.current() is not None
+
+
+async def test_t23_a_recipe_owned_run_is_not_touched(wired) -> None:
+    w = wired()
+    w.wiring.console.run.end("UNPROVEN", "")
+    w.wiring.console.run.start("recipe-x", owner="recipe")
+    w.start_alone()
+    out = await _run_end(w)(None, "UNPROVEN")
+    assert out.cls is ResultClass.REFUSED and out.reason is Reason.BUSY, out.text
+    assert w.stops == [] and w.host.state == "up"
+
+
+async def test_t23_a_run_with_no_fixture_asks_for_no_stop(wired) -> None:
+    w = wired()
+    out = await _run_end(w)(None, "UNPROVEN")
+    assert out.cls is ResultClass.OK and w.stops == []
+
+
+# ---------------------------------------------------------------------------- T25: the server's exit
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["stopped", "unconfirmed"])
+async def test_t25_the_server_exit_stops_the_fixture_first_and_goes_on(monkeypatch, confirmed: bool) -> None:
+    (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
+    write_console_config(ConsoleConfig(LOOPBACK, "L+Y"))
+    order: list[str] = []
+    seen: dict[str, Any] = {}
+    real_assemble = app.assemble_wiring
+
+    def grab(wiring: Any, **kw: Any) -> Any:
+        registry, gate = real_assemble(wiring, **kw)
+        seen["wiring"] = wiring
+        catch, jobs = wiring.shutdown_catch, wiring.shutdown_jobs
+
+        async def shutdown_catch() -> None:
+            order.append("catch")
+            await catch()
+
+        def shutdown_jobs(wait_s: float = 3.0) -> str | None:
+            order.append("jobs")
+            return jobs(wait_s)
+
+        wiring.shutdown_catch, wiring.shutdown_jobs = shutdown_catch, shutdown_jobs
+        return registry, gate
+
+    async def refuse(*_a: Any) -> bool:
+        return False
+
+    async def serve_with_a_fixture(_server: Any) -> None:
+        wiring = seen["wiring"]
+        wiring.console.run.start("net")
+        plan = scripts.load(default_recipes_dir() / "netfix" / "net" / "basic.toml")
+        wiring.net_host.start(str(wiring.console.run.current().folder), plan, bind_host=LOOPBACK, peer=LOOPBACK, lifetime_s=60)
+        real = wiring.net_host.stop
+
+        def stop(reason: str, timeout_s: float = 3.0) -> StopOutcome:
+            order.append(f"stop: {reason}")
+            outcome = real(reason, timeout_s)
+            return outcome if confirmed else StopOutcome(False, "a thread did not join")
+
+        wiring.net_host.stop = stop
+
+    monkeypatch.setattr(app, "assemble_wiring", grab)
+    monkeypatch.setattr(app, "accept_calibration", refuse)
+    monkeypatch.setattr(Registry, "serve_stdio", staticmethod(serve_with_a_fixture))
+    await app._serve_async()  # noqa: SLF001
+    assert order == ["stop: server exit", "catch", "jobs"]
+    latched = read_latch(state_dir())
+    assert latched is None if confirmed else "net_stop_unconfirmed: a thread did not join" in latched
+
+
+async def test_t25_a_stop_that_cannot_even_be_asked_for_never_stops_the_rest_of_the_exit(monkeypatch, caplog) -> None:
+    (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
+    write_console_config(ConsoleConfig(LOOPBACK, "L+Y"))
+    order: list[str] = []
+
+    async def refuse(*_a: Any) -> bool:
+        return False
+
+    async def nothing(_server: Any) -> None:
+        return None
+
+    def broken(_self: Any, _reason: str) -> None:
+        raise RuntimeError("boom")
+
+    real_jobs = Wiring.shutdown_jobs
+
+    def shutdown_jobs(self: Any, wait_s: float = 3.0) -> str | None:
+        order.append("jobs")
+        return real_jobs(self, wait_s)
+
+    monkeypatch.setattr(app, "accept_calibration", refuse)
+    monkeypatch.setattr(Registry, "serve_stdio", staticmethod(nothing))
+    monkeypatch.setattr(Wiring, "net_stop", broken)
+    monkeypatch.setattr(Wiring, "shutdown_jobs", shutdown_jobs)
+    await app._serve_async()  # noqa: SLF001
+    assert order == ["jobs"] and "network fixture stop failed" in caplog.text
+
+
+# ---------------------------------------------------------------------------- T26: the next server's recovery
+
+@pytest.mark.parametrize("marker", [True, False], ids=["marker", "no-marker"])
+async def test_t26_the_stale_run_of_a_dead_server_says_the_fixture_ended_with_it(tmp_path: Path, marker: bool) -> None:
+    first = _store(tmp_path, pid=111)
+    folder = Path(first.start("net").folder)
+    if marker:
+        (folder / "net").mkdir()
+        (folder / "net" / "netfix.json").write_text("{}\n")
+    crash(first)  # the server died: its lock is gone, its marker stays
+    second = _store(tmp_path, pid=222)
+    second.start("next")
+    end = json.loads((folder / "transcript.jsonl").read_text().splitlines()[-1])
+    assert end["verdict"] == "UNPROVEN" and end["recovered"] is True
+    assert ("network fixture ended with the server" in end["reason"]) is marker
