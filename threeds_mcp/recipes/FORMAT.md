@@ -160,6 +160,64 @@ recipe stops and the pictures show where the console is; without both pictures i
 suspended). One whose frames stand
 still after the second press is FAILED, and the app is left suspended.
 
+## The network fixture: `net`, `net_fixture`, `expect_net`
+
+For an app of our own that talks to its own test server: the recipe has a stub of that server run on this computer for
+one run.
+
+The manifest (`app.toml`, not the recipe) opts in with one key:
+
+```toml
+net = { address_file = "sdmc:/3ds-mcp/demo/net.txt" }
+```
+
+The run writes the stub's address into that file, and the app reads it. `address_file` is the only key; it is a `.txt`
+path of at most 96 characters, below one of the manifest's `writable` folders and outside the probe folder tree. The
+manifest is refused if it breaks one of these, or if its title id is not one of our own builds
+(`net_not_own_build`, the list is `tools/own_title_ids.txt`; a declared `repo` does not count). A set `net` key is part
+of the manifest's widening digest.
+
+```toml
+[[step]]
+do = "net_fixture"           # start the stub with a script, then put the address file: before the first launch
+script = "basic"
+[[step]]
+do = "launch"
+[[step]]
+do = "press"
+buttons = ["A"]
+[[step]]
+do = "expect_net"            # judge the stub's counters
+service = "api"
+route = "GET /ping"
+count = 1                    # op defaults to "ge"
+[[step]]
+do = "net_fixture"           # switch the running stub to another phase
+phase = "outage"
+```
+
+`net_fixture` (`n3ds_net_fixture`, `n3ds_put`) takes exactly one of:
+
+- `script`: a name of 1 to 32 of `A-Z a-z 0-9 _ -`, not starting with `_` or `-`. A recipe has one such step, before
+  the first `launch`, `catch`, `reset` or `threedsx`. It needs the manifest's `net` key.
+- `phase`: a name of the same form, or `""` to clear the phase.
+
+`expect_net` (`n3ds_net_fixture`) is an observation step:
+
+| key | meaning |
+|---|---|
+| `service` | required, a name of the same form |
+| `route` or `exchange` | one of them at most: a route id (1 to 128 printable characters) or an exchange name |
+| `count` | a whole number from 0 to 1000000000 |
+| `op` | `eq`, `ge` (default) or `le`; only with `count` |
+| `since` | `start` or `last` (since the run's previous check) |
+| `unexpected_ok` | `true` or `false` |
+| `faults_served` | `{ op = "eq" \| "ge" \| "le", value = n }`, both keys |
+
+Neither kind may be in `[[finally]]`. The plan also refuses (`RECIPE_INVALID`): `phase` or `expect_net` before the
+`script` step, a net step in a recipe with `emu_start`, and any step that reads the `address_file`. A `script` step
+with a manifest that has no `net` key is `RECIPE_MISMATCH`.
+
 ## A whole recipe
 
 For an invented app `demo`. It needs the flag `log_read_running`, because its speed lines are read while the app runs.
