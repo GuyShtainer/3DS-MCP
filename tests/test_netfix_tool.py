@@ -328,6 +328,18 @@ async def test_check_counts_windows_and_faults(made):
     assert (await check(h, unexpected_ok=True)).startswith("OK")  # the counters are kept after the stop
 
 
+@pytest.mark.parametrize(("op", "result"), [("eq", "FAILED"), ("ge", "OK")], ids=["no-false-ok", "no-false-fail"])
+async def test_a_check_of_one_service_does_not_move_the_mark_of_another(made, op, result):
+    h = made()
+    ports = data(await start(h))["ports"]
+    assert tcp_hello(ports["raw"]) == b"OLLEH"
+    assert b"pong" in http(ports["api"], "/ping")
+    assert (await check(h, since="last")).startswith("OK")
+    keys = {"service": "raw", "since": "last", "count": {"op": op, "value": 0 if op == "eq" else 1}}
+    reply = await h.text(TOOL, action="check", check=keys)
+    assert reply.startswith(result), reply
+
+
 @pytest.mark.parametrize("keys", [
     {}, {"service": "nope"}, {"service": "api", "route": "GET /nope"}, {"service": "api", "exchange": "x", "route": "GET /ping"},
     {"service": "api", "what": 1}, {"service": "api", "since": "then"}, {"service": "api", "unexpected_ok": 1},

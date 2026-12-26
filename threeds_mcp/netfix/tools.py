@@ -82,7 +82,8 @@ class _NetTool:
         self.latch_reason, self.on_unconfirmed, self.console_ip = latch_reason, on_unconfirmed, console_ip
         self.state_dir, self.recipes_dir, self.bind_host = state_dir, recipes_dir, bind_host
         self.folder: str | None = None
-        self.cursor: Mapping[str, Any] = {}
+        # Where ``since: last`` counts from, moved only by a check that judged it: route key -> its counters, "rejected", "unexpected".
+        self.cursor: dict[str, Any] = {}
 
     async def call(self, session: Any, action: Action, app: str = "", script: str = "", phase: str = "",
                    check: dict[str, Any] | None = None) -> ToolResult:  # fmt: skip
@@ -219,11 +220,13 @@ class _NetTool:
         else:
             raise _bad(f"service {service!r} has no such route or exchange")
         before = self.cursor if since == "last" else {}
-        counts = {name: sum(now["routes"][key][name] - before.get("routes", {}).get(key, {}).get(name, 0) for key in keys)
+        counts = {name: sum(now["routes"][key][name] - before.get(key, {}).get(name, 0) for key in keys)
                   for name in ("requests", "faults_served")}  # fmt: skip
         counts["unexpected"] = now["unexpected"] - before.get("unexpected", 0)
         counts["rejected"] = now["rejected"] - before.get("rejected", 0)
-        self.cursor = now
+        self.cursor.update({key: now["routes"][key] for key in keys}, rejected=now["rejected"])
+        if not unexpected_ok:  # a check that did not judge the off-script requests leaves them for the next one
+            self.cursor["unexpected"] = now["unexpected"]
         misses = [f"{name} is {counts[name]}, wanted {op} {value}" for name, (op, value) in wanted.items()
                   if not _met(counts[name], op, value)]  # fmt: skip
         if counts["unexpected"] and not unexpected_ok:
