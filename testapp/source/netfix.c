@@ -109,7 +109,8 @@ static int tcp_open(const netcfg_svc *s, outcome_t *out) {
 	}
 	set_nonblock(fd);
 	r = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-	if (r < 0 && errno != EINPROGRESS && errno != EALREADY) {
+	/* EAGAIN/EWOULDBLOCK mean "in progress" too (the PC emulator answers so): the poll and SO_ERROR below still decide. */
+	if (r < 0 && errno != EINPROGRESS && errno != EALREADY && errno != EAGAIN && errno != EWOULDBLOCK) {
 		out->result = "connect_fail";
 		out->status = -errno;
 		(void)closesocket(fd);
