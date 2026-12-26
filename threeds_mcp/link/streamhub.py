@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from pathlib import Path
 
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import LinkTarget, ResultKind, Settled, _ok, _refused
+from threeds_mcp.link.livefiles import LiveFiles
 from threeds_mcp.link.stream import StreamSession
 
 SOURCES = ("rosalina", "ntr")
@@ -22,7 +24,8 @@ STOP_LOCK_S = 2.0  # real seconds a stop waits behind a start before it gives up
 
 class StreamHub:
     """``target`` returns the ``LinkTarget`` or None (no key stored). ``session_factory`` builds the session (a test passes one
-    with a short silence limit)."""
+    with a short silence limit). ``live_dir`` is the folder of this console that the newest picture of each screen is written
+    to while a stream runs (``link/livefiles.py``); None writes nothing."""
 
     def __init__(
         self,
@@ -31,9 +34,11 @@ class StreamHub:
         session_factory: Callable[[LinkTarget], StreamSession] = StreamSession,
         ntr_starter: Callable[[], Settled] | None = None,
         ntr_stopper: Callable[[], Settled] | None = None,
+        live_dir: Path | None = None,
     ) -> None:
         self._target = target
         self._factory = session_factory
+        self._live_dir = live_dir
         self._ntr_starter, self._ntr_stopper = ntr_starter, ntr_stopper
         self._session: StreamSession | None = None
         self.ntr_running = False
@@ -79,6 +84,8 @@ class StreamHub:
         if self._session is not None:
             self._session.stop()
         self._session = self._factory(target)
+        if self._live_dir is not None:
+            self._session.live_files = LiveFiles(self._live_dir)
         return self._session.start(screens, quality, scale, max_fps, pin)
 
     def stop(self) -> Settled:

@@ -67,7 +67,7 @@ ANALYSIS_PER_CAPTURE_S = 0.1  # S3: the analysis of a cable clip grows with it (
 LINK = "link"  # the third input (mcp-336): the app's own sound tap, pulled over the link
 SOUND_MODES = ("mono", "stereo", "full")
 SOUND_CHUNK_S = {"mono": 2.0, "stereo": 1.0, "full": 0.5}  # one chunk's length in seconds (plan 3.1)
-SOUND_START_BUDGET_S = 10.0  # the sound request's own budget when the source does not price it
+SOUND_START_BUDGET_S = 10.0  # the probe's share for a source that does not price it (no production source)
 SOUND_END_SLACK_S = 10.0
 SOUND_EDGE_MS = 2.0  # a click this close to a removed span's edge is not counted; a gap this close is "touching"
 COVERAGE_PARTIAL = 0.90
@@ -645,7 +645,7 @@ HALF_BAND_RATE = 16364  # the rate the helper's half-band filter makes in mono m
 
 
 def link_budget_s(seconds: float, mode: str, start_s: float = SOUND_START_BUDGET_S) -> float:
-    """Seconds, the request's own budget, one chunk length, the end slack and the analysis allowance: 352 s for 300 s of mono."""
+    """Seconds, the probe exchanges' share (``start_s``), one chunk length, the end slack and the analysis allowance."""
     return seconds + start_s + SOUND_CHUNK_S.get(mode, 2.0) + SOUND_END_SLACK_S + seconds * ANALYSIS_PER_CAPTURE_S
 
 
@@ -659,7 +659,7 @@ def audio_budget(args: Any, link_start_s: float = SOUND_START_BUDGET_S) -> ToolB
     """Capture length plus the device listing and the analysis; no input is sent to the console (lease 0). The length is
     clamped at the input's own cap (300 s for the cable and the link, 30 s for the room). The cable's analysis is a long one, so it
     gets ``ANALYSIS_PER_CAPTURE_S`` more per second (S3): a 300 s capture gets 358 s, a 30 s room capture 58 s. The link input has
-    no device listing: its budget is :func:`link_budget_s` (352 s for 300 s of mono)."""
+    no device listing: its budget is :func:`link_budget_s`."""
     raw = args.get("seconds", 5.0)
     seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 5.0
     input_name = args.get("input", "cable")

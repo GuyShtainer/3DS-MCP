@@ -1,5 +1,5 @@
 """The ``3ds-mcp`` command: ``guard | neutral | stop | serve | stress [--folder F] [--steps N] | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
-setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | unattended on|off|status|agents|watch | menubar | unpark | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | unattended on|off|status|agents|watch | menubar | screens [stop] | unpark | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command, but only while at most one console is configured.
 ``--console <id>`` (MULTI-CONSOLE 2.1) picks one console's files on ``neutral``, ``stop``, ``unknowns``, ``pair``, ``grants`` and
@@ -80,6 +80,8 @@ def _build_parser() -> argparse.ArgumentParser:
     policy_sub.add_parser("doctor", help="what the installed file allows")
     _add_unattended(sub)
     sub.add_parser("menubar", help="build the menu bar icon of the unattended switch and open it (macOS)")
+    screens = sub.add_parser("screens", help="open the window that shows the consoles' screens while a stream runs (macOS)")
+    screens.add_argument("action", nargs="?", choices=("start", "stop"), default="start", help="stop closes it")
     unpark = sub.add_parser("unpark", help="after you have done a parked console's hand step: remove its park "
                                            "(a terminal only, y/N; never a latch)")
     unpark.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -406,6 +408,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from threeds_mcp.menubar import build
 
         return build.main()
+    if args.command == "screens":
+        from threeds_mcp import screenswindow  # late: keeps the hook fast
+
+        return screenswindow.main(args.action)
     if args.command == "unpark":
         from threeds_mcp.unattended import controlcmd
 

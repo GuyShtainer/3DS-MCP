@@ -94,6 +94,7 @@ from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.armctl import release_link_armed_bits
 from threeds_mcp.link.client import ResultKind, default_link_target
 from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.link.livefiles import FOLDER_NAME
 from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.recipes.emu_bind import EmuBinding
 from threeds_mcp.recipes.emu_tool import build_emu_tools
@@ -468,7 +469,8 @@ def build_wiring(
     probe_specs, _probe_prechecks = build_probe_tools(console, service, memory)
     wiring.files, wiring.service, wiring.client, wiring.memory = files, service, client, memory
     wiring.overrides_left = service.overrides_left  # B-R1: n3ds_run_end names the apps still overridden; it sends nothing
-    stream_hub = StreamHub(lambda: default_link_target(console_id))
+    # mcp-358: the newest picture of each screen, for the screens window; per console, in that console's state folder
+    stream_hub = StreamHub(lambda: default_link_target(console_id), live_dir=where / FOLDER_NAME)
     inputs = input_specs()
     sequence = next(spec for spec in inputs if spec.name == "n3ds_sequence")
 
