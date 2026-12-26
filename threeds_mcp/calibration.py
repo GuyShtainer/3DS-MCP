@@ -15,7 +15,8 @@
 ``[sources]`` (optional, written by ``calibrate``) keeps the probe note of a parameter: only ``vfile_throughput_bps``'s
 is read, to refuse a number measured with ``TCP_NODELAY`` while the ``vfile_nodelay`` flag is off.
 
-**No file = inert.** A value outside its safety range, an unknown key or a wrongly typed
+**No file = inert** for ``n1``. Any other console id with no file runs on the defaults with every flag off
+(``load_console_calibration``). A value outside its safety range, an unknown key or a wrongly typed
 value refuses the WHOLE file: the server stays inert and ``reason`` says why. A flag is on
 only with the literal boolean ``true`` AND a ``cleared = "RESULTS.md <yyyy-mm-dd>"`` field;
 anything else leaves it off (with a note) without refusing the file.
@@ -255,6 +256,24 @@ def _inert(path: Path, reason: str, digest: str = "") -> Calibration:
 def calibration_path(console_id: str = ONE_CONSOLE_ID) -> Path:
     """Return the calibration file's path: inside the console's state folder (``n1``: the state dir itself)."""
     return console_state_dir(console_id) / CALIBRATION_FILE
+
+
+def load_console_calibration(console_id: str) -> Calibration:
+    """Load the calibration of console ``console_id``; never raises.
+
+    An id other than ``n1`` with no file gets every parameter at its default and every flag off, not inert: a new
+    console works without a file, and no clearance of another console reaches it. Everything else is
+    ``load_calibration``: ``n1`` without a file, and any file that is there but unreadable or refused, stay inert.
+    """
+    path = calibration_path(console_id)
+    if console_id != ONE_CONSOLE_ID:
+        try:
+            path.lstat()  # not ``exists()``: a dangling link or a folder we cannot look into is not "no file"
+        except FileNotFoundError:
+            return Calibration(path=path, inert=False, reason="", digest="", params=default_params(), flags=default_flags())
+        except OSError:
+            pass  # ``load_calibration`` says why
+    return load_calibration(path)
 
 
 class CalibrationError(ValueError):

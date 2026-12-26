@@ -313,6 +313,7 @@ class GuardEngine:
         self._tail_next_at = 0.0
         self.actions: deque[str] = deque(maxlen=10)
         self.send_errors = 0
+        self.person_stops = 0  # the e, n and q keys so far; only the root's is counted
         self.packets_sent = 0
         self._closed = False  # set by close()/shutdown_neutral(): no play packet may follow
         self._closed_neutral_sent = False
@@ -1039,6 +1040,11 @@ class GuardEngine:
         return PlayOutcome(ok, play.status or "", error, list(play.sent_ms),
                            play.anchor_wall, play.anchor_mono)  # fmt: skip
 
+    def note_person_stop(self) -> None:
+        """A person pressed e, n or q. STATUS carries the count, so a server's call over several consoles can end all its lists."""
+        with self._lock:
+            self.root.person_stops += 1
+
     def abort(self, reason: str = "abort", console_id: str | None = None) -> bool:
         """Abort script(s) and send neutral NOW (not on the next tick), then the tail.
 
@@ -1288,6 +1294,7 @@ class GuardEngine:
                 "latches": {engine.console_id: engine._latch_reason for engine in latched},
                 "ids": ids,
                 "lease_s": lease,
+                "person_stops": self.root.person_stops,
                 "playing": any(entry["playing"] for entry in ids.values()),
                 "tail": any(entry["tail"] for entry in ids.values()),
                 "send_errors": sum(entry["send_errors"] for entry in ids.values()),
@@ -1424,6 +1431,7 @@ class KeyHandler:
             request = self.active_confirm()
             self._close_prompt()
             self.engine.abort(f"key {key}")  # abort-first
+            self.engine.note_person_stop()
             if request is not None:
                 self.engine.answer_confirm(request, False, f"key {key}")
             if key == "e":

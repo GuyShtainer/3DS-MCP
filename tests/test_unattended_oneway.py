@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -31,9 +32,11 @@ from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.script import Step
 from threeds_mcp.server import gate as gate_module
 from threeds_mcp.server.app import assemble
+from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher
 from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.server.together import together_spec
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended.oneway import OneWay
 
@@ -520,3 +523,37 @@ async def test_a_look_after_the_window_serves_the_press():
     await b.show()
     reply = await b.press()
     assert reply.startswith("OK") and b.plays == 2, reply
+
+
+# ---- n3ds_together: its screenshot is not a look ------------------------------------------------------------------------------------
+async def joint_look_and_press(b: Bench) -> ToolResult:
+    """One ``n3ds_together`` call, [screenshot, press A]: the agent gets the picture only in the reply, after the press."""
+
+    async def n3ds_screenshot(session: GateSession, route: str = "link") -> ToolResult:
+        return ImageResult(ResultClass.OK, None, "shot", {}, None, (("bottom", encode_png(b.console.lower)),))
+
+    async def n3ds_press(session: GateSession, buttons: list[str]) -> ToolResult:
+        outcome = await session.play([Step(tuple(buttons), 100)])
+        return ok("pressed") if outcome.ok else failed(Reason.PLAY_FAILED, outcome.error)
+
+    b.h.registry.add(ToolSpec("n3ds_screenshot", n3ds_screenshot, Kind.CONSOLE, "stand-in", play_budget([100])),
+                     ToolSpec("n3ds_press", n3ds_press, Kind.CONSOLE, "stand-in", play_budget([100])))  # fmt: skip
+    slot = ConsoleSlot("n1", SimpleNamespace(console=b.h.rig.console, routes=None), b.h.registry, b.h.gate)
+    steps = [{"tool": "n3ds_screenshot"}, {"tool": "n3ds_press", "args": {"buttons": ["A"]}}]
+    return await Dispatcher([slot]).call(together_spec(), {"plans": [{"console": "n1", "steps": steps}]}, None, "u-joint")
+
+
+async def test_a_joint_screenshot_does_not_let_the_next_step_press():
+    b = bench()
+    got = await joint_look_and_press(b)
+    assert b.plays == 0, got.text
+    assert got.data["consoles"]["n1"]["results"][1]["reason"] == "look_first", got.text
+    assert b.oneway._shown is None  # noqa: SLF001 - nor is it kept as a look for a later press
+
+
+async def test_a_joint_press_inside_a_listed_app_plays():
+    b = bench()
+    await arrive(b)
+    before = b.plays
+    got = await joint_look_and_press(b)
+    assert got.cls is ResultClass.OK and b.plays == before + 1, got.text
