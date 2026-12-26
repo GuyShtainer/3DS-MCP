@@ -432,9 +432,10 @@ def test_wait_ends_with_each_change_and_the_file_holds_no_text(apps, monkeypatch
     assert again.result() == "not-now"  # still silent: said at once
     asked_at = time.monotonic()
     app.click("again")
-    assert stored()["again"]["after"] > time.time()
+    # The host writes the file after it sends the result.
+    assert wait_until(lambda: (stored()["again"] or {}).get("after", 0) > time.time())
     app.click("unlock")
-    assert stored()["unlocked"]["n"] > stored()["again"]["n"]
+    assert wait_until(lambda: (stored()["unlocked"] or {}).get("n", 0) > stored()["again"]["n"])
 
     engine = app.cards.engine
     engine.register_hello(os.getpid(), "serve", "abcd")

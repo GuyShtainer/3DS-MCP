@@ -278,6 +278,26 @@ private final class Board: NSView {
     }
 
 #if GUARD_TEST
+    /// The height each button of the card is at.
+    var rows: [String: Double] {
+        Dictionary(uniqueKeysWithValues: buttons.values.map { ($0.id, Double($0.frame.minY)) })
+    }
+
+    func isBlue(_ card: Int, _ id: String) -> Bool {
+        buttons["\(card)/\(id)"]?.readyAt.map { $0 < now() } ?? false
+    }
+
+    /// A press by hand on a button of the board as it is now, made here and never posted.
+    func pressByHand(_ card: Int, _ id: String) {
+        guard let button = buttons["\(card)/\(id)"] else { return }
+        button.seenForTest = true
+        let middle = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+        for down in [true, false] {
+            guard let event = madeEvent(down: down, step: ["at": middle], button: button, time: now()) else { return }
+            if down { button.mouseDown(with: event) } else { button.mouseUp(with: event) }
+        }
+    }
+
     /// As a picture shows it: blue, or grey with the bar half full.
     func pictureReady(_ ready: Bool) {
         for button in buttons.values where button.isYes {
@@ -387,7 +407,7 @@ private final class Board: NSView {
         if let title = card.title, !title.isEmpty { parts.append(label(title, 20, .semibold)) }
         if let body = card.body, !body.isEmpty { parts.append(label(body, body.count > 300 ? 16 : 20, .regular)) }
         for item in card.list ?? [] { parts.append(label("\u{2022} " + item, 15, .regular)) }
-        if face.more > 0 { parts.append(label("and \(face.more) more, not listed", 15, .semibold)) }
+        if face.more > 0 { parts.append(label("\(face.more) more waiting after this.", 15, .semibold)) }
         let words = Flipped()
         var used: CGFloat = 0
         for part in parts {
@@ -427,12 +447,12 @@ private final class Board: NSView {
             bar.doubleValue = fullLeft > 0 ? left / fullLeft : 0
             y = place(bar, x: x, y: y + 4, width: room, height: 8, onCard: true)
         }
-        if !face.refusal.isEmpty {
+        y = layoutButtons(card, at: used > 0 ? y + 20 : y, x: x, room: room)
+        if !face.refusal.isEmpty {  // under the buttons: they do not move when it appears
             let refusal = label(face.refusal, 22, .bold, .systemOrange)
             refusal.alignment = .center
             y = place(refusal, x: x, y: y + 16, width: room, onCard: true)
         }
-        y = layoutButtons(card, at: used > 0 ? y + 20 : y, x: x, room: room)
         cardBox = NSRect(x: margin, y: top, width: inner, height: y + 20 - top)
         return cardBox.maxY
     }
@@ -652,7 +672,7 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var activity: NSObjectProtocol?
     private var timers: [Timer] = []
 #if GUARD_TEST
-    var steps: [String] = []  // "press:<id>", "stop" or "quit", each done when it can be
+    var steps: [String] = []  // "press:<id>", "early:<id>", "hand:<id>" (by hand, once blue), "answered", "stop" or "quit", each done when it can be
 #endif
 
     init(configFile: URL, visible: Bool) {
@@ -882,7 +902,7 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let all: [String: Any] = [
             "headline": face.headline, "tone": face.tone, "note": face.note, "card": card?.id ?? NSNull(),
             "body": card?.body ?? "", "buttons": (card?.buttons ?? []).map(\.label), "result": face.result?.text ?? "",
-            "sending": face.sending?.button ?? "", "refusal": face.refusal,
+            "sending": face.sending?.button ?? "", "refusal": face.refusal, "rows": board.rows,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: all, options: [.sortedKeys]) else { return }
         let text = String(decoding: data, as: UTF8.self)
@@ -902,6 +922,16 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if next == "stop" {
             steps.removeFirst()
             clicked(0, "stop")
+        } else if face.sending == nil, let card = face.card,
+                  card.buttons?.contains(where: { "early:" + $0.id == next }) == true {
+            steps.removeFirst()
+            board.pressByHand(card.id, String(next.dropFirst(6)))
+        } else if next == "answered" {
+            if face.sending == nil && face.result != nil { steps.removeFirst() }
+        } else if face.sending == nil, next.hasPrefix("hand:"), let card = face.card,
+                  board.isBlue(card.id, String(next.dropFirst(5))) {
+            steps.removeFirst()
+            board.pressByHand(card.id, String(next.dropFirst(5)))
         } else if face.sending == nil, let card = face.card,
                   card.buttons?.contains(where: { "press:" + $0.id == next }) == true {
             steps.removeFirst()
@@ -1183,7 +1213,8 @@ private func madeEvent(down: Bool, step: [String: Any], button: ClickView, time:
     }
     guard let zero = make(.zero).flatMap(NSEvent.init(cgEvent:)) else { return nil }
     let inside = step["inside"] as? Bool ?? true
-    let wanted = NSPoint(x: inside ? 100 : 500, y: 30)  // in the window's own numbers, from below
+    // In the window's own numbers, from below.
+    let wanted = step["at"] as? NSPoint ?? NSPoint(x: inside ? 100 : 500, y: 30)
     guard let event = make(CGPoint(x: wanted.x - zero.locationInWindow.x, y: zero.locationInWindow.y - wanted.y))
     else { return nil }
     event.setIntegerValueField(.eventSourceUnixProcessID, value: Int64(step["source"] as? Int ?? 0))
