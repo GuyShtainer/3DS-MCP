@@ -402,11 +402,10 @@ def _copy_parts(folder: Path, dest: Path) -> None:
 
 
 def pick(recipe_start: str | None, arg: str | None, build: HasSha | None, needs_seed_flag: bool, host: str | None, root: Path | None, *,
-         dest: Path | None = None, rows: Sequence[StateRow] | None = None, verify: bool = False) -> Pick:
+         dest: Path | None = None, rows: Sequence[StateRow] | None = None) -> Pick:
     """Choose the start (plan section 2, rules 1 to 6). ``arg`` is the ``emu_start`` argument (``None``/"" or ``walk``; anything else is a
     ``StatesError``). ``needs_seed_flag`` is true when the recipe has a ``script`` step. With ``dest`` a chosen state's three load parts are
-    copied there, so a later remake cannot change what goes up. ``verify`` is ``tools/emu_states.py verify`` loading the state itself, not a recipe
-    start: a seeded state then loads (a script recipe never does)."""
+    copied there, so a later remake cannot change what goes up."""
     if arg not in (None, "", WALK):
         raise StatesError(f"emu_start is 'walk' or nothing, not {arg!r}")
     if not recipe_start:
@@ -427,8 +426,6 @@ def pick(recipe_start: str | None, arg: str | None, build: HasSha | None, needs_
         return _walk("states are made on the PC (Windows) and do not load on the Mac", row)
     if row.seed_flag != needs_seed_flag:
         return _walk(f"seed_flag of {recipe_start} is {str(row.seed_flag).lower()} but the recipe {'has' if needs_seed_flag else 'has no'} script step", row)
-    if needs_seed_flag and not verify:  # Part D ring check 2026-12-10: after a state load the guest opens no new file, so the script never plays
-        return _walk("a script recipe walks: after a state load the guest opens no new file, so the script never plays (Part D ring check 2026-12-10)", row)
     sha = build.sha if build is not None else ""
     if not _SHA.fullmatch(sha):
         return _walk("no emulator build sha", row)

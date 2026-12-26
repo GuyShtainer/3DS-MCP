@@ -470,7 +470,7 @@ def cmd_verify(env: Env, args: argparse.Namespace) -> int:
         jobs.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix="emu-verify-", dir=jobs))
         try:
-            chosen = es.pick(f"{row.set}/{row.name}", None, build, row.seed_flag, host or None, root, dest=scratch / "st", rows=rows, verify=True)
+            chosen = es.pick(f"{row.set}/{row.name}", None, build, row.seed_flag, host or None, root, dest=scratch / "st", rows=rows)
             if not chosen.from_state or chosen.state is None:
                 env.say(f"{label}: not verified ({chosen.why})")
                 return EXIT_FAIL
