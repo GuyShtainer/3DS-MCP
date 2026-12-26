@@ -251,6 +251,31 @@ def test_t6_tcp_and_udp_faults_follow_their_columns(harness):
     assert item.stub.counters()["unexpected"] == 0
 
 
+def test_a_request_cut_off_in_its_body_is_answered_and_counted(harness):
+    seen = []
+    item = harness(log=seen.append)
+    with request(item.ports["api"], "/ping", "POST", extra=b"Content-Length: 10\r\n") as sock:
+        sock.sendall(b"abc")
+        sock.shutdown(socket.SHUT_WR)
+        assert read_all(sock).startswith(b"HTTP/1.1 400")
+    assert item.stub.counters()["unexpected"] == 1 and len(seen) == 1
+
+
+def test_a_connection_closed_without_a_request_is_counted_apart(harness):
+    seen = []
+    item = harness(log=seen.append)
+    with socket.create_connection(("127.0.0.1", item.ports["api"]), timeout=5) as sock:
+        sock.shutdown(socket.SHUT_WR)
+        assert read_all(sock) == b""
+    counts = item.stub.counters()
+    assert (counts["empty"], counts["unexpected"], seen) == (1, 0, [])
+    with socket.create_connection(("127.0.0.1", item.ports["api"]), timeout=5) as sock:
+        sock.sendall(b"GET /pi")  # half a head is off the script
+        sock.shutdown(socket.SHUT_WR)
+        assert read_all(sock).startswith(b"HTTP/1.1 400")
+    assert item.stub.counters()["unexpected"] == 1
+
+
 PONG = {"status": 200, "body_b64": base64.b64encode(b"pong-pong-pong").decode()}
 
 

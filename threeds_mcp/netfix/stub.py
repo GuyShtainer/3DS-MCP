@@ -222,6 +222,7 @@ class Stub:
         self.failed_reason = ""
         self.ports: Dict[str, int] = {}
         self._unexpected = self._rejected = self._log_capped = self._log_errors = 0
+        self._empty = 0               # connections closed with no request: shown, never judged
         self._started = 0.0
         self._routes: Dict[str, List[_Route]] = {}
         self._servers: Dict[str, Optional[asyncio.AbstractServer]] = {}
@@ -386,7 +387,7 @@ class Stub:
                       for svc, items in self._routes.items() for r in items}
             return {"routes": routes, "unexpected": self._unexpected, "rejected": self._rejected,
                     "log_capped": self._log_capped, "log_errors": self._log_errors,
-                    "hook_errors": self._hook_errors}
+                    "hook_errors": self._hook_errors, "empty": self._empty}
 
     def note_log_capped(self) -> None:
         """The log writer reports that its cap was hit (N2's netlog calls this)."""
@@ -430,7 +431,13 @@ class Stub:
     async def _serve_one(self, service: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IDLE_S)
-        except (asyncio.LimitOverrunError, asyncio.IncompleteReadError, ValueError):
+        except asyncio.IncompleteReadError as error:
+            if not error.partial:
+                self._count("_empty")
+                return
+            await self._plain(writer, 400, service, "", "", unexpected=True)
+            return
+        except (asyncio.LimitOverrunError, ValueError):
             await self._plain(writer, 431, service, "", "", unexpected=True)
             return
         lines = head.decode("latin-1").split("\r\n")
@@ -456,7 +463,11 @@ class Stub:
             await self._plain(writer, 413 if length > BODY_CAP else 400, service, method, path, unexpected=True)
             return
         if length:
-            await asyncio.wait_for(reader.readexactly(length), IDLE_S)
+            try:
+                await asyncio.wait_for(reader.readexactly(length), IDLE_S)
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError):  # the body never came whole
+                await self._plain(writer, 400, service, method, path, unexpected=True)
+                return
         await self._reply(service, method, path, reader, writer)
 
     async def _plain(self, writer: asyncio.StreamWriter, status: int, service: str, method: str,
