@@ -32,7 +32,6 @@ from threeds_mcp.run.unknowns import UnknownLedger
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.gate import ServerIdentity
-from threeds_mcp.server.groups import TOOL_GROUP, Group
 from threeds_mcp.server.results import Reason
 from threeds_mcp.server.spec import Kind
 
@@ -105,8 +104,15 @@ def make(host: Any = None, *, console_ip: str | None = LOOPBACK, run: bool = Tru
                               directory=where)  # fmt: skip
     holder.append(gate)
     host = host if host is not None else FixtureHost()
+    loop_thread = threading.current_thread()
+
+    def from_the_host_thread(reason: str) -> None:
+        # on the loop's own thread the real latch_from_thread would deadlock the server: fail the test instead
+        assert threading.current_thread() is not loop_thread, "the tool body latched by itself"
+        gate.latch_from_thread(reason)
+
     registry.add(*build_netfix_tools(rig.console, host, latch_reason=gate.latch_reason,
-                                     on_unconfirmed=gate.latch_from_thread, console_ip=lambda: console_ip,
+                                     on_unconfirmed=from_the_host_thread, console_ip=lambda: console_ip,
                                      state_dir=where, **kwargs))  # fmt: skip
     h = Net(rig, registry, gate, registry.build_mcp())
     h.host, h.store = host, store
@@ -174,10 +180,10 @@ def state_script(name: str, text: str) -> None:
 
 # ---------------------------------------------------------------------------- the spec, the reasons, the text
 
-def test_the_tool_is_safety_in_the_default_group_with_the_new_reasons(made):
+def test_the_tool_is_safety_and_declares_the_new_reasons(made):
     h = made(run=False)
     spec = h.registry._specs[TOOL]  # noqa: SLF001
-    assert spec.kind is Kind.SAFETY and TOOL_GROUP[TOOL] is Group.DEFAULT
+    assert spec.kind is Kind.SAFETY
     assert {r.value for r in spec.reasons} == set(api.REASONS)
     assert set(api.REASONS) <= {r.value for r in Reason}
     assert "a stub server on this Mac for your own app's own test server, on your own network" in " ".join(spec.description.split())
@@ -353,15 +359,23 @@ async def test_phase_switches_and_clears_and_a_failed_rebind_is_failed(made):
     assert (await h.text(TOOL, action="phase")).startswith("OK")
     assert b"pong" in http(ports["api"], "/ping")
     assert (await h.text(TOOL, action="phase", phase="nope")).startswith("REFUSED bad_argument")
-    fake = SlowHost()
-    fake.phase_error = api.NetRefused("net_port_busy", "the port is taken; the fixture stopped")
-    assert (await made(fake, run=False).text(TOOL, action="phase")).startswith("FAILED net_port_busy")
+
+
+async def test_a_phase_that_cannot_rebind_is_failed_and_one_that_cannot_stop_is_unknown(made):
+    host = SlowHost()
+    host.state = "idle"
+    h = made(host)
+    await start(h)
+    host.phase_error = api.NetRefused("net_port_busy", "the port is taken; the fixture stopped")
+    assert (await h.text(TOOL, action="phase")).startswith("FAILED net_port_busy") and not h.latches()
+    host.phase_error = api.NetRefused("net_stop_unconfirmed", "the old listeners did not close")
+    assert "UNKNOWN net_stop_unconfirmed" in await h.text(TOOL, action="phase") and len(h.latches()) == 1
 
 
 @pytest.mark.parametrize("name", ["net", "net-slow"])
 async def test_the_shipped_recipes_planned_calls_are_accepted(made, name):
     h = made()
-    calls = [args for tool, args in [(c.tool, _given(c.args)) for p in _plan(_shipped(name)).steps for c in p.calls]
+    calls = [args for tool, args in [(c.tool, _given(c.args)) for p in _plan(_shipped(name), name=name).steps for c in p.calls]
              if tool == TOOL]  # fmt: skip
     assert calls
     for args in calls:
@@ -393,7 +407,7 @@ async def test_t21_an_unconfirmed_stop_latches_without_hanging(made):
     reply = await h.text(TOOL, action="stop")
     assert time.monotonic() - began < 2.0
     assert "UNKNOWN net_stop_unconfirmed" in reply, reply
-    assert len(h.latches()) == 1 and h.gate.latch_reason()
+    assert len(h.latches()) == 1 and h.rig.guard.latch_reason
     assert UnknownLedger(state_dir()).state().count == before + 1
     assert host.threads != [threading.current_thread().name]  # the blocking stop ran off the loop
 

@@ -55,9 +55,14 @@ UNATTENDED_REASONS = frozenset({  # mcp-354: the keeper's reasons; the gate rais
     "not_proven_yet", "switched_off", "quiet_hours", "switch_forbidden",
 })  # fmt: skip
 
+NET_REASONS = frozenset({  # B5 N3b1: the net fixture tool's reasons (netfix.api.REASONS), declared on its own spec
+    "net_no_run", "net_no_route", "net_port_busy", "net_not_running", "net_check_failed", "net_log_unreadable",
+    "net_stop_unconfirmed", "net_not_own_build",
+})  # fmt: skip
+
 
 def kit_reasons() -> set[str]:
-    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS - FTP_REASONS - AU_REASONS - UNATTENDED_REASONS
+    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS - FTP_REASONS - AU_REASONS - UNATTENDED_REASONS - NET_REASONS
 
 
 def declared_reasons() -> set[str]:
