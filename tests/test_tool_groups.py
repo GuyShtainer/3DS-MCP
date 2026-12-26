@@ -259,7 +259,7 @@ def test_a_non_string_tools_key_stays_bad_after_a_setup_rewrite(capsys):
 # ------------------------------------------------------------------------------------------------ the table
 def test_every_built_tool_has_a_group_and_nothing_else_is_listed():
     built = set(wired(selection_for("all"))._specs)  # noqa: SLF001
-    assert len(built) == 121 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
+    assert len(built) == 122 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
     assert not built - set(TOOL_GROUP), sorted(built - set(TOOL_GROUP))
     assert set(TOOL_GROUP) - built == PHASE_2_NOT_BUILT  # the entries for the tools Phase 2 will add
     check_complete(list(built))  # raises on a gap
@@ -274,7 +274,7 @@ def test_the_groups_nest_and_have_the_planned_sizes():
         names = shown_by(registry)
         assert previous < names
         sizes[value], previous = len(names), names
-    assert sizes == {"core": 20, "default": 67, "all": 121}
+    assert sizes == {"core": 20, "default": 67, "all": 122}
     registry._selection = selection_for("core")  # noqa: SLF001
     assert shown_by(registry) == CORE_TOOLS
     registry._selection = selection_for("default")  # noqa: SLF001
@@ -580,5 +580,5 @@ async def test_tools_list_size_per_group_is_recorded(capsys):
         sizes[value] = (len(tools), len(payload.encode()))
     with capsys.disabled():
         print("\ntools/list size per group (tools, bytes): " + ", ".join(f"{k}={v}" for k, v in sizes.items()), file=sys.stderr)
-    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 121
+    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 122
     assert sizes["core"][1] < sizes["default"][1] < sizes["all"][1]

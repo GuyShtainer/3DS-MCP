@@ -493,11 +493,18 @@ static uint64_t staged_tid(CmdCtx *c)
     return tid;
 }
 
-/* The post step of mode 2: the OK has gone out. As REBOOT (cmd_sys.c), with the restart that keeps HOME's note. */
+/* The post step of mode 2: the OK has gone out. As REBOOT (cmd_sys.c), with the restart that keeps HOME's note. The running
+ * title is read once more: an application opened since the first check (or a read that fails) is never cut by the restart. */
 void cmd_post_app(CmdCtx *c, CmdPend *p)
 {
     PlatArmResult r;
     uint64_t tid = staged_tid(c);
+    uint64_t run = 0u;
+    if (plat_running_title(&run) != PLAT_OK || run != 0u) {
+        (void)clear_note();
+        wdone(c, p->type, p->op_id, tid, MCP_E_RUNNING_TITLE);
+        return;
+    }
     memset(&r, 0, sizeof r);
     (void)plat_disarm(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER, &r);
     if (plat_stop_link() != PLAT_OK) {

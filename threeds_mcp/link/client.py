@@ -1770,7 +1770,7 @@ class Link:
             if client.hello is not None and not client.hello.caps & need:
                 what = "application launcher" if need == CAP_APP_LAUNCH else "restart into an application"
                 return _refused("unsupported", f"this console build has no {what} (capability bit {need.bit_length() - 1}); {name} was not sent")
-            return self.new_op_id()
+            return self.new_op_id(fresh=need == CAP_APP_FRONT)  # a restart is proven by the boot count: read it now
         except LinkError as exc:
             return settle_connect_error(exc)
 
@@ -1850,7 +1850,10 @@ class Link:
         full_end = self.clock.now() + FRONT_WAIT_S
         end = full_end if op.budget_end is None else min(full_end, op.budget_end)
         while True:
-            running = self._status(op, end).running_title
+            status = self._status(op, end)
+            if status.boot_count != op.boot_count + 1:
+                return _unknown("boot_count_jump", f"boot count {status.boot_count} after {op.boot_count}: the console restarted again")
+            running = status.running_title
             if running == title_id:
                 return _ok("boot_count+1+status", "the console restarted and STATUS names the title as running")
             if self.clock.now() + POLL_S > end:

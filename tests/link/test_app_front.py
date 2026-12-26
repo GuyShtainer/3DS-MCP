@@ -129,6 +129,30 @@ def test_lost_reply_then_not_seen_is_failed(call):
 
 
 # ---- the tool, through the gate ---------------------------------------------------------------------------------------
+def test_a_second_restart_while_waiting_for_the_title_is_unknown(make):
+    """The first restart is proven, then the count rises again before the title shows: never OK, even with the title running."""
+    reads = iter([(BOOT + 1, OTHER), (BOOT + 1, OTHER)])
+
+    def run(conn: Conn):
+        def status(c, _f):
+            boot, title = (BOOT, OTHER) if conn.index == 0 else next(reads, (BOOT + 2, TID))
+            c.ok(status_payload(boot=boot, tail={"running_title": title}))
+
+        def launch(c, _f):
+            c.ok(bytes(15))
+            raise ConnectionError
+
+        conn.serve({frames.T_STATUS: status, frames.T_APP_LAUNCH: launch})
+
+    console = make(run, caps=CAPS)
+    lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=WaitClock(200.0), io_timeout=5.0)
+    try:
+        out = lk.app_front(TID)
+    finally:
+        lk.close()
+    assert (out.kind, out.code) == (ResultKind.UNKNOWN, "boot_count_jump")
+
+
 def tool_rig(make, directory, caps=CAPS, **kw):
     body, seen = scenario(**kw)
     console = make(body, caps=caps)

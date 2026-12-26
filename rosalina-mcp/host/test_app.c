@@ -998,6 +998,25 @@ static void t_front_post_failures(void)
     (void)launch(&l);
     expect(px.app.restart_calls == 1u && memcmp(px.app.note, ZERO_NOTE, sizeof ZERO_NOTE) == 0, "front: restart refused: the note is zeroed");
 
+    /* someone opens an application after the note is stored, or the title cannot be read then */
+    for (int unread = 0; unread < 2; unread++) {
+        front_world(2u);
+        l = fl(TID(7));
+        mkid(g_op);
+        expect(mac_feed(&g_m[CTL], g_s[CTL].conn, CMD_T_APP_LAUNCH, 0, g_pl, mk_launch(g_pl, g_op, &l)) == 0, "feed front, late app");
+        (void)session_pump(&g_s[CTL]);
+        work();
+        expect(px.app.note_loads == 1u && px.app.restart_calls == 0u, "front, late app: note stored, not restarted yet");
+        px.running_title = unread ? 0u : TID(3);
+        px.running_title_fail = unread;
+        (void)session_pump(&g_s[CTL]);
+        work();
+        expect(px.app.restart_calls == 0u && px.stop_calls == 0u, "front, late app: no restart, the link stays");
+        expect(memcmp(px.app.note, ZERO_NOTE, sizeof ZERO_NOTE) == 0, "front, late app: the note is zeroed");
+        (void)jis("APP_LAUNCH", S_OK_PLAIN, 3, MCP_E_RUNNING_TITLE, "front, late app: done RUNNING_TITLE");
+        px.running_title_fail = 0;
+    }
+
     /* the connection ends before the OK goes out */
     front_world(2u);
     l = fl(TID(7));
