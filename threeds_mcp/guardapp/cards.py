@@ -463,7 +463,11 @@ class Cards:
             if button == "not_yet":
                 self._lock_seen = drawn.view.key
             ok, text = self._act(drawn.view, button)
-            return _result(card, button, ok, text)
+            result = _result(card, button, ok, text)
+            pid = _chat_pid(drawn.view.subject)
+            if isinstance(pid, int):
+                result["pid"] = pid
+            return result
 
     def _act(self, view: _View, button: str) -> tuple[bool, str]:
         if button in ("allow_120", "give_120"):
@@ -570,6 +574,15 @@ def _lock_lines(state: _ConsoleLock) -> list[str]:
     elif unclear.count > len(unclear.entries):
         lines.append(f"and {unclear.count - len(unclear.entries)} more, not listed")
     return lines
+
+
+def _chat_pid(subject: object) -> object:
+    """The process number of the chat a drawn card was about; anything but an int means it was about no one chat."""
+    if isinstance(subject, ConfirmRequest):
+        return subject.client.pid
+    if isinstance(subject, _RanOut):
+        return subject.pid
+    return subject
 
 
 def _local_time(stamp: object) -> str:

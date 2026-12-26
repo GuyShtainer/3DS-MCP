@@ -208,6 +208,17 @@ async def test_not_now_keeps_that_chat_quiet_and_a_gone_card_does_nothing(live, 
         assert not again["card"]["ring"] and cards.marks() == {"again": 0, "not_now": 1}
 
 
+async def test_the_result_names_the_chat_of_the_drawn_card_not_a_later_asker(live, pid_box, world):
+    cards = world.cards(live.engine)
+    async with client(pid_box, live, ME):
+        state = await shown(cards, "ask")
+        async with client(pid_box, live, OTHER):  # asks after the card was drawn
+            result = press_button(cards, state, "not_now")
+            assert result["ok"] and result["pid"] == ME
+            assert "pid" not in press_button(cards, state, "not_now")  # a gone card is about no one
+    assert "pid" not in cards.stop()
+
+
 # ---------------------------------------------------------------- rows 5-6: two chats, a helper
 def gate_for(live: LiveGuard, pid: int):
     """A real gate (lock file, hello, guard checks) over a real AsyncGuard, with fakes for the console."""
