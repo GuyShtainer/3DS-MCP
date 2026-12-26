@@ -32,6 +32,7 @@ from threeds_mcp.run.unknowns import UnknownLedger
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.server.groups import TOOL_GROUP, Group
 from threeds_mcp.server.results import Reason
 from threeds_mcp.server.spec import Kind
 
@@ -180,10 +181,10 @@ def state_script(name: str, text: str) -> None:
 
 # ---------------------------------------------------------------------------- the spec, the reasons, the text
 
-def test_the_tool_is_safety_and_declares_the_new_reasons(made):
+def test_the_tool_is_safety_in_the_default_group_with_the_new_reasons(made):
     h = made(run=False)
     spec = h.registry._specs[TOOL]  # noqa: SLF001
-    assert spec.kind is Kind.SAFETY
+    assert spec.kind is Kind.SAFETY and TOOL_GROUP[TOOL] is Group.DEFAULT
     assert {r.value for r in spec.reasons} == set(api.REASONS)
     assert set(api.REASONS) <= {r.value for r in Reason}
     assert "a stub server on this Mac for your own app's own test server, on your own network" in " ".join(spec.description.split())
