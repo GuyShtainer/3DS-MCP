@@ -6,9 +6,11 @@ socket, the client, the gate and the lock files are the real ones, each in the t
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -304,6 +306,30 @@ async def test_taking_a_running_console_says_so_and_ends_its_question(live, pid_
             assert cards.snapshot()["card"]["kind"] == "running"  # the chat that lost it does not ask by itself
 
 
+@pytest.mark.parametrize(("name", "button"), [(SERVE, "give_120"), ("3ds-mcp accept-calibration", "let_ask")])
+def test_a_takeover_that_fails_leaves_the_first_chats_question_open(isolated_env, world, monkeypatch, name, button):
+    engine = engine_in(state_dir())
+    first = engine.register_hello(ME, SERVE, "AAAA")
+    assert engine.grant_and_bind(120, first)
+    second = engine.register_hello(OTHER, name, "BBBB")
+    cards = world.cards(engine)
+    state = cards.snapshot()
+    question = engine.request_confirm(ME, "May chat A write?", "n3ds_t_tool", 60)
+
+    def gone_first(method):
+        def call(*args):
+            engine.drop_client(second)  # the new chat vanishes between the look-up and the grant
+            return method(*args)
+
+        return call
+
+    monkeypatch.setattr(engine, "bind", gone_first(engine.bind))
+    result = press_button(cards, state, button)
+
+    assert not result["ok"] and result["text"].startswith("NOT GIVEN.")
+    assert not question.done and engine.bound_client() is first and engine.lease_remaining() is not None
+
+
 async def test_a_helper_may_ask_its_question_and_never_gets_time(live, pid_box, world):
     path = state_dir() / "calibration.toml"
     state_dir().mkdir(parents=True, exist_ok=True)
@@ -437,6 +463,42 @@ def test_a_damaged_list_and_a_long_one_are_said_and_cleared(isolated_env, world)
     assert state["card"]["list"] == ["The list of unclear calls is damaged."]
     assert press_button(cards, state, "unlock")["ok"] and not ledger.state().blocks
     assert cards.snapshot()["card"] is None
+
+
+def test_the_same_words_latched_again_are_a_new_thing_to_read(isolated_env, world):
+    engine = engine_in(state_dir())
+    assert engine.set_latch("the link went quiet in a play")
+    cards = world.cards(engine)
+    state = cards.snapshot()
+
+    assert engine.set_latch("the link went quiet in a play")  # a second event between the card and the click
+    result = press_button(cards, state, "unlock")
+    assert not result["ok"] and engine.latch_state()[0]
+    fresh = cards.snapshot()
+    assert fresh["card"]["id"] != state["card"]["id"]
+    assert press_button(cards, fresh, "unlock")["ok"] and not engine.latch_state()[0]
+
+
+def test_unlock_gives_up_on_a_held_list_so_stop_can_go(isolated_env, world):
+    state_dir().mkdir(parents=True, exist_ok=True)
+    ledger = UnknownLedger(state_dir())
+    ledger.add("n3ds_t_first", "run-1", at(17, 0))
+    cards = world.cards(engine_in(state_dir()))
+    state = cards.snapshot()
+
+    holder = os.open(state_dir(), os.O_RDONLY | os.O_DIRECTORY)  # as a stopped process that holds the list's lock
+    result: dict = {}
+    click = threading.Thread(target=lambda: result.update(press_button(cards, state, "unlock")), daemon=True)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        click.start()
+        click.join(5)
+        waited = click.is_alive()
+    finally:
+        os.close(holder)
+        click.join(5)
+    assert not waited, "the click still waited for the lock after 5 s"
+    assert not result["ok"] and result["text"].startswith("NOT UNLOCKED.") and ledger.state().count == 1
 
 
 def test_failed_sends_are_said(isolated_env, world):

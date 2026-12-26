@@ -153,6 +153,7 @@ class _ConsoleLock:
     reasons: tuple[str | None, tuple[Entry, ...]]
     owed: tuple[tuple[str, str], ...]
     unclear: Pending
+    serial: str  # of the guard's own record: a second event with the same words has another one
 
     @property
     def locked(self) -> bool:
@@ -436,7 +437,8 @@ class Cards:
             latched = engine.latch_state()[0]
             own, pending = engine.latch_snapshot()
             states.append(_ConsoleLock(latched, (own, tuple(pending)), tuple(engine.owed_reasons()),
-                                       UnknownLedger(engine.state).state()))  # fmt: skip
+                                       UnknownLedger(engine.state).state(),
+                                       engine._latch_serial))  # noqa: SLF001  # fmt: skip
         return tuple(states)
 
     def _lock_view(self, locks: tuple[_ConsoleLock, ...]) -> _View:
@@ -521,12 +523,12 @@ class Cards:
                 return None
             self._pause(RECONNECT_POLL_S)
 
-    def _take_from_others(self, client: Client) -> None:
-        """Before ``client`` is bound: the other chat's open questions end, not as the owner's no."""
+    def _take_from_others(self, client: Client, bound: Client | None) -> None:
+        """After ``client`` was bound: the other chat's open questions end, not as the owner's no. ``bound`` is who
+        had the console before."""
         for request in self._engine.waiting_confirms():
             if request.client.pid != client.pid:
                 self._engine.answer_confirm(request, False, TAKEN_REASON)
-        bound = self._engine.bound_client()
         if bound is not None and bound.pid != client.pid:
             self._handled.add(bound.token)
 
@@ -535,9 +537,10 @@ class Cards:
         client = self._newest(who)
         if client is None or client.name != SERVE_NAME:
             return gone
-        self._take_from_others(client)
+        bound = self._engine.bound_client()
         if not self._engine.grant_and_bind(minutes, client):
             return gone
+        self._take_from_others(client, bound)
         self._handled.add(client.token)
         self._recent.pop(who, None)
         self._stopped = ""
@@ -548,9 +551,10 @@ class Cards:
         client = self._newest(who)
         if client is None:
             return False, "NOT GIVEN. The helper is gone. Tell Claude to try again."
-        self._take_from_others(client)
+        bound = self._engine.bound_client()
         if not self._engine.bind(client):
             return False, "NOT GIVEN. The helper is gone. Tell Claude to try again."
+        self._take_from_others(client, bound)
         self._handled.add(client.token)
         self._recent.pop(who, None)
         return True, "DONE. It can ask now. It has no time."

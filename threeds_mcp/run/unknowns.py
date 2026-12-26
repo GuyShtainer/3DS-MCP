@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import json
 import os
 import secrets
 import stat
 import sys
+import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +41,8 @@ UNKNOWN_FILE = "unknown-pending.json"
 SCHEMA = 1
 MAX_ENTRIES = 50
 MAX_BYTES = 1024 * 1024
+SHOWN_LOCK_WAIT_S = 1.0  # a clear from the guard app: its Stop button waits behind it
+LOCK_STEP_S = 0.02
 CLEAR_COMMAND = "python -m threeds_mcp unknowns --clear"
 
 
@@ -139,9 +143,10 @@ class UnknownLedger:
         Under this file's lock: when the file no longer reads as ``shown`` (count, entries or damaged state) nothing is
         removed and the answer is False. Otherwise the ``ledger_clear`` history line is written first, as the terminal
         command does (a history that cannot be written does not stop a person), and the file is removed. True when it is
-        gone. Raises ``LedgerError`` when it cannot be removed.
+        gone. Raises ``LedgerError`` when it cannot be removed, or when another process keeps the file's lock for
+        ``SHOWN_LOCK_WAIT_S``.
         """
-        with self._exclusive():
+        with self._exclusive(wait_s=SHOWN_LOCK_WAIT_S):
             if self.state() != shown:
                 return False
             try:
@@ -180,14 +185,15 @@ class UnknownLedger:
             return len(gone)
 
     @contextlib.contextmanager
-    def _exclusive(self):
+    def _exclusive(self, wait_s: float | None = None):
+        """Hold the folder's lock. With ``wait_s``, give up (``LedgerError``) when it is not free by then."""
         try:
             self._dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             dir_fd = os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY)
         except OSError as exc:
             raise LedgerError(f"cannot open {self._dir}: {exc}") from exc
         try:
-            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            _flock_by(dir_fd, wait_s)
             yield
         except OSError as exc:
             raise LedgerError(f"cannot update {UNKNOWN_FILE}: {exc}") from exc
@@ -216,6 +222,22 @@ class UnknownLedger:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def _flock_by(fd: int, wait_s: float | None) -> None:
+    """``flock`` exclusively; with ``wait_s`` raise ``OSError`` (``ETIMEDOUT``) when it is not free by then."""
+    if wait_s is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise OSError(errno.ETIMEDOUT, f"{UNKNOWN_FILE} is locked by another process") from None
+            time.sleep(LOCK_STEP_S)
 
 
 def run_unknowns(
