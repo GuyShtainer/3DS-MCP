@@ -496,9 +496,15 @@ class Stub:
         return any(len(c.expect) > len(data) and c.expect.startswith(data) for c in candidates)
 
     def _choose(self, service: str, reply: Mapping[str, Any], route: Optional[_Route]) -> Mapping[str, Any]:
-        """A phase fault on this service replaces the scripted reply; faults served are counted."""
+        """What this request is served. A ``status`` or ``timeout`` phase replaces the scripted reply; a ``slow`` or
+        ``drop`` phase delivers it under that fault (a scripted ``timeout`` stays). Faults served are counted."""
         phase = self._phase if self._phase is not None and self._phase["service"] == service else None
-        chosen = phase if phase is not None and phase["fault"] != "refuse" else reply
+        chosen = reply
+        if phase is not None and phase["fault"] in ("status", "timeout"):
+            chosen = phase
+        elif phase is not None and phase["fault"] in ("slow", "drop") and reply.get("fault") != "timeout":
+            base = {"status": reply["code"]} if reply.get("fault") == "status" else reply
+            chosen = {**base, **{key: phase[key] for key in ("fault", "first_byte_ms", "rate_bps", "after_bytes") if key in phase}}
         if chosen.get("fault") is not None and route is not None:
             with self._lock:
                 route.faults += 1

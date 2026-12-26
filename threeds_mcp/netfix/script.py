@@ -149,6 +149,9 @@ class _Plan:
             raise self.refuse(table, "fault", f"fault {fault!r} needs {'code' if fault == 'status' else 'after_bytes'}")
         if fault == "slow" and not {"first_byte_ms", "rate_bps"} & set(out):
             raise self.refuse(table, "fault", "fault 'slow' needs first_byte_ms or rate_bps")
+        if fault == "slow":  # the stub wants both: the one left out is no delay, or the highest rate
+            out.setdefault("first_byte_ms", 0)
+            out.setdefault("rate_bps", FAULT_PARAMS["slow"]["rate_bps"][1])
         if in_reply and fault == "refuse":
             raise self.refuse(table, "fault", "fault 'refuse' is a phase fault, not a reply")
         return out

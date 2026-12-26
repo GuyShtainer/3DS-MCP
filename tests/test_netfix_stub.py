@@ -251,6 +251,34 @@ def test_t6_tcp_and_udp_faults_follow_their_columns(harness):
     assert item.stub.counters()["unexpected"] == 0
 
 
+PONG = {"status": 200, "body_b64": base64.b64encode(b"pong-pong-pong").decode()}
+
+
+def test_a_slow_phase_still_answers_with_the_scripted_reply(harness):
+    phase = {"name": "crawl", "service": "api", "fault": "slow", "first_byte_ms": 200, "rate_bps": 100000}
+    item = harness(one_service_plan([PONG], phases=[phase]))
+    item.stub.set_phase("crawl")
+    started = time.monotonic()
+    status, _, body = fetch(item.ports["api"], "/x")
+    assert (status, body) == (200, b"pong-pong-pong") and time.monotonic() - started >= 0.2
+    assert item.stub.counters()["routes"]["api/r"]["faults_served"] == 1
+
+
+def test_a_drop_phase_cuts_the_scripted_reply_after_its_bytes(harness):
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+    phase = {"name": "cut", "service": "api", "fault": "drop", "after_bytes": len(head) + 4}
+    item = harness(one_service_plan([PONG], phases=[phase]))
+    item.stub.set_phase("cut")
+    got, reset = b"", False
+    with request(item.ports["api"], "/x") as sock:
+        try:
+            while chunk := sock.recv(100):
+                got += chunk
+        except ConnectionResetError:
+            reset = True
+    assert got == head + b"pong" and reset
+
+
 REPLAY = ROOT / "tests/data/netfix/replay_basic.jsonl"
 
 

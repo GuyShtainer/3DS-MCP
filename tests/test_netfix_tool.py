@@ -301,6 +301,18 @@ async def test_a_start_that_did_not_roll_back_is_unknown_and_an_os_error_is_fail
     assert "UNKNOWN net_stop_unconfirmed" in reply and len(h.latches()) == 1
 
 
+@pytest.mark.parametrize(("kind", "params"), [
+    ("http", "first_byte_ms = 5"), ("http", "rate_bps = 5000"), ("udp", "first_byte_ms = 5"),
+], ids=["http-delay-only", "http-rate-only", "udp"])  # fmt: skip
+async def test_a_slow_fault_with_one_parameter_starts(made, kind, params):
+    route = '[[service.route]]\npath = "/x"\n' if kind == "http" else '[[service.exchange]]\nname = "x"\nexpect = "HELLO"\n'
+    reply = '{ fault = "slow", %s%s }' % (params, "" if kind == "http" else ', data = "y"')
+    state_script("one", f'format = 1\n[[service]]\nname = "a"\nkind = "{kind}"\n{route}replies = [{reply}]\n')
+    h = made()
+    text = await start(h, "one")
+    assert text.startswith("OK"), text
+
+
 # ---------------------------------------------------------------------------- phase and check
 
 async def test_check_counts_windows_and_faults(made):
