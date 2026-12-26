@@ -1,6 +1,7 @@
 # Build output (release binaries go to GitHub releases, never into git)
 build/
 build-fixture/
+build-netfix/
 *.3dsx
 *.smdh
 *.elf
