@@ -21,6 +21,7 @@ class StopOutcome:
 class NetHost(Protocol):
     running: bool
     state: str                      # "idle" | "up" | "stopped" | "stop_unconfirmed"
+    ended_by: str                   # why it stopped by itself (lifetime, latch); "" while up or after a stop by hand
     def start(self, run_folder: str, plan: Mapping[str, Any], *, bind_host: str, peer: str,
               lifetime_s: float) -> StartOutcome: ...          # blocking; raises NetRefused / OSError
     def phase(self, name: str) -> None: ...

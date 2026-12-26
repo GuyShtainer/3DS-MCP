@@ -188,6 +188,7 @@ class FixtureHost:
     def __init__(self, note: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._note = note
         self.state = "idle"  # idle | up | stopped | stop_unconfirmed
+        self.ended_by = ""  # why the fixture stopped by itself ("lifetime", "latch"); "" after a stop by hand
         self.ports: Mapping[str, int] = {}
         self._fixture: _Fixture | None = None  # kept after a stop for counters()
         self._detail = ""
@@ -224,6 +225,7 @@ class FixtureHost:
             old = self._fixture
             if self.state in ("up", "stop_unconfirmed") or (old is not None and old.thread.is_alive()):
                 raise NetRefused("busy", "a fixture is up, or an earlier one was not confirmed stopped")
+            self.ended_by = ""
             with self._lock:
                 self._starting = True
             return self._start(run_folder, plan, bind_host, peer, lifetime_s, latch_reason, on_unconfirmed, replay)
@@ -354,6 +356,7 @@ class FixtureHost:
                     self._note({"event": "netfix", "what": "lifetime"})
                 except Exception as error:  # a broken transcript must not keep the fixture up
                     _logger.warning("the netfix lifetime line was not written: %s", type(error).__name__)
+            self.ended_by = reason
             try:
                 outcome = self.stop(reason, STOP_BOUND_S)
             except Exception as error:

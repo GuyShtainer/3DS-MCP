@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from tests.fakes.calibration import loaded
@@ -50,6 +51,7 @@ class SlowHost:
     def __init__(self, stopped: bool = False, bound_s: float = 0.5) -> None:
         self.stopped, self.bound_s = stopped, bound_s
         self.state, self.ports = "up", {"api": 1234}
+        self.ended_by = ""
         self.stops: list[str] = []
         self.threads: list[str] = []
         self.start_error: BaseException | None = None
@@ -382,6 +384,25 @@ async def test_the_shipped_recipes_planned_calls_are_accepted(made, name):
     for args in calls:
         reply = await h.text(TOOL, **args)
         assert reply.startswith(("OK", "FAILED net_check_failed")), (args, reply)  # no traffic here: a check may fail
+
+
+async def test_a_check_fails_after_the_fixture_stopped_by_itself_and_not_after_a_stop_by_hand(made):
+    h = made()
+    real = h.host.start
+    h.host.start = lambda *args, **kwargs: real(*args, **{**kwargs, "lifetime_s": 0.5})
+    await start(h)
+    deadline = time.monotonic() + 20
+    while h.host.state != "stopped":
+        assert time.monotonic() < deadline, h.host.state
+        await anyio.sleep(0.02)
+    none = {"op": "eq", "value": 0}
+    reply = await check(h, count=none)
+    assert reply.startswith("FAILED net_check_failed") and "stopped by itself (lifetime)" in reply, reply
+    h.host.start = real
+    assert (await start(h)).startswith("OK")  # a new start forgets the old reason
+    await h.text(TOOL, action="stop")
+    reply = await check(h, count=none)
+    assert reply.startswith("OK"), reply
 
 
 # ---------------------------------------------------------------------------- the log read after the stop

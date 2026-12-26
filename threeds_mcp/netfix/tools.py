@@ -202,6 +202,8 @@ class _NetTool:
         wanted = {"requests": _compare("count", check.get("count", {"op": "ge", "value": 1}))}
         if "faults_served" in check:
             wanted["faults_served"] = _compare("faults_served", check["faults_served"])
+        if self.host.ended_by:  # a stop it made itself: what the app asked after that was refused and never counted
+            return failed(Reason.NET_CHECK_FAILED, f"the fixture stopped by itself ({self.host.ended_by}) before this check")
         now = self.host.counters()
         item = check.get("route", check.get("exchange"))
         if item is None:
