@@ -116,6 +116,19 @@ def test_a_press_that_is_too_early_says_so_and_moves_no_button(testing, tmp_path
     assert stand_in.written("said") == [{"t": "quit"}]
 
 
+@pytest.mark.parametrize("words", [{"note": "Another chat still holds the console."}, {"more": 1}], ids=["note", "more"])
+def test_a_yes_button_that_moves_is_grey_again(testing, tmp_path, words):  # noqa: F811
+    """Red when new words on the same card move a blue yes-button and it stays blue, so that a click aimed elsewhere
+    counts on it."""
+    stand_in = StandIn(tmp_path, [state(ASK), {"wait": 2.5}, state(ASK, **words)], "listen")
+    said = faces(run(testing, "--run", str(stand_in.config), "10", "blue:allow_120", "moved:allow_120", "quit"))
+    of_card = [face for face in said if face["card"] == 1]
+    refused = [face for face in of_card if face["refusal"]]
+    assert refused and refused[0]["refusal"] == "Not counted. Click again when the button is blue.", said
+    assert refused[0]["rows"]["allow_120"] > of_card[0]["rows"]["allow_120"], "the button did not move"
+    assert stand_in.written("said") == [{"t": "quit"}]
+
+
 # The program the app starts instead of the venv's Python: the real host and the real cards, told that its parent may
 # start it, with a loopback console. A chat is one real connection to its socket.
 HOST_AND_CHAT = """#!{python}

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import plistlib
+import pwd
 import subprocess
 import sys
 import types
@@ -95,6 +96,14 @@ def test_only_a_press_by_hand_on_a_blue_button_counts(testing, tmp_path):
     }
 
 
+def test_the_installed_app_does_not_take_its_home_from_the_environment(testing, tmp_path, monkeypatch):
+    """Red when a made-up HOME picks the settings file that names the Python to run, or reaches the app's children."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    done = run(testing, "--where")
+    assert done.stdout.splitlines() == [f"{home}/.local/state/3ds-mcp/guardapp.json", home], done.stderr
+
+
 # --- the host and the board (test 16) --------------------------------------------
 
 
@@ -107,6 +116,9 @@ if sys.argv[-1] == "neutral":
     print("{address}", file=sys.stderr)
     sys.exit({code})
 for line in {lines!r}:
+    if "wait" in line:
+        time.sleep(line["wait"])
+        continue
     print(json.dumps(line), flush=True)
 if {end!r} == "die":
     sys.exit(1)

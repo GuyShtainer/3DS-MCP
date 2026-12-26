@@ -17,7 +17,7 @@ from threeds_mcp.menubar import build as apps
 
 APP_ID = "org.threeds-mcp.guard"
 NETWORK_REASON = "The 3ds-mcp guard sends to your console on your home network."
-STILL_RUNNING = "the running guard app did not end: quit it (Cmd-Q), then run this again"
+STILL_RUNNING = "the running guard app did not end: right-click its Dock icon, Quit, then run this again"
 NOT_BUILT = "the guard app is not built: run `3ds-mcp guardapp build` from the main checkout"
 BUILT = "the guard app is built; `3ds-mcp guardapp open` opens it"
 UP_TO_DATE = "the guard app is up to date"

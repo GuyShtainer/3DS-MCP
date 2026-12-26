@@ -257,6 +257,13 @@ private final class Board: NSView {
         }
     }
 
+    /// Where each yes-button is; a shaking card's x does not count.
+    private var yesPlaces: [String: NSRect] {
+        buttons.filter { $0.value.isYes }.mapValues { button in
+            NSRect(x: button.tag0, y: button.frame.minY, width: button.frame.width, height: button.frame.height)
+        }
+    }
+
     /// Fills the grey buttons, turns them blue, counts the question down and shakes.
     func tick() {
         if !lastLineSeen, let scroll, let text = scroll.documentView {
@@ -308,6 +315,7 @@ private final class Board: NSView {
 #endif
 
     /// Draw `face`. A card with another number or other buttons is a new card; the same one only gets new words.
+    /// New words that move a yes-button grey it again, so a click aimed elsewhere does not count on it.
     func apply(_ face: Face, leftSince: TimeInterval) {
         let newKey = face.card.map { card in "\(card.id):" + (card.buttons ?? []).map(\.id).joined(separator: ",") }
             ?? ""
@@ -325,9 +333,10 @@ private final class Board: NSView {
         self.face = face
         self.leftSince = leftSince
         let readBefore = scroll?.contentView.bounds.origin ?? .zero
+        let placesBefore = yesPlaces
         layoutAll()
         scroll?.contentView.scroll(to: readBefore)
-        if changedCard { arm() }
+        if changedCard || yesPlaces != placesBefore { arm() }
         needsDisplay = true
     }
 
@@ -672,7 +681,7 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var activity: NSObjectProtocol?
     private var timers: [Timer] = []
 #if GUARD_TEST
-    var steps: [String] = []  // "press:<id>", "early:<id>", "hand:<id>" (by hand, once blue), "answered", "stop" or "quit", each done when it can be
+    var steps: [String] = []  // "press:<id>", "early:<id>", "hand:<id>" (by hand, once blue), "blue:<id>" (wait for it), "moved:<id>" (by hand, as soon as a note or "more" shows), "answered", "stop" or "quit", each done when it can be
 #endif
 
     init(configFile: URL, visible: Bool) {
@@ -735,6 +744,7 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frame.origin.y = min(screen.minY, screen.maxY - frame.height)
         }
         panel.setFrame(frame, display: true)
+        if abs(panel.frame.maxY - top) > 0.5 { board.arm() }  // pushed up from the screen's edge: the buttons moved
     }
 
     /// In front on every Space; the keyboard stays where it is.
@@ -928,6 +938,12 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             board.pressByHand(card.id, String(next.dropFirst(6)))
         } else if next == "answered" {
             if face.sending == nil && face.result != nil { steps.removeFirst() }
+        } else if next.hasPrefix("blue:"), let card = face.card,
+                  board.isBlue(card.id, String(next.dropFirst(5))) {
+            steps.removeFirst()
+        } else if next.hasPrefix("moved:"), !face.note.isEmpty || face.more > 0, let card = face.card {
+            steps.removeFirst()
+            board.pressByHand(card.id, String(next.dropFirst(6)))
         } else if face.sending == nil, next.hasPrefix("hand:"), let card = face.card,
                   board.isBlue(card.id, String(next.dropFirst(5))) {
             steps.removeFirst()
@@ -1024,6 +1040,8 @@ private func onlyCopy(_ configFile: URL) -> Bool {
 }
 
 private func installedConfig() -> URL {
+    // The password database's home, not HOME as whoever started the app set it; the children get the same one.
+    if let directory = getpwuid(getuid())?.pointee.pw_dir { setenv("HOME", directory, 1) }
     let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
     return URL(fileURLWithPath: home).appendingPathComponent(".local/state/3ds-mcp/guardapp.json")
 }
@@ -1143,11 +1161,16 @@ private enum Main {
 
 #if GUARD_TEST
     /// `--run <config> <seconds> [steps...]`: the app without a window against the config's host; it prints what it
-    /// would show. `--events <file>`: see `eventsTest`. Returns for anything else.
+    /// would show. `--events <file>`: see `eventsTest`. `--where`: the installed app's settings file and the HOME of
+    /// its children. Returns for anything else.
     private static func test(_ arguments: [String]) {
         if arguments.count >= 3, arguments[0] == "--run", let seconds = Double(arguments[2]) {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { exit(0) }
             run(URL(fileURLWithPath: arguments[1]), visible: false) { $0.steps = Array(arguments.dropFirst(3)) }
+            exit(0)
+        } else if arguments == ["--where"] {  // reads and writes nothing
+            print(installedConfig().path)
+            print(Config(v: 1, python: "", root: "/").process([]).environment?["HOME"] ?? "")
             exit(0)
         } else if arguments.count == 2, arguments[0] == "--events" {
             exit(eventsTest(URL(fileURLWithPath: arguments[1])))
