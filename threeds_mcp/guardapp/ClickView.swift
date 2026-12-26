@@ -182,9 +182,10 @@ final class ClickView: NSView {
         let fill: NSColor
         var ink = NSColor.labelColor
         switch style {
-        case .main, .yes:
-            fill = blue ? .systemBlue : .systemGray.withAlphaComponent(0.22)
-            ink = blue ? .white : .secondaryLabelColor
+        case .main, .yes:  // one solid button; a second yes is only tinted blue
+            fill = !blue ? .systemGray.withAlphaComponent(0.22)
+                : style == .main ? .systemBlue : .systemBlue.withAlphaComponent(0.2)
+            ink = !blue ? .secondaryLabelColor : style == .main ? .white : .systemBlue
         case .plain:
             fill = .controlColor
         case .stop:
