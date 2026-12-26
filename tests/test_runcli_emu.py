@@ -207,6 +207,24 @@ def test_inputs_reach_the_planner_and_the_factory(tmp_path):
     assert seen == [("plan", {"k": "v"}), ("factory", {"k": "v"})]
 
 
+def test_a_batch_gives_each_recipe_its_own_inputs_and_still_refuses_an_unknown_one(tmp_path):
+    from threeds_mcp.manifests.registry import default_recipes_dir
+    from threeds_mcp.recipes.loader import RecipeLoader
+    from threeds_mcp.runcli.select import select
+
+    both = select(RecipeLoader(default_recipes_dir(), tmp_path / "none"), ["testapp/look", "testapp/smoke"])
+    seen: dict[str, dict[str, str]] = {}
+
+    def go(inputs: dict[str, str]):
+        return run_emulator_cli(both, inputs, tmp_path / "runs", BUILD, {}, busy=lambda: None, lock_dir=tmp_path / "state",
+                                factory=lambda h, r, a: seen.update({r: dict(a)}) or Harness())  # fmt: skip
+
+    given = {"cia": "a.cia", "build_id": "0123456789ab+kit"}
+    assert Verdict.NOT_RUN not in {o.verdict for o in go(given)}
+    assert seen == {"testapp/look": {}, "testapp/smoke": given}
+    assert {(o.verdict, o.cause, o.reason) for o in go(given | {"typo": "1"})} == {(Verdict.NOT_RUN, "plan", "bad_argument")}
+
+
 def test_t11b_planted_secrets_never_reach_stdout_stderr_logs_or_reports(tmp_path, capsys, caplog):
     caplog.set_level(logging.DEBUG)
 

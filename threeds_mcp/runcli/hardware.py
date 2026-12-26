@@ -23,7 +23,7 @@ import anyio
 from threeds_mcp.runcli.codes import Outcome, Verdict
 from threeds_mcp.runcli.exitcode import stop_after
 from threeds_mcp.runcli.reportmode import report_runs_with_sha
-from threeds_mcp.runcli.select import Selected
+from threeds_mcp.runcli.select import Selected, own_inputs
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult
 
 if TYPE_CHECKING:
@@ -153,11 +153,11 @@ async def run_hardware(start: HardwareStart, selected: Sequence[Selected], input
     stopped = ""
     batch = _Batch()
     try:
-        for item, plan in zip(selected, start.plans, strict=True):
+        for item, plan, own in zip(selected, start.plans, own_inputs(selected, inputs), strict=True):
             if stopped:
                 outcomes.append(_not_run(item, stopped))
                 continue
-            outcome, stopped = await _run_one(start, item, plan, inputs, loader, stop_on_fail, say, batch, len(outcomes) + 1)
+            outcome, stopped = await _run_one(start, item, plan, own, loader, stop_on_fail, say, batch, len(outcomes) + 1)
             outcomes.append(outcome)
             say(f"{item.label}: {outcome.verdict.value}" + (f" ({outcome.cause})" if outcome.cause else ""))
     except Exception:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,7 @@ from threeds_mcp.recipes.loader import LoadedRecipe, LoadEntry
 from threeds_mcp.recipes.schema import RecipeError
 from threeds_mcp.runcli.codes import Verdict
 from threeds_mcp.runcli.exitcode import stop_after
-from threeds_mcp.runcli.select import Selected, SelectError, public_label, select
+from threeds_mcp.runcli.select import Selected, SelectError, own_inputs, public_label, select
 
 SECRET_DIR = "/zz-private-folder/recipes"
 
@@ -124,3 +125,14 @@ def test_stop_on_fail_stops_after_a_fail_and_the_default_runs_all() -> None:
     names = [s.loaded.name for s in sel]
     assert run(False) == names
     assert run(True) == names[: names.index("fail") + 1] and len(run(True)) < len(names)
+
+
+def test_each_recipe_gets_the_inputs_it_declares_and_one_nobody_declares_stays_for_the_planner_to_refuse() -> None:
+    def item(*declared: str) -> Selected:
+        loaded = SimpleNamespace(recipe=SimpleNamespace(inputs=dict.fromkeys(declared)))
+        return Selected(LoadEntry("testapp", "x", "repo", "", "ok"), loaded, "testapp/x")  # type: ignore[arg-type]
+
+    given = {"cia": "a.cia", "id": "7", "typo": "z"}
+    assert own_inputs([item(), item("cia", "id"), item("id")], given) == [
+        {"typo": "z"}, {"cia": "a.cia", "id": "7", "typo": "z"}, {"id": "7", "typo": "z"}]
+    assert own_inputs([item()], {"cia": "a.cia"}) == [{"cia": "a.cia"}] and own_inputs([], given) == []

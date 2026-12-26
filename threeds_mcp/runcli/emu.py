@@ -25,7 +25,7 @@ from threeds_mcp.recipes.emu_tool import process_busy
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.runcli.codes import Outcome, Verdict
 from threeds_mcp.runcli.exitcode import stop_after
-from threeds_mcp.runcli.select import Selected
+from threeds_mcp.runcli.select import Selected, own_inputs
 from threeds_mcp.screens.video import heavy_lock
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult
 
@@ -95,13 +95,13 @@ async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Ma
                  monotonic: Callable[[], float], outcomes: list[Outcome], unaccepted: Callable[[str], bool]) -> list[Outcome]:  # fmt: skip
     local_n = 0
     stopped = ""
-    for item, plan in zip(selected, plans, strict=True):
+    for item, plan, own in zip(selected, plans, own_inputs(selected, inputs), strict=True):
         if stopped:
             outcomes.append(_not_run(item, stopped, build=build_id))
             continue
         recipe = f"{item.entry.app}/{item.entry.name}"
         try:  # the factory is probed first (the batch route boots nothing at this call)
-            probe = await anyio.to_thread.run_sync(factory, host, recipe, dict(inputs))
+            probe = await anyio.to_thread.run_sync(factory, host, recipe, own)
         except EmulatorUnavailable:
             outcomes.append(_not_run(item, "emulator", reason=Reason.EMULATOR_UNAVAILABLE.value, build=build_id))
             stopped = "emulator"
@@ -116,7 +116,7 @@ async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Ma
             continue
         local_n += item.entry.source != "repo"
         began = monotonic()
-        run = await _run_one(plan, folder, probe, factory, host, dict(inputs), recipe, build_id)
+        run = await _run_one(plan, folder, probe, factory, host, own, recipe, build_id)
         outcome = _judged(item, run, folder, local_n, build_id, monotonic() - began, unaccepted(plan.manifest_name))
         outcomes.append(outcome)
         if outcome.cause == "emulator":
@@ -184,9 +184,9 @@ def run_emulator_cli(
         resolve, factory = resolve or real_resolve, factory or real_factory
     plans: list[Plan] = []
     refusals: dict[str, str] = {}
-    for item in selected:
+    for item, own in zip(selected, own_inputs(selected, inputs), strict=True):
         key = f"{item.entry.app}/{item.entry.name}"
-        planned = resolve(key, inputs)
+        planned = resolve(key, own)
         if isinstance(planned, ToolResult):
             refusals[key] = planned.reason.value if planned.reason else ""
         else:

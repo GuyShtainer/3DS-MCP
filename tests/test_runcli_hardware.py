@@ -10,6 +10,7 @@ import re
 import signal
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -87,6 +88,15 @@ async def test_a_full_batch_passes_with_the_fence_armed_for_every_call_and_nothi
     assert batch.disp.calls[0][1]["recipe"] == NAMES[0] and batch.disp.calls[0][1]["console"] == "n1"
     assert (await batch.start.fence.consume("n3ds_recipe_end")).allowed is False  # nothing is left armed
     assert batch.releases_after_aclose() and batch.guard.closes == 1
+
+
+async def test_each_recipe_starts_with_its_own_inputs(batch: Batch) -> None:
+    items = fake_selected(*NAMES[:2])
+    items[0].loaded = SimpleNamespace(recipe=SimpleNamespace(inputs={}))
+    items[1].loaded = SimpleNamespace(recipe=SimpleNamespace(inputs={"cia": None}))
+    batch.start.plans = batch.start.plans[:2]
+    await run_hardware(batch.start, items, {"cia": "a.cia"}, stop_on_fail=False, loader=None, say=batch.said.append, outcomes=batch.outcomes)
+    assert [a["inputs"] for t, a, _ in batch.disp.calls if t == "n3ds_recipe_start"] == [{}, {"cia": "a.cia"}]
 
 
 async def test_t2_a_batch_uses_only_the_listed_guard_ops(batch: Batch) -> None:

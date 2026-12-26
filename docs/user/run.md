@@ -4,7 +4,7 @@
 Markdown file. A CI job can read both. It has three modes; you name exactly one.
 
 ```
-3ds-mcp run testapp/look testapp/smoke --emulator --junit out.xml --md out.md
+3ds-mcp run testapp/look testapp/smoke --emulator --input cia=app.cia --input build_id=0123456789ab+kit --junit out.xml --md out.md
 3ds-mcp run 20261215-look 20261215-fail --report --junit out.xml
 3ds-mcp run 'testapp/*' --list
 ```
@@ -42,7 +42,7 @@ When several apply the order is 3, 6, 1, 4, 5, 0.
 
 ## Options
 
-- `--input KEY=VALUE` (repeatable) goes to every recipe. The emulator switches `audio`, `plant` and `emu_start` are refused.
+- `--input KEY=VALUE` (repeatable) goes to every chosen recipe that declares it; one that no chosen recipe declares is refused. The emulator switches `audio`, `plant` and `emu_start` are refused.
 - `--stop-on-fail` stops after the first FAIL. The default runs every recipe. An UNKNOWN step always stops the batch: the recipes after it are listed as not run (cause `stopped`).
 - `--junit FILE`, `--md FILE`: the reports. A file is written whole or not at all.
 - `--baseline BATCH|last` compares each recipe with the same recipe (same name and same file hash) in an earlier batch of the

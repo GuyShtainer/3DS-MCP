@@ -513,13 +513,14 @@ def _list(args: argparse.Namespace, deps: RunDeps, root: Path, environ: Mapping[
           inputs: Mapping[str, str]) -> int:  # fmt: skip
     """``--list``: the selection with public labels and each plan's lease need; nothing runs, nothing is written."""
     from threeds_mcp.runcli.lease import batch_need_s  # noqa: PLC0415
+    from threeds_mcp.runcli.select import own_inputs  # noqa: PLC0415
 
     selected = _select(loader, args.targets)
     resolve = deps.resolve or _default_resolve(loader, root, environ, args.emulator)
     print(CATALOG_TEXT)
     plans = []
-    for item in selected:
-        planned = resolve(f"{item.entry.app}/{item.entry.name}", inputs)
+    for item, own in zip(selected, own_inputs(selected, inputs), strict=True):
+        planned = resolve(f"{item.entry.app}/{item.entry.name}", own)
         if hasattr(planned, "lease_required_s"):
             plans.append(planned)
             print(f"{item.label}  lease {int(planned.lease_required_s)} s")  # a public label is never scrubbed

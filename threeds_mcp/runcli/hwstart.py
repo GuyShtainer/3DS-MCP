@@ -246,12 +246,13 @@ async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mappin
         slot.registry.set_calibration(wiring_console.calibration)
         from threeds_mcp.recipes.session import RecipeServices  # noqa: PLC0415
         from threeds_mcp.recipes.tools import plan_of  # noqa: PLC0415
+        from threeds_mcp.runcli.select import own_inputs  # noqa: PLC0415
 
         services = RecipeServices.from_wiring(slot.wiring, slot.gate, slot.registry)
         plans = []
-        for chosen in selected:
+        for chosen, own in zip(selected, own_inputs(selected, inputs), strict=True):
             try:
-                plan = plan_of(services, chosen.loaded, inputs)
+                plan = plan_of(services, chosen.loaded, own)
             except Refused as exc:
                 raise HwRefusal(2, "plan", f"a recipe cannot be planned: {exc.reason.value}") from exc
             if STIMULUS_TOOLS & set(plan.tools_called):
