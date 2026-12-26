@@ -21,6 +21,7 @@ include = ["threeds_mcp*"]
 
 [tool.setuptools.package-data]
 threeds_mcp = ["menubar/*.swift"]
+"threeds_mcp.screenswindow" = ["*.swift"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

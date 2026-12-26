@@ -26,6 +26,7 @@ CELL_WIDTH = {"top": 200, "bottom": 160}  # a full-size frame is shown at half s
 GAP = 4
 BACKGROUND = (40, 40, 40)
 MAX_COLUMNS = 3
+STOP_NOTE_S = 4.0  # the console gives up a stream at 3 s without a frame and then says why: wait that long for it
 
 
 @dataclass(frozen=True)
@@ -122,12 +123,15 @@ def follow(
     ring still holds them), then return ``done``. Returns the session's state (``lost``, ``stopped``, ``idle``) when the stream
     ended before the time was up, after the records that were already in hand are delivered, and ``stale`` when no record of
     any kind (the console sends a "same" record at least every 500 ms) arrived for more than the session's stale limit:
-    a window that falls into such a gap is not passed off as a full one (PLAN 5.6). When the ring rolled past a slow consumer
+    a window that falls into such a gap is not passed off as a full one (PLAN 5.6). Before ``stale`` is returned the gap is
+    watched up to ``STOP_NOTE_S``, so that a console that is giving the stream up gets to say so: its stopped record is
+    delivered and the answer is ``stopped`` (or ``lost``), with the console's own reason. When the ring rolled past a slow consumer
     the seqs skip (they rise by 1 per record): ``on_gap(first_missed, last_missed)`` is called before the next record (N4)."""
     now = time.monotonic()
     end = now + seconds
     behind = session.real(session.quiet_s())  # the quiet time already behind the window counts (no record yet: the clock starts now)
     limit = session.real(session.stale_s)  # both in real seconds: the session clock may run fast under a test
+    note_limit = session.real(max(session.stale_s, STOP_NOTE_S))
     last = now if behind == float("inf") else now - behind
     seen = max((r.seq for r in session.records()), default=-1)
     counting = seen >= 0  # the first FRAME of a connection follows the handshake frames in the console's seq: no gap before it
@@ -135,7 +139,7 @@ def follow(
         now = time.monotonic()
         quiet = limit - (now - last)
         if quiet <= 0:
-            return "stale" if session.state == "running" else session.state
+            return _end_of_gap(session, seen, last + note_limit, on_record)
         left = end - now
         if left <= 0:
             return "done"
@@ -151,6 +155,23 @@ def follow(
         on_record(record)
         if record.kind == "stopped":
             return "stopped"
+
+
+def _end_of_gap(session: StreamSession, seen: int, deadline: float, on_record: Callable[[StreamRecord], None]) -> str:
+    """A window fell into a gap: ``stopped`` (its record delivered) or the session's end state when the console ends the
+    stream before ``deadline`` (``time.monotonic``), else ``stale``: also when pictures come again, the gap happened."""
+    while session.state == "running" and (left := deadline - time.monotonic()) > 0:
+        record = session.wait_for_record(seen, left)
+        if record is None:
+            continue
+        if record.kind != "stopped":
+            return "stale"
+        break
+    for record in session.records():
+        if record.seq > seen and record.kind == "stopped":
+            on_record(record)
+            return "stopped"
+    return "stale" if session.state == "running" else session.state
 
 
 class RecordWriter:
