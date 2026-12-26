@@ -5,6 +5,8 @@
 * The step tools are the frozen list ``gate.TOGETHER_STEP_TOOLS``. A permission rule of the client sees only ``n3ds_together``, never the inner
   name: that is why the list is short and holds nothing that removes, installs, restarts, launches or nests another call.
 * Every plan is checked before the first packet. A step that is not OK ends its own console's list only.
+* A stop ends every list: ``n3ds_stop`` or ``n3ds_neutral`` (seen by an observer on every gate), or a key in the guard window (the guard's
+  count, read with each step's status). No step that starts, and no script not yet sent, goes out after it.
 * One time bound for the whole call (``BOUND_S``); a console still busy when it runs out is UNKNOWN and latched.
 """
 
@@ -20,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 
 from threeds_mcp.server.deadlines import ToolBudget
-from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS, FenceToken, GateSession
+from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS, FenceToken, GateSession, JointCall
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, refused, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -35,6 +37,7 @@ WAIT_MAX_S = 10.0  # the longest ``timeout`` of a ``n3ds_wait_for_change`` step,
 BOUND_S = 600.0  # the whole call; under the longest single-tool budget (the save copy's 1800 s)
 STEP_DATA_MAX = 16 * 1024  # one step's data in the reply; longer is cut, so 48 steps stay inside the reply budget
 LINE_TEXT_MAX = 300  # a bad step's text in the console's line
+STOP_TOOLS = frozenset({"n3ds_stop", "n3ds_neutral"})  # either one, for any console, ends every list of a running call
 _WORST = (ResultClass.UNKNOWN, ResultClass.FAILED, ResultClass.REFUSED, ResultClass.OK)
 
 
@@ -138,10 +141,10 @@ def _limited(name: str, given: Mapping[str, Any], checked: dict[str, Any]) -> di
 
 
 # ---- running -------------------------------------------------------------------------------------------------------------------------
-async def _run_lane(dispatcher: Dispatcher, lane: _Lane, token: FenceToken, tool_use_id: str | None) -> None:
+async def _run_lane(dispatcher: Dispatcher, lane: _Lane, token: FenceToken, joint: JointCall, tool_use_id: str | None) -> None:
     """One console's steps in order, stopping at the first that is not OK. A fault here never reaches the other consoles."""
     for step in lane.steps:
-        lane.token = token.for_together_step(step.spec.name)
+        lane.token = token.for_together_step(step.spec.name, joint)
         try:
             result = await dispatcher._run_on(lane.slot, step.spec, step.args, tool_use_id, lane.token)  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001 - as the all-consoles forms: that console latches, the others go on
@@ -169,11 +172,26 @@ async def run_together(dispatcher: Dispatcher, kwargs: Mapping[str, Any], tool_u
         lanes = _check(dispatcher, kwargs.get("plans"))
     except _BadPlan as exc:
         return refused(exc.reason, f"{exc} (nothing was sent)")
+    joint = JointCall()
+
+    def saw(name: str, kind: Kind, call_id: str) -> None:
+        if name in STOP_TOOLS:
+            joint.stopped_by = joint.stopped_by or name
+
+    removers = [slot.gate.add_observer(saw) for slot in dispatcher.slots.values()]  # before the first await: no stop is missed
     started = time.monotonic()
-    with anyio.move_on_after(BOUND_S) as scope:
-        async with anyio.create_task_group() as tasks:
-            for lane in lanes:
-                tasks.start_soon(_run_lane, dispatcher, lane, token, tool_use_id)
+    try:
+        for lane in lanes:
+            status = await lane.slot.gate.console.guard.status()
+            if status.reachable:
+                joint.person_stops[lane.slot.console_id] = status.person_stops
+        with anyio.move_on_after(BOUND_S) as scope:
+            async with anyio.create_task_group() as tasks:
+                for lane in lanes:
+                    tasks.start_soon(_run_lane, dispatcher, lane, token, joint, tool_use_id)
+    finally:
+        for remove in removers:
+            remove()
     if scope.cancelled_caught:
         for lane in lanes:
             if not lane.done:
@@ -243,8 +261,12 @@ def _reply(lanes: Sequence[_Lane], started: float, ended: float) -> ToolResult:
     every = [result for lane in lanes for result in lane.results]
     worst = min(every, key=lambda r: _WORST.index(r.cls))
     latch = next((r.latch for r in every if r.latch), None)
+    cls = worst.cls
+    if cls is ResultClass.REFUSED and any(result.cls is ResultClass.OK for result in every):
+        cls = ResultClass.FAILED  # REFUSED means nothing was sent; a step of this call ran
+        lines.append("some steps ran: do not send the whole plan again; each console's line says how far it got")
     data = {"total_s": round(total, 2), "one_by_one_s": round(one_by_one, 2), "overlap_s": round(overlap, 2), "consoles": consoles}
-    return ImageResult(worst.cls, worst.reason, "\n".join(lines), data, latch, tuple(images))
+    return ImageResult(cls, worst.reason, "\n".join(lines), data, latch, tuple(images))
 
 
 # ---- the registry entry --------------------------------------------------------------------------------------------------------------
@@ -253,12 +275,13 @@ async def _stub(session: GateSession, plans: list[dict[str, Any]]) -> ToolResult
     named once and enabled, and 1 to 8 steps each; a step is {tool, args}, with the same args as the single call (no `console` in
     them). Each console runs its own steps in order. The tools a step may use: n3ds_screenshot (the link route only), n3ds_ls,
     n3ds_exists, n3ds_hash, n3ds_get, n3ds_put, n3ds_title_list, n3ds_press and n3ds_wait_for_change (`timeout` at most 10 s, 10 when
-    none is given). Anything else stays a single call. Everything is checked before anything is sent. Every step passes its own
+    none is given; it reads a running stream of that screen only). Anything else stays a single call. Everything is checked before anything is sent. Every step passes its own
     console's lock, latch, lease, grants and link proof like a single call. A step that is not OK ends that console's list only;
-    UNKNOWN latches that console only. The whole call is bounded at 600 s: a console still busy then is UNKNOWN and latched.
+    UNKNOWN latches that console only. n3ds_stop, n3ds_neutral or a stop key in the guard window ends every list. In unattended
+    mode a step cannot look, so A or a touch outside a listed app is refused: make it a single call. The whole call is bounded at 600 s: a console still busy then is UNKNOWN and latched.
     The reply has one line per console (steps done, start, end, the first step that was not OK), then the total time, the time the
     same steps take one by one, and the seconds two or more consoles worked at once; each step's answer and each screenshot's file
-    path are in the data."""
+    path are in the data. The answer is REFUSED only when no step ran; after any step that ran it is FAILED or UNKNOWN."""
     return refused(Reason.INTERNAL, "n3ds_together runs through the slot dispatcher only")
 
 

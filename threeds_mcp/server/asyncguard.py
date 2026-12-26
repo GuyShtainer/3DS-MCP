@@ -65,6 +65,11 @@ def _finite_seconds(raw: object) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _count(raw: object) -> int:
+    """A whole number from a status reply; 0 for anything else (a guard that does not send it)."""
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else 0
+
+
 def _latch_of(reply: dict[str, Any], protocol: int) -> str | None:
     """Fail closed: only the literal JSON false/true is understood; anything else (absent, null, 1,
     "yes") reads as latched. A protocol-1 guard has no latch concept, so its status is not read this way
@@ -186,6 +191,7 @@ class AsyncGuard:
             policy=policy,
             refused=refused,
             parks=parks,
+            person_stops=_count(reply.get("person_stops")),
         )
 
     @property

@@ -420,6 +420,12 @@ def build_screen_specs(
         live = stream.live() if stream is not None else None
         if live is not None and live.asks(screen):  # a stream that did not ask for this screen leaves the shot road; the road is fixed here: a stream that dies mid-wait is this call's FAILED result
             return await _poll_stream(live, screen, area, timeout, judge, exhausted, extra)
+        if session.call.joint is not None:  # a stock shot goes through the Rosalina menu, which n3ds_together never opens
+            raise Refused(
+                Reason.NO_STREAM,
+                "a wait step of n3ds_together reads a running stream of that screen only: start one with n3ds_stream_start, "
+                "or make this wait a single call",
+            )
         if screens.provider_for(console.context.current().name) != GFRAME:
             raise Refused(
                 Reason.FLAG_OFF,

@@ -14,6 +14,7 @@ import pytest
 
 from tests.fakes.calibration import loaded
 from tests.fakes.console import Rig, make_rig
+from tests.fakes.screens import make_screen_rig
 from threeds_mcp.config import console_state_dir, state_dir, using_console
 from threeds_mcp.fence import hook
 from threeds_mcp.fence.proof import HookFence
@@ -23,7 +24,7 @@ from threeds_mcp.server import together
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.deadlines import ToolBudget, input_budget
 from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher
-from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS, FenceToken, GateSession, ServerIdentity
+from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS, FenceToken, GateSession, JointCall, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -212,6 +213,16 @@ async def test_a_latched_console_is_refused_at_its_step_and_the_other_runs():
     got = await b.run([plan("n1", press()), plan("n2", press())])
     assert got.data["consoles"]["n1"]["results"][0]["reason"] == "latch_set" and not b.consoles["n1"].rig.guard.plays
     assert got.data["consoles"]["n2"]["steps_done"] == 1
+    assert got.cls is ResultClass.FAILED and got.reason is Reason.LATCH_SET, got.text  # n2 was pressed: not "nothing sent"
+    assert "do not send the whole plan again" in got.text
+
+
+async def test_refused_stays_refused_when_no_step_ran():
+    b = bench()
+    for c in b.consoles.values():
+        c.rig.guard.lease_s = 0
+    got = await b.run([plan("n1", press()), plan("n2", press())])
+    assert got.cls is ResultClass.REFUSED and got.reason is Reason.LEASE_NONE and b.nothing_sent(), got.text
 
 
 async def test_the_lease_ending_midway_stops_both_consoles_presses():
@@ -227,9 +238,128 @@ async def test_the_lease_ending_midway_stops_both_consoles_presses():
     b.consoles["n1"].rig.guard.on_play = lease_ends
     b.consoles["n2"].delay = 0.3  # n2 comes to its first press after the lease has ended
     got = await b.run([plan("n1", press(), press(), press()), plan("n2", ls(), press(), press())])
-    assert got.cls is ResultClass.REFUSED and got.reason is Reason.LEASE_NONE, got.text
+    assert got.cls is ResultClass.FAILED and got.reason is Reason.LEASE_NONE, got.text
     assert len(b.consoles["n1"].rig.guard.plays) == 1 and not b.consoles["n2"].rig.guard.plays
     assert got.data["consoles"]["n1"]["first_bad_step"] == 2 and got.data["consoles"]["n2"]["first_bad_step"] == 2
+
+
+# ---- a stop ends every list ----------------------------------------------------------------------------------------------------------
+async def stop(b: Bench, tool: str = "n3ds_stop", console: str | None = None) -> None:
+    got = await b.dispatcher.call(b.consoles["n1"].slot.registry.spec(tool), {}, console, f"stop-{tool}-{console}")
+    assert got.cls is ResultClass.OK, got.text
+
+
+async def until(condition: Any) -> None:
+    with anyio.fail_after(5):
+        while not condition():
+            await anyio.sleep(0.01)
+
+
+def plays(b: Bench) -> list[int]:
+    return [len(c.rig.guard.plays) for c in b.consoles.values()]
+
+
+@pytest.mark.parametrize(("tool", "console"), [("n3ds_stop", None), ("n3ds_neutral", None), ("n3ds_stop", "n2")])
+async def test_a_stop_during_a_file_step_presses_nothing_more(tool, console):
+    b = bench()
+    for c in b.consoles.values():
+        c.hang = anyio.Event()
+    got: list[ToolResult] = []
+
+    async def joint() -> None:
+        got.append(await b.run([plan("n1", ls(), press()), plan("n2", ls(), press())]))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(joint)
+        await until(lambda: all(c.calls for c in b.consoles.values()))
+        await stop(b, tool, console)
+        for c in b.consoles.values():
+            c.hang.set()
+    assert plays(b) == [0, 0], got[0].text
+    assert got[0].cls is ResultClass.FAILED and got[0].reason is Reason.CANCELLED, got[0].text
+    assert [got[0].data["consoles"][cid]["first_bad_step"] for cid in ("n1", "n2")] == [2, 2]
+
+
+async def test_a_stop_between_two_presses_stops_the_second():
+    b = bench()
+
+    async def stop_now(guard: Any, number: int) -> None:
+        await stop(b)
+
+    b.consoles["n1"].rig.guard.on_play = stop_now
+    b.consoles["n2"].hang = anyio.Event()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(b.run, [plan("n1", press(), press()), plan("n2", ls(), press())])
+        await until(lambda: "abort" in b.consoles["n2"].rig.guard.log)
+        b.consoles["n2"].hang.set()
+    assert plays(b) == [1, 0]
+
+
+async def test_a_stop_while_one_console_presses_stops_the_one_that_reads():
+    b = bench()
+    b.consoles["n1"].rig.guard.hang = anyio.Event()
+    b.consoles["n2"].hang = anyio.Event()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(b.run, [plan("n1", press(), press()), plan("n2", ls(), press())])
+        await until(lambda: b.consoles["n1"].rig.guard.playing and b.consoles["n2"].calls)
+        await stop(b, console="n1")
+        b.consoles["n2"].hang.set()
+        b.consoles["n1"].rig.guard.hang.set()
+    assert plays(b) == [1, 0]
+
+
+async def test_a_key_in_the_guard_window_ends_every_list():
+    b = bench()
+    for c in b.consoles.values():
+        c.hang = anyio.Event()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(b.run, [plan("n1", ls(), press()), plan("n2", ls(), press())])
+        await until(lambda: all(c.calls for c in b.consoles.values()))
+        for c in b.consoles.values():  # one guard serves every console: n in its window
+            c.rig.guard.person_stops += 1
+            c.hang.set()
+    assert plays(b) == [0, 0]
+
+
+async def test_a_stop_before_the_call_does_not_touch_it():
+    b = bench()
+    for c in b.consoles.values():
+        c.rig.guard.person_stops = 3
+    await stop(b)
+    got = await b.run([plan("n1", press()), plan("n2", press())])
+    assert got.cls is ResultClass.OK and plays(b) == [1, 1], got.text
+    assert all(c.slot.gate._observers == [] for c in b.consoles.values())  # noqa: SLF001 - nothing is left behind
+
+
+@pytest.mark.parametrize("key", ["e", "n"])
+async def test_the_guard_counts_the_keys_that_stop_and_the_server_reads_the_count(key, monkeypatch):
+    from threeds_mcp.guard import GuardEngine, KeyHandler
+    from threeds_mcp.server.asyncguard import AsyncGuard
+
+    engine = GuardEngine(lambda packet: None, "192.0.2.1")
+    KeyHandler(engine).handle(key)
+    reply = engine.status()
+    assert reply["person_stops"] == 1
+
+    async def exchange(self: Any, request: Any, timeout: float) -> dict[str, Any]:
+        return reply
+
+    monkeypatch.setattr(AsyncGuard, "_exchange", exchange)
+    assert (await AsyncGuard().status()).person_stops == 1
+
+
+async def test_a_wait_step_never_shoots_through_the_menu():
+    """The real wait tool with no stream: its stock shots go through the Rosalina menu, so a step refuses them."""
+    rig = make_screen_rig(state_dir())
+    await rig.text("n3ds_context", name="test_app")
+    slot = ConsoleSlot("n1", SimpleNamespace(console=rig.rig.console, routes=None), rig.harness.registry, rig.harness.gate)
+    wait = {"tool": "n3ds_wait_for_change", "args": {"region": [0, 0, 8, 8], "timeout": 2}}
+    try:
+        got = await Dispatcher([slot]).call(together.together_spec(), {"plans": [plan("n1", wait)]}, None, "u1")
+    finally:
+        rig.harness.gate.lock.release()
+    assert rig.world.menu_log.count("shot") == 0, got.text
+    assert got.cls is ResultClass.REFUSED and got.reason is Reason.NO_STREAM and "stream" in got.text, got.text
 
 
 async def test_a_cancel_ends_every_console_and_each_pressed_one_gets_neutral():
@@ -312,7 +442,8 @@ def test_the_step_list_is_frozen_and_a_step_token_is_only_for_it():
     assert TOGETHER_STEP_TOOLS == {"n3ds_screenshot", "n3ds_ls", "n3ds_exists", "n3ds_hash", "n3ds_get", "n3ds_put", "n3ds_title_list",
                                    "n3ds_press", "n3ds_wait_for_change"}  # fmt: skip
     token = FenceToken(together.TOGETHER_TOOL, "u1", by_client=True)
-    step = token.for_together_step("n3ds_press")
-    assert (step.tool, step.tool_use_id, step.by_client, token.taken) == ("n3ds_press", "u1", False, 1)
+    joint = JointCall()
+    step = token.for_together_step("n3ds_press", joint)
+    assert (step.tool, step.tool_use_id, step.by_client, token.taken) == ("n3ds_press", "u1", False, 1) and step.joint is joint
     with pytest.raises(ValueError):
-        token.for_together_step("n3ds_rm")
+        token.for_together_step("n3ds_rm", joint)

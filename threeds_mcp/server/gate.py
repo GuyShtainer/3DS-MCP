@@ -208,6 +208,7 @@ class CallInfo:
     tag: StepTag | None = None  # a recipe step's call: which step (the transcript line carries it)
     record_failed: bool = False  # the transcript line of this call could not be written (``_record`` latched)
     by_client: bool = False  # the client called this tool itself (its fence token says so); False for a step, a recipe, a runner (CLOSE-SWITCH part B)
+    joint: JointCall | None = None  # a step of ``n3ds_together``
 
     @classmethod
     def new(cls, console: Console, tool_use_id: str | None = None) -> CallInfo:
@@ -448,7 +449,14 @@ class GateSession:
         self._gdb_checked = False
 
     async def recheck(self, lease_required_s: float | None = None) -> GuardStatus:
-        """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget."""
+        """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget. A step of
+        ``n3ds_together`` is also refused here once a stop came: this runs before the step and again before each play."""
+        status = await self._recheck(lease_required_s)
+        if self.call.joint is not None:
+            self.call.joint.check(self._gate.console_id, status.person_stops if status.reachable else None)
+        return status
+
+    async def _recheck(self, lease_required_s: float | None) -> GuardStatus:
         required = self.budget.lease_required_s if lease_required_s is None else lease_required_s
         guard = self._gate.console.guard
         if self._gate.memory_latch is not None:
@@ -605,6 +613,22 @@ class _GuardView:
 
 
 @dataclass
+class JointCall:
+    """What the steps of one ``n3ds_together`` call share. A step that carries it cannot look (the one-way rule treats it as
+    a recipe step) and is refused once a stop came."""
+
+    stopped_by: str = ""  # "" until something stopped the call
+    person_stops: dict[str, int] = field(default_factory=dict)  # per console id: the guard's count when the call started
+
+    def check(self, console_id: str, person_stops: int | None = None) -> None:
+        """``Refused`` when a stop came. ``person_stops`` is the guard's count now, when the caller has just read it."""
+        if not self.stopped_by and person_stops is not None and person_stops != self.person_stops.get(console_id, person_stops):
+            self.stopped_by = "a key in the guard window"
+        if self.stopped_by:
+            raise Refused(Reason.CANCELLED, f"{self.stopped_by} ended this n3ds_together call; this step sent nothing")
+
+
+@dataclass
 class FenceToken:
     """The dispatcher's proof that one call's hook record was consumed (MULTI-CONSOLE 2.2, R2-N2). Good for one call and the
     one fan-out of it: ``take`` checks the tool name and tool-use id and counts the gates that took it; it is never stored."""
@@ -614,6 +638,7 @@ class FenceToken:
     taken: int = 0
     by_client: bool = False  # set True only by ``Dispatcher.call(by_client=True)``; ``for_step`` tokens are always False
     entered: float = 0.0  # ``time.monotonic`` when the gate that took it had its console's mutex (``n3ds_together``'s timing)
+    joint: JointCall | None = None  # set on a step of ``n3ds_together``
 
     def take(self, tool: str, tool_use_id: str | None) -> bool:
         """True when this token is for ``tool`` and ``tool_use_id``. A fan-out (one gate per console) takes it once each."""
@@ -631,12 +656,12 @@ class FenceToken:
         self.taken += 1
         return FenceToken(tool, self.tool_use_id)
 
-    def for_together_step(self, tool: str) -> FenceToken:
+    def for_together_step(self, tool: str, joint: JointCall) -> FenceToken:
         """``for_step`` for a step of ``n3ds_together``, which has its own frozen list."""
         if tool not in TOGETHER_STEP_TOOLS:
             raise ValueError(f"{tool} is not a step of n3ds_together")
         self.taken += 1
-        return FenceToken(tool, self.tool_use_id)
+        return FenceToken(tool, self.tool_use_id, joint=joint)
 
 
 GROUP_STEP_TOOLS = frozenset({"n3ds_put", "n3ds_launch", "n3ds_kill", "n3ds_keep_awake", "n3ds_net_release", "n3ds_get", "n3ds_rm", "n3ds_preflight"})
@@ -1013,6 +1038,7 @@ class Gate:
             if not fence_token.take(spec.name, tool_use_id):  # one call, one fan-out; a token for another call or a used-up one is nothing
                 return self._finish(refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call"))
             call.by_client = fence_token.by_client
+            call.joint = fence_token.joint
         elif self.token_only:  # R2-N2: under a dispatcher a SAFETY or CONSOLE call without its token never reaches the fence
             return self._finish(refused(Reason.FENCE_NO_RECORD, "no fence token from the dispatcher"))
         else:
@@ -1118,7 +1144,8 @@ class Gate:
                 oneway.note_launch()
             shown = (result.cls is ResultClass.OK and name in LOOK_TOOLS) or result.reason is Reason.LOOK_FIRST
             png = dict(getattr(result, "images", ())).get("bottom")
-            if session.call.tag is None and shown and png is not None:
+            # a joint call's picture reaches the agent only with the reply, after its later steps: never a look
+            if session.call.tag is None and session.call.joint is None and shown and png is not None:
                 from threeds_mcp.screens.image import decode_png  # noqa: PLC0415 - deferred: the screens import the gate
 
                 oneway.note_shown(decode_png(png))
@@ -1358,7 +1385,10 @@ class Gate:
         async def look(wants_picture: Callable[[int | None], bool]) -> Look | None:
             return None if self.arm_link is None else await self.arm_link.look(session, wants_picture)
 
-        return await oneway.before_play(session, steps, look)
+        place = await oneway.before_play(session, steps, look)
+        if session.call.joint is not None:
+            session.call.joint.check(self._console_id)  # a stop may have come while the title was read
+        return place
 
     # ---- check 7 -------------------------------------------------------------------------
     async def check_gdb(self, session: GateSession | None = None) -> None:
