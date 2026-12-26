@@ -256,7 +256,7 @@ def test_update_console_n2_going_unknown_latches_n2_not_n1(monkeypatch):
 
     make("n1")
     make("n2")
-    build = SimpleNamespace(sha256="ab" * 32, build_number=1, data=b"x")
+    build = SimpleNamespace(sha256="ab" * 32, build_number=1, data=b"x", manifest=None)
     monkeypatch.setattr(update.install, "load_build", lambda *a, **k: build)
     monkeypatch.setattr(update, "FsOps", lambda lk: SimpleNamespace(status=lambda: Settled(ResultKind.UNKNOWN, "lost", "x"), self_update=lambda data, number: Settled(ResultKind.UNKNOWN, "lost", "x")))
 
