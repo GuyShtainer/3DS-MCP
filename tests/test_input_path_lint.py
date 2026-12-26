@@ -18,6 +18,9 @@ WATCHED = {"ir": BUILDERS, "guardclient": SENDERS}
 # the sender; cli: the human's `neutral` / `abort` commands; server/asyncguard: the async twin).
 ALLOWED_FILES = {"ir.py", "script.py", "guard.py", "guardclient.py", "cli.py", "screens/macro.py", "server/asyncguard.py"}
 ALLOWED_DIRS = ("input/",)
+# The guard app's STOP button asks the guard that holds the socket to abort. Only `abort` (it ends input, it never sends any),
+# only this file; `play`, `status` and the packet builders stay forbidden there.
+ABORT_CALLERS = {"guardapp/host.py"}
 # `<x>.guard.play(...)`. input/echo.py: the guard's echo test, a stand-alone sitting driver with an injected guard
 # (Guy 2026-11-24 good morning, word for word: "Allow as sitting tool (Recommended)"; mcp-275).
 PLAY_CALLERS = {"server/gate.py", "server/asyncguard.py", "input/echo.py"}
@@ -100,7 +103,8 @@ def test_only_the_input_paths_import_the_packet_builder_or_the_guard_senders():
     for path in sorted(PACKAGE.rglob("*.py")):
         relative = path.relative_to(PACKAGE).as_posix()
         if not _allowed(relative):
-            problems += lint_source(path.read_text(encoding="utf-8"), relative)
+            found = lint_source(path.read_text(encoding="utf-8"), relative)
+            problems += [p for p in found if not (relative in ABORT_CALLERS and p.endswith(": uses guardclient.abort"))]
     assert problems == []
 
 

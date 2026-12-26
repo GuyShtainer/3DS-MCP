@@ -471,6 +471,6 @@ def test_window_status_has_no_new_key(tmp_path):
     """Red when a key is always added."""
     status = GuardEngine(lambda p: None, state=tmp_path / "w").status()
     assert set(status) == {"ok", "protocol", "features", "bound", "latched", "latch_reason", "latches", "ids", "lease_s",
-                           "playing", "tail", "send_errors", "last_actions"}  # fmt: skip
+                           "playing", "tail", "send_errors", "last_actions", "person_stops"}  # fmt: skip
     assert [set(entry) for entry in status["ids"].values()] == [
         {"digest", "latched", "latch_reason", "playing", "tail", "send_errors"}]  # fmt: skip

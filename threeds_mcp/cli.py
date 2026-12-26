@@ -1,5 +1,5 @@
 """The ``3ds-mcp`` command: ``guard | neutral | stop | serve | stress [--folder F] [--steps N] | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
-setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | unattended on|off|status|agents|watch | menubar | screens [stop] | unpark | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | unattended on|off|status|agents|watch | menubar | screens [stop] | guardapp build|open|wait|host | unpark | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command, but only while at most one console is configured.
 ``--console <id>`` (MULTI-CONSOLE 2.1) picks one console's files on ``neutral``, ``stop``, ``unknowns``, ``pair``, ``grants`` and
@@ -82,6 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("menubar", help="build the menu bar icon of the unattended switch and open it (macOS)")
     screens = sub.add_parser("screens", help="open the window that shows the consoles' screens while a stream runs (macOS)")
     screens.add_argument("action", nargs="?", choices=("start", "stop"), default="start", help="stop closes it")
+    _add_guardapp(sub)
     unpark = sub.add_parser("unpark", help="after you have done a parked console's hand step: remove its park "
                                            "(a terminal only, y/N; never a latch)")
     unpark.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -125,6 +126,31 @@ def _build_parser() -> argparse.ArgumentParser:
     revoke.add_argument("folder", nargs="?", help="the folder, for example /data/mine")
     revoke.add_argument("--all", action="store_true", dest="all_folders", help="every granted folder")
     return parser
+
+
+def _add_guardapp(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    guardapp = sub.add_parser("guardapp", help="the guard as a Mac app, instead of the terminal window: build, open, wait")
+    gsub = guardapp.add_subparsers(dest="guardapp_cmd", required=True)
+    for name, text in (("build", "build the app when its source changed (from the main checkout)"),
+                       ("open", "open the built app in the background"),
+                       ("wait", "end as soon as the owner did something in the app (Claude runs this)"),
+                       ("host", "the app's engine process; only the installed app can start it")):
+        gsub.add_parser(name, help=text)
+
+
+def _guardapp(command: str) -> int:
+    """``guardapp``: each word loads only its own module."""
+    if command == "wait":
+        from threeds_mcp.guardapp import waitcmd
+
+        return waitcmd.main()
+    if command == "host":
+        from threeds_mcp.guardapp import host
+
+        return host.main()
+    from threeds_mcp.guardapp import build
+
+    return build.main(command)
 
 
 def _add_unattended(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -412,6 +438,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from threeds_mcp import screenswindow  # late: keeps the hook fast
 
         return screenswindow.main(args.action)
+    if args.command == "guardapp":
+        return _guardapp(args.guardapp_cmd)
     if args.command == "unpark":
         from threeds_mcp.unattended import controlcmd
 

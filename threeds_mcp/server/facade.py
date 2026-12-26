@@ -44,6 +44,7 @@ class GuardStatus:
     policy: dict[str, Any] | None = None  # keeper only: {code, days_left, warn}
     refused: dict[str, str] | None = None  # keeper only, per console id: "" or "<code>: <text>"
     parks: dict[str, dict[str, Any]] | None = None  # keeper only, per console id: the park summary (absent: it could not be read)
+    person_stops: int = 0  # the e, n and q keys pressed in the guard window so far; a guard that does not say reads 0
 
     @property
     def unattended(self) -> bool:

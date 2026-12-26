@@ -185,7 +185,7 @@ class OneWay:
             raise Refused(Reason.POLICY_REFUSED, f"{exc.code}: {exc}") from exc
         listed = _listed(policy)
         saved, unusable = await anyio.to_thread.run_sync(self._saved)
-        stepped = session.call.tag is not None
+        stepped = session.call.tag is not None or session.call.joint is not None
 
         def wants_picture(title: int | None) -> bool:
             return not self._proves(title, listed) and protected == 1 and not stepped and unusable is None
@@ -200,7 +200,7 @@ class OneWay:
         if protected > 1:
             raise Refused(Reason.BAD_ARGUMENT, "outside a listed app one touch or one A per call")
         if stepped:
-            raise Refused(Reason.LOOK_FIRST, "a recipe or group step cannot look: do this press as a call of its own")
+            raise Refused(Reason.LOOK_FIRST, "a recipe, group or n3ds_together step cannot look: do this press as a call of its own")
         if unusable is not None:
             raise Refused(Reason.FIRST_SETUP_MISSING, unusable)
         await self._compare(None if seen is None else seen.pixels, saved)

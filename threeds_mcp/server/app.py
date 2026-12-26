@@ -34,6 +34,7 @@ from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, ServerIdentity, keeper_now
 from threeds_mcp.server.groupslots import group_spec
+from threeds_mcp.server.together import together_spec
 from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.registry import Registry
@@ -119,6 +120,7 @@ def assemble(
                                    lambda: console.calibration.param("shot_noise")))
     registry.add(*build_soak_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs"))
     registry.add(group_spec())  # MC-3: n3ds_group; the dispatcher runs it (its hook), a registry with none refuses
+    registry.add(together_spec())  # mc-together: run by the dispatcher, as above
     registry.add(*extra_specs)
     return registry, gate
 

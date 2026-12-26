@@ -94,7 +94,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "record_video",  # K24
                 "emu_vs_hw",  # K13
                 "explore", "explore_emu",  # B2
-                "group"),  # MC-3: n3ds_group
+                "group",  # MC-3: n3ds_group
+                "together"),  # mc-together
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

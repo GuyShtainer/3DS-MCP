@@ -38,7 +38,7 @@ TOOL_SWITCH: Mapping[str, str] = _table({
                  "crash_get save_copy probe_record probe_record_get probe_ring",  # these three write and delete on the card
     "install_own": "title_install title_delete title_list manifest_accept",
     "wireless_off": "wireless_off",
-    COVERED: "context preflight group recipe_next quiet processes "
+    COVERED: "context preflight group together recipe_next quiet processes "
              "probe_status probe_counters probe_log probe_hush probe_frame probe_mem "
              "launch kill restart read peek wait_value wait_for_global clock_refresh hang_check catch_attach catch_end "
              "catch_log regs threads backtrace memmap var break watchpoint continue step_over_break",

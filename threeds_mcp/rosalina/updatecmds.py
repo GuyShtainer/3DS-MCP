@@ -12,6 +12,8 @@ the ledger (``autoupdate.end_of`` holds the words). It works while the UNKNOWN l
 ``--apply`` (AU4c2, plan 4.7) runs the whole update (``autoupdate.run_flow``) after a person at a Terminal typed the new build's first 8
 SHA digits. The same caveat holds: this check stops accidents, not an agent; the lock is the auto-update switch on the console. It
 refuses (exit 2, nothing sent) without a Terminal, while the UNKNOWN latch is set, and while another process holds the console's lock.
+``--apply`` refuses an `o` id (an Old console takes a new build by card only) and the `old` set for any other id;
+``--record-running`` refuses a set that does not fit the id (``install.set_family_problem``).
 Exit codes of ``--apply``: 0 updated (a fresh read says the new module runs), 1 failed or unknown, 2 refused before any frame that
 changes the console went out.
 
@@ -92,6 +94,10 @@ def _record_running(out, err, name, target, set_name, build_dir, cid, ask, link_
         build = install.load_build(build_dir or install.DEFAULT_BUILD_DIR, False, set_name)
     except install.InstallError as exc:
         print(f"{name}: {exc}. Nothing was changed.", file=err)
+        return 2
+    wrong = install.set_family_problem(cid, install.manifest_set(build.manifest or {}))
+    if wrong:
+        print(f"{name}: {wrong}. Nothing was changed.", file=err)
         return 2
     key = str((build.manifest or {}).get("frozen_key", "")).lower()
     if not build.build_number or not frozen_key_ok(key):
@@ -303,6 +309,10 @@ def run_apply(
     """Run one module update to the end. Exit 0 updated; 1 failed or unknown (the words say which, and what to do); 2 nothing was sent."""
     name = "3ds-mcp rosalina update --apply"
     cid = console_id or config.ONE_CONSOLE_ID
+    by_card = install.self_update_problem(cid)
+    if by_card:
+        print(f"{name}: {by_card}. Nothing was sent.", file=err)
+        return 2
     if no_commit and not sitting:
         print(f"{name}: --no-commit is only for --sitting. Nothing was sent.", file=err)
         return 2
@@ -333,6 +343,10 @@ def _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit,
         build = install.load_build(build_dir or install.DEFAULT_BUILD_DIR, False, set_name)
     except install.InstallError as exc:
         print(f"{name}: {exc}. Nothing was sent.", file=err)
+        return 2
+    wrong = install.set_family_problem(cid, install.manifest_set(build.manifest or {}))
+    if wrong:
+        print(f"{name}: {wrong}. Nothing was sent.", file=err)
         return 2
     store = LedgerStore(config.console_state_dir(cid))
 

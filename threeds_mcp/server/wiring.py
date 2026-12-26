@@ -36,7 +36,7 @@ from threeds_mcp.appprobe.service import ProbeService
 from threeds_mcp.appprobe.tools import build_probe_tools, effect_of
 from threeds_mcp.appprobe.transport_files import FilesTransport, ProbeFailed, RealTime
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
-from threeds_mcp.calibration import Calibration, calibration_path, load_calibration
+from threeds_mcp.calibration import Calibration, load_console_calibration
 from threeds_mcp.config import (
     console_state_dir,
     ENV_FTP_PORT,
@@ -375,7 +375,7 @@ def build_wiring(
     ``run`` replaces the run store (the sitting script owns its run and hands the services a forwarder to it); and
     ``transport_factory`` builds the probe service's transport (the script's ``RecordingTransport``). Both default to the server's own."""
     where = directory or console_state_dir(console_id)  # ``n1``: today's state folder; any other id: its own folder (MULTI-CONSOLE 2.1)
-    loaded = calibration or load_calibration(calibration_path(console_id))  # per console: an id without a file runs on defaults (S3)
+    loaded = calibration or load_console_calibration(console_id)  # per console: an id but n1 without a file runs on defaults, flags off
     host, host_problem = _resolve_host(console_id)
     if inert_reason is not None:  # a console the set audit barred (CONSOLE_HOST_DUPLICATE, KEY_SHARED): no host, so nothing is sent to it
         host, host_problem = None, inert_reason

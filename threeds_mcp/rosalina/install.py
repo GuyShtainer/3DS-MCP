@@ -16,6 +16,10 @@ The steps, in this order, each stopping at its first failure with a one-line mes
 Before the card is touched: the Mac's key state is read (a bad key stops the install), the card must already have a
 `/luma` folder, and the size cap is the one in `pins.env`, which the manifest must agree with.
 
+The set must fit the console id (`set_family_problem`): an `o` id (an Old console) takes only the set `old`, every other id
+refuses it, and this is checked before the card is touched or anything is asked. An id is only a label: the Old console has
+to be named `o1` (`--console o1`) at install. The drill file has no set and goes to any id.
+
 `--drill` installs only the E4 drill file (magic `NCCX`, PLAN section 3.3) and writes no key; a normal install refuses
 a file with that magic.
 
@@ -377,6 +381,32 @@ def manifest_set(manifest: dict[str, object]) -> str | None:
     if recorded is not None and "pack" in manifest and not recorded.endswith("-pack"):
         return f"{recorded}-pack"
     return recorded
+
+
+OLD_SETS = ("old", "old-pack")  # the sets built with MCP_OLD3DS_OK (build.sh --debug=old, with or without --pack)
+OLD_ID_PREFIX = "o"  # o1 to o4: the Old consoles (MULTI-CONSOLE 2.1)
+
+
+def set_family_problem(console_id: str, set_name: str | None) -> str | None:
+    """May a build of set ``set_name`` (None: not recorded) go to the console ``console_id``? None when it may, else the
+    reason as one phrase. An `o` id takes only an Old set, so an unrecorded set is refused there; an Old set goes only to
+    an `o` id."""
+    old_id = console_id.startswith(OLD_ID_PREFIX)
+    if old_id == (set_name in OLD_SETS):
+        return None
+    found = f"this build is set {set_name or 'unknown'}"
+    if old_id:
+        return f"{console_id} is an Old console id and takes only the set `old` (--set old); {found}"
+    return (f"{console_id} is not an Old console id; {found}, which goes only to an `o` id (an Old console must be named o1 "
+            "at install: --console o1)")
+
+
+def self_update_problem(console_id: str) -> str | None:
+    """None when a build may be sent to ``console_id`` over the link, else the reason. No `o` id takes one until an Old
+    size cap is pinned."""
+    if not console_id.startswith(OLD_ID_PREFIX):
+        return None
+    return f"{console_id} is an Old console id and takes no update over the link yet; use a card (`rosalina install --sd`)"
 
 
 def load_build(build_dir: Path, drill: bool, set_name: str | None = None) -> Build:
@@ -809,6 +839,10 @@ def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, o
     """Run the six steps of PLAN section 3.2. Raises `InstallError` at the first failure. ``console_id`` picks whose key the
     Mac stores (``n1``: today's files); ``new_key`` makes step 6 the re-key of MULTI-CONSOLE 2.1."""
     build = load_build(build_dir, drill, set_name)
+    if not drill:  # before the first write and before the re-key question
+        wrong = set_family_problem(console_id, manifest_set(build.manifest or {}))
+        if wrong:
+            raise InstallError(f"{wrong}; nothing was changed")
     refuse_open_trial(target)
     if new_key and drill:
         raise InstallError("--new-key and --drill do not go together: the drill file writes no key")
