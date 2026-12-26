@@ -265,8 +265,10 @@ class _NetTool:
         if not read.ok:
             what = "missing" if read.missing else f"unreadable at line {read.unreadable_line}"
             raise Unknown(Reason.NET_LOG_UNREADABLE, f"the request log is {what}")
-        capped = bool(self.host.counters().get("log_capped"))
-        return ok(f"{read.lines} log line(s)", lines=read.lines, torn=read.torn, capped=capped)
+        counters = self.host.counters()
+        capped, lost = bool(counters.get("log_capped")), counters.get("log_errors", 0)  # lost: lines that could not be written
+        text = f"{read.lines} log line(s)" + (f", {lost} lost" if lost else "")
+        return ok(text, lines=read.lines, torn=read.torn, capped=capped, lost=lost)
 
 
 def build_netfix_tools(console: Any, host: api.NetHost, *, latch_reason: Callable[[], str | None],

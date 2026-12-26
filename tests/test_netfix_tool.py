@@ -429,7 +429,51 @@ async def test_a_check_fails_after_the_fixture_stopped_by_itself_and_not_after_a
     assert reply.startswith("OK"), reply
 
 
+# ---------------------------------------------------------------------------- a cancelled caller, a second start
+
+@pytest.mark.parametrize("through", ["stop_async", "tool"])
+async def test_a_caller_that_is_already_cancelled_still_stops_the_fixture(made, through):
+    h = made()
+    await start(h)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        if through == "tool":
+            await h.registry._specs[TOOL].fn(None, action="stop")  # noqa: SLF001
+        else:
+            await stop_async(h.host, h.gate, "n1", "server exit")
+    assert h.host.state == "stopped"
+
+
+async def test_a_second_start_counts_since_last_from_the_new_fixture(made):
+    h = made()
+    for _ in range(2):
+        ports = data(await start(h))["ports"]
+        assert b"pong" in http(ports["api"], "/ping")
+        reply = await check(h, since="last")
+        assert reply.startswith("OK"), reply
+        await h.text(TOOL, action="stop")
+
+
 # ---------------------------------------------------------------------------- the log read after the stop
+
+async def test_log_summary_says_how_many_lines_were_lost(made, monkeypatch):
+    real, failed_once = netlog.LogWriter.append, []
+
+    def append(self, record):
+        if not failed_once:
+            failed_once.append(True)
+            return "error"
+        return real(self, record)
+
+    monkeypatch.setattr(netlog.LogWriter, "append", append)
+    h = made()
+    ports = data(await start(h))["ports"]
+    http(ports["api"], "/ping")
+    http(ports["api"], "/ping")
+    await h.text(TOOL, action="stop")
+    reply = await h.text(TOOL, action="log_summary")
+    assert reply.startswith("OK: 1 log line(s), 1 lost") and data(reply)["lost"] == 1, reply
+
 
 async def test_a_torn_log_is_unknown_and_latches(made):
     h = made()

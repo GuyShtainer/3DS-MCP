@@ -40,6 +40,11 @@ _MARKER = "netfix.json"
 _logger = logging.getLogger(__name__)
 
 
+def _loop_error(_loop: asyncio.AbstractEventLoop, context: Mapping[str, Any]) -> None:
+    """The loop's error report. asyncio's own holds the socket's text, bind address included: only the type is logged."""
+    _logger.warning("the netfix loop reported an error: %s", type(context.get("exception")).__name__)
+
+
 class _Fixture:
     """One started stub with its thread, loop and log. A new one is made for every start."""
 
@@ -88,6 +93,7 @@ class _Fixture:
     # ---- the thread -----------------------------------------------------------------------
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
+        self.loop.set_exception_handler(_loop_error)
         try:
             self.loop.run_until_complete(self._main())
         except BaseException as error:  # kept for the starting thread; a later failure shows as an unjoined stop

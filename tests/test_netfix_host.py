@@ -6,6 +6,7 @@ order of events (a stop returned while the stuck handler was still running), not
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import socket
 import stat
@@ -274,6 +275,43 @@ def test_replay_rows_are_passed_to_the_stub(made, tmp_path):
     host = made()
     port = start(host, tmp_path, replay=rows).ports["api"]
     assert b"once" in fetch(port, "/once")
+
+
+def test_the_loops_own_error_report_holds_no_address(made, tmp_path, caplog):
+    host = made()
+    start(host, tmp_path)
+    reported = threading.Event()
+    loop = host._fixture.loop  # noqa: SLF001
+
+    def report():  # what asyncio does when accept fails with no file handles left
+        loop.call_exception_handler({"message": f"socket.accept() out of system resource ({LOOPBACK})",
+                                     "exception": OSError(24, f"too many open files at {LOOPBACK}"),
+                                     "socket": f"<socket laddr=('{LOOPBACK}', 1)>"})  # fmt: skip
+        reported.set()
+
+    loop.call_soon_threadsafe(report)
+    assert reported.wait(PATIENCE_S)
+    assert "OSError" in caplog.text and LOOPBACK not in caplog.text
+
+
+def test_a_path_is_scrubbed_of_the_home_folder_and_an_email_before_it_is_logged(made, tmp_path):
+    email, home = "someone" + "@" + "example.com", str(Path.home().resolve())
+    host = made()
+    fetch(start(host, tmp_path).ports["api"], f"/x/{email}")
+    fetch(host.ports["api"], f"/y{home}/notes")
+    host.stop("end")
+    log = (tmp_path / "net" / "requests.jsonl").read_text()
+    assert log.count("\n") == 2 and email not in log and home not in log
+
+
+def test_a_bind_error_never_carries_its_text_out(made, tmp_path, monkeypatch):
+    async def no_bind(_self):
+        raise OSError(errno.EADDRNOTAVAIL, f"cannot assign {LOOPBACK}")
+
+    monkeypatch.setattr(stub_mod.Stub, "start", no_bind)
+    with pytest.raises(OSError) as caught:
+        start(made(), tmp_path)
+    assert caught.value.errno == errno.EADDRNOTAVAIL and LOOPBACK not in str(caught.value)
 
 
 # ---- stop ------------------------------------------------------------------------------------------------------
