@@ -87,6 +87,9 @@ from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
 from threeds_mcp.manifests.boot import process_key
+from threeds_mcp.netfix.api import NetStop
+from threeds_mcp.netfix.host import FixtureHost
+from threeds_mcp.netfix.tools import build_netfix_tools, stop_async
 from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.armctl import release_link_armed_bits
 from threeds_mcp.link.client import ResultKind, default_link_target
@@ -162,6 +165,7 @@ class Wiring:
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
     switches: SwitchBoard | None = None  # which tools the unattended policy lets run
     oneway: OneWay | None = None  # the look before a press under a keeper
+    net_host: FixtureHost | None = None  # the network fixture of this console; None for an inert console
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
@@ -175,6 +179,8 @@ class Wiring:
         gate.disarm = partial(self.shutdown_disarm, at="release")  # a lock let go under a keeper leaves the console not armed
         gate.forget_status = None if self.routes is None else self.routes.forget_recent  # after the lock was away
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
+        if self.net_host is not None:
+            gate.add_latch_listener(self._stop_net_on_latch)
         if self.client is not None:
             self._configure_catch(gate)
 
@@ -233,6 +239,23 @@ class Wiring:
             self.console.guard.latch_pending(self.console_id, reason)
             return
         self._gates[0].latch_from_thread(reason)
+
+    def _stop_net_on_latch(self, _reason: str) -> None:
+        """The gate's latch listener: a helper thread stops the fixture; nothing here waits."""
+        self.net_host.stop_in_background("latch", self.net_unconfirmed)
+
+    def net_unconfirmed(self, detail: str) -> None:
+        """Latch for a stop the fixture made by itself that was not confirmed. Runs on the host's helper thread only:
+        ``job_latch`` hops onto the event loop, so a call from the loop's own thread would deadlock."""
+        self.job_latch(f"{Reason.NET_STOP_UNCONFIRMED.value}: {detail}")
+
+    def net_stop(self, reason: str) -> NetStop | None:
+        """The stop of the fixture for a site that is not a tool call (a run's end, a recipe's end, the server's exit), or
+        None when no fixture can be up. ``stop_unconfirmed`` counts as up: asking again latches again."""
+        host = self.net_host
+        if host is None or host.state not in ("up", "stop_unconfirmed"):
+            return None
+        return partial(stop_async, host, self._gates[0], self.console_id, reason)
 
     def shutdown_jobs(self, wait_s: float = 3.0) -> str | None:
         """Server exit: cancel a running folder copy, wait briefly, and when a change of its is still out record the pending latch
@@ -498,6 +521,9 @@ def build_wiring(
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]
+    wiring.net_host = FixtureHost(note=partial(_net_note, console))
+    wiring.specs.extend(build_netfix_tools(console, wiring.net_host, latch_reason=wiring.job_latched,  # the gate's, once bound
+                                           on_unconfirmed=wiring.net_unconfirmed, console_ip=_console_host, state_dir=state_dir()))
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
     wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens, link_hooks, console_id)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
@@ -508,6 +534,14 @@ def build_wiring(
                                         calibrated_noise=binding.calibrated_noise))  # K13-BIND: the seams are bound
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _net_note(console: Console, entry: Mapping[str, Any]) -> None:
+    """The network fixture's own transcript line, from its helper thread (``RunStore.record`` locks). It never raises."""
+    try:
+        console.run.record(dict(entry))
+    except Exception as exc:  # noqa: BLE001 - a line that cannot be written must not keep the fixture up
+        LOG.error("could not record the netfix line: %s", type(exc).__name__)
 
 
 def _run_id_of(run: Any) -> Callable[[], str | None]:

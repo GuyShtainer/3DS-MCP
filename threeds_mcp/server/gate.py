@@ -691,6 +691,7 @@ class Gate:
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
         self._observers: list[Observer] = []
+        self._latch_listeners: list[Callable[[str], None]] = []  # told of every latch (``add_latch_listener``)
         self.observer_faults = 0  # observers that raised; a taint source for the runner (fail closed)
         self._validate: Callable[[ToolSpec, Mapping[str, Any]], dict[str, Any]] | None = None
         self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
@@ -752,6 +753,11 @@ class Gate:
     def set_job_probe(self, probe: Callable[[], str | None]) -> None:
         """Tell the gate how to see a background job: ``probe()`` is the running job's id, or None."""
         self._job_probe = probe
+
+    def add_latch_listener(self, listener: Callable[[str], None]) -> None:
+        """Call ``listener(reason)`` after every latch this gate sets. It is called on the event loop or on a worker thread, so it
+        must not block, take the run lock or the mutex, or latch by ``latch_from_thread``. What it raises is logged only."""
+        self._latch_listeners.append(listener)
 
     def latch_reason(self) -> str | None:
         """The reason of any latch (the in-memory one, then the two on-disk records of this console, then the group's derived
@@ -1805,6 +1811,11 @@ class Gate:
             self.console.run.note_latch(reason)
         except Exception as exc:  # noqa: BLE001 - bookkeeping must never hide the latch itself
             LOG.error("run.note_latch failed: %r", exc)
+        for listener in tuple(self._latch_listeners):
+            try:
+                listener(reason)
+            except Exception as exc:  # noqa: BLE001 - a listener never breaks the latch path
+                LOG.error("a latch listener failed: %s", type(exc).__name__)
 
 
 ARTIFACT_KEYS = ("paths", "saved")  # result data keys that name host files this call wrote

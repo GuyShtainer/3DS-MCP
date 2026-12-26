@@ -40,10 +40,10 @@ def shown(specs, group: Group) -> set[str]:
     return {name for name in specs if selection.shows(name)}
 
 
-def run(specs, text, name="mini", group=Group.ALL, inputs=None):
+def run(specs, text, name="mini", group=Group.ALL, inputs=None, manifest=None):
     flags = flags_of(*ALL_FLAGS, "log_read_running", *{f for spec in specs.values() for f in spec.required_flags})  # every flag the real specs name: on
     recipe = parse_recipe(name, text.encode(), log_read_running=flags("log_read_running"))
-    return plan(recipe, make_manifest(), specs, shown(specs, group), sdk_validator(), flags, inputs or {}, parameters=tool_parameters)
+    return plan(recipe, manifest or make_manifest(), specs, shown(specs, group), sdk_validator(), flags, inputs or {}, parameters=tool_parameters)
 
 
 WINDOW = HEADER + '[[step]]\ndo = "press"\nbuttons = ["A"]\ntimed = "w"\n[[step]]\ndo = "sleep"\nseconds = 2\ntimed = "w"\n'
@@ -100,6 +100,8 @@ EXTRA = {
     "override": ('do = "override"\nvalues = { slider = 40 }', '[[finally]]\ndo = "override_clear"\n'),
     "override_clear": ('do = "override_clear"', ""),
     "audio": ('do = "audio"\nseconds = 5', ""),
+    "net_fixture": ('do = "net_fixture"\nscript = "basic"', ""),
+    "expect_net": ('do = "net_fixture"\nscript = "basic"\n[[step]]\ndo = "expect_net"\nservice = "api"', ""),
     "soak_summary": ('do = "soak_summary"', ""),
     "picture": ('do = "picture"\nqr_text = "hello"\nseconds = 5', ""),
     "sound": ('do = "sound"\ntone_hz = 440\nseconds = 2', ""),
@@ -107,16 +109,20 @@ EXTRA = {
 }
 
 
+NET_KINDS = ("net_fixture", "expect_net")
+NET_MANIFEST = make_manifest(net_address_file="sdmc:/3ds-mcp/testapp/net.txt")
+
+
 def test_n8_every_built_kind_plans_against_the_real_wired_specs(real):
     """The recipe SMOKE plus one step per remaining built kind."""
     smoke = run(real, SMOKE, name="smoke", inputs=INPUTS)
     carried = {p.step.do for p in smoke.steps}
     built = {d for d, t in STEP_TYPES.items() if t.built and not t.refused}
-    # B5: the net kinds cannot plan until their tool registers (lane N3b1); once it does, this exclusion is empty.
-    waiting = set() if "n3ds_net_fixture" in real else {"net_fixture", "expect_net"}
-    assert not (built - carried - set(EXTRA) - waiting) - {"script", "reset", "threedsx"}, built - carried - set(EXTRA)
+    assert not (built - carried - set(EXTRA)) - {"script", "reset", "threedsx"}, built - carried - set(EXTRA)
     for kind, (step, final) in EXTRA.items():
-        got = run(real, MINI + f"[[step]]\n{step}\n{final}")
+        # a net recipe's fixture step goes before the first launch, so it cannot follow MINI's; only its manifest has a net key
+        base, manifest = (HEADER, NET_MANIFEST) if kind in NET_KINDS else (MINI, None)
+        got = run(real, base + f"[[step]]\n{step}\n{final}", manifest=manifest)
         assert got.main_steps[-1].budget_s >= 0 and got.tools_called, kind
     text = MINI.replace("[build]", '[inputs.f]\nkind = "text"\n[build]') + '[[step]]\ndo = "script"\nfile = { input = "f" }\n'
     assert run(real, text, inputs={"f": "/work/script.bin"}).tools_called

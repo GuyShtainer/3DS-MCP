@@ -206,6 +206,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("FAILED: the policy file cannot be used (absent)") and data_of(text)["on"] is True, text
         # the SDK sends a print to sys.stdout on to stderr, so a `tee` of the switch's lines shows up there
         assert "the policy file cannot be used" not in rig.errlog.read_text(encoding="utf-8")
+        text = await rig.call("n3ds_net_fixture", action="status")  # B5: no fixture was started, so this opens no socket
+        assert text.startswith("OK"), text
         assert (await rig.call("n3ds_neutral")).startswith("OK")
         assert (await rig.call("n3ds_stop")).startswith("OK")
         text = await rig.call("n3ds_emu_vs_hw", recipe="smoke")  # K13-BIND bound it to the recipe tools: a name without <app>/ is refused before either run (mac_busy if another heavy job holds the Mac)
