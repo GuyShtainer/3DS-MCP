@@ -25,6 +25,7 @@ void mcpprobe_v2_ctr_start(void);
 void mcpprobe_v2_ctr_frame_end(void);
 void mcpprobe_v2_ctr_exit(void);
 void mcpprobe_v2_ctr_watch(void);
+void mcpprobe_v2_ctr_regions(uint32_t out[3]); /* mcpprobe_params.mem_regions */
 
 /* mcpprobe_snd_ctr.c (ABI 1.4): the sound tap's static ring, chunk buffers and drain thread. params: the ring and buffers into the core's
    params (NULL fields when MCPPROBE_SND is 0); start: the drain thread (0, or -1 when it could not be made); exit: ends a running

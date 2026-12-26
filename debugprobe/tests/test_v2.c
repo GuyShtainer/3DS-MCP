@@ -6,6 +6,16 @@
 
 #define S1 0x11111111u
 
+static uint32_t g_region_reads;
+
+static void fake_regions(uint32_t out[3])
+{
+	g_region_reads++;
+	out[0] = 100u + g_region_reads;
+	out[1] = 200u;
+	out[2] = 300u;
+}
+
 static void ready(rig *r)
 {
 	rig_opts o;
@@ -359,10 +369,12 @@ static void test_v2_step_selftest_mem_reset(void)
 	CHECK_EQ(c->v2.selftest[3], 1);
 	CHECK_EQ(c->v2.selftest[4], 2);
 	CHECK_EQ(c->v2.selftest[0], 0);
-	mcpprobe_v2_mem(&r.core, 10, 20, 30, 40, 50, 600);
-	mcpprobe_v2_mem(&r.core, 11, 21, 31, 41, 51, 400);
-	CHECK_EQ(c->v2.mem_free[0], 11);
-	CHECK_EQ(c->v2.mem_free[2], 31);
+	r.core.p.mem_regions = fake_regions;
+	g_region_reads = 0;
+	mcpprobe_v2_mem(&r.core, 40, 50, 600);
+	mcpprobe_v2_mem(&r.core, 41, 51, 400);
+	CHECK_EQ(c->v2.mem_free[0], 101);
+	CHECK_EQ(c->v2.mem_free[2], 300);
 	CHECK_EQ(c->v2.linear_free, 41);
 	CHECK_EQ(c->v2.vram_free, 51);
 	CHECK_EQ(c->v2.heap_high_water, 600);
@@ -382,7 +394,8 @@ static void test_v2_failed_init_is_safe(void)
 	mcpprobe_core c;
 	memset(&c, 0, sizeof c);
 	CHECK_EQ(mcpprobe_v2_mem_due(&c, 30), 0);
-	mcpprobe_v2_mem(&c, 1, 2, 3, 4, 5, 6);
+	mcpprobe_v2_mem(&c, 1, 2, 3);
+	mcpprobe_v2_mem_ask(&c);
 	mcpprobe_v2_ndsp_queue(&c, 0, 1);
 	mcpprobe_v2_ndsp_check(&c, 0, 0);
 	mcpprobe_v2_gpu_time(&c, 5);
@@ -399,13 +412,39 @@ static void test_v2_mem_due(void)
 	ready(&r);
 	c = rig_ctr(&r);
 	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 1); /* nothing sampled yet */
-	mcpprobe_v2_mem(&r.core, 1, 2, 3, 4, 5, 6);
+	mcpprobe_v2_mem(&r.core, 4, 5, 6);
 	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 0);
 	c->frames = 29;
 	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 0);
 	c->frames = 30;
 	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 1);
 	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 0); /* once per period */
+	rig_free(&r);
+}
+
+/* the kernel walks its free lists for a region's free bytes without a lock: once at the start, then only when asked */
+static void test_v2_regions_once_then_asked(void)
+{
+	rig r;
+	mcpprobe_counters *c;
+	uint32_t k;
+	ready(&r);
+	c = rig_ctr(&r);
+	r.core.p.mem_regions = fake_regions;
+	g_region_reads = 0;
+	for (k = 0; k < 20; k++) {
+		c->frames = k * 30u;
+		if (mcpprobe_v2_mem_due(&r.core, 30)) {
+			mcpprobe_v2_mem(&r.core, 4, 5, 6);
+		}
+	}
+	CHECK_EQ(g_region_reads, 1);
+	CHECK_EQ(c->v2.mem_free[0], 101);
+	rig_put_cmd(&r, MCPPROBE_CMD_STATE, S1, 2, 0, 3000);
+	rig_tick_adv(&r);
+	CHECK(rig_rsp(&r, S1, 2) != NULL);
+	CHECK_EQ(g_region_reads, 2);
+	CHECK_EQ(c->v2.mem_free[0], 102); /* the answer's own reading */
 	rig_free(&r);
 }
 
@@ -420,7 +459,7 @@ static void test_v2_v1_reader_unharmed(void)
 	before = *c;
 	memcpy(a, c, 0x440);
 	mcpprobe_v2_clock(&r.core, 1, 1, 0);
-	mcpprobe_v2_mem(&r.core, 1, 2, 3, 4, 5, 6);
+	mcpprobe_v2_mem(&r.core, 4, 5, 6);
 	mcpprobe_v2_step(&r.core, "x");
 	memcpy(b, c, 0x440);
 	CHECK(memcmp(a, b, 0x440) == 0);
@@ -448,5 +487,6 @@ void run_v2(void)
 	RUN(test_v2_step_selftest_mem_reset);
 	RUN(test_v2_failed_init_is_safe);
 	RUN(test_v2_mem_due);
+	RUN(test_v2_regions_once_then_asked);
 	RUN(test_v2_v1_reader_unharmed);
 }

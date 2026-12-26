@@ -95,6 +95,9 @@ typedef struct {
 	/* ABI 1.6: the microphone feed's state, owned by the caller with its buffer and port. NULL (a build with
 	   MCPPROBE_MIC_FEED_BYTES 0) answers cmd 15 UNSUPPORTED. */
 	mcpprobe_feed *feed;
+	/* free bytes of the application, system and base regions. The kernel walks its free lists for this without a lock, so it
+	   runs once at the first memory sample and then only for a state request (mcpprobe_v2.h). NULL reads nothing. */
+	void (*mem_regions)(uint32_t out[3]);
 	/* ABI 1.7: the camera feed's, in the same way (MCPPROBE_CAM_FEED_BYTES) */
 	mcpprobe_camfeed *cam;
 	/* ABI 1.3: the frame ring (a power of two, 256 to 4096 entries) and the touch log (a power of two). NULL / 0 leaves the

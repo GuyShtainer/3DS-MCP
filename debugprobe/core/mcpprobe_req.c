@@ -555,6 +555,7 @@ static void cmd_state(mcpprobe_core *c)
 	uint8_t *st_ = c->p.staging;
 	uint32_t n;
 	int st;
+	mcpprobe_v2_mem_ask(c); /* a state request is what asks for the regions: read before the answer is made */
 	mcpprobe_i_publish(c);
 	memcpy(st_, c->pub, MCPPROBE_PUB_BYTES);
 	n = mcpprobe_ring_snapshot(c->ring, st_ + MCPPROBE_PUB_BYTES + MCPPROBE_STATE_EXTRA_BYTES, &w, NULL, NULL);

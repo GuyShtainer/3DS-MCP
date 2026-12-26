@@ -125,8 +125,9 @@ something fills it.
 - **Clock, steps, self-tests**: `mcpprobe_set_clock(mode, l2_on, core2_claimed)` after the app sets its speed (libctru has no
   getter, so this is the app's own record), `mcpprobe_step("name")` at a stage change, `mcpprobe_selftest(i, ok)`.
 - **Memory**: read automatically by the probe thread (never the render thread: `mallinfo` takes the malloc lock) once at the
-  start and then every `MCPPROBE_MEM_EVERY` (30) frame ends counted by `mcpprobe_frame_end` (region free, linear, VRAM, heap
-  high water).
+  start and then every `MCPPROBE_MEM_EVERY` (30) frame ends counted by `mcpprobe_frame_end` (linear, VRAM, heap high water).
+  The three regions' free bytes are read once at the start and then only for a `state` request: the kernel walks its free
+  lists for them without a lock, and reading them on a period crashed a console.
 - **Sound** (opt in): call `mcpprobe_ndsp_queue(chn, &wavebuf)` in place of `ndspChnWaveBufAdd`; `mcpprobe_ndsp_peak(samples,
   n)` with a block of PCM16 gives the peak level. A buffer is "late" when it is queued onto a channel that had run dry,
   and "dry" is counted once per gap, from the buffers' status at each frame end. Only a **streaming** channel counts (one that

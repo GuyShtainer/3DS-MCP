@@ -175,6 +175,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	p.pub_ms = MCPPROBE_PUB_MS;
 	p.jump_ms = MCPPROBE_JUMP_MS;
 	p.tick_hz = MCPPROBE_TICK_HZ;
+	p.mem_regions = mcpprobe_v2_ctr_regions;
 	p.proc8 = proc8;
 	p.build_id = mcpprobe_build_id;
 	p.nonce_seed = (uint32_t)svcGetSystemTick() ^ (uint32_t)(mcpprobe_ctr_wall_ms() >> 3);

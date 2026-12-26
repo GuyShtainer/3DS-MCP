@@ -46,7 +46,7 @@
 #define MCPPROBE_GPU_HANG_MS 500 /* a guarded GPU call that has not returned in this long counts as a hang */
 #endif
 #ifndef MCPPROBE_MEM_EVERY
-#define MCPPROBE_MEM_EVERY 30 /* the memory reads (three svcGetSystemInfo and one mallinfo) run every this many frame ends */
+#define MCPPROBE_MEM_EVERY 30 /* the heap reads (linear, VRAM, mallinfo) run every this many frame ends; the three region reads do not */
 #endif
 #ifndef MCPPROBE_STDOUT
 #define MCPPROBE_STDOUT 1 /* 1: mcpprobe_init sends stdout and stderr to the debugger (svcOutputDebugString, lines of 256 bytes at most) */

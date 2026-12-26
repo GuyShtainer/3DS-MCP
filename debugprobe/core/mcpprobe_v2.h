@@ -33,9 +33,12 @@ int mcpprobe_v2_idle_active(const mcpprobe_core *c);
 /* Marks the idle group present and counts one more idle thread (the ctr layer calls it for each thread it creates). */
 void mcpprobe_v2_idle_present(mcpprobe_core *c);
 
-/* Memory: the three regions, linear and VRAM free bytes, and the heap in use now (raises heap_high_water). */
-void mcpprobe_v2_mem(mcpprobe_core *c, uint32_t app_free, uint32_t sys_free, uint32_t base_free, uint32_t linear_free,
-                     uint32_t vram_free, uint32_t heap_used);
+/* Memory: linear and VRAM free bytes and the heap in use now (raises heap_high_water); the first sample also reads the
+   three regions. */
+void mcpprobe_v2_mem(mcpprobe_core *c, uint32_t linear_free, uint32_t vram_free, uint32_t heap_used);
+/* Reads the three regions' free bytes through mcpprobe_params.mem_regions. The probe thread only, and never on a period:
+   reading them over and over crashed a console (a race in the kernel's free lists). */
+void mcpprobe_v2_mem_ask(mcpprobe_core *c);
 
 /* 1 when a memory sample is due: the probe is up (0 whenever init failed or never ran) and either no sample was taken yet or
    `every` frames passed since the last one; it records the frame count it answered 1 at. Never dereferences a missing mailbox. */

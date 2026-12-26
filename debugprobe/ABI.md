@@ -322,7 +322,7 @@ reader reports them absent.
 | 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests, 7 overrides (1.2) |
 | 0x448 | u64[4] | idle_ticks per core (the idle thread's run time; 0 for a core with none) |
 | 0x468 | u64 | idle_since_ticks (system ticks from the probe's start to the moment counting started; a reader's window is `pub_uptime_ms` in ticks minus this; `idle_permille` is the share up to the snapshot: after a stop or across a suspend it reads low) |
-| 0x470 | u32[3] | mem_free: application, system, base regions |
+| 0x470 | u32[3] | mem_free: application, system, base regions; read at the first memory sample and for each `state` request, so a memory read of the mailbox alone can show an old value |
 | 0x47C | u32 | linear_free |
 | 0x480 | u32 | heap_high_water (most `mallinfo().uordblks` seen) |
 | 0x484 | u32 u32 u32 | ndsp_queued, ndsp_late, ndsp_dry |
