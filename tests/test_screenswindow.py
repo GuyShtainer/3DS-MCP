@@ -61,8 +61,8 @@ def test_stop_with_none_open_and_another_system(isolated_env):
 @pytest.mark.parametrize(("argv", "action"), [(["screens"], "start"), (["screens", "stop"], "stop")])
 def test_the_command_reaches_the_module(monkeypatch, argv, action):
     seen = []
-    monkeypatch.setattr(screenswindow, "main", lambda command: seen.append(command) or 0)
-    assert cli.main(argv) == 0 and seen == [action]
+    monkeypatch.setattr(screenswindow, "main", lambda command, console_id: seen.append((command, console_id)) or 0)
+    assert cli.main(argv) == 0 and seen == [(action, "n1")]
 
 
 # ---- the real program -----------------------------------------------------------------------------------------------
@@ -141,7 +141,7 @@ def test_the_window_draws_every_console_upright_and_says_how_old_a_picture_is(pr
     done = subprocess.run([str(program), str(state), "--snapshot", str(out)], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     lines = done.stdout.splitlines()
-    assert lines[0] == "n1: live" and lines[1].startswith("o3: picture is 4") and lines[1].endswith(" s old"), lines
+    assert lines == ["n1: live", "o3: reconnecting\u2026"], lines  # 42 s without news: no counter, no "live"
     width, rows = read_png(out.read_bytes())
     scale = width / 840  # two consoles of 420 points each
 
@@ -153,7 +153,10 @@ def test_the_window_draws_every_console_upright_and_says_how_old_a_picture_is(pr
         got = colour(x, y)
         assert max(abs(a - b) for a, b in zip(got, want, strict=True)) < 70, (x, y, got, want)
 
+    def dim(colour, bright):
+        return tuple(round(c * bright) for c in colour)
+
     # the top picture is 420 x 252 from y 18; the bottom one 336 x 252 from y 270, 42 in from the column's sides
-    for left in (0, 420):
-        near(left + 100, 80, RED), near(left + 320, 80, GREEN), near(left + 100, 200, BLUE), near(left + 320, 200, YELLOW)
-        near(left + 120, 330, YELLOW), near(left + 300, 330, BLUE), near(left + 120, 460, GREEN), near(left + 300, 460, RED)
+    for left, bright in ((0, 1.0), (420, 0.35)):  # a picture without news is dimmed
+        near(left + 100, 80, dim(RED, bright)), near(left + 320, 80, dim(GREEN, bright)), near(left + 100, 200, dim(BLUE, bright)), near(left + 320, 200, dim(YELLOW, bright))
+        near(left + 120, 330, dim(YELLOW, bright)), near(left + 300, 330, dim(BLUE, bright)), near(left + 120, 460, dim(GREEN, bright)), near(left + 300, 460, dim(RED, bright))

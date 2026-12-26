@@ -4,6 +4,9 @@ An ``fcntl.flock`` on ``<state dir>/console.lock``, taken at the first console t
 until ``n3ds_release`` (only when idle) or 30 minutes without a console tool. Another server
 process, in any session, is refused with the holder's pid and session directory. The holder
 writes ``{"pid", "session_dir", "since_wall"}`` into the lock file so ``status`` can name it.
+
+The record also says ``in_use``: whether the holder wants the link to itself now. The screens window's live view
+(``screenswindow/feed.py``) reads it and steps aside. A record without the word counts as in use.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ class LockHolder:
     since_wall: float
     is_self: bool = False
     last_used_wall: float | None = None  # the wall time of the holder's last use; None: an older holder that writes none
+    in_use: bool = True  # False only when the holder says the link is free for the live view
 
 
 class MachineLock:
@@ -84,7 +88,7 @@ class MachineLock:
             os.close(fd)
             return other or LockHolder(0, "unknown", 0.0)
         now = time.time()
-        self._info = {"pid": os.getpid(), "session_dir": os.getcwd(), "since_wall": now, "last_used_wall": now}
+        self._info = {"pid": os.getpid(), "session_dir": os.getcwd(), "since_wall": now, "last_used_wall": now, "in_use": True}
         data = json.dumps(self._info).encode("utf-8")
         os.ftruncate(fd, 0)
         os.pwrite(fd, data, 0)
@@ -98,8 +102,18 @@ class MachineLock:
         self._last_used = self._clock()
         if self._fd is None or self._last_used - self._written_at < LAST_USED_WRITE_S:
             return
-        self._written_at = self._last_used
         self._info["last_used_wall"] = time.time()
+        self._write()
+
+    def mark(self, in_use: bool) -> None:
+        """Say in the lock file whether the holder wants the link to itself now. Written at once, and only on a change."""
+        if self._fd is None or self._info.get("in_use") is in_use:
+            return
+        self._info["in_use"] = in_use
+        self._write()
+
+    def _write(self) -> None:
+        self._written_at = self._clock()
         data = json.dumps(self._info).encode("utf-8")
         self._width = max(self._width, len(data))
         with contextlib.suppress(OSError):  # one write and never a truncate, so a reader finds a whole record; only the hint is lost
@@ -173,6 +187,7 @@ class MachineLock:
             data = json.loads(os.pread(fd, 4096, 0) or b"{}")
             used = data.get("last_used_wall")
             used = float(used) if isinstance(used, int | float) else None
-            return LockHolder(int(data["pid"]), str(data["session_dir"]), float(data["since_wall"]), last_used_wall=used)
+            return LockHolder(int(data["pid"]), str(data["session_dir"]), float(data["since_wall"]), last_used_wall=used,
+                              in_use=data.get("in_use") is not False)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None

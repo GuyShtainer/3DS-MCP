@@ -1,9 +1,11 @@
 // The screens window (mcp-358): the newest stream picture of each console screen. It reads the files the server writes
-// while a stream runs (threeds_mcp/link/livefiles.py) and sends nothing. It never takes the keyboard.
+// while a stream runs (threeds_mcp/link/livefiles.py) and sends nothing. It never takes the keyboard. The stream itself is
+// kept on by screenswindow/feed.py; a picture with no news is dimmed and the line says it is reconnecting.
 // Arguments: <state folder> [--snapshot <png>]  (the snapshot draws the window's own content to a file and ends)
 import AppKit
 
 let screenNames = ["top", "bottom"]
+let freshSeconds = 3.0  // a stream touches its files at least every 500 ms
 
 /// The live folders that exist, by console id: the state folder's own is n1, every other console has its own.
 func liveFolders(_ state: URL) -> [(id: String, folder: URL)] {
@@ -36,13 +38,13 @@ func upright(_ data: Data) -> NSImage? {
     }
 }
 
-/// One console: its name, the age line and the two pictures. A picture stays when its file goes away.
+/// One console: its name, the state line and the two pictures. A picture stays, dimmed, when its file goes quiet.
 @MainActor final class Column {
     let id: String
     let label = NSTextField(labelWithString: "")
     let views = [NSImageView(), NSImageView()]
     var data: [Data?] = [nil, nil]
-    var newest: Date?
+    var seen = false
 
     init(id: String, into parent: NSView) {
         self.id = id
@@ -57,24 +59,22 @@ func upright(_ data: Data) -> NSImage? {
     }
 
     func refresh(_ folder: URL?) {
-        var present = false
+        var live = false
         for (index, name) in screenNames.enumerated() {
-            guard let file = folder?.appendingPathComponent(name + ".jpg"),
-                  let when = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
-            else { continue }
-            present = true
-            newest = max(newest ?? when, when)
-            guard let bytes = try? Data(contentsOf: file), bytes != data[index], let image = upright(bytes) else { continue }
-            data[index] = bytes
-            views[index].image = image
+            var fresh = false
+            if let file = folder?.appendingPathComponent(name + ".jpg"),
+               let when = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date {
+                seen = true
+                fresh = Date().timeIntervalSince(when) < freshSeconds
+                if let bytes = try? Data(contentsOf: file), bytes != data[index], let image = upright(bytes) {
+                    data[index] = bytes
+                    views[index].image = image
+                }
+            }
+            live = live || fresh
+            views[index].alphaValue = fresh ? 1 : 0.35
         }
-        guard let when = newest else {
-            label.stringValue = id + ": waiting for a picture"
-            return
-        }
-        let age = max(0, Int(Date().timeIntervalSince(when)))
-        let old = "picture is \(age) s old"
-        label.stringValue = id + ": " + (!present ? "stream ended, " + old : age < 2 ? "live" : old)
+        label.stringValue = id + ": " + (live ? "live" : seen ? "reconnecting\u{2026}" : "connecting\u{2026}")
     }
 }
 
