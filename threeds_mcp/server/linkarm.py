@@ -8,6 +8,9 @@ today's proofs. The gate asks, this module sends. ``gate.py`` may not import ``s
   0xFF, not carried or out of range: this console does not say, so no ARM is sent and the play goes the old way (``unreadable``: the
   gate logs a warning and puts ``arm_byte: unreadable`` in the result's data).
 
+- ``prove_menu_closed``: a tool's input under a deferred Rosalina menu. ``ARM`` bit 1 is sent whatever byte 110 reads: the console
+  answers BUSY while the menu is open, so its own "started" or "already on" proves the menu closed.
+
 Time (B1): each step has its own time, ``ARM_STEP_S`` per link call, made room for in the gate's deadline (``GateSession.extra_time``)
 and not taken out of the tool's own budget, which is a few seconds for a short play or a read. A step that sent nothing (no time, no
 route, not paired, unreachable) changes nothing for the call: input goes the old way, and check 7 refuses ``debugger_off`` as before.
@@ -22,7 +25,7 @@ from threeds_mcp.link import frames
 from threeds_mcp.link.armstate import started_by_link, with_low_memory
 from threeds_mcp.link.detect import CAP_ARM
 from threeds_mcp.link.fsops import FsOps
-from threeds_mcp.server.gate import ArmOutcome, GateSession, Look
+from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, MenuProof
 from threeds_mcp.server.linkrun import LinkRunner
 from threeds_mcp.server.results import ok
 from threeds_mcp.unattended.toolswitch import CONFIG_CAP, LUMA_CONFIG
@@ -89,6 +92,29 @@ class ArmLink:
         if _nothing_sent(got):  # no time, no route, unreachable: nothing was sent, so check 7 refuses ``debugger_off`` as before
             return ArmOutcome("refused", f"ARM of the debugger: {got.message or got.code}")
         return _outcome(got, "ARM of the debugger")
+
+    async def prove_menu_closed(self, session: GateSession) -> MenuProof:
+        """Always sends ``ARM`` bit 1 (no STATUS byte and no recent reading stands in for it): the console answers BUSY while the
+        Rosalina menu is open, so its own answer "started" or "already on" proves the menu was closed at that moment."""
+        got = await self._link_call(session, "n3ds_arm", lambda lk, b: lk.arm(INPUT_BIT, budget_s=b), None)
+        if got is None:
+            return MenuProof("unproven", "the link cannot ARM on this console (no link route or an older module)")
+        said = got.message or got.code
+        if got.kind is link.ResultKind.UNKNOWN:
+            return MenuProof("unknown", said)
+        if got.kind is link.ResultKind.FAILED and got.code == "busy":
+            return MenuProof("open_or_busy", BUSY_TEXT)
+        if got.kind is not link.ResultKind.OK:
+            return MenuProof("unproven", f"ARM of input did not succeed ({said})")
+        if got.proof != "console_reply":
+            return MenuProof("unproven", "the reply to ARM was lost and STATUS settled it, which says nothing about the menu")
+        try:
+            state = got.value[0][0]  # type: ignore[index]
+        except (TypeError, IndexError):
+            state = None
+        if state not in (1, 2):
+            return MenuProof("unproven", "the console's answer to ARM does not say that input is on")
+        return MenuProof("closed", INPUT_ARMED_TEXT if state == 1 else "input was on", started=state == 1)
 
     async def delete_setting(self, session: GateSession) -> str | None:
         """What the console lets the Mac delete ("off", "own", "any"), from one STATUS read; None when it cannot be read."""
