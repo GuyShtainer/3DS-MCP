@@ -2,14 +2,13 @@
 
 ``load(path)`` reads a TOML script, validates it and returns the JSON plan the stub serves: bodies inlined as base64,
 every fault checked against its protocol and its parameter range. Any fault, key or value that does not fit is
-refused as ``bad_argument`` naming the script line. ``load_replay(path)`` reads a developer-written JSONL of
-exchanges. Host-side only (``tomllib``); the stub reads the JSON and never this module.
+refused as ``bad_argument`` naming the script line. A tcp or udp exchange's ``expect`` is one whole message.
+Host-side only (``tomllib``); the stub reads the JSON and never this module.
 """
 
 from __future__ import annotations
 
 import base64
-import json
 import re
 import tomllib
 from pathlib import Path
@@ -299,52 +298,3 @@ def load(path: str | Path) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError) as error:
         raise Refused(Reason.BAD_ARGUMENT, f"the script cannot be read: {type(error).__name__}") from error
     return load_text(text, script.parent)
-
-
-def load_replay(path: str | Path) -> list[dict[str, Any]]:
-    """Load a developer-written replay file: one JSON object per line, served in order per service.
-
-    http line: ``{"service", "method", "path", "status", "body"}``; tcp/udp line: ``{"service", "expect", "data"}``.
-    Returns one row per line: ``{"service", "seq", "reply"}`` plus ``method`` + ``path`` (http) or ``expect_hex``.
-    """
-    rows: list[dict[str, Any]] = []
-    seen: dict[str, int] = {}
-    total = 0
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise Refused(Reason.BAD_ARGUMENT, f"the replay file cannot be read: {type(error).__name__}") from error
-
-    def refuse(number: int, message: str) -> Refused:
-        return Refused(Reason.BAD_ARGUMENT, f"replay line {number}: {message}")
-
-    for number, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError as error:
-            raise refuse(number, "not valid JSON") from error
-        if not isinstance(item, dict) or not isinstance(item.get("service"), str):
-            raise refuse(number, "a line is an object with a service name")
-        service = item["service"]
-        row: dict[str, Any] = {"service": service, "seq": seen.get(service, 0)}
-        seen[service] = row["seq"] + 1
-        if "path" in item:
-            method, status, body = item.get("method", "*"), item.get("status", 200), item.get("body", "")
-            if method not in METHODS or not str(item["path"]).startswith("/"):
-                raise refuse(number, "method or path is not valid")
-            if isinstance(status, bool) or not isinstance(status, int) or not STATUS_RANGE[0] <= status <= STATUS_RANGE[1]:
-                raise refuse(number, "status is out of range")
-            raw = str(body).encode("utf-8")
-            row.update(method=method, path=item["path"], reply={"status": status, "body_b64": base64.b64encode(raw).decode()})
-        elif "expect" in item and "data" in item:
-            raw = str(item["data"]).encode("utf-8")
-            row.update(expect_hex=str(item["expect"]).encode("utf-8").hex(), reply={"data_b64": base64.b64encode(raw).decode()})
-        else:
-            raise refuse(number, "a line has path (http) or expect and data (tcp, udp)")
-        total += len(raw)
-        if len(raw) > MAX_REPLY_BYTES or total > MAX_SCRIPT_BYTES:
-            raise refuse(number, "the replies are over the size cap")
-        rows.append(row)
-    return rows

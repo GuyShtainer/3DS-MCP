@@ -4,9 +4,8 @@ Stdlib only and Python 3.10 safe (it also runs inside the PC pyjob): no tomllib,
 threeds_mcp import. It reads only the JSON plan (B5 plan, Appendix B). The caller owns the
 asyncio loop: ``await stub.start()`` and ``await stub.stop()`` run on it; ``set_phase`` and
 ``counters`` may be called from any other thread. Nothing here opens an outbound connection.
-TCP and UDP exchanges match by ``expect_hex`` prefix; replay rows (``Stub(replay=...)``, the rows of
-``script.load_replay``) are served in order per service. ``peer`` filters by source address; ``on_lifetime``
-and ``on_latch`` are called once on the loop and must not block. ``then`` is ``repeat_last`` only (B5 ruling 2026-12-18).
+TCP and UDP exchanges match by ``expect_hex`` prefix. ``peer`` filters by source address; ``on_lifetime`` and
+``on_latch`` are called once on the loop and must not block. ``then`` is ``repeat_last`` only (B5 ruling 2026-12-18).
 """
 from __future__ import annotations
 
@@ -167,22 +166,6 @@ class _Route:
         return data.startswith(self.expect)
 
 
-class _Row:
-    """One replay row, served once, in order."""
-
-    def __init__(self, row: Mapping[str, Any]) -> None:
-        self.method = str(row.get("method", "*")).upper()
-        self.path = str(row.get("path", ""))
-        self.expect = bytes.fromhex(row["expect_hex"]) if "expect_hex" in row else b""
-        self.reply = row["reply"]
-
-    def matches(self, method: str, path: str) -> bool:
-        return path == self.path and self.method in ("*", method)
-
-    def raw_matches(self, data: bytes) -> bool:
-        return data.startswith(self.expect)
-
-
 class _UdpServer:
     """A bound, non-blocking UDP socket read by the loop (no outbound endpoint is ever made)."""
 
@@ -203,7 +186,6 @@ class Stub:
 
     def __init__(self, plan: Mapping[str, Any], *, bind_host: str = "127.0.0.1",
                  log: Optional[Callable[[Dict[str, Any]], None]] = None, peer: Optional[str] = None,
-                 replay: Optional[List[Mapping[str, Any]]] = None,
                  on_lifetime: Optional[Callable[[], None]] = None,
                  latch_reason: Optional[Callable[[], Optional[str]]] = None,
                  on_latch: Optional[Callable[[str], None]] = None) -> None:
@@ -231,22 +213,12 @@ class Stub:
         self._phase: Optional[Mapping[str, Any]] = None
         self._changed: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._replay: Dict[str, List[_Row]] = {}
-        self._replay_pos: Dict[str, int] = {}
         self._kinds = {s["name"]: s["kind"] for s in plan["services"]}
         for service in plan["services"]:
             if service["kind"] == "http":
                 self._routes[service["name"]] = [_Route(r) for r in service.get("routes", [])]
             else:
                 self._routes[service["name"]] = [_Route(r) for r in service.get("exchanges", [])]
-        for number, row in enumerate(replay or []):
-            name = row.get("service")
-            if name not in self._kinds:
-                raise PlanError(f"replay row {number}: unknown service {name!r}")
-            if ("path" in row) != (self._kinds[name] == "http") or "reply" not in row:
-                raise PlanError(f"replay row {number}: does not fit service {name} ({self._kinds[name]})")
-            self._replay.setdefault(name, []).append(_Row(row))
-            self._replay_pos[name] = 0
 
     # ---- life cycle (on the caller's loop) -------------------------------------------------
     async def start(self) -> Dict[str, int]:
@@ -482,13 +454,6 @@ class Stub:
     def _take(self, service: str, probe: Callable[[Any], bool]) -> Optional[Any]:
         """The next (id, reply, route) for a request that ``probe`` accepts, or None when off-script."""
         with self._lock:
-            rows = self._replay.get(service)
-            if rows is not None:
-                pos = self._replay_pos[service]
-                if pos < len(rows) and probe(rows[pos]):
-                    self._replay_pos[service] = pos + 1
-                    return f"replay#{pos}", rows[pos].reply, None
-                return None
             for route in self._routes.get(service, []):
                 if probe(route):
                     number = route.requests
@@ -498,13 +463,7 @@ class Stub:
 
     def _could_extend(self, service: str, data: bytes) -> bool:
         """True when ``data`` is a strict prefix of what some candidate expects (read more first)."""
-        rows = self._replay.get(service)
-        if rows is not None:
-            pos = self._replay_pos[service]
-            candidates: List[Any] = rows[pos:pos + 1]
-        else:
-            candidates = self._routes.get(service, [])
-        return any(len(c.expect) > len(data) and c.expect.startswith(data) for c in candidates)
+        return any(len(c.expect) > len(data) and c.expect.startswith(data) for c in self._routes.get(service, []))
 
     def _choose(self, service: str, reply: Mapping[str, Any], route: Optional[_Route]) -> Mapping[str, Any]:
         """What this request is served. A ``status`` or ``timeout`` phase replaces the scripted reply; a ``slow`` or

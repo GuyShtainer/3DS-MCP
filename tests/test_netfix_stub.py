@@ -304,36 +304,6 @@ def test_a_drop_phase_cuts_the_scripted_reply_after_its_bytes(harness):
     assert got == head + b"pong" and reset
 
 
-REPLAY = ROOT / "tests/data/netfix/replay_basic.jsonl"
-
-
-def test_t7_replay_serves_in_order_and_an_out_of_order_request_is_unexpected(harness):
-    rows = script.load_replay(REPLAY)
-    item = harness(PLAN, replay=rows)
-    api = item.ports["api"]
-    assert [fetch(api, "/ping")[0], fetch(api, "/data")[0], fetch(api, "/data", "POST")[0]] == [200, 200, 201]
-    assert item.stub.counters()["unexpected"] == 0
-    assert fetch(api, "/ping")[0] == 404                              # the file is used up
-    assert item.stub.counters()["unexpected"] == 1
-    assert tcp_talk(item.ports["raw"], b"HELLO") == b"OLLEH"          # tcp and udp replay too
-    assert udp_talk(item.ports["echo"], b"HELLO") == b"OLLEH"
-    assert item.stub.counters()["unexpected"] == 1
-
-
-def test_t7_swapped_replay_is_404_counted_and_does_not_advance(harness):
-    item = harness(PLAN, replay=script.load_replay(REPLAY))
-    api = item.ports["api"]
-    assert fetch(api, "/data")[0] == 404                              # second row asked first
-    assert item.stub.counters()["unexpected"] == 1
-    assert fetch(api, "/ping")[2] == b"pong"
-    assert fetch(api, "/data")[2] == b'{"items": [1, 2, 3]}'
-
-
-def test_replay_for_an_unknown_service_is_refused():
-    with pytest.raises(PlanError):
-        Stub(PLAN, replay=[{"service": "ghost", "seq": 0, "method": "GET", "path": "/", "reply": {"status": 200}}])
-
-
 def test_t8_a_non_allowed_peer_gets_no_bytes_and_is_counted_rejected(harness):
     seen = []
     item = harness(log=seen.append, peer="::1")                       # the client comes from 127.0.0.1

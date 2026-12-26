@@ -5,8 +5,8 @@ be called on an event loop. ``stop`` answers ``stopped=False`` when it cannot sh
 did not join, or a listener still accepts); that state is final for this object and ``start`` refuses ``busy``.
 
 Beyond the Protocol, ``start`` takes keywords with a default of None: ``latch_reason`` (polled once a second on the
-stub's loop, so it must not block; a reason stops the fixture), ``on_unconfirmed`` (told when a stop the fixture began
-itself, by latch or lifetime, was not confirmed) and ``replay`` (the rows of ``script.load_replay``).
+stub's loop, so it must not block; a reason stops the fixture) and ``on_unconfirmed`` (told when a stop the fixture began
+itself, by latch or lifetime, was not confirmed).
 
 No address goes into an exception text, a ``StopOutcome.detail`` or a log line.
 """
@@ -22,7 +22,7 @@ import os
 import secrets
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 
 from threeds_mcp.install.serve import _private
 from threeds_mcp.netfix import netlog
@@ -49,12 +49,12 @@ class _Fixture:
     """One started stub with its thread, loop and log. A new one is made for every start."""
 
     def __init__(self, plan: Mapping[str, Any], *, bind_host: str, peer: str,
-                 replay: Sequence[Mapping[str, Any]] | None, on_lifetime: Callable[[], None],
+                 on_lifetime: Callable[[], None],
                  latch_reason: Callable[[], str | None] | None, on_latch: Callable[[str], None]) -> None:
         self.bind_host, self.peer = bind_host, peer
         self.writer: netlog.LogWriter | None = None
         self.marker = ""
-        self.stub = Stub(plan, bind_host=bind_host, peer=peer, log=self._log, replay=replay,
+        self.stub = Stub(plan, bind_host=bind_host, peer=peer, log=self._log,
                          on_lifetime=on_lifetime, latch_reason=latch_reason, on_latch=on_latch)
         self.ports: dict[str, int] = {}
         self.error: BaseException | None = None
@@ -221,8 +221,7 @@ class FixtureHost:
     # ---- start ----------------------------------------------------------------------------
     def start(self, run_folder: str, plan: Mapping[str, Any], *, bind_host: str, peer: str, lifetime_s: float,
               latch_reason: Callable[[], str | None] | None = None,
-              on_unconfirmed: Callable[[str], None] | None = None,
-              replay: Sequence[Mapping[str, Any]] | None = None) -> StartOutcome:  # fmt: skip
+              on_unconfirmed: Callable[[str], None] | None = None) -> StartOutcome:  # fmt: skip
         if not _private(bind_host) or not _private(peer):
             raise NetRefused("net_no_route", "the fixture binds and answers private IPv4 addresses only")
         if not self._op.acquire(blocking=False):
@@ -234,17 +233,17 @@ class FixtureHost:
             self.ended_by = ""
             with self._lock:
                 self._starting = True
-            return self._start(run_folder, plan, bind_host, peer, lifetime_s, latch_reason, on_unconfirmed, replay)
+            return self._start(run_folder, plan, bind_host, peer, lifetime_s, latch_reason, on_unconfirmed)
         finally:
             with self._lock:
                 self._starting = False
             self._op.release()
 
     def _start(self, run_folder: str, plan: Mapping[str, Any], bind_host: str, peer: str, lifetime_s: float,
-               latch_reason: Callable[[], str | None] | None, on_unconfirmed: Callable[[str], None] | None,
-               replay: Sequence[Mapping[str, Any]] | None) -> StartOutcome:  # fmt: skip
+               latch_reason: Callable[[], str | None] | None,
+               on_unconfirmed: Callable[[str], None] | None) -> StartOutcome:  # fmt: skip
         try:
-            fixture = _Fixture(dict(plan, max_s=lifetime_s), bind_host=bind_host, peer=peer, replay=replay,
+            fixture = _Fixture(dict(plan, max_s=lifetime_s), bind_host=bind_host, peer=peer,
                                on_lifetime=lambda: self._stop_itself("lifetime"), latch_reason=latch_reason,
                                on_latch=lambda reason: self._stop_itself("latch"))
         except PlanError as error:
@@ -277,7 +276,7 @@ class FixtureHost:
             self._fixture, self.state = fixture, "stop_unconfirmed" if self.state == "stop_unconfirmed" else "stopped"
             raise
         fixture.marker = str(marker)
-        text = json.dumps([plan, list(replay or [])], sort_keys=True, separators=(",", ":"))
+        text = json.dumps(plan, sort_keys=True, separators=(",", ":"))
         outcome = StartOutcome(ports=dict(fixture.ports), address_file=str(address),
                                script_sha1=hashlib.sha1(text.encode("utf-8")).hexdigest())
         self._fixture, self.ports, self.state = fixture, dict(fixture.ports), "up"

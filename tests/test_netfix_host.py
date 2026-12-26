@@ -270,13 +270,6 @@ def test_counters_before_any_start_are_refused(made):
     assert caught.value.reason == "net_not_running"
 
 
-def test_replay_rows_are_passed_to_the_stub(made, tmp_path):
-    rows = [{"service": "api", "method": "GET", "path": "/once", "reply": {"status": 200, "body_b64": "b25jZQ=="}}]
-    host = made()
-    port = start(host, tmp_path, replay=rows).ports["api"]
-    assert b"once" in fetch(port, "/once")
-
-
 def test_the_loops_own_error_report_holds_no_address(made, tmp_path, caplog):
     host = made()
     start(host, tmp_path)
