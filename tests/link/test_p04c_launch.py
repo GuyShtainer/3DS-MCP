@@ -196,6 +196,15 @@ def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monke
         def cont(self):
             pass
 
+        def interrupt(self):
+            pass
+
+        def recv_stop_reply(self):
+            return b"T05"
+
+        def transact(self, payload):
+            return b"OK"
+
         def close(self):
             closed.append("closed")
 
@@ -206,7 +215,7 @@ def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monke
 
     def fake_launch(self, name, **_kw):
         return types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", detail=0, latches=False,
-                                     value=types.SimpleNamespace(caught=True, pm_flags=0))
+                                     value=types.SimpleNamespace(caught=True, pid=0x29, pm_flags=0))
 
     monkeypatch.setattr(p04c_launch.Row, "launch", fake_launch)
     deps = c.Deps(clock=types.SimpleNamespace(sleep=lambda s: None), guard=types.SimpleNamespace(),
@@ -535,6 +544,15 @@ def test_r4_closes_the_debugger_client_before_the_hand_close_is_asked_for(monkey
         def cont(self):
             order.append("cont")
 
+        def interrupt(self):
+            pass
+
+        def recv_stop_reply(self):
+            return b"T05"
+
+        def transact(self, payload):
+            return b"OK"
+
         def close(self):
             order.append("client closed")
 
@@ -543,7 +561,7 @@ def test_r4_closes_the_debugger_client_before_the_hand_close_is_asked_for(monkey
     monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: True)
     monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: order.append("hand close") or True)
     monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
-        kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pm_flags=0)))
+        kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pid=0x29, pm_flags=0)))
     run_main(tmp_path, "R4")
     assert order == ["cont", "client closed", "hand close"], order
 
@@ -553,6 +571,15 @@ def _r4_stubs(monkeypatch, order, launched=None):
         def cont(self):
             order.append("cont")
 
+        def interrupt(self):
+            pass
+
+        def recv_stop_reply(self):
+            return b"T05"
+
+        def transact(self, payload):
+            return b"OK"
+
         def close(self):
             order.append("client closed")
 
@@ -560,7 +587,7 @@ def _r4_stubs(monkeypatch, order, launched=None):
         if launched is not None:
             launched.append(kw["ns_flags"])
         return types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", detail=0, latches=False,
-                                     value=types.SimpleNamespace(caught=True, pm_flags=0))
+                                     value=types.SimpleNamespace(caught=True, pid=0x29, pm_flags=0))
 
     monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: Rsp())
     monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
@@ -753,7 +780,7 @@ def test_r4_writes_the_winning_flags_for_slf2(monkeypatch, tmp_path):
     monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: True)
     monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: True)
     monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
-        kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pm_flags=0)))
+        kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pid=0x29, pm_flags=0)))
     run_main(tmp_path, "R4")
     assert (tmp_path / "ns_flags.txt").read_text() == "0x4\n"
 
@@ -981,3 +1008,24 @@ def test_dbgfail_still_runs_at_a_set_latch(isolated_env, tmp_path):
     deps = deps_for(answers={"hex code": "0xD9001234", "debugger failed": "y"})
     assert p04c_launch.main(["--row", "DBGFAIL", "--host", "127.0.0.1", "--run-dir", str(tmp_path)], deps, lambda _p: pytest.fail("no link")) == 0
     assert (tmp_path / "p04c_dbgfail.json").exists()
+
+
+@pytest.mark.parametrize("foreground", ["y", "n"])
+def test_r4_detaches_the_app_before_it_closes_the_debugger_client(monkeypatch, tmp_path, foreground):
+    # a close with no D leaves the app held by the debugger: stop it, D;<pid>, only then let go of the socket
+    client = FakeRsp({"D;*": "OK"})
+    patch_caught(monkeypatch, client, [0, 7])
+    order: list[str] = []
+    real_transact, real_close = client.transact, client.close
+    client.transact = lambda payload: order.append(payload) or real_transact(payload)
+    client.close = lambda: order.append("closed") or real_close()
+    monkeypatch.setattr(p04c_launch.Row, "launch", lambda self, name, **_kw: types.SimpleNamespace(
+        kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pid=0x29, pm_flags=0)))
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
+    monkeypatch.setattr(p04c_launch.Row, "close_by_hand", lambda self, name: True)
+    run_main(tmp_path, "R4", deps=deps_for(answers={"FOREGROUND": foreground}))
+    tried = len(p04c_launch.FLAG_TRIES) if foreground == "n" else 1
+    assert [step for step in order if step in ("D;2a", "closed")] == ["D;2a", "closed"] * tried, order
+    assert client.events == ["c", "int"] * tried  # run on, then stop it so the D is taken
+    result = json.loads((tmp_path / "p04c_r4.json").read_text())
+    assert result["detach_reply"] == "OK" and "k" not in client.sent

@@ -33,6 +33,8 @@ CAP_STREAM = 10  # PROTOCOL.md section 7
 CAP_RAW_SHOT = 1
 QUALITY = {"low": 0, "med": 1, "high": 2, "best": 3}
 SCREENS = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM, "both": frames.SCREEN_TOP | frames.SCREEN_BOTTOM}
+BOTH_MAX_FPS = {1: 8, 2: 10}  # by scale, when the caller names none: what both screens held on hardware (2026-12-26)
+RUNG_TOP_ONLY = 6  # pinned for "both" unless the caller names its own rungs: at this rung the bottom screen stops
 WATCH_MAX_S = 60.0
 WATCH_MAX_FRAMES = 12
 RECORD_MAX_S = 300.0
@@ -86,16 +88,22 @@ def build_stream_specs(
         screens: Literal["top", "bottom", "both"] = "top",
         quality: Literal["low", "med", "high", "best"] = "high",
         scale: Literal[1, 2] = 1,
-        max_fps: int = 0,
+        max_fps: int | None = None,
         pin_rungs: list[int] | None = None,
     ) -> ToolResult:
         """Start the live screen (link only). source "rosalina" is the built-in stream (frames are read with n3ds_screen,
         n3ds_watch, n3ds_record and by the wait tools); "ntr" is NTR-HR, started by the Mac on request, and never while the
         built-in stream runs (REFUSED, nothing sent). quality low, med, high or best; scale 2 is half size; max_fps 0 is
-        as fast as the console can; pin_rungs lists degrade rungs 1 to 6 the console must never take. The console may still
+        as fast as the console can (left out: 0, but for screens "both" 8 at full size and 10 at half size); pin_rungs
+        lists degrade rungs 1 to 6 the console must never take (left out: none, but for "both" rung 6, which drops the
+        bottom screen). The console may still
         lower the rate, quality or size when it is short of time; each frame says which rung it came from."""
+        if max_fps is None:
+            max_fps = BOTH_MAX_FPS.get(scale, 0) if screens == "both" else 0
         if not isinstance(max_fps, int) or isinstance(max_fps, bool) or not 0 <= max_fps <= 255:
             return _arg_refusal("max_fps is 0 to 255")
+        if pin_rungs is None and screens == "both":
+            pin_rungs = [RUNG_TOP_ONLY]
         pin = 0
         for rung in pin_rungs or []:
             if not isinstance(rung, int) or isinstance(rung, bool) or not 1 <= rung <= 6:
@@ -260,7 +268,7 @@ def build_stream_specs(
             settled = current.screen(None, 0.0)
             _note_loss(settled)
             return failed(Reason.LINK_ERROR, f"watch: the stream ended ({state}) before {seconds:g} s were up; no sheet. "
-                          f"{got.real} frames had come", code=f"stream_{state}")  # fmt: skip
+                          f"{got.real} frames had come. {settled.message}", code=f"stream_{state}")  # fmt: skip
         if problem is not None:
             return problem
         assert sheet is not None
@@ -307,7 +315,8 @@ def build_stream_specs(
                     return _STATE_OF_CODE.get(old.code, old.code), old.message or old.code
                 for record in _base(current):
                     writer.add(record)
-                return streamview.follow(current, float(seconds), writer.add, writer.note_gap), ""
+                state = streamview.follow(current, float(seconds), writer.add, writer.note_gap)
+                return state, current.screen(None, 0.0, False).message if state in ("stopped", "lost") else ""
             except OSError as exc:
                 return "write_failed", str(exc)
 
