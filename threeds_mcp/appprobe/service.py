@@ -248,6 +248,17 @@ def files_deadline_s(
     return total
 
 
+def sound_probe_s(timing: Timing, log_bytes: int = DEFAULT_LOG_BYTES) -> float:
+    """The probe's share of an ``input="link"`` sound capture's deadline, on the same formula as :func:`files_deadline_s`:
+    10 s + R(W, 0x940) [the hello] + R(W, 64) [cmd 13] + three ``state`` reads (the drop counter before, the sound group,
+    the drop counter after). Each exchange starts only with its whole verdict left (the pre-marker check), so a flat number
+    under that refuses every call before its first marker."""
+    hello = timing.request_part_s(timing.answer_ms, HELLO_FILE_BYTES)
+    start = timing.request_part_s(timing.answer_ms, SOUND_FILE_BYTES)
+    state = timing.request_part_s(timing.answer_ms, STATE_FILE_BYTES + log_bytes)
+    return 10.0 + hello + start + 3.0 * state
+
+
 def frame_estimate_bytes(capacity: int | None = None) -> int:
     """The bytes a frame answer's pixels may take: the app's capacity (``frame_bytes - 32`` of its hello), else the plan's
     default. NOT the screen's size at 3 bytes a pixel: a wide top screen or RGBA8 sends more (review M2). The precheck, the

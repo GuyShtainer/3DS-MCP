@@ -7,9 +7,10 @@ from __future__ import annotations
 import anyio
 import anyio.to_thread
 
-from threeds_mcp.appprobe.service import ProbeService, mailbox_name
+from threeds_mcp.appprobe.service import ProbeService, mailbox_name, sound_probe_s
 from threeds_mcp.appprobe.sound import SoundBusy, SoundLinkError
 from threeds_mcp.appprobe.tools import effect_of
+from threeds_mcp.appprobe.transport_files import Timing
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.policy import PROBE_ROOT
 from threeds_mcp.files.service import FilesFailed
@@ -18,9 +19,6 @@ from threeds_mcp.link.client import ResultKind
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import LinkRunner
 from threeds_mcp.server.results import Reason, Refused
-
-START_BUDGET_S = 10.0  # the sound request's own time: a hello, the request and its answer (the probe's own deadlines apply inside it)
-
 
 class LinkSoundSource:
     """``SoundSource`` (``screens/audio.py``) over the probe service, the link-only probe files and the link's STATUS."""
@@ -40,7 +38,8 @@ class LinkSoundSource:
         return probes[0]
 
     def start_budget_s(self) -> float:
-        return START_BUDGET_S
+        """The deadline share of the probe exchanges, priced from the calibration now (:func:`sound_probe_s`)."""
+        return sound_probe_s(Timing.of(self.service.cal))
 
     async def link_up(self) -> bool:
         return await self.files.link_up()
