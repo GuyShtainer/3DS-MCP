@@ -39,6 +39,7 @@ import anyio.from_thread
 import anyio.lowlevel
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.link.livefiles import FOLDER_NAME, showing
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
@@ -72,6 +73,10 @@ LET_GO_DISARM_S = 5.0  # the time ``let_go`` gives the DISARM before the lock is
 JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long before the pending record is written
 LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"})  # an OK one opened an app (``OneWay``)
 LOOK_TOOLS = frozenset({"n3ds_screen", "n3ds_screenshot"})  # their pictures are what the agent was shown
+# CONSOLE tools that only send input: the screens window's live view stays on through them. Every other one takes the link for itself.
+VIEW_STAYS = frozenset({"n3ds_press", "n3ds_touch", "n3ds_swipe", "n3ds_circle", "n3ds_cstick", "n3ds_sequence"})
+VIEW_WAIT_S = 1.5  # a tool waits at most this long for the live view to step aside, then goes on
+VIEW_POLL_S = 0.05
 JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
 
@@ -776,6 +781,7 @@ class Gate:
         self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
         self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
+        self.view_probe: Callable[[], bool] = lambda: False  # True while this server's own stream runs
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
         self.group_mirror: Callable[[str, str], None] | None = None  # L2: a latch here is mirrored into the open group's other members
         self.release: Any = None  # L5 (``releaserecord.ReleaseWatch``): a console away on a release; None: none is looked for
@@ -1123,6 +1129,8 @@ class Gate:
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
             try:
+                if spec.name not in VIEW_STAYS:
+                    await self._take_view()
                 try:
                     budget = spec.budget_for(args)  # SR-3: the budget of the console as it is NOW, not as it was queued
                 except ValueError as exc:
@@ -1135,7 +1143,28 @@ class Gate:
                     if self._current_token is token:
                         self._current_token = None  # cleared before the mutex is released
             finally:
+                self._lock.mark(self._view_held())
                 self._lock.touch()
+
+    # ---- the screens window's live view ----------------------------------------------------
+    async def _take_view(self) -> None:
+        """Ask the live view to step aside (the lock file's ``in_use``) and wait, briefly, until its pictures are gone."""
+        self._lock.mark(True)
+        if self.view_probe():
+            return  # the pictures are of this server's own stream
+        folder = self.directory / FOLDER_NAME
+        with anyio.move_on_after(VIEW_WAIT_S):
+            while showing(folder):
+                await anyio.sleep(VIEW_POLL_S)
+
+    def _view_held(self) -> bool:
+        """True while the link stays taken between calls: a background job or this server's own stream."""
+        return self._job_probe() is not None or self.view_probe()
+
+    def refresh_view(self) -> None:
+        """Bring ``in_use`` up to date after a job or a stream ended by itself; a running tool says so itself."""
+        if not self._mutex.locked():
+            self._lock.mark(self._view_held())
 
     def _take_lock(self) -> ToolResult | None:
         """Take the machine lock, or refresh it when it is held. None on success, else the refusal."""

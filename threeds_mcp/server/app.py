@@ -43,6 +43,7 @@ from threeds_mcp.server.tools import StatusExtras, build_small_tools
 from threeds_mcp.server.wiring import Wiring, build_wiring
 
 LOG = logging.getLogger("threeds_mcp.server")
+VIEW_MARK_S = 1.0
 IDLE_CHECK_S = 60.0
 EXIT_DISARM_EACH_S = 10.0  # one console's DISARM at the server's exit
 EXIT_DISARM_TOTAL_S = 20.0  # all consoles together
@@ -147,6 +148,16 @@ async def idle_release_tick(gate: Gate) -> None:
                 LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
     except Exception:  # noqa: BLE001 - one bad tick never stops the releaser
         LOG.exception("idle release failed")
+
+
+async def _view_marker(gate: Gate) -> None:
+    """Tell the screens window's live view when a job or this server's stream ended between two calls."""
+    while True:
+        await anyio.sleep(VIEW_MARK_S)
+        try:
+            gate.refresh_view()
+        except OSError:  # the lock file could not be written: the view stays aside until the next call
+            LOG.warning("the live view's mark could not be written")
 
 
 async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
@@ -255,6 +266,7 @@ async def _serve_async() -> None:
             with using_console(slot.console_id):
                 slot.wiring.start_catch(tasks.start_soon)
                 tasks.start_soon(_idle_releaser, slot.gate, slot.wiring)
+                tasks.start_soon(_view_marker, slot.gate)
         try:
             await guard.hello(pid=ident.pid, name=ident.name, code=ident.code)
             await registry.serve_stdio(server)

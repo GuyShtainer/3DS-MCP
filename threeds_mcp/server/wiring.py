@@ -167,6 +167,7 @@ class Wiring:
     switches: SwitchBoard | None = None  # which tools the unattended policy lets run
     oneway: OneWay | None = None  # the look before a press under a keeper
     net_host: FixtureHost | None = None  # the network fixture of this console; None for an inert console
+    stream_live: Callable[[], bool] | None = None  # True while this server's own stream runs (the live view steps aside)
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
@@ -179,6 +180,8 @@ class Wiring:
         gate.oneway = self.oneway  # the one-way screens under a keeper (None: refused while unattended)
         gate.disarm = partial(self.shutdown_disarm, at="release")  # a lock let go under a keeper leaves the console not armed
         gate.forget_status = None if self.routes is None else self.routes.forget_recent  # after the lock was away
+        if self.stream_live is not None:
+            gate.view_probe = self.stream_live
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.net_host is not None:
             gate.add_latch_listener(self._stop_net_on_latch)
@@ -471,6 +474,7 @@ def build_wiring(
     wiring.overrides_left = service.overrides_left  # B-R1: n3ds_run_end names the apps still overridden; it sends nothing
     # mcp-358: the newest picture of each screen, for the screens window; per console, in that console's state folder
     stream_hub = StreamHub(lambda: default_link_target(console_id), live_dir=where / FOLDER_NAME)
+    wiring.stream_live = lambda: stream_hub.live() is not None
     inputs = input_specs()
     sequence = next(spec for spec in inputs if spec.name == "n3ds_sequence")
 

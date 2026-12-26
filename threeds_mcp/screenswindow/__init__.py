@@ -1,14 +1,16 @@
-"""``3ds-mcp screens [stop]``: the Mac window that shows both console screens while a stream runs (mcp-358).
+"""``3ds-mcp screens [start|stop] [--console ID]``: the Mac window that shows both console screens, live (mcp-358).
 
 The program is built from the packaged ``Screens.swift`` into ``<state>/screens-window/`` (again only when the source
-changed) and started on its own, so it outlives the terminal; ``stop`` ends every copy of exactly that program. It reads
-the pictures ``link/livefiles.py`` writes and sends nothing to a console.
+changed) and started on its own, so it outlives the terminal. It reads the pictures ``link/livefiles.py`` writes and
+sends nothing to a console. Beside it ``start`` runs one feed process per console (``screenswindow/feed.py``) that keeps
+the console's stream on while the window is open. ``stop`` ends every copy of both.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -17,14 +19,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
-from threeds_mcp.config import state_dir
+from threeds_mcp import consoles
+from threeds_mcp.config import ONE_CONSOLE_ID, state_dir
 
 XCRUN, PS = "/usr/bin/xcrun", "/bin/ps"
 COMPILE_TIMEOUT_S = 180.0
 NOT_MACOS = "the screens window is for macOS only"
 NO_BUILD = "the screens window could not be built (xcode-select --install gives the Swift compiler)"
 OPEN_ALREADY = "the screens window is already open"
-OPENED = "the screens window is open; it moves while a stream runs (close it, or: 3ds-mcp screens stop)"
+OPENED = "the screens window is open (close it, or: 3ds-mcp screens stop)"
+LIVE = "live view of {id} is on: it reconnects by itself and steps aside while a tool needs the console"
+NO_LIVE = "no live view of {id}: it is not set up and enabled (see 3ds-mcp doctor); the window only shows other streams"
 CLOSED = "the screens window is closed"
 NOT_OPEN = "the screens window was not open"
 
@@ -64,6 +69,31 @@ def running(parts: Parts) -> list[int]:
     return found
 
 
+def feeds(parts: Parts) -> dict[int, str]:
+    """The feed processes that run, as process number -> console id. Raises like ``running``."""
+    table = parts.run([PS, "-axo", "pid=,command="], capture_output=True, check=True, timeout=30.0,
+                      env={**os.environ, "LC_ALL": "en_US.UTF-8"}).stdout.decode("utf-8", "replace")  # fmt: skip
+    found = {}
+    for line in table.splitlines():
+        match = re.fullmatch(r"\s*(\d+) .* -m threeds_mcp screens feed --console (\S+)\s*", line)
+        if match and int(match[1]) != os.getpid():
+            found[int(match[1])] = match[2]
+    return found
+
+
+def start_feed(parts: Parts, console_id: str) -> None:
+    """Start the feed of ``console_id`` on its own; its few lines (words and codes, never an address) go to a log beside
+    the program. Raises ``OSError``."""
+    folder = app_exe().parent
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(folder / f"feed-{console_id}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        parts.popen([sys.executable, "-m", "threeds_mcp", "screens", "feed", "--console", console_id], cwd=str(state_dir()),
+                    stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, start_new_session=True)  # fmt: skip
+    finally:
+        os.close(fd)
+
+
 def build(parts: Parts) -> None:
     """Compile the program unless the built one is of this source. Raises ``OSError`` or ``subprocess.SubprocessError``."""
     exe = app_exe()
@@ -80,8 +110,8 @@ def build(parts: Parts) -> None:
     stamp.write_text(sha, encoding="ascii")
 
 
-def main(command: str = "start", parts: Parts | None = None) -> int:
-    """``start`` or ``stop``. 0: done; 1: not, and the printed line says why."""
+def main(command: str = "start", parts: Parts | None = None, console_id: str = ONE_CONSOLE_ID) -> int:
+    """``start``, ``stop`` or ``feed``. 0: done; 1: not, and the printed line says why."""
     parts = Parts() if parts is None else parts
 
     def say(line: str) -> None:
@@ -90,19 +120,33 @@ def main(command: str = "start", parts: Parts | None = None) -> int:
     if parts.system != "darwin":
         say(NOT_MACOS)
         return 1
+    if command == "feed":
+        if console_id not in consoles.audit().slots:  # a disabled or doubled console is never contacted
+            say(NO_LIVE.format(id=console_id))
+            return 1
+        from threeds_mcp.screenswindow import feed  # late: the window commands need no link code
+
+        return feed.run(console_id, lambda: bool(running(parts)))
     try:
         pids = running(parts)
         if command == "stop":
-            for pid in pids:
+            for pid in [*pids, *feeds(parts)]:
                 parts.kill(pid, signal.SIGTERM)
             say(CLOSED if pids else NOT_OPEN)
-        elif pids:
+            return 0
+        if pids:
             say(OPEN_ALREADY)
         else:
             build(parts)
             parts.popen([str(app_exe()), str(state_dir())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
             say(OPENED)
+        if console_id not in consoles.audit().slots:  # a disabled or doubled console is never contacted
+            say(NO_LIVE.format(id=console_id))
+        else:
+            if console_id not in feeds(parts).values():
+                start_feed(parts, console_id)
+            say(LIVE.format(id=console_id))
     except ProcessLookupError:
         say(CLOSED)  # it ended by itself between the look and the signal
     except (OSError, subprocess.SubprocessError) as exc:

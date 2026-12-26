@@ -13,6 +13,7 @@ import atexit
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,18 @@ LOG = logging.getLogger(__name__)
 FOLDER_NAME = "live"  # under the console's state folder
 SCREEN_FILES = ("top", "bottom", "right")
 CLOSE_WAIT_S = 1.0  # close() waits this long for the writer; a disk slower than that removes the files when it gets there
+FRESH_S = 3.0  # a file touched within this is of a running stream (the console sends a record at least every 500 ms)
+
+
+def showing(folder: Path) -> bool:
+    """True while some stream, of this process or another, keeps a picture in ``folder`` fresh."""
+    for name in SCREEN_FILES:
+        try:
+            if time.time() - (folder / f"{name}.jpg").stat().st_mtime < FRESH_S:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 class LiveFiles:
