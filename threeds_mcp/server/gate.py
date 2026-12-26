@@ -588,6 +588,8 @@ class GateSession:
         context, arm_link = self._gate.console.context, self._gate.arm_link
         if origin != "tool" or not names or arm_link is None or context.menu().state != "deferred":
             return None
+        if await self.is_unattended():  # with nobody at the guard a deferred menu stays refused, as before, until the owner says otherwise
+            return None
         proof = await arm_link.prove_menu_closed(self)
         if proof.kind == "unknown":
             raise Unknown(Reason.LINK_UNSETTLED, f"ARM of input could not be proven: {proof.text}")

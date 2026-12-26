@@ -11,7 +11,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.input.tools import input_specs
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.server.gate import ArmOutcome
+from threeds_mcp.server.gate import ArmOutcome, GateSession
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.linkarm import ArmLink
 
@@ -67,9 +67,11 @@ async def test_every_play_asks_for_its_own_proof(home):
     assert r.arm.arms == [(1, False), (1, False)] and len(r.shown) == 2
 
 
-async def test_with_the_menu_open_nothing_is_sent(home, monkeypatch):
-    """The module refuses ARM of input with BUSY while the Rosalina menu is open, also when input is on. The fake's ARM model does
-    not look at its menu, so the answer is put in at the client."""
+@pytest.mark.parametrize("answer", ["reply", "error"])
+async def test_with_the_menu_open_nothing_is_sent(home, monkeypatch, answer):
+    """While the Rosalina menu is open the module answers ARM of input with a normal reply, state 3 and code -10, also when input is
+    on; a BUSY error frame means the same to the player. The fake's ARM model does not look at its menu, so the answer is put in at
+    the client."""
     r = home("--arm-hand", "1")
     original = link.LinkClient.call_s
 
@@ -78,7 +80,11 @@ async def test_with_the_menu_open_nothing_is_sent(home, monkeypatch):
             raise link.ConsoleError(int(frames.ErrorCode.BUSY), 0)
         return original(self, frame_type, *args, **kwargs)
 
-    monkeypatch.setattr(link.LinkClient, "call_s", busy)
+    if answer == "error":
+        monkeypatch.setattr(link.LinkClient, "call_s", busy)
+    else:
+        real_decode = frames.decode_arm_reply
+        monkeypatch.setattr(frames, "decode_arm_reply", lambda body: ((3, -10), *real_decode(body)[1:]))
     text = await r.text("n3ds_press", buttons=["A"])
     assert text.startswith("REFUSED menu_unproven") and "close the Rosalina menu" in text, text
     assert r.shown == [] and r.menu() == "deferred" and read_latch(state_dir()) is None
@@ -135,3 +141,14 @@ async def test_the_menu_combo_stays_refused_and_asks_no_proof(home):
     r = home("--arm-hand", "1")
     text = await r.text("n3ds_press", buttons=["L", "DOWN", "SELECT"])
     assert text.startswith("REFUSED menu_combo") and r.arm.arms == [] and r.shown == [], text
+
+
+async def test_with_nobody_at_the_guard_a_deferred_menu_stays_refused_and_asks_no_proof(home, monkeypatch):
+    r = home("--arm-hand", "1")
+
+    async def unattended(self) -> bool:  # noqa: ANN001
+        return True
+
+    monkeypatch.setattr(GateSession, "is_unattended", unattended)
+    text = await r.text("n3ds_press", buttons=["RIGHT"])
+    assert text.startswith("REFUSED") and r.shown == [] and r.arm.arms == [], text
