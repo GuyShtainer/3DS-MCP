@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol
 REASONS = ("net_no_run", "net_no_route", "net_port_busy", "net_not_running", "net_check_failed",
            "net_log_unreadable", "net_stop_unconfirmed", "net_not_own_build")
 STOP_BOUND_S = 3.0
+BY_HAND = "tool"  # the reason of the tool's own stop: the one stop a later check does not fail for
 
 @dataclass(frozen=True)
 class StartOutcome:
@@ -21,7 +22,7 @@ class StopOutcome:
 class NetHost(Protocol):
     running: bool
     state: str                      # "idle" | "up" | "stopped" | "stop_unconfirmed"
-    ended_by: str                   # why it stopped by itself (lifetime, latch, a failed phase change); "" while up or after a stop by hand
+    ended_by: str                   # why it stopped (lifetime, latch, failed phase change, run end); "" while up or after the tool's stop
     def start(self, run_folder: str, plan: Mapping[str, Any], *, bind_host: str, peer: str,
               lifetime_s: float) -> StartOutcome: ...          # blocking; raises NetRefused / OSError
     def phase(self, name: str) -> None: ...

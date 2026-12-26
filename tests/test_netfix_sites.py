@@ -508,3 +508,14 @@ async def test_t26_the_stale_run_of_a_dead_server_says_the_fixture_ended_with_it
     end = json.loads((folder / "transcript.jsonl").read_text().splitlines()[-1])
     assert end["verdict"] == "UNPROVEN" and end["recovered"] is True
     assert ("network fixture ended with the server" in end["reason"]) is marker
+
+
+async def test_a_check_after_a_refused_run_end_fails(wired) -> None:
+    """The run stays open when its end is refused, but the fixture is gone: a zero count then proves nothing."""
+    w = wired()
+    await w.start_tool()
+    ended = await _run_end(w)(None, "PASS")
+    assert ended.cls is not ResultClass.OK and w.host.state == "stopped", ended.text
+    spec = next(s for s in w.wiring.specs if s.name == TOOL)
+    out = await spec.fn(None, action="check", check={"service": "api", "count": {"op": "eq", "value": 0}})
+    assert out.cls is ResultClass.FAILED and "run end" in out.text, out.text

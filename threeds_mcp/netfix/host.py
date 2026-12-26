@@ -26,7 +26,7 @@ from typing import Any, Callable, Mapping
 
 from threeds_mcp.install.serve import _private
 from threeds_mcp.netfix import netlog
-from threeds_mcp.netfix.api import STOP_BOUND_S, NetRefused, StartOutcome, StopOutcome
+from threeds_mcp.netfix.api import BY_HAND, STOP_BOUND_S, NetRefused, StartOutcome, StopOutcome
 from threeds_mcp.netfix.stub import PlanError, Stub, StubFailed
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path, write_evidence
 from threeds_mcp.run.redact import Scrubber
@@ -216,10 +216,14 @@ class FixtureHost:
 
     @property
     def ended_by(self) -> str:
-        """Why the fixture stopped by itself. A stub that lost its port on a phase change says so itself, even when
-        the caller of that phase had timed out by then."""
+        """Why the fixture stopped serving without the tool's own stop. A stub that lost its port on a phase change says
+        so itself, even when the caller of that phase had timed out by then."""
         fixture = self._fixture
-        return self._ended_by or ("a failed phase change" if fixture is not None and fixture.stub.failed_reason else "")
+        if fixture is not None and fixture.stub.failed_reason:
+            return "a failed phase change"
+        if not self._ended_by and self.state == "up" and fixture is not None and not fixture.thread.is_alive():
+            return "its thread died"
+        return self._ended_by
 
     @property
     def stopping(self) -> bool:
@@ -237,10 +241,14 @@ class FixtureHost:
             old = self._fixture
             if self.state in ("up", "stop_unconfirmed") or (old is not None and old.thread.is_alive()):
                 raise NetRefused("busy", "a fixture is up, or an earlier one was not confirmed stopped")
-            self._ended_by = ""
+            before, self._ended_by = self.ended_by, ""  # cleared first: a short lifetime may end inside _start
             with self._lock:
                 self._starting = True
-            return self._start(run_folder, plan, bind_host, peer, lifetime_s, latch_reason, on_unconfirmed)
+            try:
+                return self._start(run_folder, plan, bind_host, peer, lifetime_s, latch_reason, on_unconfirmed)
+            except BaseException:
+                self._ended_by = self._ended_by or before  # the ended fixture's counters are still what a check reads
+                raise
         finally:
             with self._lock:
                 self._starting = False
@@ -329,6 +337,8 @@ class FixtureHost:
                 # whoever holds it writes the true state; this call only could not confirm
                 return StopOutcome(False, "another start or stop did not finish within the bound")
             try:
+                if self.state == "up" and reason != BY_HAND and not self._ended_by:
+                    self._ended_by = reason  # a run's end may be refused after this: the run is then open, the fixture not
                 return self._stop(timeout_s if starting else max(0.0, deadline - time.monotonic()))
             finally:
                 self._op.release()

@@ -19,7 +19,7 @@ import pytest
 from threeds_mcp.netfix import host as host_mod
 from threeds_mcp.netfix import netlog
 from threeds_mcp.netfix import stub as stub_mod
-from threeds_mcp.netfix.api import NetRefused
+from threeds_mcp.netfix.api import BY_HAND, NetRefused
 
 ROOT = Path(__file__).resolve().parent.parent
 PLAN = json.loads((ROOT / "tests/data/netfix/plan_basic.json").read_text())
@@ -502,3 +502,38 @@ def test_a_failed_rebind_with_a_stuck_handler_is_unconfirmed(made, tmp_path, mon
             host.phase("")
         assert caught.value.reason == "net_stop_unconfirmed" and host.state == "stop_unconfirmed"
         assert host.ended_by == "a failed phase change"
+
+
+def test_a_failed_restart_keeps_why_the_last_fixture_ended(made, tmp_path):
+    host = made()
+    start(host, tmp_path, lifetime_s=0.3)
+    wait_until(lambda: host.state == "stopped")
+    why = host.ended_by
+    assert why
+    with socket.socket() as taken:
+        taken.bind((LOOPBACK, 0))
+        taken.listen()
+        with pytest.raises(NetRefused):
+            start(host, tmp_path, two_services(free_port(), taken.getsockname()[1]))
+    assert host.ended_by == why  # its counters are still what a check reads
+    start(host, tmp_path)
+    assert host.ended_by == ""
+
+
+def test_only_the_tools_own_stop_leaves_no_reason(made, tmp_path):
+    host = made()
+    start(host, tmp_path)
+    assert host.stop(BY_HAND).stopped and host.ended_by == ""
+    start(host, tmp_path)
+    assert host.stop("run end").stopped and host.ended_by == "run end"
+
+
+def test_a_dead_server_thread_is_a_reason(made, tmp_path):
+    host = made()
+    start(host, tmp_path)
+    real = host._fixture.thread
+    host._fixture.thread = threading.Thread(target=lambda: None)  # never started: not alive
+    try:
+        assert host.state == "up" and host.ended_by == "its thread died"
+    finally:
+        host._fixture.thread = real

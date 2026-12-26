@@ -17,6 +17,10 @@ script = "slow"
 do = "launch"
 
 [[step]]
+do = "sleep"
+seconds = 3
+
+[[step]]
 do = "press"
 buttons = ["A"]
 

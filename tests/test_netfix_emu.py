@@ -134,7 +134,9 @@ _FIXTURE = _HEAD + '[[step]]\ndo = "net_fixture"\nscript = "basic"\n'
 @pytest.mark.parametrize("text", [
     _FIXTURE + _PING + '[[step]]\ndo = "launch"\n[[step]]\ndo = "sleep"\nseconds = 5\n',
     _FIXTURE + '[[step]]\ndo = "launch"\n' + _PRESS + _PING + '[[step]]\ndo = "sleep"\nseconds = 30\n',
-], ids=["before-the-launch", "before-a-later-sleep"])
+    _FIXTURE + _PING + '[[step]]\ndo = "launch"\n',
+    _FIXTURE + '[[step]]\ndo = "launch"\n' + _PRESS + _PING + '[[step]]\ndo = "audio"\nseconds = 5\n',
+], ids=["before-the-launch", "before-a-later-sleep", "only-a-launch-after", "only-audio-after"])
 async def test_a_check_before_later_guest_time_is_skipped(tmp_path, text):
     got = await _go(tmp_path, NetWrapper(), text)
     assert _by_id(got)["early"].skipped == "not on the emulator", _by_id(got)["early"]

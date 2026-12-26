@@ -248,7 +248,7 @@ class _NetTool:
         was = self.host.state
         with anyio.CancelScope(shield=True):
             try:
-                outcome = await anyio.to_thread.run_sync(partial(self.host.stop, "tool"))
+                outcome = await anyio.to_thread.run_sync(partial(self.host.stop, api.BY_HAND))
             except Exception as error:  # noqa: BLE001 - whatever went wrong, the stop is not confirmed
                 raise Unknown(Reason.NET_STOP_UNCONFIRMED, f"the stop raised {type(error).__name__}") from None
         if not outcome.stopped:
