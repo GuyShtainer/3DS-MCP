@@ -122,6 +122,18 @@ Result svcWaitSynchronization(Handle h, s64 ns)
     return (d != NULL && !d->closed && d->pending > 0u) ? 0 : (Result)0x09401BFE; /* signaled, or timed out */
 }
 u32 *getThreadCommandBuffer(void) { return g_cb; }
+/* mode 2: what the last request held, and the receive buffers it was sent with */
+static u32 g_statics[32], g_sent[7], g_sent_static[2];
+u32 *getThreadStaticBuffers(void) { return g_statics; }
+bool isN3DS;
+static unsigned g_await_calls;
+static bool g_await_asked;
+int McpPlat_AwaitReset(bool asked)
+{
+    g_await_calls++;
+    g_await_asked = asked;
+    return PLAT_E_IO;
+}
 Result svcSendSyncRequest(Handle h)
 {
 #ifdef MCP_APP_CLOSE
@@ -129,6 +141,9 @@ Result svcSendSyncRequest(Handle h)
 #else
     (void)h;
 #endif
+    memcpy(g_sent, g_cb, sizeof g_sent);
+    g_sent_static[0] = g_statics[0];
+    g_sent_static[1] = g_statics[1];
     g_cb[1] = 0;
     if (g_cb[0] == IPC_MakeHeader(0x3, 0, 0)) {
         g_ns3_calls++; /* NS TerminateApplication: no longer sent (LF-7a) */
@@ -632,8 +647,29 @@ static void t_close_apt(void)
 
 #endif
 
+/* mode 2 (front): the words of APT StoreSysMenuArg, LoadSysMenuArg and NS RebootSystem */
+static void t_front_words(void)
+{
+    uint8_t note[PLAT_APP_NOTE_LEN] = {3};
+    expect(plat_app_note_store(note) == PLAT_OK, "note store");
+    expect(g_sent[0] == 0x00370042u && g_sent[1] == 0x40u && g_sent[2] == 0x00100002u, "StoreSysMenuArg words");
+    g_statics[0] = 0x1111u;
+    g_statics[1] = 0x2222u;
+    expect(plat_app_note_load(note) == PLAT_OK, "note load");
+    expect(g_sent[0] == 0x00360040u && g_sent[1] == 0x40u && g_sent_static[0] == 0x00100002u, "LoadSysMenuArg words and receive buffer");
+    expect(g_statics[0] == 0x1111u && g_statics[1] == 0x2222u, "the thread's receive buffers are put back");
+    expect(note[0] == 0xAAu && note[0x3F] == 0xAAu, "a load that writes nothing reads as 0xAA");
+    isN3DS = true;
+    expect(plat_app_restart() == PLAT_E_IO && g_await_calls == 1u && g_await_asked, "restart asked, then awaited");
+    expect(g_sent[0] == 0x00100180u && g_sent[1] == 0u && g_sent[6] == 6u, "RebootSystem words, New 3DS memory type");
+    isN3DS = false;
+    (void)plat_app_restart();
+    expect(g_sent[6] == 0u, "RebootSystem, Old 3DS memory type");
+}
+
 int main(void)
 {
+    t_front_words();
     t_release_runs();
 #ifdef MCP_APP_CLOSE
     t_close_apt();

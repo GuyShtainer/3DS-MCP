@@ -849,8 +849,177 @@ static void t_status_title(void)
 #endif
 }
 
+/* ---- mode 2, front: HOME's note, then one restart (APP-FRONT-PLAN 3, Route 1) -------------------------------------- */
+
+static const uint8_t ZERO_NOTE[0x40];
+
+/* A world with TID(7) installed and ours, and nothing running. */
+static void front_world(uint8_t setting)
+{
+    world(setting);
+    am_add_title(TID(7), 1u, 1000u);
+    px.running_title = 0u;
+}
+
+static L fl(uint64_t tid)
+{
+    L l = dl(tid, 0u);
+    l.mode = APP_MODE_FRONT;
+    return l;
+}
+
+/* A refusal before `begin`: nothing written, stored, stopped or restarted. */
+static void front_refused(const L *l, unsigned code, uint32_t detail, const char *what)
+{
+    Snap a = snap();
+    int n = launch(l);
+    expect(rc_of(n) == code && det_of() == detail, what);
+    untouched(&a, what);
+    expect(px.app.note_stores == 0u && px.stop_calls == 0u && px.app.restart_calls == 0u, what);
+}
+
+/* A failure after `begin`: the code, no restart, the note zeroed. */
+static void front_note_failed(uint32_t detail, const char *what)
+{
+    L l = fl(TID(7));
+    int n = launch(&l);
+    failed(n, MCP_E_IO, detail, S_OK_PLAIN, 3, "APP_LAUNCH", what);
+    expect(px.stop_calls == 0u && px.app.restart_calls == 0u, what);
+}
+
+static void t_front_refusals(void)
+{
+    L l;
+    front_world(2u);
+    px.running_title = TID(9);
+    l = fl(TID(7));
+    front_refused(&l, MCP_E_RUNNING_TITLE, 1u, "front: an app runs");
+    px.running_title = TID(7);
+    front_refused(&l, MCP_E_RUNNING_TITLE, 1u, "front: the asked-for app itself runs");
+    px.running_title = 0u;
+    l = fl(TID(8));
+    front_refused(&l, MCP_E_NOT_FOUND, 0u, "front: not installed");
+    l = fl(SYSID);
+    front_refused(&l, MCP_E_SYSTEM_TITLE, 0u, "front: a system title");
+    l = fl(TID(7));
+    am.open_busy = 1;
+    front_refused(&l, MCP_E_AM_BUSY, (uint32_t)PLAT_E_BUSY, "front: AM cannot be opened");
+    front_world(0u);
+    front_refused(&l, MCP_E_PERM_OFF, 0u, "front: allow_launch off");
+    front_world(1u);
+    am_add_title(TID(8), 1u, 1000u);
+    l = fl(TID(8));
+    front_refused(&l, MCP_E_NOT_OWNED, 0u, "front: own, and not ours");
+}
+
+static void t_front_frames(void)
+{
+    L l;
+    front_world(2u);
+    expect((g_c.caps_extra & CMD_CAP_APP_FRONT) != 0u, "front: capability bit 18");
+    l = fl(TID(7));
+    l.flags = 1u;
+    expect(rc_of(launch(&l)) == MCP_E_BAD_FRAME, "front: no catch");
+    reopen_ctl();
+    l = fl(TID(7));
+    l.nsf = 1u;
+    expect(rc_of(launch(&l)) == MCP_E_BAD_FRAME, "front: no NS flags");
+    reopen_ctl();
+    l = fl(TID(7));
+    l.mode = 3u;
+    expect(rc_of(launch(&l)) == MCP_E_BAD_FRAME, "front: mode 3 is unknown");
+    reopen_ctl();
+    g_c.caps_extra &= ~CMD_CAP_APP_FRONT;
+    l = fl(TID(7));
+    front_refused(&l, MCP_E_UNSUPPORTED, CMD_T_APP_LAUNCH, "front: without bit 18");
+    px.app.unavailable = 1;
+    cmd_app_init(&g_c);
+    expect((g_c.caps_extra & CMD_CAP_APP_FRONT) == 0u, "front: no ns:s, no bit 18");
+}
+
+static void t_front_ok(void)
+{
+    uint8_t note[0x40];
+    L l;
+    int n;
+    front_world(1u);
+    l = fl(TID(7));
+    n = launch(&l);
+    ok15(0u, 0u, 0u, 0u, 0u, "front: OK, 15 zero bytes");
+    expect(n == 1 && g_closed, "front: the OK ends the connection");
+    memset(note, 0, sizeof note);
+    wr_u32(note, 3u);
+    wr_u32(note + 4, 0x98u);
+    wr_u64(note + 8, TID(7));
+    wr_u32(note + 16, 1u);
+    wr_u32(note + 20, 0xFFFFFFFFu);
+    expect(memcmp(px.app.note_sent, note, sizeof note) == 0, "front: the note's 0x40 bytes");
+    expect(px.app.note_stores == 1u && px.app.note_loads == 1u, "front: stored once, read back once");
+    expect(px.app.launch_calls == 0u && px.app.arm_calls == 0u, "front: no NS launch, no arm");
+    expect(px.stop_calls == 1u && px.app.restart_calls == 1u && px.reboot_calls == 0u, "front: the link stops, the NS restart, not REBOOT's");
+    expect(px.order_stop < px.order_reboot, "front: stopped before the restart");
+    expect(px.app.front_title == TID(7), "front: the restart carried the title");
+    (void)jis("APP_LAUNCH", S_OK_PLAIN, 3, 0u, "front: begin, launch, done");
+    reopen_ctl();
+    expect(query(g_op, NULL) == JOP_DONE_OK, "front: OP_QUERY done ok");
+}
+
+static void t_front_note_failures(void)
+{
+    front_world(2u);
+    px.app.note_bad = 1;
+    front_note_failed(APP_IO_NOTE, "front: the note reads back different");
+    expect(memcmp(px.app.note, ZERO_NOTE, sizeof ZERO_NOTE) == 0 && px.app.note_stores == 2u, "front: mismatch zeroes the note");
+
+    front_world(2u);
+    px.app.note_load_err = 1;
+    front_note_failed(APP_IO_NOTE, "front: the note cannot be read back");
+    expect(memcmp(px.app.note, ZERO_NOTE, sizeof ZERO_NOTE) == 0, "front: unread note zeroed");
+
+    front_world(2u);
+    px.app.note_bad = 1;
+    px.app.note_store_err_after = 1;
+    front_note_failed(APP_IO_NOTE_LEFT, "front: mismatch and the zero store fails");
+}
+
+static void t_front_post_failures(void)
+{
+    L l;
+    front_world(2u);
+    px.stop_fail = 1;
+    l = fl(TID(7));
+    (void)launch(&l);
+    expect(px.app.restart_calls == 0u && memcmp(px.app.note, ZERO_NOTE, sizeof ZERO_NOTE) == 0, "front: link not stopped: no restart, no note");
+    (void)jis("APP_LAUNCH", S_OK_PLAIN, 3, MCP_E_IO, "front: link not stopped: done IO");
+
+    front_world(2u);
+    px.app.restart_fail = 1;
+    l = fl(TID(7));
+    (void)launch(&l);
+    expect(px.app.restart_calls == 1u && memcmp(px.app.note, ZERO_NOTE, sizeof ZERO_NOTE) == 0, "front: restart refused: the note is zeroed");
+
+    /* the connection ends before the OK goes out */
+    front_world(2u);
+    l = fl(TID(7));
+    mkid(g_op);
+    expect(mac_feed(&g_m[CTL], g_s[CTL].conn, CMD_T_APP_LAUNCH, 0, g_pl, mk_launch(g_pl, g_op, &l)) == 0, "feed front");
+    (void)session_pump(&g_s[CTL]);
+    work();
+    drop(CTL);
+    work();
+    expect(px.app.restart_calls == 0u && px.stop_calls == 0u, "front: undelivered OK: no restart");
+    expect(px.app.note_stores == 2u && memcmp(px.app.note, ZERO_NOTE, sizeof ZERO_NOTE) == 0, "front: undelivered OK: the note is zeroed");
+    expect(open_role(CTL, MCP_ROLE_CONTROL) == 0, "reopen control");
+    expect(query(g_op, NULL) == JOP_CANCELLED, "front: undelivered OK: cancelled");
+}
+
 int main(void)
 {
+    t_front_refusals();
+    t_front_frames();
+    t_front_ok();
+    t_front_note_failures();
+    t_front_post_failures();
     t_status_title();
     t_caps();
     t_frames();

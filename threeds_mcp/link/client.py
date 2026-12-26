@@ -64,6 +64,8 @@ CAP_JPEG_SHOT = 1 << 9  # capability bit 9: SHOT format 1 (JPEG); a console with
 CAP_LOSSLESS_SHOT = 1 << 13  # capability bit 13: SHOT format 2 (lossless); a console without it answers UNSUPPORTED
 CAP_RADIO_OFF = 1 << 14  # capability bit 14: RADIO_OFF and STATUS bytes 130 to 135 (WIRELESS-OFF.md 26.2)
 CAP_APP_LAUNCH = 1 << 15  # capability bit 15: APP_LAUNCH and APP_CLOSE (PROTOCOL.md v3.8)
+CAP_APP_FRONT = 1 << 18  # capability bit 18: APP_LAUNCH mode 2 (restart into a title)
+FRONT_WAIT_S = 30.0  # after the restart: how long HOME is given to open the title before it is called not in front
 CAP_TRIAL_UPDATE = 1 << 16  # capability bit 16: UPDATE_APPLY, UPDATE_COMMIT and STATUS bytes 136 to 153 (AUTO-UPDATE-PLAN 4.10)
 APP_LAUNCH_ASK_EXTRA_S = 10.0  # PROTOCOL.md 11: a started APP_LAUNCH is asked again until wait_ms plus this, then UNKNOWN
 APP_CLOSE_ASK_S = 15.0  # PROTOCOL.md 11: a started APP_CLOSE is asked again for this long, then UNKNOWN
@@ -1036,6 +1038,8 @@ class Op:
     verify: Callable[[Link, Settled], Settled] | None = None
     reconnect_s: float = RECONNECT_S
     reboot: bool = False
+    # A ``reboot`` op only: what is still to prove once the boot count shows the restart. Without it the restart is the proof.
+    after_restart: Callable[[Link], Settled] | None = None
     # PROTOCOL.md 11: ``done ok`` after a lost reply proves the command ran, not what it did. This reads STATUS and says what
     # became of it (ARM / DISARM: bytes 110 and 111).
     on_done_ok: Callable[[frames.Status], Settled] | None = None
@@ -1457,18 +1461,20 @@ class Link:
         while True:
             status = self._status(op, deadline)
             if status.boot_count == op.boot_count + 1:
-                return _ok("boot_count+1", "the console restarted")
+                if op.after_restart is None:
+                    return _ok("boot_count+1", "the console restarted")
+                return op.after_restart(self)
             if status.boot_count != op.boot_count:
                 return _unknown("boot_count_jump", f"boot count {status.boot_count} after {op.boot_count}: not provably ours")
             state, code = self._ask(op, deadline)
             if state is frames.OpState.NOT_SEEN:
-                return _failed("not_received", "op_query:not_seen", "the console never received REBOOT")
+                return _failed("not_received", "op_query:not_seen", f"the console never received {op.name}")
             if state is frames.OpState.CANCELLED:
                 return _failed("cancelled", "op_query:cancelled", "the reboot was cancelled")
             if state is frames.OpState.DONE_ERROR:
-                return _failed(frames.error_name(code).lower(), "op_query:done_error", "REBOOT ended with an error")
+                return _failed(frames.error_name(code).lower(), "op_query:done_error", f"{op.name} ended with an error")
             if state is frames.OpState.UNKNOWN:
-                return _unknown("op_unknown", "the console cannot say what became of REBOOT")
+                return _unknown("op_unknown", f"the console cannot say what became of {op.name}")
             if self.clock.now() + POLL_S > deadline:
                 if self._clipped(op, started):
                     return _unknown("no_reconnect_in_budget", f"no restart within the tool's time ({op.name})")
@@ -1754,15 +1760,16 @@ class Link:
         return self._set_timer("KEEP_AWAKE", frames.T_KEEP_AWAKE, frames.encode_keep_awake, minutes, budget_s)
 
     # ---- APP_LAUNCH / APP_CLOSE (PROTOCOL.md v3.8, PLAN LAUNCH-FIX 4, 7) ---------------------------------------------
-    def _app_op_id(self, name: str, budget_s: float | None) -> bytes | Settled:
+    def _app_op_id(self, name: str, budget_s: float | None, need: int = CAP_APP_LAUNCH) -> bytes | Settled:
         """The op id for an app command, or the REFUSED / FAILED to hand back: no budget, no connection, or a console without
-        capability bit 15 (nothing is sent in any of those cases)."""
+        the ``need`` capability (nothing is sent in any of those cases)."""
         if budget_s is not None and budget_s <= 0:
             return _refused("no_budget", f"{name} was not sent: the tool's time is used up")
         try:
             client = self.client()
-            if client.hello is not None and not client.hello.caps & CAP_APP_LAUNCH:
-                return _refused("unsupported", f"this console build has no application launcher (capability bit 15); {name} was not sent")
+            if client.hello is not None and not client.hello.caps & need:
+                what = "application launcher" if need == CAP_APP_LAUNCH else "restart into an application"
+                return _refused("unsupported", f"this console build has no {what} (capability bit {need.bit_length() - 1}); {name} was not sent")
             return self.new_op_id()
         except LinkError as exc:
             return settle_connect_error(exc)
@@ -1816,6 +1823,45 @@ class Link:
                 ask_again_s=wait_ms / 1000.0 + APP_LAUNCH_ASK_EXTRA_S, budget_end=budget_end,
                 on_new_boot=on_new_boot)
         return self.run(op, op_id + body_tail)
+
+    def app_front(self, title_id: int, budget_s: float | None = None) -> Settled:
+        """APP_LAUNCH mode 2: the console stores HOME's note for the title, reads it back and restarts once. OK only when the boot
+        count is one higher AND STATUS then names the title as running (within ``FRONT_WAIT_S``). Running is not the same as
+        seen on the screen. Another title or none after that wait is FAILED ``not_in_front``; a title STATUS cannot read, a wait
+        cut by ``budget_s`` or no reconnect is UNKNOWN. A lost reply is settled like REBOOT's, then by the same title proof.
+        Nothing is retried."""
+        try:
+            tail = frames.encode_app_launch(bytes(frames.OP_ID_LEN), title_id, mode=frames.APP_MODE_FRONT, catch=False,
+                                            wait_ms=frames.APP_WAIT_MIN_MS)[frames.OP_ID_LEN :]  # fmt: skip
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        op_id = self._app_op_id("APP_LAUNCH", budget_s, CAP_APP_FRONT)
+        if isinstance(op_id, Settled):
+            return op_id
+        self._run_neutral_step()  # as for REBOOT: the console stops input itself when it restarts
+        budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
+        op = Op(op_id, "APP_LAUNCH", frames.T_APP_LAUNCH, reconnect_s=RECONNECT_REBOOT_S, reboot=True, budget_end=budget_end,
+                verify=lambda link, _ok_reply: link._reboot_proof(op),
+                after_restart=lambda link: link._front_proof(op, title_id))  # fmt: skip
+        return self.run(op, op_id + tail)
+
+    def _front_proof(self, op: Op, title_id: int) -> Settled:
+        """The restart is proven: poll STATUS until it names the title, for ``FRONT_WAIT_S`` inside the caller's budget."""
+        full_end = self.clock.now() + FRONT_WAIT_S
+        end = full_end if op.budget_end is None else min(full_end, op.budget_end)
+        while True:
+            running = self._status(op, end).running_title
+            if running == title_id:
+                return _ok("boot_count+1+status", "the console restarted and STATUS names the title as running")
+            if self.clock.now() + POLL_S > end:
+                break
+            self.clock.sleep(POLL_S)
+        if running is None:
+            return _unknown("running_title_unreadable", "the console restarted and STATUS does not say which title runs")
+        if end < full_end:
+            return _unknown("front_wait_cut", "the console restarted; the tool's time ended before the title was seen running")
+        return _failed("not_in_front", "boot_count+1+status",
+                       f"the console restarted and the title is not the running one after {FRONT_WAIT_S:g} s")  # fmt: skip
 
     def app_close(self, title_id: int, budget_s: float | None = None) -> Settled:
         """APP_CLOSE of the running title (the probe's; the host's tools never send it, LF-CLOSE). It is never OK: the process ending

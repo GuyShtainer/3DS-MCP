@@ -207,6 +207,7 @@ int McpPlat_LoadKey(void);
 int McpPlat_RandomPrime(const uint8_t pool[32], int *jitter_ok); /* mcp_work, once per boot before the link starts: the PLAN 9.1 fallback seed when PS fails; 0 = PS works, 1 = fallback ready, <0 = no random at all */
 void McpPlat_RandomFeed(uint32_t keys); /* the page: a button event, mixed into the fallback seed */
 bool McpPlat_Paired(void);    /* a key is stored (key.bin was read or written); the key itself never leaves mcp_plat.c */
+int McpPlat_AwaitReset(bool asked); /* after a reset call: waits 20 s when it was asked for, then starts the link again; always PLAT_E_IO */
 int McpPlat_KeyForget(void);  /* mcp_work: key.bin and its .tmp deleted, the RAM key cleared, the key generation bumped; 0 or a PLAT_E_* */
 #ifdef MCP_RADIO
 uint32_t McpPlat_RadioBoot(uint32_t boot); /* start_link: the radio note of an earlier boot; returns the netctl reasons for McpNet_Start */

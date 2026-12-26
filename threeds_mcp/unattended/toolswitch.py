@@ -42,9 +42,9 @@ TOOL_SWITCH: Mapping[str, str] = _table({
              "probe_status probe_counters probe_log probe_hush probe_frame probe_mem "
              "launch kill restart read peek wait_value wait_for_global clock_refresh hang_check catch_attach catch_end "
              "catch_log regs threads backtrace memmap var break watchpoint continue step_over_break",
-    # ``reset_to`` reboots, installs, copies and deletes by calling those tools' bodies inside its own call, where no switch
+    # ``app_front`` restarts the console like ``reboot``. ``reset_to`` reboots, installs, copies and deletes by calling those tools' bodies inside its own call, where no switch
     # is asked: a person, until each part passes the gate by itself.
-    PERSON: "3dsx_run net_release module_update reboot reset_to plugin_run mod_run kit_status kit_save kit_locale",
+    PERSON: "3dsx_run net_release module_update app_front reboot reset_to plugin_run mod_run kit_status kit_save kit_locale",
 })  # fmt: skip
 
 # The tools that open an app or act in a named app's probe folder: it must be a manifest the policy lists. The console does not

@@ -337,6 +337,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #endif
 #define CMD_CAP_RADIO (1u << 14) /* capability bit 14: RADIO_OFF exists (WO-1); set at run time from plat_radio_state.usable */
 #define CMD_CAP_APP (1u << 15)    /* capability bit 15: APP_LAUNCH and APP_CLOSE exist (LF-1); cmd_app_init sets it from plat_app_available */
+#define CMD_CAP_APP_FRONT (1u << 18) /* capability bit 18: APP_LAUNCH mode 2 (bit 17 is kept for another plan); cmd_app_init sets it */
 #define CMD_CAP_PAIROPS (1u << 2)  /* capability bit 2: OP_QUERY, QUIET, KEEP_AWAKE, NET_RELEASE; cmd_init sets it (cmd.c is always in the build) */
 #define CMD_CAP_FILES (1u << 4)    /* capability bit 4: the file commands; cmd_fs_init sets it */
 #define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */

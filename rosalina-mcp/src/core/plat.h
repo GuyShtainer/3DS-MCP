@@ -324,6 +324,13 @@ void plat_app_release(void); /* lets the caught application run uncaught (detach
 int plat_app_disarm(void);   /* drops an armed, not yet attached context; PLAT_OK (also when none is armed), or PLAT_E_BUSY when the task did not end in 2 s (the arm may still stand) */
 void plat_app_late(void);    /* LF-2B F5: the worker's one late look after a disarm that found nothing queued; no-op when none is due */
 int plat_app_taken(void);    /* 1 when a client took the caught context (a debugger connection is on BASE+3) */
+#define PLAT_APP_NOTE_LEN 0x40u
+/* APT StoreSysMenuArg and LoadSysMenuArg: the 0x40 bytes HOME reads when it starts. PLAT_OK or a negative PLAT_E_*. */
+int plat_app_note_store(const uint8_t note[PLAT_APP_NOTE_LEN]);
+int plat_app_note_load(uint8_t note[PLAT_APP_NOTE_LEN]);
+/* NS RebootSystem (no launch): the restart that keeps the note. It does not return when it works; PLAT_E_IO when the console is
+ * still up 20 s later, with the link started again as plat_reboot does. */
+int plat_app_restart(void);
 #ifdef MCP_APP_CLOSE
 /* Ends the running application tid by the APT close order (the order HOME gives; no kill), then polls up to 5 s for it to be gone.
  * *ns and *pm are the two results (*pm is 0: no PM call), *gone_ms the time until it was gone. PLAT_OK = gone, PLAT_E_IO = still

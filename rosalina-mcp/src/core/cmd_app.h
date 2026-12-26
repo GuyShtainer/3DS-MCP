@@ -5,6 +5,8 @@
  *   APP_LAUNCH 0x44  op_id(16), u64 title id @16, u8 media @24 (1 = SD), u8 mode @25 (0 NS launch, 1 wait for another's launch),
  *                    u8 flags @26 (bit 0 catch), u8 pad @27, u32 ns launch flags @28, u16 wait_ms @32 (1000..30000), u16 pad @34
  *                    -> OK u8 caught, u32 pid, u32 PM launch flags, u32 NS result, u16 waited_ms (15 bytes).
+ *                    mode 2 (front; flags and ns flags 0; capability bit 18): the title is checked as installed, HOME's note
+ *                    is stored and read back, OK (15 zero bytes), then the console restarts and HOME opens the title in front.
  *   APP_CLOSE  0x45  op_id(16), u64 title id @16 -> without MCP_APP_CLOSE: always ERR POLICY detail 0x4504 (the app is closed from HOME); the old OK reply (10 bytes) is then never sent. With it: begin, terminate, done.
  *
  * Journal: both are `defer` entries (CmdPend.defer): cmd.c writes no line for them, this file writes them (target = the 16 hex
@@ -35,6 +37,11 @@
 #define APP_IO_GONE 0x4502u /* reserved since LF-7a: never sent, never reused */
 #define APP_IO_ORDERED 0x4503u /* sent only with MCP_APP_CLOSE (LF-7a: the APT close order was accepted and the app was not gone in 5 s); otherwise reserved, never sent, never reused */
 #define APP_REFUSE_HOME 0x4504u /* closes are refused: close the app from HOME (LAUNCH-FIX-PLAN 4.4); without MCP_APP_CLOSE every APP_CLOSE gets it */
+#define APP_IO_NOTE 0x4505u      /* mode 2: HOME's note was not stored or did not read back the same; it was zeroed, nothing restarts */
+#define APP_IO_NOTE_LEFT 0x4506u /* mode 2: as 0x4505, and zeroing it failed too: a later restart may open the title */
+#define APP_MODE_LAUNCH 0u
+#define APP_MODE_WAIT 1u
+#define APP_MODE_FRONT 2u /* HOME's note, then one restart: capability bit 18 */
 #define APP_LAUNCH_LEN 36u
 #define APP_CLOSE_LEN 24u
 #define APP_LAUNCH_REPLY 15u
@@ -47,6 +54,8 @@ const char *cmd_app_name(uint8_t type);
 int cmd_app_dispatch(Session *s, const ProtoHeader *h, const uint8_t *pl);
 int cmd_exec_app(CmdCtx *c, CmdPend *p);
 void cmd_app_req_free(CmdCtx *c, const CmdPend *p);
+void cmd_post_app(CmdCtx *c, CmdPend *p);        /* mode 2: restart after the OK */
+void cmd_app_undelivered(CmdCtx *c, const CmdPend *p); /* mode 2: the OK was never delivered */
 void cmd_app_session_gone(CmdCtx *c, uint32_t serial);
 void cmd_app_tick(CmdCtx *c);
 /* Sets or clears capability bit 15 from plat_app_available(); the glue calls it at link start, the fake with --app. */
@@ -59,6 +68,8 @@ static inline const char *cmd_app_name(uint8_t type) { (void)type; return "?"; }
 static inline int cmd_app_dispatch(Session *s, const ProtoHeader *h, const uint8_t *pl) { (void)s; (void)h; (void)pl; return 1; }
 static inline int cmd_exec_app(CmdCtx *c, CmdPend *p) { (void)c; (void)p; return 0; }
 static inline void cmd_app_req_free(CmdCtx *c, const CmdPend *p) { (void)c; (void)p; }
+static inline void cmd_post_app(CmdCtx *c, CmdPend *p) { (void)c; (void)p; }
+static inline void cmd_app_undelivered(CmdCtx *c, const CmdPend *p) { (void)c; (void)p; }
 static inline void cmd_app_session_gone(CmdCtx *c, uint32_t serial) { (void)c; (void)serial; }
 static inline void cmd_app_tick(CmdCtx *c) { (void)c; }
 static inline void cmd_app_init(CmdCtx *c) { (void)c; }

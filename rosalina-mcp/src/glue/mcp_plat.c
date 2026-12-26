@@ -744,9 +744,15 @@ int plat_stop_link(void)
  * call failed, and the link is started again exactly as for SLA_START_LINK. */
 int plat_reboot(void)
 {
-    u32 t0 = plat_now_ms();
     APT_HardwareResetAsync();
-    for (u32 i = 0; i < 200u; i++) /* S3: 20 s, with the link still parked; an app may take long to close */
+    return McpPlat_AwaitReset(true);
+}
+
+/* The console should be gone within 20 s of a reset that was asked for. Still running: the reset failed, and the link starts again. */
+int McpPlat_AwaitReset(bool asked)
+{
+    u32 t0 = plat_now_ms();
+    for (u32 i = 0; asked && i < 200u; i++) /* S3: 20 s, with the link still parked; an app may take long to close */
         svcSleepThread(100000000ll);
     McpBoot_Log("reset_not_taken", plat_now_ms() - t0, false); /* elapsed ms; the Mac settles UNKNOWN */
     McpNet_Resume(NCR_STOP);

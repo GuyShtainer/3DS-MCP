@@ -1313,6 +1313,32 @@ static int exec_end(CmdCtx *c, CmdPend *p)
     return 0;
 }
 
+#ifdef MCP_LAUNCH
+/* For APP_LAUNCH mode 2 (cmd_app.c): 0 when the SD title is installed, else the ERR code. Worker thread. */
+unsigned cmd_title_installed(CmdCtx *c, uint64_t tid, uint32_t *detail)
+{
+    CmdTitle *t = (c != NULL) ? c->title : NULL;
+    uint16_t ver = 0u;
+    uint64_t sz = 0u;
+    int rc;
+    *detail = 0u;
+    if (t == NULL || t->am_refused) {
+        return MCP_E_AM_BUSY;
+    }
+    rc = plat_am_open();
+    if (rc == PLAT_OK) {
+        rc = plat_am_title_info(tid, &ver, &sz);
+        plat_am_close();
+    }
+    if (rc < 0) {
+        am_note(t, rc);
+        *detail = (uint32_t)rc;
+        return MCP_E_AM_BUSY;
+    }
+    return (rc == 0) ? 0u : (unsigned)MCP_E_NOT_FOUND;
+}
+#endif
+
 /* ---- TITLE_DELETE ------------------------------------------------------------------------------------------------ */
 
 static int exec_delete(CmdCtx *c, CmdPend *p)

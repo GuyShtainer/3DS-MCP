@@ -48,7 +48,7 @@ def test_launch_frame_mode_1_without_catch():
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"wait_ms": 999}, {"wait_ms": 30001}, {"mode": 2}, {"mode": -1}, {"ns_flags": 2**32}, {"ns_flags": 4, "mode": 1}, {"media": 256},
+    {"wait_ms": 999}, {"wait_ms": 30001}, {"mode": 3}, {"mode": -1}, {"ns_flags": 2**32}, {"ns_flags": 4, "mode": 1}, {"media": 256},
 ])
 def test_launch_encoder_refuses_what_the_console_would_refuse(kwargs):
     args = {"mode": 0, "catch": False, "wait_ms": 5000} | kwargs

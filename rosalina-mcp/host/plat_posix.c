@@ -1142,6 +1142,51 @@ int plat_app_taken(void)
     return px.app.taken ? 1 : 0;
 }
 
+int plat_app_note_store(const uint8_t note[PLAT_APP_NOTE_LEN])
+{
+    static const uint8_t zero[PLAT_APP_NOTE_LEN];
+    plat_mem_nolock("plat_app_note_store");
+    px.app.note_stores++;
+    if (px.app.note_store_err || (px.app.note_store_err_after != 0 && px.app.note_stores > (unsigned)px.app.note_store_err_after)) {
+        return PLAT_E_IO;
+    }
+    memcpy(px.app.note, note, PLAT_APP_NOTE_LEN);
+    if (memcmp(note, zero, PLAT_APP_NOTE_LEN) != 0) {
+        memcpy(px.app.note_sent, note, PLAT_APP_NOTE_LEN);
+    }
+    return PLAT_OK;
+}
+
+int plat_app_note_load(uint8_t note[PLAT_APP_NOTE_LEN])
+{
+    plat_mem_nolock("plat_app_note_load");
+    px.app.note_loads++;
+    if (px.app.note_load_err) {
+        return PLAT_E_IO;
+    }
+    memcpy(note, px.app.note, PLAT_APP_NOTE_LEN);
+    if (px.app.note_bad) {
+        note[8] ^= 1u;
+    }
+    return PLAT_OK;
+}
+
+/* The console restarts as for REBOOT, and HOME opens the noted title; the note works once. */
+int plat_app_restart(void)
+{
+    plat_mem_nolock("plat_app_restart");
+    px.app.restart_calls++;
+    px.order_reboot = ++px.order_clock;
+    if (px.app.restart_fail) {
+        return PLAT_E_IO;
+    }
+    px.app.front_title = (px.app.note[0] == 3u) ? rd_u64(px.app.note + 8) : 0u;
+    px.running_title = px.app.front_title;
+    memset(px.app.note, 0, sizeof px.app.note);
+    px.reboot_pending = 1;
+    return PLAT_OK;
+}
+
 #ifdef MCP_APP_CLOSE
 int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
 {

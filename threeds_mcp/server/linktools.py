@@ -20,7 +20,7 @@ import anyio
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.link.detect import CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
+from threeds_mcp.link.detect import CAP_APP_FRONT, CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server import moduleupdate, radiorecord, radioreport
 from threeds_mcp.server.gate import GateSession
@@ -39,6 +39,8 @@ SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
 TIMER_BUDGET = ToolBudget.of(2 * link.LOST_S + link.RECONNECT_S + 15.0 + SETTLE_MARGIN_S)
 # the command, up to 120 s for the link to return, STATUS reads, and the settle margin (a slow first connect must not cut the window)
 REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0 + SETTLE_MARGIN_S)
+# the restart as for REBOOT, then the wait for HOME to open the title
+APP_FRONT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + link.FRONT_WAIT_S + 45.0 + SETTLE_MARGIN_S)
 NET_RELEASE_BUDGET_CAP_S = 1800.0  # the guard lease must cover the budget; the link stops settling at the budget (UNKNOWN no_reconnect_in_budget), because the gate cannot cut a worker thread
 # RADIO_OFF (WIRELESS-OFF.md 26.4). The re-arm is one ``Link.arm`` per bit, each given at most ``ARM_STEP_S`` (the time the gate's own
 # arming step gives one link call, and ``Link.arm`` never runs past the ``budget_s`` it is handed), so two bits need up to twice that
@@ -214,6 +216,53 @@ def build_link_tools(
                                 "force=true only if the user agrees.", result.data, result.latch)
         if caught_note:  # every class of result says the catch was ended first
             result = ToolResult(result.cls, result.reason, caught_note + result.text, result.data, result.latch)
+        return result
+
+    async def n3ds_app_front(session: GateSession, title_id: str) -> ToolResult:
+        """Open an installed SD application so it comes to the front: the console leaves HOME's own note and restarts once
+        (Rosalina-MCP link only). title_id is 16 hex digits. This restarts the console: tell the user first. Refused while an
+        application runs (it is never closed for this), while a catch run is live, during a file or install job, when the title
+        is not installed, and when the console's allow_launch setting is off. OK means the console came back and reports the
+        title as running; look at it with n3ds_screenshot before saying it is on the screen. FAILED not_in_front: it restarted
+        and the title is not running. No answer, or no return in time, is UNKNOWN and latches. The console's reason is in the
+        text; nothing is restarted when the note cannot be stored and read back.
+        """
+        if len(title_id) != 16 or any(c not in "0123456789abcdefABCDEF" for c in title_id):
+            return refused(Reason.BAD_ARGUMENT, "title_id is 16 hex digits")
+        number = int(title_id, 16)
+        if not frames.is_application_title(number):
+            return refused(Reason.BAD_ARGUMENT, "only an SD application (id starting 00040000) can be opened this way")
+        held = catch_guard(catch_client())
+        if held is not None:
+            return caught_refusal(held, "end it with n3ds_catch_end first")
+        decision = await routes.resolve("auto", bit=CAP_APP_FRONT, link_only=True, tool="n3ds_app_front")
+        if decision.refusal is not None:
+            return decision.refusal
+        target = (link_target or link.default_link_target)()
+        if target is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+        t0 = time.monotonic()
+        budget_s = max(session.time_left_s() - SETTLE_MARGIN_S, 0.0)  # read here: the worker thread cannot be cut
+        directory = (radio_directory or state_dir)()
+
+        def run() -> link.Settled:
+            with factory(target) as lk:
+                with contextlib.suppress(OSError):  # as for n3ds_reboot: a restart that never comes back gets the right hand step
+                    freeze.write_note(directory, freeze.RestartNote(time.time(), routes.last_boot_count))
+                settled = lk.app_front(number, max(budget_s - (time.monotonic() - t0), 0.0))
+                if settled.kind is not link.ResultKind.UNKNOWN:
+                    with contextlib.suppress(OSError):
+                        freeze.drop_note(directory)
+                routes.note_status(lk.last_status)
+                return settled
+
+        settled = await anyio.to_thread.run_sync(run)
+        if settled.kind in (link.ResultKind.OK, link.ResultKind.UNKNOWN) or settled.code in (*_LOST_CODES, "not_in_front"):
+            routes.mark_lost("the console was told to restart")  # the next call looks for the fork again
+        result = settled_result(settled, "app front", route="link")
+        if settled.kind is link.ResultKind.OK:
+            return ok("app front: the console restarted and reports the title as running; check the screen with n3ds_screenshot",
+                      proof=settled.proof, route="link")  # fmt: skip
         return result
 
     async def n3ds_module_update(session: GateSession, set_name: str) -> ToolResult:
@@ -526,6 +575,7 @@ def build_link_tools(
 
     return [
         ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", reboot_budget),
+        ToolSpec("n3ds_app_front", n3ds_app_front, Kind.CONSOLE, n3ds_app_front.__doc__ or "", APP_FRONT_BUDGET),
         ToolSpec("n3ds_module_update", n3ds_module_update, Kind.CONSOLE, n3ds_module_update.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_preflight", n3ds_preflight, Kind.CONSOLE, n3ds_preflight.__doc__ or "", PREFLIGHT_BUDGET),
         ToolSpec("n3ds_keep_awake", n3ds_keep_awake, Kind.CONSOLE, n3ds_keep_awake.__doc__ or "", TIMER_BUDGET),

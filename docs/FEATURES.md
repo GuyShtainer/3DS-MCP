@@ -6,6 +6,7 @@ not yet tried on the console · **planned** = not built yet. Details live in the
 
 ## Console control
 - Reboot the console over the link (`n3ds_reboot`): **HW OK** 2026-12-18 (boot count +1, link back by itself)
+- Open an installed app so it comes to the front, by one restart into it (`n3ds_app_front`): **built, not run on hardware**; needs a module build that reports capability `app_front`
 - List installed titles (`n3ds_title_list`): **HW OK** 2026-12-18
 - Install a .cia over the link (`n3ds_title_install`): a new title **HW OK** 2026-12-26 (once);
   over a copy FBI had installed **HW FAIL** 2026-12-18 (NOT_OWNED); over a title the link owns: **HW FAIL** 2026-12-26, the console

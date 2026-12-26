@@ -35,7 +35,7 @@ def _link(name: str):
     return specs[name]
 
 
-@pytest.mark.parametrize("name, args", [("n3ds_reboot", ()), ("n3ds_quiet", (60,)), ("n3ds_net_release", (5,))])
+@pytest.mark.parametrize("name, args", [("n3ds_reboot", ()), ("n3ds_quiet", (60,)), ("n3ds_net_release", (5,)), ("n3ds_app_front", ("000400000F3DE700",))])
 async def test_link_tool_refused_catch_live(name, args) -> None:
     result = await _link(name)(None, *args)
     assert result.is_error and result.reason is Reason.CATCH_LIVE

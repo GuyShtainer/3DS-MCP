@@ -107,24 +107,43 @@ static void status_tail(const CmdCtx *c, uint8_t *t)
 #endif
 }
 
-/* Renews stored region i when it is due and no job runs. A new SYSTEM value is acted on here, whoever asked for it: the
- * low-memory line and a running stream's stop. mcp_net only. */
+/* No job, no transfer and nothing the worker holds or is about to take. Only mcp_net hands the worker work, so none of those
+ * can begin while mcp_net reads (STREAMFIX F4). Call under plat_lock. */
+static int mem_quiet(const CmdCtx *c)
+{
+    unsigned i;
+    if (c->job.active || c->link.bulk_running) {
+        return 0;
+    }
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        uint8_t st = c->pend[i].state;
+        if (st == PEND_QUEUED || st == PEND_TAKEN || st == PEND_RUNNING || st == PEND_POST) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Renews stored region i when it is due and the worker is quiet (mem_quiet). A new SYSTEM value is acted on here, whoever
+ * asked for it: the low-memory line and a running stream's stop. mcp_net only; the page reads the value under plat_lock. */
 static void mem_renew(CmdCtx *c, unsigned i, uint32_t now)
 {
     uint64_t f = 0;
-    int job;
+    int quiet;
     if ((c->mem_have & (1u << i)) != 0u && (uint32_t)(now - c->mem_ms[i]) < CMD_MEM_RENEW_MS) {
         return;
     }
     plat_lock();
-    job = c->job.active;
+    quiet = mem_quiet(c);
     plat_unlock();
-    if (job || plat_region_free(i, &f) != PLAT_OK) {
+    if (!quiet || plat_region_free(i, &f) != PLAT_OK) {
         return; /* the stored value stays, and the next call tries again */
     }
+    plat_lock();
     c->mem_free[i] = f;
     c->mem_ms[i] = now;
     c->mem_have |= (uint8_t)(1u << i);
+    plat_unlock();
     if (i == PLAT_REGION_SYSTEM) {
         c->low_memory = (f < c->sys_floor) ? 1u : 0u;
         if (c->stream != NULL) {

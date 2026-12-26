@@ -553,6 +553,7 @@ static void finish(CmdCtx *c, CmdPend *p)
             }
             cmd_fs_undelivered(c, p);
             cmd_title_undelivered(c, p);
+            cmd_app_undelivered(c, p);
 #ifdef MCP_RADIO
             cmd_radio_undelivered(c, p);
 #endif
@@ -644,6 +645,7 @@ static void run_post(CmdCtx *c, CmdPend *p)
     if (!p->delivered) { /* the Mac never heard OK: the link stays as it is */
         cmd_fs_undelivered(c, p);
         cmd_title_undelivered(c, p);
+        cmd_app_undelivered(c, p);
 #ifdef MCP_RADIO
         cmd_radio_undelivered(c, p);
 #endif
@@ -656,6 +658,8 @@ static void run_post(CmdCtx *c, CmdPend *p)
         cmd_post_fs(c, p);
     } else if (cmd_title_is_type(p->type)) {
         (void)cmd_post_title(c, p);
+    } else if (cmd_app_is_type(p->type)) {
+        cmd_post_app(c, p);
     } else if (p->type == CMD_T_NET_RELEASE) {
         (void)cmd_post_link(c, p);
 #ifdef MCP_RADIO
