@@ -72,9 +72,9 @@ class NetStub:
         for service in plan["services"]:
             service["port"] = 0
         self._asyncio, self._netlog, self._counts_path = asyncio, netlog, counts_path
-        self._writer = netlog.LogWriter(log_path, threading.Lock())
+        self._log_path, self._log_file, self._logged = log_path, None, 0
         self._stub = stub.Stub(plan, bind_host=NET_HOST, peer=NET_HOST, log=self._log)
-        self._loop = asyncio.new_event_loop()
+        self._loop = asyncio.SelectorEventLoop()  # the stub's UDP server needs add_reader, which Windows' default loop has not
         self._thread = threading.Thread(target=self._loop.run_forever, name="net-stub", daemon=True)
         self._ports = {}
         self._began = time.monotonic()
@@ -88,17 +88,19 @@ class NetStub:
             path=entry["path"], headers=(), body=b"", matched=entry["route"], reply=reply, unexpected=entry["route"] is None)
         for key in ("header_names", "body_len", "body_sha256", "body_head"):
             del record[key]
-        outcome = self._writer.append(record)
-        if outcome == "capped":
+        line = self._netlog.encode_line(record)  # not netlog's LogWriter: it needs os.fchmod, which this PC's Python has not
+        if self._logged + len(line) > self._netlog.LOG_CAP_BYTES:
             self._stub.note_log_capped()
-        elif outcome == "error":
+        elif self._log_file.write(line) != len(line):  # unbuffered: a short write leaves a torn line, which the reader reports
             raise OSError("the request log could not be written")
+        else:
+            self._logged += len(line)
 
     def _call(self, coro, timeout):
         return self._asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
 
     def start(self):
-        self._writer.open()  # the log exists even when the app never asks for anything
+        self._log_file = open(self._log_path, "wb", buffering=0)  # the log exists even when the app never asks for anything
         self._thread.start()
         self._ports = self._call(self._stub.start(), NET_START_S)
 
@@ -119,7 +121,7 @@ class NetStub:
         finally:
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(NET_STOP_S)
-            self._writer.close()
+            self._log_file.close()
 
 
 def parse_range(spec):

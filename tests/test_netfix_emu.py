@@ -16,8 +16,8 @@ from threeds_mcp.server.results import Reason
 
 pytestmark = pytest.mark.anyio
 
-# Recorded from one real job on the PC (the recipe below, the netfix app, script "basic"): the stub's final counters and the job's time.
-RECORDED_WALL_S = 0.0
+# Recorded from one real job on the PC (EMULATOR, the changed netfix app, script "basic", two presses): the two pulled files and the times.
+RECORDED_SCRIPT_WALL_S, RECORDED_JOB_WALL_S = 0.752, 1.635
 RECORDED_COUNTS = {
     "routes": {
         "api/GET /ping": {"requests": 2, "faults_served": 0},
@@ -27,7 +27,16 @@ RECORDED_COUNTS = {
     },
     "unexpected": 0, "rejected": 0, "log_capped": 0, "log_errors": 0, "hook_errors": 0,
 }
-LOG = b'{"t_ms":1,"service":"api","matched":"GET /ping"}\n'
+LOG = (
+    b'{"t_ms":858,"service":"api","peer":"emulator","method":"GET","path":"/ping","matched":"GET /ping","reply":"200","unexpected":false}' b"\n"
+    b'{"t_ms":858,"service":"api","peer":"emulator","method":"GET","path":"/data","matched":"* /data","reply":"503 fault status","unexpected":false}' b"\n"
+    b'{"t_ms":858,"service":"raw","peer":"emulator","method":"","path":"","matched":"hello","reply":"","unexpected":false}' b"\n"
+    b'{"t_ms":875,"service":"echo","peer":"emulator","method":"","path":"","matched":"hello","reply":"","unexpected":false}' b"\n"
+    b'{"t_ms":1078,"service":"api","peer":"emulator","method":"GET","path":"/ping","matched":"GET /ping","reply":"200","unexpected":false}' b"\n"
+    b'{"t_ms":1078,"service":"api","peer":"emulator","method":"GET","path":"/data","matched":"* /data","reply":"200","unexpected":false}' b"\n"
+    b'{"t_ms":1078,"service":"raw","peer":"emulator","method":"","path":"","matched":"hello","reply":"","unexpected":false}' b"\n"
+    b'{"t_ms":1078,"service":"echo","peer":"emulator","method":"","path":"","matched":"hello","reply":"","unexpected":false}' b"\n"
+)
 
 _HEAD = f'format = 1\nname = "net"\nrevision = 1\ntitle = "t"\napp = "netfix"\ntitle_id = "{NETFIX_ID}"\n[build]\nexpect = "none"\n'
 _PRESS = '[[step]]\ndo = "press"\nbuttons = ["A"]\n[[step]]\ndo = "sleep"\nseconds = 2\n'
@@ -53,7 +62,7 @@ class NetWrapper(FakeWrapper):
     """``FakeWrapper`` for a net recipe: it checks the stub's inputs and writes the two files the real job leaves."""
 
     def __init__(self, counts: object = None, log: bytes | None = LOG, raw_counts: bytes | None = None) -> None:
-        super().__init__()
+        super().__init__(reply={"wall_s": RECORDED_SCRIPT_WALL_S}, res={"wall_s": RECORDED_JOB_WALL_S})
         self.counts = RECORDED_COUNTS if counts is None else counts
         self.log, self.raw_counts = log, raw_counts
         self.plans: list[dict] = []
@@ -141,6 +150,10 @@ def _boot():
     return module
 
 
+def _windows_default_loop():
+    raise NotImplementedError("Windows' default loop has no add_reader")
+
+
 def test_the_boot_scripts_stub_serves_loopback_and_leaves_its_two_files(tmp_path, monkeypatch):
     import shutil  # noqa: PLC0415
     import sys  # noqa: PLC0415
@@ -154,6 +167,8 @@ def test_the_boot_scripts_stub_serves_loopback_and_leaves_its_two_files(tmp_path
     basic = Path(__file__).resolve().parents[1] / "recipes" / "netfix" / "net" / "basic.toml"
     (inputs / "net_plan.json").write_text(json.dumps(script.load(basic)))
     monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delattr("os.fchmod")  # the PC's Python 3.10 has none (Windows)
+    monkeypatch.setattr("asyncio.new_event_loop", _windows_default_loop)  # nor does its default loop have add_reader
     for name in ("stub", "netlog"):  # the job imports the uploaded copies by these names
         monkeypatch.delitem(sys.modules, name, raising=False)
     served = _boot().NetStub(str(inputs / "net_plan.json"), str(tmp_path / "net.jsonl"), str(tmp_path / "net_counts.json"))
