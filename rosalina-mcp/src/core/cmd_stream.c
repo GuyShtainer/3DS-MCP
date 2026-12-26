@@ -82,7 +82,7 @@ StreamEff stream_effective(const StreamReq *req, unsigned rung, const StreamTune
     e.quality = req->quality;
     e.half = (req->scale == 2u) ? 1u : 0u;
     e.fps = (req->fps == 0u) ? 1u : req->fps;
-    e.drop = 1u; /* newest wins at every rung (PLAN 5.4) */
+    e.drop = 1u; /* set at every rung (the reported state) */
     if (rung >= RUNG_FPS && !pinned(req, RUNG_FPS) && e.fps > t->fps_floor) {
         uint8_t half = (uint8_t)(e.fps / 2u);
         e.fps = (half < t->fps_floor) ? t->fps_floor : half;
@@ -772,6 +772,22 @@ static int do_encode(StreamCtx *st, const EncSnap *sn)
     return ENC_REAL;
 }
 
+/* One ladder step after a frame outcome. Caller holds the lock. A STOP (quiet) is acted on by the next stream_pump. */
+static void ladder_note(StreamCtx *st, struct CmdCtx *c, uint32_t now)
+{
+    LadderIn in;
+    LadderAct act;
+    in.now_ms = now;
+    in.enc_ms = st->enc_ms;
+    in.send_ms = st->send_ms;
+    in.queue = st->drops;
+    in.quiet = c->link.quiet_on;
+    st->lad = ladder_step(&st->tune, &st->req, st->lad, &in, &act);
+    if (act == LADDER_DOWN || act == LADDER_UP) {
+        st->drops = 0u; /* the queue count is per step; a good send also clears it (below) */
+    }
+}
+
 int stream_want_frame(struct CmdCtx *c, uint32_t now_ms)
 {
     StreamCtx *st;
@@ -788,10 +804,14 @@ int stream_want_frame(struct CmdCtx *c, uint32_t now_ms)
         if (!st->started || age_ms_note(st, now_ms, st->last_start_ms) >= 1000u / ((e.fps == 0u) ? 1u : e.fps)) {
             if (st->state == STREAM_IDLE) {
                 go = 1;
-            } else if (st->state == STREAM_READY) {
-                st->n_dropped++; /* newest wins at every rung: the waiting frame is replaced */
+            } else if (st->state == STREAM_READY && age_ms(now_ms, st->ready_ms) > st->tune.stale_ms) {
+                /* A finished frame waits for mcp_net, whatever the frame period or the encode time: replacing it at the next
+                 * period starved every stream whose encode takes a period or more. Only a frame too old to be sent (stale_ms)
+                 * is replaced, and that is a dropped frame the ladder is told about. */
+                st->n_dropped++;
                 st->n_drop_replaced++;
                 st->drops++;
+                ladder_note(st, c, now_ms);
                 go = 1;
             }
         }
@@ -803,22 +823,6 @@ int stream_want_frame(struct CmdCtx *c, uint32_t now_ms)
     }
     plat_unlock();
     return go;
-}
-
-/* One ladder step after a frame outcome. Caller holds the lock. A STOP (quiet) is acted on by the next stream_pump. */
-static void ladder_note(StreamCtx *st, struct CmdCtx *c, uint32_t now)
-{
-    LadderIn in;
-    LadderAct act;
-    in.now_ms = now;
-    in.enc_ms = st->enc_ms;
-    in.send_ms = st->send_ms;
-    in.queue = st->drops;
-    in.quiet = c->link.quiet_on;
-    st->lad = ladder_step(&st->tune, &st->req, st->lad, &in, &act);
-    if (act == LADDER_DOWN || act == LADDER_UP) {
-        st->drops = 0u; /* the queue count is per step; a good send also clears it (below) */
-    }
 }
 
 /* The outcome of an encode that failed, under the lock (B2). Returns the code to stop with, or 0. */

@@ -1,8 +1,26 @@
 diff --git a/sysmodules/rosalina/source/sock_util.c b/sysmodules/rosalina/source/sock_util.c
-index c68ea11..2769576 100644
+index c68ea11..4babdc2 100644
 --- a/sysmodules/rosalina/source/sock_util.c
 +++ b/sysmodules/rosalina/source/sock_util.c
-@@ -218,7 +218,7 @@ void server_run(struct sock_server *serv)
+@@ -195,11 +195,16 @@ void server_run(struct sock_server *serv)
+                 svcSleepThread(1000000000ULL);
+         }
+ 
+-        int pollres = socPoll(fds, serv->nfds, 50);
++        // Rosalina-MCP: soc:U is one session shared with the link, and a poll that waits inside it holds every other socket
++        // call off for that long: poll without waiting, and sleep outside the session when nothing came (or the poll failed)
++        int pollres = socPoll(fds, serv->nfds, 0);
+ 
+         if(server_should_exit(serv) || pollres < -10000)
+             goto abort_connections;
+ 
++        if(pollres <= 0)
++            svcSleepThread(10 * 1000 * 1000LL);
++
+         for(nfds_t i = 0; pollres > 0 && i < serv->nfds; i++)
+         {
+             struct sock_ctx *curr_ctx = serv->ctx_ptrs[i];
+@@ -218,7 +223,7 @@ void server_run(struct sock_server *serv)
                      if(server_should_exit(serv))
                          goto abort_connections;
  

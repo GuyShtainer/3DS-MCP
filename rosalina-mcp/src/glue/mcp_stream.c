@@ -123,7 +123,8 @@ void McpEnc_ThreadMain(void)
             }
             else if (stream_want_frame(c, plat_now_ms()))
             {
-                (void)stream_encode(c);
+                if (stream_encode(c) == 0)
+                    McpNet_Wake(); /* a finished frame goes out now, not at the end of mcp_net's wait */
                 worked = 1;
             }
         }
