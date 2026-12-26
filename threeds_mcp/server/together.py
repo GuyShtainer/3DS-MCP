@@ -183,8 +183,9 @@ async def run_together(dispatcher: Dispatcher, kwargs: Mapping[str, Any], tool_u
     try:
         for lane in lanes:
             status = await lane.slot.gate.console.guard.status()
-            if status.reachable:
-                joint.person_stops[lane.slot.console_id] = status.person_stops
+            if not status.reachable:  # without the count a stop key in the guard window could not end the lists later
+                return refused(Reason.GUARD_UNREACHABLE, f"the guard of {lane.slot.console_id} did not answer (nothing was sent)")
+            joint.person_stops[lane.slot.console_id] = status.person_stops
         with anyio.move_on_after(BOUND_S) as scope:
             async with anyio.create_task_group() as tasks:
                 for lane in lanes:
