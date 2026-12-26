@@ -122,6 +122,9 @@ def _counters(app: FakeApp, t: float) -> bytes:
     if app.minor >= 2 and app.ovr_seen:  # K9b's ABI 1.2 group 7: the override state the helper publishes once cmds 6 to 9 ran
         present |= 1 << 7
         struct.pack_into("<IIIIII", c, 0x4F8, app.ovr_mask, (2 if app.ovr_playing else 0) | (0x40 if app.lid_sleep else 0), 0, 0, 0, 0)
+    if app.sound_tap:
+        present |= 1 << 9
+        struct.pack_into("<IIIIII", c, 0x548, 1, 0, 0, 0, 0, 0)
     if present:
         struct.pack_into("<I", c, 0x440, present)
     c[0x340:0x346] = b"render"
@@ -191,6 +194,8 @@ class FakeApp:
         self.commands: list[tuple[int, int, bytes]] = []  # (cmd, arg, field bytes) of every cmd 5 to 9 the app acted on
         self.dumps: dict[int, Callable[[int], bytes]] = {}  # K9c: cmd 10 / 11 -> the dump payload for arg
         self.screen_slots = False
+        self.sound_tap = False  # ABI 1.4: the counters carry the sound group and cmd 13 starts a capture (``on_sound``)
+        self.on_sound: Callable[[int, int], None] | None = None  # (session, seq) of an accepted cmd 13 with seconds > 0
         self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False
         self.sense_status, self.lid_sleep = 0, False  # ABI 1.5: cmd 14's status word, and whether a closed lid with sleep is in force  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
@@ -412,6 +417,11 @@ class FakeApp:
                     self.ovr_mask, self.ovr_playing, self.lid_sleep = 0, False, False
                 elif cmd == 8:
                     self.ovr_playing = True
+        elif cmd == 13 and self.sound_tap:  # ABI 1.4: the sound tap (status, rate, channels, pad, chunk frames, keep, start tick)
+            self.commands.append((cmd, arg, b""))
+            if arg & 0xFFFF and self.on_sound is not None:
+                self.on_sound(cand.session, cand.seq)
+            payload = struct.pack("<IIHHIIQ", 0, 16364, 1, 0, 32728, 16, 0)
         elif cmd == 14:  # ABI 1.5: lid, sleep and headset
             self.commands.append((cmd, arg, b""))
             self.ovr_seen = True

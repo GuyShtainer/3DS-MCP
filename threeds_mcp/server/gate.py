@@ -157,6 +157,18 @@ class ArmOutcome:
 
 
 @dataclass(frozen=True)
+class MenuProof:
+    """What one ``ARM`` of input said about the Rosalina menu (the console refuses ``ARM`` with BUSY while the menu is open, also
+    when input is already on). ``kind``: ``closed`` (the console itself answered started or already on), ``open_or_busy``,
+    ``unproven`` (no ARM capability, no answer, an answer settled from STATUS, any other answer) or ``unknown`` (the outcome
+    could not be proven: the gate latches). ``started``: ``closed`` only, this ARM started input."""
+
+    kind: str
+    text: str = ""
+    started: bool = False
+
+
+@dataclass(frozen=True)
 class Look:
     """One look at the console: the running title (0: none, None: the build does not say) and, when a picture was asked for and
     is whole, the pixels by "top" and "bottom"."""
@@ -179,6 +191,8 @@ class ArmService(Protocol):
     async def arm_debugger(self, session: GateSession) -> ArmOutcome: ...
 
     async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome: ...
+
+    async def prove_menu_closed(self, session: GateSession) -> MenuProof: ...
 
     async def delete_setting(self, session: GateSession) -> str | None: ...
 
@@ -539,7 +553,9 @@ class GateSession:
 
         ``origin`` (``macro`` / ``a_probe`` / ``tool``) tells the context tracker whose input this is: while the
         Rosalina menu is deferred ``admit`` refuses what PLAN 3.1 does not allow, before any packet. Inside a call
-        that already played, that refusal is classed UNKNOWN + latch by ``_classified`` (input was already sent)."""
+        that already played, that refusal is classed UNKNOWN + latch by ``_classified`` (input was already sent).
+        A ``tool`` play under a deferred menu first asks the link for a proof that the menu is closed (``MenuProof``);
+        the proof covers this one play, and the menu is deferred again when it is over."""
         try:
             steps = validate_script(script)
         except ScriptError as exc:
@@ -558,7 +574,52 @@ class GateSession:
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
-        self._gate.console.context.admit(names, origin)  # Refused(MENU_UNPROVEN) before any packet
+        proof = await self._prove_menu(names, origin, lease_required_s)
+        try:
+            return await self._admit_and_send(steps, names, origin, place, listed is not None, proof)
+        finally:
+            if proof is not None and proof.kind == "closed":
+                self._drop_menu_proof()
+
+    async def _prove_menu(self, names: Sequence[str], origin: Origin, lease_required_s: float | None) -> MenuProof | None:
+        """For a ``tool`` input under a deferred menu on the link route: ask for the proof, and on ``closed`` settle the menu.
+        None when nothing is asked. Raises ``Unknown`` (the ARM's outcome is unproven) or ``Refused`` (the ARM itself started
+        input, so a health check is owed and nothing is sent in this call)."""
+        context, arm_link = self._gate.console.context, self._gate.arm_link
+        if origin != "tool" or not names or arm_link is None or context.menu().state != "deferred":
+            return None
+        if await self.is_unattended():  # with nobody at the guard a deferred menu stays refused, as before, until the owner says otherwise
+            return None
+        proof = await arm_link.prove_menu_closed(self)
+        if proof.kind == "unknown":
+            raise Unknown(Reason.LINK_UNSETTLED, f"ARM of input could not be proven: {proof.text}")
+        if proof.kind != "closed":
+            return proof
+        if proof.started:
+            link = self._gate.link
+            link.owe(proof.text)
+            if self.spec.name not in HEALTH_TOOLS:
+                raise Refused(Reason.HEALTH_DUE, f"{link.due}; nothing was sent; run n3ds_screenshot first, then ask again")
+        await self.recheck(lease_required_s)  # the ARM took time of its own: the lease may be over (as after check 7's ARM)
+        context.settle_menu("arm")
+        return proof
+
+    def _drop_menu_proof(self) -> None:
+        """An ARM proof speaks for one play only: that input, or a hand, may open the menu afterwards."""
+        context = self._gate.console.context
+        menu = context.menu()
+        if menu.state == "closed" and menu.reason == "arm":  # a latch during the play has already deferred with its own reason
+            context.defer("the last proof of a closed menu covered one input only")
+
+    async def _admit_and_send(
+        self, steps: Sequence[Step], names: Sequence[str], origin: Origin, place: str | None, listed: bool, proof: MenuProof | None
+    ) -> PlayOutcome:
+        try:
+            self._gate.console.context.admit(names, origin)  # Refused(MENU_UNPROVEN) before any packet
+        except Refused as exc:
+            if proof is None:
+                raise
+            raise Refused(exc.reason, f"{exc.text}. No proof from the link: {proof.text}") from exc
         self._gate.console.context.note_input(names, origin)
         was_played, was_settled = self.played, self.settled
         self.played = True
@@ -566,7 +627,7 @@ class GateSession:
         self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
         if place is not None:  # noted before the send: a call cut in the middle of its script still has it
             self.call.places.append(place)
-        if listed is not None:  # the real guard client names the console; a protocol-2 guard ignores the id
+        if listed:  # the real guard client names the console; a protocol-2 guard ignores the id
             outcome = await self._gate.console.guard.play(steps, console_id=self._gate.console_id)
         else:
             outcome = await self._gate.console.guard.play(steps)
