@@ -1,7 +1,9 @@
 """The guard over a real Unix socket and loopback UDP, with a real 60 Hz ticker thread."""
 
+import inspect
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -119,6 +121,13 @@ def test_there_is_no_grant_operation(live):
         assert reply["ok"] is False and "unknown op" in reply["error"]
     assert live.engine.lease_remaining() is None
     assert raw_request(live.server.path, b"not json\n")["ok"] is False
+
+
+def test_the_socket_operations_are_exactly_these():
+    """The whole set, from the source (GUARD-APP-PLAN row 11): the guard app gives the socket no new power."""
+    source = inspect.getsource(GuardServer._dispatch_checked)
+    assert set(re.findall(r'op == "(\w+)"', source)) == {"status", "abort", "play", "hello", "confirm", "latch"}
+    assert source.count("op ==") == 6 and "op in " not in source
 
 
 def test_client_disconnect_mid_script_aborts_and_ends_neutral(live, udp_receiver):
