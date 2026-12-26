@@ -9,7 +9,7 @@ not yet tried on the console · **planned** = not built yet. Details live in the
 - List installed titles (`n3ds_title_list`): **HW OK** 2026-12-18
 - Install a .cia over the link (`n3ds_title_install`): a new title **HW OK** 2026-12-26 (once);
   over a copy FBI had installed **HW FAIL** 2026-12-18 (NOT_OWNED); over a title the link owns: **HW FAIL** 2026-12-26, the console
-  crashed before the replace began (cause open, item 359)
+  crashed before the replace began (item 359); the replace itself is untested
 - Remove a title (`n3ds_title_delete`): built
 - Update our own module over the link (`3ds-mcp rosalina update`, then A on the MCP page + reboot): **HW OK** 2026-12-18 (5 installs; stage only at HOME, a console restart drops a staged update: fix built)
 - Smaller module build (FIT-1, frees memory): **HW OK** 2026-12-18 (10 min idle no drop, link restarts OK, screenshots ~21% faster)
