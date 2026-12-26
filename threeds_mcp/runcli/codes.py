@@ -18,6 +18,9 @@ class Verdict(enum.Enum):
     NOT_RUN = "NOT_RUN"
 
 
+UNACCEPTED_TEXT = "manifest not accepted"
+
+
 @dataclass(frozen=True)
 class Outcome:
     """One recipe's result. ``label`` and ``run_public`` are the only names that may reach an output file;
@@ -40,3 +43,4 @@ class Outcome:
     skipped: tuple[str, ...] = ()
     diff: Mapping[str, Any] | None = None
     detail: str = ""
+    unaccepted: bool = False  # emulator only: the run used a manifest nobody accepted

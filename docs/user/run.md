@@ -16,7 +16,7 @@ that load cleanly match; an empty glob, a wrong name or a name found in two plac
 
 | Mode | What it does | Needs |
 |---|---|---|
-| `--emulator` | Runs each recipe on the headless emulator, one after another. | An accepted manifest for the app, and the emulator build (`MCP_EMU_BUILD`). No console, no guard, no machine lock. |
+| `--emulator` | Runs each recipe on the headless emulator, one after another. | The app's manifest, and the emulator build (`MCP_EMU_BUILD`). A manifest nobody accepted in the guard window is enough here, because nothing reaches a console; the result then says "manifest not accepted". No console, no guard, no machine lock. |
 | `--report RUN...` | Reads run folders that are already finished (made by the `n3ds_recipe_*` tools) and writes the reports. `--console ID` reads that console's runs folder; without it, `n1`'s. | Nothing: no guard, no socket, no console. Works inside Claude Code too. |
 | `--hardware` | Runs each recipe on the console, one after another, in its own binding: it asks the guard for `g` only, for at most 120 min (`--bind-wait S`, at most 900, is how long it waits for you to press it). `--console ID` picks the console when several are set up (with one set up, whatever its id, you can leave it out); `--take-over` lets it bind over another client's lease. A terminal only, never inside Claude Code. Never bind a `3ds-mcp run` you did not start. | The guard window running, a console that is set up with its calibration accepted, and nobody else holding it. |
 

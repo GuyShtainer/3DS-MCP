@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from threeds_mcp.runcli.codes import Outcome, Verdict
+from threeds_mcp.runcli.codes import UNACCEPTED_TEXT, Outcome, Verdict
 from threeds_mcp.runcli.scrub import Scrub
 
 MODES = ("emulator", "hardware", "report")
@@ -59,6 +59,8 @@ def write_markdown(
     lines.append("")
     if mode == "emulator":
         lines += ["Not judged: timing (the emulator does not model the console's speed).", ""]
+    if any(o.unaccepted for o in clean):
+        lines += [f"{UNACCEPTED_TEXT.capitalize()}: {', '.join(_cell(o.label) for o in clean if o.unaccepted)}", ""]
     if catalog:
         lines += [f"Catalog: {scrub.text(catalog, known=False)}", ""]
     lines.append(PRIVATE_LINE)
@@ -93,7 +95,8 @@ def _testcase(outcome: Outcome, mode: str) -> ET.Element:
     props = ET.SubElement(case, "properties")
     diff = ",".join(f"{k}={v}" for k, v in sorted((outcome.diff or {}).items()))
     fields = {"mode": mode, "verdict": verdict.value, "reason": outcome.reason, "step": str(outcome.step),
-              "detail": outcome.detail, "build": outcome.build, "run": outcome.run_public, "diff": diff}  # fmt: skip
+              "detail": outcome.detail, "build": outcome.build, "run": outcome.run_public, "diff": diff,
+              **({"manifest": UNACCEPTED_TEXT} if outcome.unaccepted else {})}  # fmt: skip
     for name, value in fields.items():
         ET.SubElement(props, "property", {"name": name, "value": value})
     return case

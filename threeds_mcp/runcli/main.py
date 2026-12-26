@@ -31,7 +31,7 @@ from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 from threeds_mcp.config import ONE_CONSOLE_ID, ConfigError, console_state_dir, resolve_host, state_dir, validate_console_id
-from threeds_mcp.runcli.codes import Outcome, Verdict
+from threeds_mcp.runcli.codes import UNACCEPTED_TEXT, Outcome, Verdict
 from threeds_mcp.runcli.exitcode import exit_code
 from threeds_mcp.runcli.scrub import REASON_CODES, REPO_SOURCE, Scrub
 
@@ -515,7 +515,7 @@ def _list(args: argparse.Namespace, deps: RunDeps, root: Path, environ: Mapping[
     from threeds_mcp.runcli.lease import batch_need_s  # noqa: PLC0415
 
     selected = _select(loader, args.targets)
-    resolve = deps.resolve or _default_resolve(loader, root, environ)
+    resolve = deps.resolve or _default_resolve(loader, root, environ, args.emulator)
     print(CATALOG_TEXT)
     plans = []
     for item in selected:
@@ -531,11 +531,13 @@ def _list(args: argparse.Namespace, deps: RunDeps, root: Path, environ: Mapping[
     return 0
 
 
-def _default_resolve(loader: Any, root: Path, environ: Mapping[str, str]) -> Callable[[str, Mapping[str, str]], Any]:
+def _default_resolve(loader: Any, root: Path, environ: Mapping[str, str], emulator: bool) -> Callable[[str, Mapping[str, str]], Any]:
+    """The planner of ``--list``. Only with ``--emulator`` does a manifest nobody accepted count, as in the run itself."""
     from threeds_mcp.manifests.registry import ManifestRegistry, default_recipes_dir  # noqa: PLC0415
-    from threeds_mcp.runcli.emuplan import CliEmuBinding  # noqa: PLC0415
+    from threeds_mcp.runcli.emuplan import CliEmuBinding, EmulatorManifests  # noqa: PLC0415
 
-    binding = CliEmuBinding(manifests=ManifestRegistry(state_dir(), recipes_dir=default_recipes_dir()), loader=lambda: loader,
+    registry = ManifestRegistry(state_dir(), recipes_dir=default_recipes_dir())
+    binding = CliEmuBinding(manifests=EmulatorManifests(registry) if emulator else registry, loader=lambda: loader,
                             runs_root=lambda: root, environ=environ, noise=lambda: None, workdir=lambda: root / "_jobs")  # fmt: skip
     return binding.resolve
 
@@ -544,7 +546,7 @@ def _index_doc(outcomes: Sequence[Outcome], shas: Mapping[str, str], mode: str, 
     """The batch index's shape in memory, for ``compare`` (the file is written once, with the final exit code)."""
     return {"batch_id": batch_id, "mode": mode, "recipes": [
         {"key": o.key, "sha256": shas.get(o.key, ""), "source": o.source, "run": o.run_private, "verdict": o.verdict.value,
-         "reason": o.reason, "skipped": list(o.skipped)} for o in outcomes]}  # fmt: skip
+         "reason": o.reason, "skipped": list(o.skipped), "unaccepted": o.unaccepted} for o in outcomes]}  # fmt: skip
 
 
 def _compare(root: Path, tally: _Tally, mode: str, batch_id: str, base: dict[str, Any], shas: Mapping[str, str]) -> str:
@@ -650,6 +652,8 @@ def _summary(scrub: Scrub, outcomes: Sequence[Outcome], mode: str, batch_id: str
             parts.append(f"step {clean.step}")
         if clean.run_public:
             parts.append(f"run {clean.run_public}")
+        if clean.unaccepted:
+            parts.append(UNACCEPTED_TEXT)
         print("  ".join(p for p in parts if p))
     print("counts: " + ", ".join(f"{v.value} {sum(1 for o in outcomes if o.verdict is v)}" for v in Verdict))
     if baseline_line:

@@ -55,7 +55,7 @@ def _not_run(item: Selected, cause: str, *, reason: str = "", step: int = -1, bu
                    cause=cause, build=build, run_private=run, run_public=run if item.entry.source == "repo" else "")  # fmt: skip
 
 
-def _judged(item: Selected, run: EmuRun, folder: Path, local_n: int, build: str, seconds: float) -> Outcome:
+def _judged(item: Selected, run: EmuRun, folder: Path, local_n: int, build: str, seconds: float, unaccepted: bool = False) -> Outcome:
     """The outcome of a run that reached its end. An ``emulator_unavailable`` step record outranks the run's verdict (M-5)."""
     unknown = next((r for r in run.records if r.cls is ResultClass.UNKNOWN), None)  # M1: a step that cannot tell is never a skip
     key, repo = f"{item.entry.app}/{item.entry.name}", item.entry.source == "repo"
@@ -65,10 +65,10 @@ def _judged(item: Selected, run: EmuRun, folder: Path, local_n: int, build: str,
     gone = next((r for r in run.records if r.reason is Reason.EMULATOR_UNAVAILABLE), None)
     if gone is not None and unknown is None:  # an UNKNOWN step outranks everything (M1)
         return Outcome(key, item.label, item.entry.source, Verdict.NOT_RUN, reason=Reason.EMULATOR_UNAVAILABLE.value, step=gone.index,
-                       cause="emulator", seconds=seconds, run_public=public, run_private=folder.name, build=build, skipped=run.skipped)  # fmt: skip
+                       cause="emulator", seconds=seconds, run_public=public, run_private=folder.name, build=build, skipped=run.skipped, unaccepted=unaccepted)  # fmt: skip
     code = bad.reason.value if bad is not None and bad.reason is not None else ""  # a Reason code, never the harness's own text
     return Outcome(key, item.label, item.entry.source, verdict, reason=code, step=-1 if bad is None else bad.index,
-                   seconds=seconds, run_public=public, run_private=folder.name, build=build, skipped=run.skipped)  # fmt: skip
+                   seconds=seconds, run_public=public, run_private=folder.name, build=build, skipped=run.skipped, unaccepted=unaccepted)  # fmt: skip
 
 
 async def _run_one(plan: Plan, folder: Path, probe: Harness, factory: HarnessFactory, host: str, args: Mapping[str, str],
@@ -92,7 +92,7 @@ async def _run_one(plan: Plan, folder: Path, probe: Harness, factory: HarnessFac
 
 async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Mapping[str, str], root: Path, build_id: str,
                  host: str, factory: HarnessFactory, stop_on_fail: bool, clock: Callable[[], float],
-                 monotonic: Callable[[], float], outcomes: list[Outcome]) -> list[Outcome]:  # fmt: skip
+                 monotonic: Callable[[], float], outcomes: list[Outcome], unaccepted: Callable[[str], bool]) -> list[Outcome]:  # fmt: skip
     local_n = 0
     stopped = ""
     for item, plan in zip(selected, plans, strict=True):
@@ -117,7 +117,7 @@ async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Ma
         local_n += item.entry.source != "repo"
         began = monotonic()
         run = await _run_one(plan, folder, probe, factory, host, dict(inputs), recipe, build_id)
-        outcome = _judged(item, run, folder, local_n, build_id, monotonic() - began)
+        outcome = _judged(item, run, folder, local_n, build_id, monotonic() - began, unaccepted(plan.manifest_name))
         outcomes.append(outcome)
         if outcome.cause == "emulator":
             stopped = "emulator"  # even with --allow-unproven: the batch is over
@@ -126,17 +126,19 @@ async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Ma
     return outcomes
 
 
-def _default_seams(selected: Sequence[Selected], root: Path, environ: Mapping[str, str]) -> tuple[Resolve, HarnessFactory]:
-    """The real planner (accepted manifests, scratch catalog) and the real harness factory, built only when no seam is given."""
+def _default_seams(selected: Sequence[Selected], root: Path, environ: Mapping[str, str]) -> tuple[Resolve, HarnessFactory, Callable[[str], bool]]:  # fmt: skip
+    """The real planner (scratch catalog; a manifest nobody accepted counts here), the real harness factory, and whether an app's
+    manifest is such a one. Built only when no seam is given."""
     from threeds_mcp.manifests.registry import ManifestRegistry, default_recipes_dir  # noqa: PLC0415
     from threeds_mcp.recipes.loader import RecipeLoader  # noqa: PLC0415
-    from threeds_mcp.runcli.emuplan import CliEmuBinding  # noqa: PLC0415
+    from threeds_mcp.runcli.emuplan import CliEmuBinding, EmulatorManifests  # noqa: PLC0415
 
     state = state_dir()
     loader = RecipeLoader(default_recipes_dir(), state)
-    binding = CliEmuBinding(manifests=ManifestRegistry(state, recipes_dir=default_recipes_dir()), loader=lambda: loader,
+    manifests = EmulatorManifests(ManifestRegistry(state, recipes_dir=default_recipes_dir()))
+    binding = CliEmuBinding(manifests=manifests, loader=lambda: loader,
                             runs_root=lambda: root, environ=environ, noise=lambda: None, workdir=lambda: root / "_jobs")  # fmt: skip
-    return binding.resolve, binding.harness_factory(environ)
+    return binding.resolve, binding.harness_factory(environ), manifests.unaccepted
 
 
 def run_emulator_cli(
@@ -175,8 +177,10 @@ def run_emulator_cli(
         host = emu_host(environ)
     except ValueError:
         return all_not_run("host")
+    unaccepted: Callable[[str], bool] = lambda _app: False
     if resolve is None or factory is None:
-        real_resolve, real_factory = _default_seams(selected, root, environ)
+        real_resolve, real_factory, real_unaccepted = _default_seams(selected, root, environ)
+        unaccepted = real_unaccepted if resolve is None else unaccepted
         resolve, factory = resolve or real_resolve, factory or real_factory
     plans: list[Plan] = []
     refusals: dict[str, str] = {}
@@ -192,7 +196,7 @@ def run_emulator_cli(
     try:
         with heavy_lock(lock_dir if lock_dir is not None else state_dir(), LOCK_NAME, also_busy=busy):
             return anyio.run(_batch, selected, plans, inputs, root, build_id, host, factory, stop_on_fail, clock, monotonic,
-                             partial if partial is not None else [])
+                             partial if partial is not None else [], unaccepted)
     except Refused as exc:
         return all_not_run("busy", exc.reason.value)
 

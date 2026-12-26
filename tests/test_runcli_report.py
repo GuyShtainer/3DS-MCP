@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -79,3 +80,16 @@ def test_the_markdown_has_header_rows_and_the_fixed_lines(tmp_path: Path) -> Non
     assert "Run folders are private; open them with n3ds_run_diff." in text
     write_markdown(path, _outcomes(), _scrub(), mode="hardware", batch_id="B2", exit_code=0)
     assert "Not judged" not in path.read_text(encoding="utf-8")
+
+
+def test_a_manifest_nobody_accepted_is_named_in_both_reports_and_only_for_its_own_recipe(tmp_path: Path) -> None:
+    first, *rest = _outcomes()
+    outcomes = [replace(first, unaccepted=True), *rest]
+    write_junit(tmp_path / "o.xml", outcomes, _scrub(), mode="emulator")
+    write_markdown(tmp_path / "o.md", outcomes, _scrub(), mode="emulator", batch_id="b1", exit_code=0)
+    cases = ET.parse(tmp_path / "o.xml").getroot().findall("testcase")
+    named = [[p.get("value") for p in c.findall("properties/property") if p.get("name") == "manifest"] for c in cases]
+    assert named == [["manifest not accepted"], [], [], [], []]
+    assert "Manifest not accepted: app/a\n" in (tmp_path / "o.md").read_text()
+    write_markdown(tmp_path / "plain.md", _outcomes(), _scrub(), mode="emulator", batch_id="b1", exit_code=0)
+    assert "not accepted" not in (tmp_path / "plain.md").read_text()

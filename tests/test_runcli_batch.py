@@ -47,7 +47,7 @@ def test_the_index_is_private_and_reads_back(tmp_path: Path) -> None:
     doc = index.read(batch_id)
     assert doc["mode"] == "emulator" and doc["exit_code"] == 0 and doc["build_id"] == "b1"
     assert doc["recipes"] == [{"key": "testapp/look", "sha256": "aa", "source": "repo", "run": "r1", "verdict": "PASS",
-                               "reason": "", "skipped": ["s1"]}]
+                               "reason": "", "skipped": ["s1"], "unaccepted": False}]
     assert index.ids() == [batch_id]
     with pytest.raises(BatchError):
         index.write(batch_id, "emulator", [], exit_code=0, recipe_sha={})  # never overwrites

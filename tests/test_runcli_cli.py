@@ -406,6 +406,28 @@ def test_list_prints_labels_and_needs_without_a_mode_a_run_or_an_index(world: Se
     assert world.calls == [] and not world.root.exists()
 
 
+def test_a_list_plans_with_a_manifest_nobody_accepted_only_for_the_emulator(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    from threeds_mcp.config import state_dir  # noqa: PLC0415
+    from threeds_mcp.manifests.registry import default_recipes_dir  # noqa: PLC0415
+    from threeds_mcp.recipes.loader import RecipeLoader  # noqa: PLC0415
+
+    world.deps = replace(world.deps, resolve=None, loader=lambda: RecipeLoader(default_recipes_dir(), state_dir()))
+    world.go(["testapp/look", "--list"])
+    assert "recipe_mismatch" in outputs(capsys)
+    world.go(["testapp/look", "--list", "--emulator"])
+    text = outputs(capsys)
+    assert "testapp/look" in text and "recipe_mismatch" not in text
+
+
+def test_the_screen_and_the_index_say_which_run_used_a_manifest_nobody_accepted(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    inner = world.deps.emulator
+    world.deps = replace(world.deps, emulator=lambda *a, **k: [replace(o, unaccepted=True) for o in inner(*a, **k)])
+    world.go(["testapp/look", "--emulator"])
+    assert "manifest not accepted" in outputs(capsys)
+    docs = [json.loads(p.read_text()) for p in (world.root / "_batches").glob("*/batch.json")]
+    assert [r["unaccepted"] for d in docs for r in d["recipes"]] == [True]
+
+
 # ---- baseline and --fail-on-diff --------------------------------------------------------------------------------------
 
 def test_a_baseline_is_checked_before_anything_runs(world: Setup) -> None:
