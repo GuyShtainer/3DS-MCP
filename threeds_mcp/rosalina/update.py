@@ -2,8 +2,9 @@
 
 Human-only (never an agent tool). The console stores the file as ``rosalina.cxi.new``, reads it back from its SD card and
 checks it, and renames nothing: a person presses A on the console's MCP page to use it from the next boot, or X to discard
-it. This command prints the same eight hex digits the page shows (the first four bytes of the SHA-256) so the person can
-see that the page offers the file just sent. Exit code: 0 staged and offered, 1 the console did not stage it or the outcome is unknown,
+it. An `o` id (an Old console) is refused before anything is read or sent, and the `old` set is refused for every other id
+(`install.self_update_problem`, `install.set_family_problem`). This command prints the same eight hex digits the page shows
+(the first four bytes of the SHA-256) so the person can see that the page offers the file just sent. Exit code: 0 staged and offered, 1 the console did not stage it or the outcome is unknown,
 2 a local problem (nothing was sent). The key is never printed.
 """
 
@@ -44,6 +45,11 @@ def run_update(
     state folder and id (``--console``); None is today's single state folder and ``n1``. The console's machine lock is taken for the
     whole run and nothing is sent at a set latch or a console held elsewhere (exit 2). A caller that already holds the lock passes it as
     ``held_lock``: a second lock in the same process would refuse its own caller."""
+    cid = console_id or ONE_CONSOLE_ID
+    by_card = install.self_update_problem(cid)
+    if by_card:
+        print(f"3ds-mcp rosalina update: {by_card}; nothing was sent.", file=err)
+        return 2
     if target is None:
         print("3ds-mcp rosalina update: no link key is stored; pair first (`3ds-mcp pair`), or use `rosalina install`.", file=err)
         return 2
@@ -51,6 +57,10 @@ def run_update(
         build = install.load_build(build_dir or install.DEFAULT_BUILD_DIR, False, set_name)
     except install.InstallError as exc:
         print(f"3ds-mcp rosalina update: {exc}; nothing was sent.", file=err)
+        return 2
+    wrong = install.set_family_problem(cid, install.manifest_set(build.manifest or {}))
+    if wrong:
+        print(f"3ds-mcp rosalina update: {wrong}; nothing was sent.", file=err)
         return 2
     short = build.sha256[:8]
     number = build.build_number  # from MANIFEST-release.json; the console only shows it (the SHA binds the file)
