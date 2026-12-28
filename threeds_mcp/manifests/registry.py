@@ -36,7 +36,7 @@ from threeds_mcp.server.results import Reason, Refused
 
 MAX_FILES_PER_DIR = 64
 ACCEPT_TOOL = "n3ds_manifest_accept"
-NOT_BOUND_REASON = "bind this server in the guard window first (n3ds_status shows its code)"
+NOT_BOUND_REASON = "let this server in at the guard first (n3ds_status shows its code)"
 DECLINED_REASON = "you declined this version of the manifest; change the manifest to be asked again"
 CHANGED_REASON = "the manifest changed while you were asked; accept again to review the new version"
 
@@ -269,7 +269,7 @@ class ManifestRegistry:
                 return AcceptReply(False, NOT_BOUND_REASON, guard_code=_bind_code(session_or_guard))
             self._reasks.note_unanswered(key, self._clock())
             return AcceptOutcome(
-                False, f"no answer in the guard window ({answer.reason or 'none'}): not a no; ask again in {int(REASK_GAP_S)} s"
+                False, f"no answer at the guard ({answer.reason or 'none'}): not a no; ask again in {int(REASK_GAP_S)} s"
             )
         try:
             self._store.record(entry.model)  # the digest that was SHOWN, whatever the file says now

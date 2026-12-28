@@ -55,7 +55,7 @@ APP_PREFIX = "app:"
 ARole = Literal["intended", "inert", "none"]
 MenuState = Literal["closed", "deferred"]
 TEMPLATE_MAX_AGE_S = 30.0  # a template mark older than this no longer admits an A-probe
-SettleEffect = Literal["get", "launch", "close", "frame", "guard"]
+SettleEffect = Literal["get", "launch", "close", "frame", "guard", "arm"]
 
 # PLAN 4.1 "A here is": intended = the step's own A, inert = A does nothing there (A24), none = no A is ever sent.
 # An app:<manifest> context is "none" (a macro there while deferred is refused; the census can widen this later).
@@ -286,7 +286,8 @@ class ContextTracker:
     def settle_menu(self, effect: SettleEffect, *, launched_here: bool = False) -> bool:
         """Settle a deferred menu. ``get`` / ``launch`` / ``close`` need the last input to be a lone A from an
         A-probe that saw no BMP, with nothing sent since; ``frame`` settles unless this server launched that process
-        while the menu was deferred and ``vrun_under_menu_pauses`` is off; ``guard`` always settles. False leaves it deferred."""
+        while the menu was deferred and ``vrun_under_menu_pauses`` is off; ``guard`` always settles, and so does ``arm`` (the
+        console's own answer to an ARM; the gate defers again after one play, so the launch memory is kept). False leaves it deferred."""
         if self._menu.state == "closed":
             return True
         if effect in ("get", "launch", "close"):
@@ -302,10 +303,11 @@ class ContextTracker:
                 was_deferred = self._proc_deferred if self._proc_launched else True  # unrecorded launch: deferred now
                 if was_deferred and not self._frame_ok():
                     return False
-        elif effect != "guard":
+        elif effect not in ("guard", "arm"):
             raise ValueError(f"unknown settle effect {effect!r}")
         self._menu = MenuStatus("closed", self._mono(), effect)
-        self._proc_launched = self._proc_deferred = False  # a successful settle ends the memory
+        if effect != "arm":
+            self._proc_launched = self._proc_deferred = False  # a successful settle ends the memory
         return True
 
     def admit(self, buttons: Sequence[str], origin: Origin = "tool") -> None:

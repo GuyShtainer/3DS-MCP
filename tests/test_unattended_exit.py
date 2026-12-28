@@ -34,7 +34,7 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-async def _refuse(console):
+async def _refuse(console, console_id):
     return False
 
 

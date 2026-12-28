@@ -120,6 +120,7 @@ RADIO_END_MAX = 9  # byte 130: 0 none, 1 timer, 2 hand, 3 page, 4 not confirmed,
 STATUS_LEN = STATUS_MIN_LEN  # the length of the base part (``cmd.h`` CMD_STATUS_LEN)
 DELETE_SETTINGS = ("off", "own", "any")  # byte 109: 0, 1, 2
 LOW_MEMORY_TEXT = "low memory (an applet may be open)"
+MEMORY_UNREAD = 0xFFFFFFFF  # STATUS bytes 34 to 45 before the module's first reading (PROTOCOL.md 8.1); an older module sends 0
 _U8, _U16, _U32, _U64 = 0xFF, 0xFFFF, 0xFFFFFFFF, 2**64 - 1
 
 
@@ -654,6 +655,11 @@ def pack_burst_arg(screen: int, half: bool, count: int) -> int:
     return screen | (int(half) << 2) | (count << 8)
 
 
+def memory_shown(value: int) -> int | str:
+    """A free-memory figure of STATUS for a reader: ``unknown`` until the module has read it."""
+    return "unknown" if value == MEMORY_UNREAD else value
+
+
 @dataclass(frozen=True)
 class Status:
     """The STATUS reply: 72 bytes or more, PROTOCOL.md 8.1."""
@@ -1002,6 +1008,7 @@ APP_REFUSE_HOME = 0x4504  # v3.9: the POLICY detail of every APP_CLOSE of a buil
 APP_MEDIA_SD = 1
 APP_MODE_LAUNCH = 0  # launch through NS
 APP_MODE_WAIT = 1  # wait for a launch by someone else
+APP_MODE_FRONT = 2  # store HOME's note for the title and restart once (capability bit 18)
 APP_FLAG_CATCH = 1
 APP_WAIT_MIN_MS = 1000
 APP_WAIT_MAX_MS = 30000
@@ -1015,12 +1022,14 @@ def is_application_title(title_id: int) -> bool:
 
 def encode_app_launch(op_id: bytes, title_id: int, *, mode: int, catch: bool, wait_ms: int, ns_flags: int = 0, media: int = APP_MEDIA_SD) -> bytes:
     """APP_LAUNCH (control, 36 bytes): op id, ``u64`` title id, ``u8`` media (1 = SD), ``u8`` mode (0 NS launch, 1 wait for a
-    launch by someone else), ``u8`` flags (bit 0 catch), ``u8`` 0, ``u32`` NS launch flags (mode 0 only), ``u16`` wait_ms, ``u16`` 0.
+    launch by someone else, 2 restart into the title: no catch, no NS flags), ``u8`` flags (bit 0 catch), ``u8`` 0, ``u32`` NS launch flags (mode 0 only), ``u16`` wait_ms, ``u16`` 0.
     A value the console would refuse as ``TOO_BIG`` or ``BAD_FRAME`` is a ``FrameError`` here, so nothing is sent."""
     if not is_application_title(title_id):
         raise FrameError("APP_LAUNCH takes the id of an SD application (high word 00040000)")
-    if mode not in (APP_MODE_LAUNCH, APP_MODE_WAIT):
-        raise FrameError("APP_LAUNCH mode is 0 (launch) or 1 (wait for a launch)")
+    if mode not in (APP_MODE_LAUNCH, APP_MODE_WAIT, APP_MODE_FRONT):
+        raise FrameError("APP_LAUNCH mode is 0 (launch), 1 (wait for a launch) or 2 (restart into the title)")
+    if mode == APP_MODE_FRONT and (catch or ns_flags != 0):
+        raise FrameError("APP_LAUNCH mode 2 takes no catch and no NS launch flags")
     if not APP_WAIT_MIN_MS <= wait_ms <= APP_WAIT_MAX_MS:
         raise FrameError(f"APP_LAUNCH wait_ms is {APP_WAIT_MIN_MS} to {APP_WAIT_MAX_MS}")
     if not 0 <= ns_flags <= _U32:

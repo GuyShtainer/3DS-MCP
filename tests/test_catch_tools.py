@@ -79,6 +79,7 @@ async def test_log_lines_and_arguments(isolated_env, tmp_path) -> None:
         await anyio.sleep(0.2)
         result = await specs["n3ds_catch_log"](None, "all", 50, 0)
         assert not result.is_error and "catch: 0MCPTEST running since" in result.text
+        assert "; last heard from the console " in result.text.splitlines()[0] + result.text.splitlines()[1]  # as-built m7: an age, not a present fact
         check_no_raw_bytes(result.text)
         for bad in (("nope", 10, 0), ("all", 0, 0), ("all", 5000, 0), ("all", 5, -1)):
             with pytest.raises(Refused) as caught:

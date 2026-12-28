@@ -25,6 +25,7 @@ from threeds_mcp.gdb.policy import normalise
 from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
 from threeds_mcp.gdb.proof import G_FRAME_GAP_S, RESUME_PROOF_LIMIT_S, frame_frozen_reason
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.server import presence
 from threeds_mcp.server.deadlines import ToolBudget, read_budget
 from threeds_mcp.server.facade import ClockSample, Console, Manifest
 from threeds_mcp.server.gate import GateSession
@@ -470,7 +471,10 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
     # ---- the catch tools (KIT-PLAN K1-B) ----------------------------------------------------------------------------
     def log_body(live: Any, kind: str, tail: int, since: int) -> tuple[str, list[str]]:
         rows = live.log.lines(kind, tail, since)
-        head = [live.status_line()]
+        line = live.status_line()
+        if live.ended is None:  # the state is what was last heard, not a question asked now
+            line += f"; last heard from the console {presence.age_words(live.heard_age_s())} ago"
+        head = [line]
         summary = live.last_summary
         if summary:
             head.append(f"last stop: {summary.get('kind')} signal {summary.get('signal')} thread {summary.get('thread')} pc {summary.get('pc', 0):#x}")
@@ -515,7 +519,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
     async def n3ds_hang_check(session: GateSession, seconds: int = 10, source: str = "auto") -> ToolResult:
         """Is the caught app hung? Watches it for `seconds` (2 to 120): the probe's frame counter (and the helper's GPU-hang marker) when the app
-        has a probe, else two screenshots compared by what changed on screen (source: auto, shots, stream, probe). Moving: answers "alive". Not moving:
+        has a probe, else two screenshots compared by what changed on screen (source: auto, shots, stream, probe). Moving: answers "alive" (also "asleep by override" while n3ds_probe_override holds the app's lid closed with sleep). Not moving:
         interrupts the app, reads every thread's registers and stack, answers "hung" with each thread's pc and symbolized backtrace (a frame's
         [guessed], [fp] or [lr] mark says how the unwinder found it), saves the full report in the run folder, and lets the app continue. It never kills
         the app. Needs a live catch run (n3ds_launch catch=true or n3ds_catch_attach); a catch that is already stopped on a fault is read with n3ds_catch_log."""

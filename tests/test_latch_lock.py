@@ -20,6 +20,7 @@ from tests.test_unattended_gate import FREE, harness
 from tests.test_unattended_lock import ON, armed, keeper_rig
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.config import state_dir
+from threeds_mcp.guardapp import words
 from threeds_mcp.link import client as link
 from threeds_mcp.server import gate as gate_module
 from threeds_mcp.server import groupfiles
@@ -33,8 +34,8 @@ from threeds_mcp.server.wiring import Wiring
 from tests.fakes.guard import FakeGuard
 
 pytestmark = pytest.mark.anyio
-KEEPER_WORDS = "open 3ds-mcp guard, look at the console, press c"
-WINDOW_WORDS = "clear it with c in the guard window"
+KEEPER_WORDS = "look at the console, then unlock in the guard app, or open 3ds-mcp guard and press c"
+WINDOW_WORDS = words.UNLOCK
 
 
 @pytest.fixture

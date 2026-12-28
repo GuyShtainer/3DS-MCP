@@ -130,6 +130,39 @@ async def test_a_bound_start_returns_plans_and_the_runner_identity(world):
     assert world.guard.closes == 1 and not got.slot.gate.lock.held
 
 
+async def test_with_the_guard_app_the_runner_says_what_to_click(world, monkeypatch):
+    """Red when a runner tells a person to press a key while the guard that answers is the app."""
+    from threeds_mcp import guard
+    from threeds_mcp.guardapp import words
+
+    monkeypatch.setattr(guard, "current_front", lambda _path=None: words.APP)
+
+    began: list[float] = []
+
+    def on_sleep(clock: FakeClock) -> None:
+        began.append(clock.monotonic())
+        if clock.monotonic() - began[0] > 40:
+            world.guard.bind()
+            world.guard.grant(30)
+
+    got = await world.start(clock=FakeClock(on_sleep), wait_s=60.0)
+    try:
+        told = [line for line in world.said if "bind code" in line or "still waiting" in line]
+        assert len(told) >= 2 and all('click "Allow 2 hours"' in line and "press" not in line for line in told), told
+    finally:
+        await got.close()
+
+
+async def test_the_start_plans_each_recipe_with_its_own_inputs(world):
+    got = await start_hardware(world.picked("testapp/look", "testapp/smoke"), {"cia": "a.cia", "build_id": "0123456789ab+kit"}, console=None,
+                               take_over=False, bind_wait_s=10.0, environ={}, isatty=lambda fd: True, guard=world.guard,
+                               clock=play_guy(world.guard, 100), say=world.said.append)  # fmt: skip
+    try:
+        assert len(got.plans) == 2
+    finally:
+        await got.close()
+
+
 async def test_runner_identity_is_named_and_fresh():
     a, b = runner_identity(), runner_identity()
     assert a.name == "3ds-mcp run" and a.code.isalpha() and a.code.isupper() and len(a.code) == 4 and a.pid == os.getpid()

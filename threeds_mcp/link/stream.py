@@ -40,6 +40,7 @@ from threeds_mcp.link.client import (
     settle_console_error,
 )
 from threeds_mcp.link.convert import upright
+from threeds_mcp.link.livefiles import LiveFiles
 from threeds_mcp.screens.image import Pixels
 
 RING_FRAMES = 120  # PLAN 5.6
@@ -213,6 +214,7 @@ class StreamSession:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._client: LinkClient | None = None
+        self.live_files: LiveFiles | None = None  # set by the hub before start: the screens window's files (mcp-358)
         self.counts = {"real": 0, "same": 0}
 
     # ---- state ---------------------------------------------------------------------------------------------
@@ -335,6 +337,8 @@ class StreamSession:
                 with self._cond:
                     self._take(record)
                     self._cond.notify_all()
+                if self.live_files is not None:
+                    self.live_files.put(record)  # hands the bytes over; the disk work is on another thread
                 if record.kind == "stopped":
                     client.close()
                     return
@@ -355,6 +359,9 @@ class StreamSession:
         except Exception as exc:  # noqa: BLE001 - a thread must never die silently with the state left "running"
             client.close()
             self._end("lost", f"the receiver failed: {type(exc).__name__}: {exc}")
+        finally:
+            if self.live_files is not None:
+                self.live_files.close()  # the stream ended, however it ended
 
     def _take(self, record: StreamRecord) -> None:
         self._ring.append(record)

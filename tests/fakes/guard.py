@@ -34,6 +34,7 @@ class FakeGuard:
         self.latch_reason: str | None = None
         self.plays: list[list[Step]] = []   # probe_fakes: `plays`
         self.aborts = 0                     # probe_fakes: `aborts`
+        self.person_stops = 0               # the e, n and q keys pressed in the guard window
         self.hellos: list[tuple[int, str, str]] = []
         self.hello_binds = True             # does a hello bind this client?
         self.hello_count = 0                # the accepted hellos, as AsyncGuard counts them (``hellos`` lists every try)
@@ -57,7 +58,8 @@ class FakeGuard:
         if not self.reachable:
             return GuardStatus(reachable=False, error="guard unreachable")
         return GuardStatus(True, self.protocol, self.bound, self.lease_s, self.latch_reason, self.playing,
-                           mode=self.mode, policy=self.policy, refused=self.refused, parks=self.parks)  # fmt: skip
+                           mode=self.mode, policy=self.policy, refused=self.refused, parks=self.parks,
+                           person_stops=self.person_stops)  # fmt: skip
 
     async def hello(self, *, pid: int, name: str, code: str) -> bool:
         self.log.append("hello")

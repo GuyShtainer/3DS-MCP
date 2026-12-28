@@ -90,6 +90,10 @@ void mcpprobe_gpu_guard_end(void);
    (0 to 100 percent as 0.0 to 1.0) when the server set one, libctru's value otherwise. */
 float mcpprobe_get_3d_slider(void);
 
+/* ABI 1.5: osIsHeadsetConnected is a static inline too, so an app that wants its headphones overridable calls this instead:
+   the overridden state when the server set one (cmd 14, needs MCPPROBE_SENSES 1), libctru's otherwise. */
+bool mcpprobe_get_headset(void);
+
 /* ---- ABI 1.3, the frame hash ring and the touch log (KIT-PLAN 2.K9c). Opt-in: a call you do not make leaves its slot empty. ---- */
 /* Hash (CRC-32) a buffer the app made on the CPU into slot 0 to 3 for this frame, before mcpprobe_frame_end: a screen the app draws
    in software, or the state it draws from. The _gpu form marks a slot as made by the GPU (not compared by K13). */

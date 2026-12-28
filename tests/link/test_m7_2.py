@@ -332,14 +332,16 @@ async def test_replace_any_of_a_foreign_title_asks_the_human_and_the_agent_canno
     t.rig.guard.confirm_answer = True
     yes = await t.text("n3ds_title_install", path=path, app="app2", replace="any")
     assert yes.startswith("OK"), yes
+    assert "the next update needs 'delete any' on the console's MCP page again" in yes, yes  # GAPS T6
     assert t.ops().list().value.find(OTHER).version == 1
-    # the tool has no argument through which the agent could say yes
+    # the tool has no argument through which the agent could say yes (apps_closed is no yes: it counts only when the console
+    # cannot say whether an app is open, tests/test_install_app_open.py)
     import inspect
 
     from threeds_mcp.install.link_tools import build_link_title_tools as build
 
     spec = next(s for s in build(t.runner, SimpleNamespace(), manifest_of=manifest_of) if s.name == "n3ds_title_install")
-    assert list(inspect.signature(spec.fn).parameters) == ["session", "path", "app", "replace"]
+    assert list(inspect.signature(spec.fn).parameters) == ["session", "path", "app", "replace", "apps_closed"]
 
 
 async def test_no_guard_answer_is_refused_and_nothing_is_sent(trig):

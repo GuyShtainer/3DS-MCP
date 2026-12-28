@@ -261,6 +261,18 @@ def _detach(client, gdb_pid: int) -> str:
         return f"none: {error!r}"
 
 
+def _release_running(r: Row, client, gdb_pid: int) -> None:
+    """Let a caught app that was continued go: stop it, ``D;<pid>`` (a socket closed without it leaves the app held by the debugger), then
+    close (review minor 11: an open BASE+3 client would give the next try BUSY 0x4402)."""
+    try:
+        client.interrupt()
+        client.recv_stop_reply()
+    except Exception as error:  # noqa: BLE001 - recorded; the D is tried all the same
+        r.probe.note("stop_error", repr(error))
+    r.probe.note("detach_reply", _detach(client, gdb_pid))
+    client.close()
+
+
 def finish(probe: c.Probe, passed: bool | None, line: str) -> None:
     probe.note("pass", passed)
     probe.note("pass_line", line)
@@ -443,7 +455,7 @@ def row_r4(r: Row) -> None:
             moves = r.g_frame_moves(client)
             r.probe.note("pm_flags_read_back", result.value.pm_flags)
         finally:
-            client.close()  # review minor 11: an open BASE+3 client would give the next try BUSY 0x4402
+            _release_running(r, client, result.value.pid + GDB_PID_OFFSET)
         foreground = r.probe.yes(f"NS flags {flags:#x}: is the app in the FOREGROUND (SHOT or by eye)?")
         closed = r.close_by_hand("close")   # LF-CLOSE-FIX2 K: asked for only after the debugger client has let go (HOME's Close with a client on the port is a different case)
         if not closed:

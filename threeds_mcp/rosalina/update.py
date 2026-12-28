@@ -2,8 +2,9 @@
 
 Human-only (never an agent tool). The console stores the file as ``rosalina.cxi.new``, reads it back from its SD card and
 checks it, and renames nothing: a person presses A on the console's MCP page to use it from the next boot, or X to discard
-it. This command prints the same eight hex digits the page shows (the first four bytes of the SHA-256) so the person can
-see that the page offers the file just sent. Exit code: 0 staged and offered, 1 the console did not stage it or the outcome is unknown,
+it. An `o` id (an Old console) is refused before anything is read or sent, and the `old` set is refused for every other id
+(`install.self_update_problem`, `install.set_family_problem`). This command prints the same eight hex digits the page shows
+(the first four bytes of the SHA-256) so the person can see that the page offers the file just sent. Exit code: 0 staged and offered, 1 the console did not stage it or the outcome is unknown,
 2 a local problem (nothing was sent). The key is never printed.
 """
 
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp.config import ONE_CONSOLE_ID, state_dir
+from threeds_mcp.guardapp import words
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
@@ -44,6 +46,11 @@ def run_update(
     state folder and id (``--console``); None is today's single state folder and ``n1``. The console's machine lock is taken for the
     whole run and nothing is sent at a set latch or a console held elsewhere (exit 2). A caller that already holds the lock passes it as
     ``held_lock``: a second lock in the same process would refuse its own caller."""
+    cid = console_id or ONE_CONSOLE_ID
+    by_card = install.self_update_problem(cid)
+    if by_card:
+        print(f"3ds-mcp rosalina update: {by_card}; nothing was sent.", file=err)
+        return 2
     if target is None:
         print("3ds-mcp rosalina update: no link key is stored; pair first (`3ds-mcp pair`), or use `rosalina install`.", file=err)
         return 2
@@ -51,6 +58,10 @@ def run_update(
         build = install.load_build(build_dir or install.DEFAULT_BUILD_DIR, False, set_name)
     except install.InstallError as exc:
         print(f"3ds-mcp rosalina update: {exc}; nothing was sent.", file=err)
+        return 2
+    wrong = install.set_family_problem(cid, install.manifest_set(build.manifest or {}))
+    if wrong:
+        print(f"3ds-mcp rosalina update: {wrong}; nothing was sent.", file=err)
         return 2
     short = build.sha256[:8]
     number = build.build_number  # from MANIFEST-release.json; the console only shows it (the SHA binds the file)
@@ -142,7 +153,7 @@ def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
         with signals_held():
             latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
-        latched = "the server is latched: clear it with c in the guard window after the check."
+        latched = f"the server is latched: after the check, {words.UNLOCK}."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
     with contextlib.suppress(OSError):  # a closed Terminal: the latch is already written

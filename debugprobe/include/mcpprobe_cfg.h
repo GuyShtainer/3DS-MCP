@@ -46,10 +46,22 @@
 #define MCPPROBE_GPU_HANG_MS 500 /* a guarded GPU call that has not returned in this long counts as a hang */
 #endif
 #ifndef MCPPROBE_MEM_EVERY
-#define MCPPROBE_MEM_EVERY 30 /* the memory reads (three svcGetSystemInfo and one mallinfo) run every this many frame ends */
+#define MCPPROBE_MEM_EVERY 30 /* the heap reads (linear, VRAM, mallinfo) run every this many frame ends; the three region reads do not */
 #endif
 #ifndef MCPPROBE_STDOUT
 #define MCPPROBE_STDOUT 1 /* 1: mcpprobe_init sends stdout and stderr to the debugger (svcOutputDebugString, lines of 256 bytes at most) */
+#endif
+/* ABI 1.5 (lid, sleep and headset as the app sees them; cmd 14). */
+#ifndef MCPPROBE_SENSES
+#define MCPPROBE_SENSES 0 /* 1 = ctr/mcpprobe_sense_ctr.c compiles its wraps (the app's LDFLAGS then need the four --wrap flags named at its head); 0 = none, cmd 14 answers "unsupported" */
+#endif
+/* ABI 1.6 (a file as the app's microphone; cmd 15). */
+#ifndef MCPPROBE_MIC_FEED_BYTES
+#define MCPPROBE_MIC_FEED_BYTES 0 /* static bytes for the fed file, its header and one more (131072 holds 4 s); above 0, ctr/mcpprobe_feed_ctr.c compiles its wraps (the app's LDFLAGS then need the seven --wrap flags named at its head); 0 = none, cmd 15 answers "unsupported" */
+#endif
+/* ABI 1.7 (a picture as the app's camera; cmd 15). */
+#ifndef MCPPROBE_CAM_FEED_BYTES
+#define MCPPROBE_CAM_FEED_BYTES 0 /* static bytes for the fed picture's file and one more (192064 in the test app); above 0, ctr/mcpprobe_feed_ctr.c compiles its wraps (the app's LDFLAGS then need the ten --wrap flags named at its head); 0 = none, cmd 15 answers "unsupported" for it */
 #endif
 /* ABI 1.2 (helper v2 overrides and replay, KIT-PLAN 2.K9b). */
 #ifndef MCPPROBE_OVERRIDE
@@ -87,6 +99,15 @@
 
 #if MCPPROBE_IDLE != 0 && MCPPROBE_IDLE != 1
 #error "MCPPROBE_IDLE must be 0 or 1"
+#endif
+#if MCPPROBE_SENSES != 0 && MCPPROBE_SENSES != 1
+#error "MCPPROBE_SENSES must be 0 or 1"
+#endif
+#if MCPPROBE_CAM_FEED_BYTES != 0 && (MCPPROBE_CAM_FEED_BYTES < 192033 || MCPPROBE_CAM_FEED_BYTES > 1048576)
+#error "MCPPROBE_CAM_FEED_BYTES is 0 or at least 192033 (one 400x240 RGB565 frame, its header and one byte)"
+#endif
+#if MCPPROBE_MIC_FEED_BYTES != 0 && (MCPPROBE_MIC_FEED_BYTES < 64 || MCPPROBE_MIC_FEED_BYTES > 1048576)
+#error "MCPPROBE_MIC_FEED_BYTES must be 0 or 64 to 1048576"
 #endif
 #if MCPPROBE_OVERRIDE != 0 && MCPPROBE_OVERRIDE != 1
 #error "MCPPROBE_OVERRIDE must be 0 or 1"

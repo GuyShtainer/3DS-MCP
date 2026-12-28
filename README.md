@@ -127,6 +127,10 @@ The same by command:
 prints the commands that install it; [docs/user/unattended-policy.example.toml](docs/user/unattended-policy.example.toml)
 is an example. Install it yourself: an agent never does.
 
+`on` makes a login item of macOS that starts the keeper again after each login. Run `3ds-mcp unattended off` before you
+delete or move this folder. If the folder is already gone, take the login item away by hand:
+`launchctl bootout gui/$(id -u)/org.threeds-mcp.keeper; rm ~/Library/LaunchAgents/org.threeds-mcp.keeper.plist`
+
 ## Each time the console boots
 
 Luma keeps neither service on across a reboot, so after every boot (about 30 s, at the console):

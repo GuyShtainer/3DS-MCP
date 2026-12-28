@@ -9,7 +9,7 @@ never replaces (``plat_fs_rename`` returns EXISTS before it calls ``FSUSER_Renam
 ``<name>.tmp`` with the link's ordinary write and are then renamed onto the final name. A rename that finds the name taken
 lost a race: a request is FAILED ``probe_write_race`` (never a silent overwrite), a marker is ``ProbeNameTaken`` (the same
 marker name is the same request CRC, so the marker the transport wanted exists). Only the names of PLAN 3.2/3.3 (``req-*.bin``,
-``scr-*.bin`` (an input script, up to ``PUT_NEW_SCRIPT_MAX_BYTES``) and ``go-*`` for writes, ``rsp-*.bin`` and ``boot.txt`` for reads) in the caller's own probe folder pass; the generic file tools still
+``scr-*.bin`` (an input script, up to ``PUT_NEW_SCRIPT_MAX_BYTES``), ``mic-*.bin``, ``cam-*.bin`` and ``go-*`` for writes, ``rsp-*.bin`` and ``boot.txt`` for reads) in the caller's own probe folder pass; the generic file tools still
 may only STAT there.
 """
 
@@ -25,7 +25,7 @@ import anyio.to_thread
 
 from threeds_mcp.files.asklog import AskEntry
 from threeds_mcp.files.policy import PROBE_ROOT, in_probe_tree, wall_allows
-from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, ask_proof_entry, probe_delete_kind, probe_delete_route_ok, probe_seq_of, sha1
+from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_LIMITS, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, ask_proof_entry, probe_delete_kind, probe_delete_route_ok, probe_seq_of, sha1
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link import frames
@@ -339,6 +339,12 @@ class LinkProbeFiles:
         raise AssertionError("unreachable")  # noqa: EM101
 
     # ---- put_new ---------------------------------------------------------------------------------------
+    async def put_new_room(self, kind: str) -> int:
+        """``SdFiles.put_new_room`` of the route the next ``put_new`` takes: the link has no half-cap rule."""
+        if await self._on_link():
+            return PUT_NEW_LIMITS.get(kind, PUT_NEW_MAX_BYTES)
+        return int(await self.fallback.put_new_room(kind))
+
     async def put_new(
         self, path: str, data: bytes, *, time_cap_s: float, session: int, seq: int, proc8: str,
         on_sent: Callable[[], None] | None = None,
@@ -346,8 +352,8 @@ class LinkProbeFiles:
         """Create a request (``req-``) or marker (``go-``) file that does not exist yet, over the link (see the module text).
         ``on_sent`` runs immediately before the rename packet goes out (from a worker thread; it only sets a flag)."""
         canon = self._canon(path)
-        kind = self._name(canon, ("req", "go", "scr"), proc8=proc8, session=session, seq=seq)
-        biggest = PUT_NEW_SCRIPT_MAX_BYTES if kind == "scr" else PUT_NEW_MAX_BYTES
+        kind = self._name(canon, ("req", "go", "scr", "mic", "cam"), proc8=proc8, session=session, seq=seq)
+        biggest = PUT_NEW_LIMITS.get(kind, PUT_NEW_MAX_BYTES)
         if not data or len(data) > biggest:
             raise Refused(Reason.BAD_ARGUMENT, f"put_new takes 1 to {biggest} bytes, got {len(data)}")
         if not await self._on_link():
@@ -488,7 +494,7 @@ class LinkProbeFiles:
         if entry is None or not probe_delete_route_ok(kind, entry["route"]):
             raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put or asked line in this run (or its transcript cannot be trusted)")
         final = _console_path(canon)
-        tmp = final + TMP_SUFFIX if kind == "scr" else ""  # a ``rec-`` is written in place by the app: no ``.tmp``
+        tmp = final + TMP_SUFFIX if kind != "rec" else ""  # a ``rec-`` is written in place by the app: no ``.tmp``
         if not (wall_allows("delete", final) and (not tmp or wall_allows("delete", tmp))):
             raise Refused(Reason.PATH_POLICY, f"the console's wall does not allow deleting {canon}")
         cap = max(0.0, min(cap_s, PROBE_DELETE_CAP_S) - (time.monotonic() - started))  # the transcript refresh above is part of the cap (A4-2)

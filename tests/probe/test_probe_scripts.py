@@ -367,10 +367,11 @@ def test_p08_close_stage_touches_twice_and_records_the_point(env):
 
 
 def test_scripts_write_only_under_the_state_dir(env, tmp_path):
+    import pathlib
+    before = {p: p.stat().st_mtime_ns for p in pathlib.Path(".").glob("*.json")}   # a checkout with a built app holds its record
     p06_camera.main(env.argv(), env.deps())
     assert list(env.run_dir.iterdir())
-    import pathlib
-    assert not any(pathlib.Path(".").glob("*.json"))
+    assert {p: p.stat().st_mtime_ns for p in pathlib.Path(".").glob("*.json")} == before
 
 
 def test_p08_needs_a_cleared_census(env):

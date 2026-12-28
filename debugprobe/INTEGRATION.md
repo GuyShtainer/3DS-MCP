@@ -125,8 +125,9 @@ something fills it.
 - **Clock, steps, self-tests**: `mcpprobe_set_clock(mode, l2_on, core2_claimed)` after the app sets its speed (libctru has no
   getter, so this is the app's own record), `mcpprobe_step("name")` at a stage change, `mcpprobe_selftest(i, ok)`.
 - **Memory**: read automatically by the probe thread (never the render thread: `mallinfo` takes the malloc lock) once at the
-  start and then every `MCPPROBE_MEM_EVERY` (30) frame ends counted by `mcpprobe_frame_end` (region free, linear, VRAM, heap
-  high water).
+  start and then every `MCPPROBE_MEM_EVERY` (30) frame ends counted by `mcpprobe_frame_end` (linear, VRAM, heap high water).
+  The three regions' free bytes are read once at the start and then only for a `state` request: the kernel walks its free
+  lists for them without a lock, and reading them on a period crashed a console.
 - **Sound** (opt in): call `mcpprobe_ndsp_queue(chn, &wavebuf)` in place of `ndspChnWaveBufAdd`; `mcpprobe_ndsp_peak(samples,
   n)` with a block of PCM16 gives the peak level. A buffer is "late" when it is queued onto a channel that had run dry,
   and "dry" is counted once per gap, from the buffers' status at each frame end. Only a **streaming** channel counts (one that
@@ -153,6 +154,11 @@ call to a libctru function goes to the probe's `__wrap_<name>`, which answers fr
   HIDUSER_GetSoundVolume CFGU_GetSystemLanguage CFGU_SecureInfoGetRegion osGetTime time`, each as `-Wl,--wrap=<name>` in
   `LDFLAGS` (the test app's Makefile shows it). `hidScanInput` is wrapped too: the script and the recording advance by one
   frame at each call.
+- **Lid, sleep and headset** (ABI 1.5, cmd 14; off by default): build with `-DMCPPROBE_SENSES=1` and add four more flags in the
+  same `LDFLAGS` line: `-Wl,--wrap=PTMU_GetShellState -Wl,--wrap=aptHook -Wl,--wrap=aptUnhook -Wl,--wrap=aptMainLoop`. An app
+  that already wraps `aptMainLoop` itself has to chain the two. An app that wants the headset overridable calls
+  `mcpprobe_get_headset()` instead of the inline `osIsHeadsetConnected()`. With the switch 0 nothing changes in the link line and
+  cmd 14 answers "unsupported". The console itself never sleeps: only the app is told (limits: `ABI.md`).
 - **3D slider** (`osGet3DSliderState`) is `static inline` in libctru and cannot be wrapped. An app that wants it overridden
   calls `mcpprobe_get_3d_slider()` instead (it returns the real value when none is set).
 - **Not overridden**: values the app reads straight from the HID shared memory or from a service the list above does not
@@ -199,6 +205,47 @@ MCPPROBE build that links the helper's `ctr/` files and uses ndsp.
   the pointer first) or calls `mcpprobe_snd_attach()` right after `ndspInit`. A release build must wrap the call in `MCPPROBE(...)`.
 - **Settings** (`mcpprobe_cfg.h`): `MCPPROBE_SND`, `MCPPROBE_SND_RING_FRAMES` (a multiple of 160), `MCPPROBE_SND_KEEP`, `MCPPROBE_SND_DRAIN_MS`.
 - **Threads.** The drain thread runs at the probe thread's priority and core; it never takes a lock and makes no FS call.
+
+## 5e. The microphone's file (ABI 1.6)
+
+`n3ds_probe_override` with `mic_file` gives the app a sound of the Mac as its microphone (ABI.md, "The microphone's file").
+
+- **Turn it on** (MCPPROBE builds only): `-DMCPPROBE_MIC_FEED_BYTES=131072` in `CFLAGS`, and on the `LDFLAGS` line all seven of
+  `-Wl,--wrap=micInit -Wl,--wrap=micExit -Wl,--wrap=MICU_StartSampling -Wl,--wrap=MICU_StopSampling -Wl,--wrap=MICU_IsSampling
+  -Wl,--wrap=MICU_AdjustSampling -Wl,--wrap=micGetLastSampleOffset`. With the switch at 0 (the default) the helper defines none of
+  them and needs no `__real_` symbol.
+- **What it costs.** `MCPPROBE_MIC_FEED_BYTES` of static memory (131072 holds 4 s), nothing on the heap. An unarmed app's
+  microphone calls go straight to libctru. While armed, one copy per frame end of the samples that are due.
+- **System call.** The feed flushes the app's buffer with `svcFlushProcessDataCache`: an installed `.cia` must list `FlushProcessDataCache: 84`
+  in its RSF's `SystemCallAccess`, or the kernel stops the app at the first fed sample.
+- **What it needs.** `micInit` through the wrap (that is where the app's buffer is learned) and frame ends
+  (`mcpprobe_frame_end`) or calls of `micGetLastSampleOffset`: the pump runs there, on the app's threads.
+- **The microphone event is not signalled by the feed.** An app that waits on `MICU_GetEventHandle` hears nothing.
+- **The room.** While armed the real capture is stopped; `override_clear` or the probe's exit starts it again if the app was
+  sampling. No recording of the room is made or kept.
+- **Time.** The probe thread reads the whole file in one call; for that time it answers nothing (`op_us_max` in the header shows
+  the longest). `mcpprobe_exit` waits 1.25 s for that thread.
+
+## 5f. The camera's picture (ABI 1.7)
+
+`n3ds_probe_override` with `camera_file` gives the app a picture of the Mac as its outer camera (ABI.md, "The microphone's and the camera's file").
+
+- **Turn it on** (MCPPROBE builds only): `-DMCPPROBE_CAM_FEED_BYTES=192064` in `CFLAGS`, and on the `LDFLAGS` line all twelve of
+  `-Wl,--wrap=camInit -Wl,--wrap=camExit -Wl,--wrap=CAMU_StartCapture -Wl,--wrap=CAMU_StopCapture -Wl,--wrap=CAMU_IsBusy -Wl,--wrap=CAMU_ClearBuffer
+  -Wl,--wrap=CAMU_SetReceiving -Wl,--wrap=CAMU_IsFinishedReceiving -Wl,--wrap=CAMU_SetOutputFormat -Wl,--wrap=CAMU_SetSize
+  -Wl,--wrap=CAMU_SetDetailSize -Wl,--wrap=CAMU_Activate`. With the switch at 0 (the default) the helper defines none of them
+  and needs no `__real_` symbol.
+- **What it costs.** `MCPPROBE_CAM_FEED_BYTES` of static memory, nothing on the heap, no thread. An unarmed app's camera calls
+  go straight to libctru. While armed, one 192,000-byte copy per `CAMU_SetReceiving`, on the app's thread.
+- **System calls.** An installed `.cia` must list these in its RSF's `SystemCallAccess`, or the kernel stops the app at the first
+  fed frame: `CreateTimer: 26`, `SetTimer: 27`, `FlushProcessDataCache: 84`. (`CloseHandle`, which the app already needs for a real
+  frame, closes the timer.)
+- **What the app must do.** Set 400x240 and RGB565 through `CAMU_SetSize` (or `CAMU_SetDetailSize`) and `CAMU_SetOutputFormat`,
+  activate one outer camera, and receive one port at a time. Anything else stays the real camera's.
+- **Room for the upload.** The picture needs about 188 KiB in one upload: the link route takes it, the stock file route does not
+  under the default limit, and the server refuses there before it sends anything.
+- **Time.** The probe thread reads the whole file in one call; for that time it answers nothing (`op_us_max` in the header shows
+  the longest). `mcpprobe_exit` waits 1.25 s for that thread.
 
 ## 6. Things to know
 

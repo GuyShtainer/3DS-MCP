@@ -20,6 +20,7 @@ Written by lane "probes" (G0 2026-11-18, M1s-2). The Opus review starts here.
 | Probe thread handle | `McpProbe_Start` | closed at the next `McpProbe_Start` before the new create | |
 | Server thread handle | `server_start` | `server_reap`: closed when the thread ended (wait result 0), then `g_server_up` is cleared so `server_start` can start it again (G0 rev3) | a still-running thread is left alone |
 | `miniSocInit` reference (`g_soc_ref`) | `net_up` | `net_down` (once), called by the server thread when it ends, and by `server_start` if the thread could not be created | `net-levers` calls `net_up` and does not take a second reference (the flag) |
+| `cdc:CHK` session of `loudness` and `route` (`SsCtx.cdc`, set h1b-setsense) | `ss_open_codec` (`srvGetServiceHandle`, blocking policy set true for the call, Rosalina's default) | `ss_close` (`svcCloseHandle`), after the plan and also when the originals could not be read | the probe's own session, never libctru's shared one; a failed open leaves 0 and writes nothing |
 
 ## Allocations (memory maps)
 
@@ -54,3 +55,5 @@ Written by lane "probes" (G0 2026-11-18, M1s-2). The Opus review starts here.
 | `MyThread_Create` (receiver) | `nl_spawn_recv`: a failure frees nothing (slot unchanged), the run reports `NL_ERR_SLOT` |
 | `svcWaitSynchronization` (receiver join) | `nl_join_recv`: only 0 frees the slot |
 | `svcWaitSynchronization` (server reap) | `server_reap`: only 0 ends the thread |
+| `srvGetServiceHandle("cdc:CHK")` | `ss_open_codec`: logged (`open res=`), a failure ends the probe |
+| `cdc:CHK` ReadRegisters2 / WriteRegisters2 (`svcSendSyncRequest` and the reply's code) | `ss_cdc` returns the first failure; `ss_read` counts it (`calls failed=`), `ss_write` logs it (`call res=`); a failed original read writes nothing, a failed write ends the phases and the restore still runs (`sense_hold_run`) |

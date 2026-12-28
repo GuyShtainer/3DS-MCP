@@ -81,7 +81,7 @@ class BatchIndex:
             "build_id": build_id, "baseline": baseline,
             "recipes": [
                 {"key": o.key, "sha256": recipe_sha.get(o.key, ""), "source": o.source, "run": o.run_private,
-                 "verdict": o.verdict.value, "reason": o.reason, "skipped": list(o.skipped)}
+                 "verdict": o.verdict.value, "reason": o.reason, "skipped": list(o.skipped), "unaccepted": o.unaccepted}
                 for o in outcomes
             ],
         }  # fmt: skip

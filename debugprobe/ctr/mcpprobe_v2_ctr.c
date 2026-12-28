@@ -288,15 +288,24 @@ void mcpprobe_v2_ctr_frame_end(void)
 	}
 }
 
+/* svcGetSystemInfo walks the region's free list without the lock the allocator holds: read over and over it crashed a
+   console. The core calls this at the first memory sample and for a state request, never on a period. */
+void mcpprobe_v2_ctr_regions(uint32_t out[3])
+{
+	out[0] = osGetMemRegionFree(MEMREGION_APPLICATION);
+	out[1] = osGetMemRegionFree(MEMREGION_SYSTEM);
+	out[2] = osGetMemRegionFree(MEMREGION_BASE);
+}
+
 /* the probe thread, once per loop: a hang is also noticed when no idle thread runs, and the memory is read here, off the render
-   thread, because mallinfo takes the malloc lock (S5). It is due every MCPPROBE_MEM_EVERY frame ends, and once at the start. */
+   thread, because mallinfo takes the malloc lock (S5). It is due every MCPPROBE_MEM_EVERY frame ends, and once at the start.
+   The three region readings are not on that period (mcpprobe_v2_ctr_regions). */
 void mcpprobe_v2_ctr_watch(void)
 {
 	mcpprobe_core *c = core();
 	(void)mcpprobe_v2_gpu_watch(c, svcGetSystemTick(), MCPPROBE_GPU_HANG_MS);
 	if (mcpprobe_v2_mem_due(c, MCPPROBE_MEM_EVERY)) {
 		struct mallinfo mi = mallinfo();
-		mcpprobe_v2_mem(c, osGetMemRegionFree(MEMREGION_APPLICATION), osGetMemRegionFree(MEMREGION_SYSTEM),
-		                osGetMemRegionFree(MEMREGION_BASE), linearSpaceFree(), vramSpaceFree(), (uint32_t)mi.uordblks);
+		mcpprobe_v2_mem(c, linearSpaceFree(), vramSpaceFree(), (uint32_t)mi.uordblks);
 	}
 }

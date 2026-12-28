@@ -33,6 +33,8 @@ _Static_assert(__atomic_always_lock_free(8, 0), "64-bit atomics must be inline (
 #define MP_AND(p, m)   __atomic_fetch_and((p), (m), __ATOMIC_RELAXED)
 #define MP_LD_ACQ(p)   __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define MP_ST_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+/* Stores v when *p is *old, and says so; else *old becomes what *p is. */
+#define MP_CAS(p, old, v) __atomic_compare_exchange_n((p), (old), (v), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
 
 /* True while now is before deadline, with 32-bit wrap-around (about 49 days). */
 static inline int mcpprobe_before(uint32_t now, uint32_t deadline)

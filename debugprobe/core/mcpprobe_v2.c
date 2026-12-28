@@ -107,17 +107,30 @@ void mcpprobe_v2_idle_present(mcpprobe_core *c)
 
 /* ---- memory ---- */
 
-void mcpprobe_v2_mem(mcpprobe_core *c, uint32_t app_free, uint32_t sys_free, uint32_t base_free, uint32_t linear_free,
-                     uint32_t vram_free, uint32_t heap_used)
+void mcpprobe_v2_mem_ask(mcpprobe_core *c)
+{
+	mcpprobe_counters_v2 *v;
+	uint32_t r[3] = { 0, 0, 0 };
+	if (!c->ok || c->p.mem_regions == NULL) {
+		return;
+	}
+	v = v2(c);
+	c->p.mem_regions(r);
+	MP_ST(&v->mem_free[0], r[0]);
+	MP_ST(&v->mem_free[1], r[1]);
+	MP_ST(&v->mem_free[2], r[2]);
+}
+
+void mcpprobe_v2_mem(mcpprobe_core *c, uint32_t linear_free, uint32_t vram_free, uint32_t heap_used)
 {
 	mcpprobe_counters_v2 *v;
 	if (!c->ok) {
 		return;
 	}
 	v = v2(c);
-	MP_ST(&v->mem_free[0], app_free);
-	MP_ST(&v->mem_free[1], sys_free);
-	MP_ST(&v->mem_free[2], base_free);
+	if ((MP_LD(&v->v2_present) & MCPPROBE_V2_G_MEM) == 0u) {
+		mcpprobe_v2_mem_ask(c); /* the one reading that nobody asked for */
+	}
 	MP_ST(&v->linear_free, linear_free);
 	MP_ST(&v->vram_free, vram_free);
 	mcpprobe_i_max32(&v->heap_high_water, heap_used);

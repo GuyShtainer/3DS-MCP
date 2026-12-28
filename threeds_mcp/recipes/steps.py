@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
-from threeds_mcp.appprobe.request import encode_override_fields
+from threeds_mcp.appprobe.request import encode_override_values
 from threeds_mcp.buttons import is_button
 from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.gdb.client import CLEANUP_BOUND_S
@@ -347,6 +347,23 @@ def _only(table: Any, keys: set[str], what: str) -> dict[str, Any]:
     return table
 
 
+NET_COUNT_OPS = ("eq", "ge", "le")  # the fixture check's own operators, not the log checks' OPS
+NET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")  # a script, phase, service or exchange name (netfix/script.py)
+
+
+def _net_route(value: Any) -> str:
+    return printable(value, 1, 128, "a route id")
+
+
+def _net_count(table: Any) -> dict[str, Any]:
+    table = _only(table, {"op", "value"}, "faults_served")
+    if "op" not in table or "value" not in table:
+        raise ParamError("faults_served needs op and value")
+    if type(table["op"]) is not str or table["op"] not in NET_COUNT_OPS:
+        raise ParamError("op must be one of " + ", ".join(repr(o) for o in NET_COUNT_OPS))
+    return {"op": table["op"], "value": _count(table["value"])}
+
+
 def _op(table: dict[str, Any], extra: tuple[str, ...] = ()) -> str:
     op = table.get("op")
     if type(op) is not str or op not in (*OPS, *extra):
@@ -386,11 +403,21 @@ def _say(value: Any) -> str:
 
 
 def _override_values(value: Any) -> dict[str, Any]:
-    """``override``'s ``values``: the tool's own table and range check (``encode_override_fields``), run at parse time."""
+    """``override``'s ``values``: the tool's own table and range check (``encode_override_values``), run at parse time;
+    ``mic_file`` and ``camera_file`` are absolute paths, as a ``sound`` or ``picture`` step's ``file`` is."""
     if type(value) is not dict:
         raise ParamError("must be a table of override values")
+    rest = dict(value)
+    for key, what in (("mic_file", "a sound file"), ("camera_file", "a picture file")):
+        if key not in rest:
+            continue
+        try:
+            _absolute_file(what)(rest.pop(key))
+        except ParamError as exc:
+            raise ParamError(f"{key} {exc}") from exc
     try:
-        encode_override_fields(value)
+        if rest or not value:
+            encode_override_values(rest)
     except ValueError as exc:
         raise ParamError(str(exc)) from exc
     return dict(value)
@@ -570,7 +597,8 @@ def _unbuilt(do: str, tool: str, kind: StepKind, **kw: Any) -> tuple[str, StepTy
 STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("install", ("n3ds_title_install",), "irreversible", proves_closed=True, overrun_s=INSTALL_OVERRUN_S, no_catch=True,
        params=(Param("path", _pattern(re.compile(r".+"), "a path"), True, frozenset({"cia"})),
-               Param("replace", _enum("own"))),
+               Param("replace", _enum("own")),
+               Param("apps_closed", _bool)),
        retired_keys=(("route", "the link has one install route; leave route out"),)),
     _t("launch", ("n3ds_launch",), "act", timed_ok=True, overrun_s=GDB_OVERRUN_S, opens_catch=True,
        params=(Param("catch", _bool),)),
@@ -666,6 +694,16 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("soak_summary", ("n3ds_soak_summary",), "observe", final_ok=True, local=True),
     _t("ask_human", (), "act", final_ok=False,
        params=(Param("say", _say, True), Param("timeout_s", _int(*ASK_TIMEOUT_RANGE)), Param("drops_link", _bool))),
+    # B5: a stub network service on this computer for your own app's test server. ``script`` starts it (and puts its address
+    # file on the card), ``phase`` switches or clears a fault phase; the recipe runner's end stops it.
+    _t("net_fixture", ("n3ds_net_fixture", "n3ds_put"), "act", rev3=True,
+       params=(Param("script", _pattern(NET_NAME, "a script name")),
+               Param("phase", _pattern(re.compile(f"(?:{NET_NAME.pattern})?"), "a phase name, or empty to clear")))),
+    _t("expect_net", ("n3ds_net_fixture",), "observe", final_ok=False, rev3=True,
+       params=(Param("service", _pattern(NET_NAME, "a service name"), True), Param("route", _net_route),
+               Param("exchange", _pattern(NET_NAME, "an exchange name")), Param("count", _count),
+               Param("op", _enum(*NET_COUNT_OPS)), Param("since", _enum("start", "last")), Param("unexpected_ok", _bool),
+               Param("faults_served", _net_count))),
 ]))
 
 # Retired or never-a-step names: a ``do`` that is not in the table but gets its own words (PLAN 4.6, 4.6.3).

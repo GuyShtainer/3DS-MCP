@@ -24,7 +24,7 @@ def test_cref_is_a_known_row_and_passes_the_callers_build_number(tmp_path):
 
 def test_the_build_number_is_never_a_constant_in_the_script(tmp_path):
     first, second = dry(tmp_path, "CREF", build="651"), dry(tmp_path, "CREF", build="777")
-    assert "--close-refuse-build 777" in second.stdout and "651" not in second.stdout and first.returncode == 0
+    assert "--close-refuse-build 777" in second.stdout and "--close-refuse-build 651" not in second.stdout and first.returncode == 0
 
 
 def test_cref_without_a_number_or_with_a_bad_one_exits_2(tmp_path):

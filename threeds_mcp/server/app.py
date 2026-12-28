@@ -13,7 +13,7 @@ import secrets
 import string
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,18 +21,21 @@ import anyio
 
 from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, ir_port, resolve_host, state_dir
 from threeds_mcp.explore.tools import ExploreServices, build_explore_tools
+from threeds_mcp.netfix.api import NetStop
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.recipes.tools import build_recipe_tools
 from threeds_mcp.recipes.sheettool import build_sheet_tool
 from threeds_mcp.recipes.soak import build_soak_tools
 from threeds_mcp.run.diff import build_diff_tools
 from threeds_mcp.run.tools import build_run_tools
+from threeds_mcp.server.presence import Presence
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, ServerIdentity, keeper_now
 from threeds_mcp.server.groupslots import group_spec
+from threeds_mcp.server.together import together_spec
 from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.registry import Registry
@@ -41,6 +44,7 @@ from threeds_mcp.server.tools import StatusExtras, build_small_tools
 from threeds_mcp.server.wiring import Wiring, build_wiring
 
 LOG = logging.getLogger("threeds_mcp.server")
+VIEW_MARK_S = 1.0
 IDLE_CHECK_S = 60.0
 EXIT_DISARM_EACH_S = 10.0  # one console's DISARM at the server's exit
 EXIT_DISARM_TOTAL_S = 20.0  # all consoles together
@@ -95,10 +99,12 @@ def assemble(
     extra_specs: Sequence[ToolSpec] = (),
     directory: Path | None = None,
     status_extras: StatusExtras | None = None,
+    presence: Callable[[], Awaitable[Presence]] | None = None,
     link: LinkWatch | None = None,
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
     console_id: str = ONE_CONSOLE_ID,
+    net_stop: Callable[[str], NetStop | None] | None = None,
 ) -> tuple[Registry, Gate]:
     """Wire a gate, a registry, the small tools and the run tools around ``console``. Lanes pass ``extra_specs``."""
     ident = identity or new_identity()
@@ -110,13 +116,14 @@ def assemble(
     gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory, link=link,
                 not_registered_hint=group_hint, console_id=console_id)  # fmt: skip
     registry = Registry(gate, console.calibration)
-    registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
+    registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status, presence))
     registry.add(*build_run_tools(console, gate.latch_reason, overrides_left=overrides_left,
-                                  effects_left=effects_left, status_latch=gate.status_latch))
+                                  effects_left=effects_left, status_latch=gate.status_latch, net_stop=net_stop))
     registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
                                    lambda: console.calibration.param("shot_noise")))
     registry.add(*build_soak_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs"))
     registry.add(group_spec())  # MC-3: n3ds_group; the dispatcher runs it (its hook), a registry with none refuses
+    registry.add(together_spec())  # mc-together: run by the dispatcher, as above
     registry.add(*extra_specs)
     return registry, gate
 
@@ -147,6 +154,16 @@ async def idle_release_tick(gate: Gate) -> None:
         LOG.exception("idle release failed")
 
 
+async def _view_marker(gate: Gate) -> None:
+    """Tell the screens window's live view when a job or this server's stream ended between two calls."""
+    while True:
+        await anyio.sleep(VIEW_MARK_S)
+        try:
+            gate.refresh_view()
+        except OSError:  # the lock file could not be written: the view stays aside until the next call
+            LOG.warning("the live view's mark could not be written")
+
+
 async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
     while True:
         await anyio.sleep(IDLE_CHECK_S)
@@ -163,8 +180,8 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
     latch files, ledger and machine lock in its own folder (``<state>/consoles/<id>/``)."""
     folder = None if wiring.console_id == ONE_CONSOLE_ID else console_state_dir(wiring.console_id)
     registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs, directory=folder,
-                              status_extras=wiring.status_extras, link=wiring.link, overrides_left=wiring.overrides_left,
-                              effects_left=wiring.effects_left, console_id=wiring.console_id)  # fmt: skip
+                              status_extras=wiring.status_extras, presence=wiring.presence, link=wiring.link, overrides_left=wiring.overrides_left,
+                              effects_left=wiring.effects_left, console_id=wiring.console_id, net_stop=wiring.net_stop)  # fmt: skip
     wiring.bind_gate(gate)
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
     if wiring.emu_binding is not None:
@@ -253,11 +270,20 @@ async def _serve_async() -> None:
             with using_console(slot.console_id):
                 slot.wiring.start_catch(tasks.start_soon)
                 tasks.start_soon(_idle_releaser, slot.gate, slot.wiring)
+                tasks.start_soon(_view_marker, slot.gate)
         try:
             await guard.hello(pid=ident.pid, name=ident.name, code=ident.code)
             await registry.serve_stdio(server)
         finally:
             with anyio.CancelScope(shield=True):
+                for slot in dispatcher.slots.values():  # B5: a network fixture ends first, while the gates can still latch
+                    with using_console(slot.console_id):
+                        try:
+                            stop = slot.wiring.net_stop("server exit")
+                            if stop is not None:
+                                await stop()
+                        except Exception as exc:  # noqa: BLE001 - the exit must go on; only the type: a socket error can name the host
+                            LOG.error("console %s: network fixture stop failed: %s", slot.console_id, type(exc).__name__)
                 disarm_left_s = EXIT_DISARM_TOTAL_S
                 for slot in dispatcher.slots.values():
                     with using_console(slot.console_id):

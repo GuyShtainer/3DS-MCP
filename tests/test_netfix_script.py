@@ -1,9 +1,8 @@
 """B5 N2, script.py: T10 (TOML loads to the exact JSON plan; a bad script is refused naming its line), the stock
-``slow.toml``, the body caps and the replay loader. Host-side, no socket."""
+``slow.toml`` and the body caps. Host-side, no socket."""
 
 from __future__ import annotations
 
-import base64
 import json
 from pathlib import Path
 
@@ -78,16 +77,8 @@ def test_slow_toml_has_one_timeout_route_and_one_slow_route_on_http():
     assert faults == ["slow", "timeout"]
 
 
-def test_replay_lines_load_in_order_and_a_bad_line_is_refused_with_its_number(tmp_path):
-    good = json.dumps({"service": "api", "method": "GET", "path": "/ping", "status": 200, "body": "pong"})
-    tcp = json.dumps({"service": "raw", "expect": "HELLO", "data": "OLLEH"})
-    path = tmp_path / "replay.jsonl"
-    path.write_text(good + "\n" + tcp + "\n")
-    rows = script.load_replay(path)
-    assert [row["service"] for row in rows] == ["api", "raw"]
-    assert rows[0]["reply"]["body_b64"] == base64.b64encode(b"pong").decode()
-    assert rows[1]["expect_hex"] == b"HELLO".hex()
-    path.write_text(good + "\n{oops\n")
-    with pytest.raises(Refused) as caught:
-        script.load_replay(path)
-    assert "line 2" in caught.value.text
+def test_every_http_path_a_script_serves_is_one_the_app_asks_for():
+    source = (NET.parents[2] / "testapp" / "source" / "netfix.c").read_text()
+    for name in ("basic.toml", "slow.toml"):
+        paths = [route["path"] for service in script.load(NET / name)["services"] for route in service.get("routes", ())]
+        assert paths and all(f'"http", "{path}"' in source for path in paths), name

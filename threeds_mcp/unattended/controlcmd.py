@@ -1,7 +1,7 @@
 """The keeper's commands: ``guard --unattended`` under its life lock, and what a person asks of the keeper
 (UNATTENDED-PLAN 3.1, 3.2, 4.3).
 
-What starts the keeper is behind ``StartWay``; there is none yet (``real_way``), so nothing here starts one.
+What starts the keeper is behind ``StartWay``; this Mac's is a launchd job (``launchd``, ``real_way``).
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ EXAMPLE = "docs/user/unattended-policy.example.toml"
 NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
 FORBID_LINE = "delete the policy file to forbid it for good"
 QUESTION = "have you done this? y/N "
-LATCH_HINT = "open 3ds-mcp guard and press c"
+LATCH_HINT = "unlock it in the guard app (click \"Take over\" first if it shows that), or open 3ds-mcp guard and press c"
 NOT_ANSWERING = (
     "a keeper process is there but does not answer: it is starting, stopping, or waits for a console or a guard window"
 )
@@ -92,8 +92,10 @@ class StartWay(Protocol):
 
 
 def real_way() -> StartWay | None:
-    """The way of this Mac; None until the network probe has decided which program starts the keeper."""
-    return None
+    """The way of this Mac: a launchd job. ``Parts`` also takes None: nothing can start the keeper."""
+    from threeds_mcp.unattended.launchd import LaunchdWay  # late: that module takes StartError from here
+
+    return LaunchdWay()
 
 
 @dataclass(frozen=True)
@@ -465,6 +467,19 @@ class _MayNotStop(Exception):
     """The answer a signal would go out on says that it must not; the text is the sentence."""
 
 
+def _want_again(parts: Parts) -> None:
+    """Want the keeper again after an `off` that was refused only after ``unwant``: it plays on and keeps its stop
+    signal. A person's `off` that came meanwhile wins, also one that comes during the start."""
+    if parts.way is None or parts.called_off():
+        return
+    try:
+        parts.way.start()
+        if parts.called_off():
+            parts.way.unwant()
+    except StartError as exc:
+        parts.say(str(exc))
+
+
 def off(parts: Parts) -> int:
     """Stop wanting the keeper and stop the one that answers, also one that answers only during the wait. 0: none runs any
     more; 1: it could not be stopped (the printed sentence says why). At most one SIGTERM, only to the process that
@@ -475,6 +490,7 @@ def off(parts: Parts) -> int:
     if why:
         parts.say(why)
         return 1
+    wanted_before = parts.wanted()
     if parts.way is not None:
         try:
             parts.way.unwant()
@@ -488,7 +504,7 @@ def off(parts: Parts) -> int:
         if first is not None and first.is_keeper:
             parts.say("the keeper answers but its process number cannot be read; it was not stopped")
             return 1
-        if window and locked:
+        if window and locked and not wanted_before:  # wanted: `unwant` has asked it to end, so wait for that
             parts.say(CLOSE_THEN_OFF)
             return 1
         if not locked:
@@ -497,9 +513,11 @@ def off(parts: Parts) -> int:
             return 0
     try:
         sent = pid is not None and _signal_if_same(parts, sock, pid)
-        problem = _wait_for_end(parts, sock, pid, sent)
+        problem = _wait_for_end(parts, sock, pid, sent or (window and wanted_before))
     except _MayNotStop as held:
         problem = str(held)
+        if wanted_before:
+            _want_again(parts)
     if problem:
         parts.say(problem)
         return 1

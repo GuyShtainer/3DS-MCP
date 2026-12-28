@@ -8,7 +8,8 @@ from typing import Any
 
 import pytest
 
-from threeds_mcp.reset_to import ResetDeps, build_reset_tool, load_profile, under_granted
+from threeds_mcp.install.link_tools import APP_UNREPORTED_TEXT
+from threeds_mcp.reset_to import RESET_UNREPORTED_STEP, ResetDeps, build_reset_tool, load_profile, under_granted
 from threeds_mcp.server.results import Failed, Reason, Refused, ResultClass, ToolResult, Unknown, failed, ok, refused, unknown
 
 pytestmark = pytest.mark.anyio
@@ -22,6 +23,7 @@ class Rig:
     def __init__(self, tmp_path: Path, profile: str, *, running: bool = False, held: ToolResult | None = None,
                  console: dict[str, list[dict[str, Any]]] | None = None, save: bool = False, stops_app: bool = False) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.closed: list[bool] = []  # apps_closed of each install call
         self.outcome: dict[str, ToolResult] = {}
         self.console = console or {}
         profiles = self.profiles = tmp_path / "profiles"
@@ -56,8 +58,9 @@ class Rig:
             self.running = False
         return self.answer("reboot")
 
-    async def install(self, session: Any, path: str, app: str) -> ToolResult:
+    async def install(self, session: Any, path: str, app: str, apps_closed: bool) -> ToolResult:
         self.calls.append(("install", path, app))
+        self.closed.append(apps_closed)
         return self.answer("install")
 
     async def save(self, session: Any, app: str, seq: int) -> ToolResult:
@@ -312,6 +315,18 @@ async def test_s1_a_failed_install_clears_the_record_before_it(tmp_path: Path) -
     assert rig.names().count("install") == 3
 
 
+@pytest.mark.parametrize(("reboot_first", "reboot_ok", "told"), [(True, True, True), (True, False, False), (False, True, False)])
+async def test_the_install_is_told_no_app_is_open_only_after_a_reboot_that_ended_ok(tmp_path: Path, reboot_first, reboot_ok, told) -> None:
+    rig = Rig(tmp_path, f'app = "demo"\ncia = "{tmp_path / "app.cia"}"\nreboot_first = {str(reboot_first).lower()}\n')
+    if not reboot_ok:
+        rig.outcome["reboot"] = failed(Reason.LINK_ERROR, "did not come back")
+    if not told:
+        rig.outcome["install"] = refused(Reason.APP_RUNNING, APP_UNREPORTED_TEXT)
+    result = await rig.run()
+    assert rig.closed == [told]
+    assert (RESET_UNREPORTED_STEP in str(result.data["parts"])) is not told
+
+
 async def test_s1_the_record_is_keyed_by_the_install_key(tmp_path: Path) -> None:
     rig = Rig(tmp_path, f'app = "demo"\ncia = "{tmp_path / "app.cia"}"\n')
     key = ["console-a"]
@@ -390,7 +405,7 @@ async def test_s6_the_budget_is_built_from_the_profiles_planned_parts(tmp_path: 
 async def test_n2_a_part_that_raises_unknown_keeps_the_rows_already_gathered(tmp_path: Path) -> None:
     rig = Rig(tmp_path, full(tmp_path).replace("save = 3\n", ""))
 
-    async def boom(session: Any, path: str, app: str) -> ToolResult:
+    async def boom(session: Any, path: str, app: str, apps_closed: bool) -> ToolResult:
         raise Unknown(Reason.LINK_UNSETTLED, "the install is not proven")
 
     rig.deps.install = boom

@@ -148,8 +148,13 @@ PROBE_MODE	:=	probe
 # mcpprobe_build_id is written by the $(BUILD) recipe below, not carried in a -D (the id exists only in that shell)
 BID_SUFFIX	:=	+probe
 BID_EXTRA	=	printf 'const char mcpprobe_build_id[] = "%s";\n' "$$id" >> $@/build_id.c.new;
+# NH-A3: the kit build alone asks for the microphone and camera services (app-kit.rsf)
+RSF		:=	app-kit.rsf
 SOURCES		+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/core $(DEBUGPROBE)/ctr
 INCLUDES	+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/include
+# NH-A3: the QR reader of "qr=1" (NOTICE.md)
+SOURCES		+=	third_party/quirc
+INCLUDES	+=	third_party/quirc
 # B2: the stdout/stderr tee to the debugger (debugprobe/ctr/mcpprobe_stdout.c) is OFF in the test app (0): its screen is a printf console
 # drawn every frame. `make MCPPROBE=1 MCPPROBE_STDOUT=1` turns it on for a hardware check of the forwarding tee.
 MCPPROBE_STDOUT	?=	0
@@ -157,6 +162,9 @@ ifneq ($(filter-out 0 1,$(MCPPROBE_STDOUT)),)
 $(error MCPPROBE_STDOUT must be 0 or 1)
 endif
 CFLAGS		+=	-DMCPPROBE_STDOUT=$(MCPPROBE_STDOUT)
+# NOHANDS-PLAN A1 and A2: the lid, sleep and headset the app sees, a microphone fed from a file (131072 bytes hold 4 s) and
+# a camera fed from one (192064 bytes hold a 400x240 RGB565 frame)
+CFLAGS		+=	-DMCPPROBE_SENSES=1 -DMCPPROBE_MIC_FEED_BYTES=131072 -DMCPPROBE_CAM_FEED_BYTES=192064
 CFLAGS		+=	-DTHREEDS_MCP_PROBE -include $(TOPDIR)/$(DEBUGPROBE)/include/mcpprobe.h
 endif
 
@@ -219,6 +227,12 @@ ifeq ($(MCPPROBE),1)
 # K9b: the input / time overrides (debugprobe/ctr/mcpprobe_override_ctr.c). Every flag needs its __wrap_ definition.
 LDFLAGS	+=	$(foreach s,hidScanInput hidKeysHeld hidKeysDown hidKeysUp hidTouchRead hidCircleRead hidAccelRead \
 		hidGyroRead HIDUSER_GetSoundVolume CFGU_GetSystemLanguage CFGU_SecureInfoGetRegion osGetTime time,-Wl,--wrap=$(s))
+# NOHANDS-PLAN A1 (debugprobe/ctr/mcpprobe_sense_ctr.c) and A2 (debugprobe/ctr/mcpprobe_feed_ctr.c)
+LDFLAGS	+=	$(foreach s,PTMU_GetShellState aptHook aptUnhook aptMainLoop,-Wl,--wrap=$(s))
+LDFLAGS	+=	$(foreach s,micInit micExit MICU_StartSampling MICU_StopSampling MICU_IsSampling MICU_AdjustSampling \
+		micGetLastSampleOffset,-Wl,--wrap=$(s))
+LDFLAGS	+=	$(foreach s,camInit camExit CAMU_StartCapture CAMU_StopCapture CAMU_IsBusy CAMU_ClearBuffer CAMU_SetReceiving \
+		CAMU_IsFinishedReceiving CAMU_SetOutputFormat CAMU_SetSize CAMU_SetDetailSize CAMU_Activate,-Wl,--wrap=$(s))
 endif
 
 LIBS	:= -lctru -lm
@@ -244,6 +258,10 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CFILES		:=	$(filter-out test_%.c,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))) build_id.c
 ifneq ($(KITCMDS),1)
 CFILES		:=	$(filter-out kitrun.c kitcmd.c,$(CFILES))
+endif
+# NH-A3: the microphone meter ("mic=1") and the QR reader ("qr=1") are in the probe build alone
+ifneq ($(MCPPROBE),1)
+CFILES		:=	$(filter-out kitlevel.c kitmic.c kitgray.c kitqr.c,$(CFILES))
 endif
 ifneq ($(FIXTURE),1)
 CFILES		:=	$(filter-out fixture.c,$(CFILES))
@@ -390,6 +408,8 @@ main.o: CFLAGS += -fno-toplevel-reorder
 ifeq ($(MCPPROBE),1)
 # the debug hooks in main.c call this glue; main.c itself never includes it, so release has no trace of it
 main.o: CFLAGS += -include $(TOPDIR)/fsmatrix/probe/testapp_probe.h
+# vendored, unchanged: its warnings stay warnings
+quirc.o decode.o identify.o version_db.o: CFLAGS += -Wno-error
 endif
 ifeq ($(FSMATRIX),1)
 # the matrix-only build: the same hooks, resolved to the matrix and empty inlines (see the header)

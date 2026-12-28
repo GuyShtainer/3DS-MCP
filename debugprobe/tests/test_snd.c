@@ -567,7 +567,7 @@ static void t5_cmd13(void)
 		uint8_t buf[64];
 		mcpprobe_req rq, out;
 		memset(&rq, 0, sizeof rq);
-		rq.cmd = 14;
+		rq.cmd = 16;
 		rq.nonce = 1;
 		rq.session = S1;
 		rq.seq = 3;
@@ -576,7 +576,7 @@ static void t5_cmd13(void)
 	}
 	/* a build that has the tap: the answer is the plan's golden answer but for start_tick */
 	ready(&r, RING, 0);
-	CHECK_EQ(rig_hdr(&r)->abi_minor, 4);
+	CHECK_EQ(rig_hdr(&r)->abi_minor, 7);
 	CHECK_EQ(ask_snd(&r, 5, 5u, pl), 0);
 	CHECK(memcmp(pl, g, 20) == 0);                               /* status 0, 16,364 Hz, 1 channel, 32,728 frames, keep 16 */
 	CHECK(mcpprobe_get_u32(pl + 0x14) != 0u || mcpprobe_get_u32(pl + 0x18) == 0u);

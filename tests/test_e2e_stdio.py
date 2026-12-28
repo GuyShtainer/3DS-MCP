@@ -23,18 +23,19 @@ pytestmark = pytest.mark.anyio
 OWN = "sdmc:/3ds-mcp/testapp/e2e.txt"
 # called end to end in tests/test_e2e_screens.py (lane V's menu model); n3ds_camera_frame is not registered (flag off)
 SCREEN_TOOLS = {"n3ds_screenshot", "n3ds_template_save", "n3ds_wait_for", "n3ds_wait_for_change"}
-LINK_TOOLS = {"n3ds_reboot", "n3ds_module_update", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release", "n3ds_wireless_off",
+LINK_TOOLS = {"n3ds_reboot", "n3ds_app_front", "n3ds_module_update", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release", "n3ds_wireless_off",
               "n3ds_screen", "n3ds_stream_start", "n3ds_stream_stop", "n3ds_watch", "n3ds_record",
               "n3ds_crash_list", "n3ds_find", "n3ds_crash_get", "n3ds_errf_check", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
               "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete",
-              "n3ds_3dsx_run", "n3ds_reset_to"}  # n3ds_reset_to is covered with fakes in tests/test_reset_to.py; n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, n3ds_module_update in tests/link/test_module_update_tool.py, the four M9 tools in tests/link/test_extras.py, n3ds_wireless_off in tests/link/test_wireless_off.py
+              "n3ds_3dsx_run", "n3ds_reset_to"}  # n3ds_reset_to is covered with fakes in tests/test_reset_to.py; n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, n3ds_app_front in tests/link/test_app_front.py, n3ds_module_update in tests/link/test_module_update_tool.py, the four M9 tools in tests/link/test_extras.py, n3ds_wireless_off in tests/link/test_wireless_off.py
 # the four recipe tools are called end to end over stdio in tests/test_recipe_tools_stdio.py (they need a recipe file and a manifest)
 RECIPE_TOOLS = {"n3ds_recipe_check", "n3ds_recipe_start", "n3ds_recipe_next", "n3ds_recipe_end"}
 EXPLORE_TOOLS = {"n3ds_explore", "n3ds_explore_emu"}  # in group all; end to end in tests/test_explore_e2e.py (it needs the fake app)
 LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound", "n3ds_sheet"}  # not gated: no transcript line
 # n3ds_group is a CONSOLE tool (one fence record, groupslots.py), but this test only calls it with no group open: it refuses before the hook record
 # is consumed, so it writes no line here. What a real group action records is checked in tests/test_mc3_slots.py (one fence record, step lines).
-GROUP_TOOLS = {"n3ds_group"}
+# n3ds_together likewise: one plan with no console is refused before the hook record; tests/test_together_stdio.py runs it for real
+GROUP_TOOLS = {"n3ds_group", "n3ds_together"}
 
 
 async def accept_testapp(rig, name: str = "testapp") -> None:
@@ -206,6 +207,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("FAILED: the policy file cannot be used (absent)") and data_of(text)["on"] is True, text
         # the SDK sends a print to sys.stdout on to stderr, so a `tee` of the switch's lines shows up there
         assert "the policy file cannot be used" not in rig.errlog.read_text(encoding="utf-8")
+        text = await rig.call("n3ds_net_fixture", action="status")  # B5: no fixture was started, so this opens no socket
+        assert text.startswith("OK"), text
         assert (await rig.call("n3ds_neutral")).startswith("OK")
         assert (await rig.call("n3ds_stop")).startswith("OK")
         text = await rig.call("n3ds_emu_vs_hw", recipe="smoke")  # K13-BIND bound it to the recipe tools: a name without <app>/ is refused before either run (mac_busy if another heavy job holds the Mac)
@@ -223,6 +226,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_group", action="verdict")  # MC-3: no group is open, so it refuses before any console is touched
         assert text.startswith("REFUSED console_required"), text
+        text = await rig.call("n3ds_together", plans=[])  # MC lane 3: an empty plan list is refused before any console is touched
+        assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_sitting_consent", what="stimuli")  # K15: a LOCAL tool; no run is open, so it refuses before any guard confirm
         assert text.startswith("REFUSED bad_argument") and "n3ds_run_start" in text, text
         text = await rig.call("n3ds_show_picture", qr_text="hello")  # K15: no run is open, so no mark: refused before any player

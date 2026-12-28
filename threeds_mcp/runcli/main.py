@@ -24,14 +24,14 @@ import threading
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 from threeds_mcp.config import ONE_CONSOLE_ID, ConfigError, console_state_dir, resolve_host, state_dir, validate_console_id
-from threeds_mcp.runcli.codes import Outcome, Verdict
+from threeds_mcp.runcli.codes import UNACCEPTED_TEXT, Outcome, Verdict
 from threeds_mcp.runcli.exitcode import exit_code
 from threeds_mcp.runcli.scrub import REASON_CODES, REPO_SOURCE, Scrub
 
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 MODES = ("emulator", "hardware", "report")
 HOST_WITH_HARDWARE_TEXT = "the hardware runner uses the configured console (--console ID), not --host"
-CONSOLE_MODE_TEXT = "--console goes with --hardware only"
+CONSOLE_MODE_TEXT = "--console goes with --hardware or --report only"
 BIND_WAIT_MAX_S = 900
 CATALOG_TEXT = "planned against: full catalog (estimate)"
 MIN_KNOWN_CHARS = 2
@@ -82,12 +82,26 @@ class RunDeps:
     now: Callable[[], datetime] | None = None
 
 
+@dataclass
+class _Ctx:
+    """What a batch that has started needs to be written, also after a fault. ``base`` is (new batch id, baseline batch or None);
+    None until the runs folder is known."""
+
+    mode: str
+    root: Path
+    started_at: datetime
+    selected: Sequence[Selected] = ()
+    shas: Mapping[str, str] = field(default_factory=dict)
+    base: tuple[str, dict[str, Any] | None] | None = None
+
+
 class _Tally:
     """What the command knows so far, so an exception or a signal can still be turned into the right code."""
 
     def __init__(self) -> None:
         self.outcomes: list[Outcome] = []
         self.scrub: Scrub | None = None
+        self.batch: _Ctx | None = None
 
 
 def add_run(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -100,8 +114,8 @@ def add_run(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     run.add_argument("targets", nargs="*", metavar="RECIPE", help="recipes (<app>/<name> or a glob); with --report: run folder names")
     run.add_argument("--emulator", action="store_true", help="run on the headless emulator (no console, no guard)")
     run.add_argument("--hardware", action="store_true", help="run on the console (a terminal only, never inside Claude Code; "
-                     "the guard window grants the lease)")  # fmt: skip
-    run.add_argument("--console", metavar="ID", help="hardware: the console to run on (needed when several are set up)")
+                     "the guard app or window grants the lease)")  # fmt: skip
+    run.add_argument("--console", metavar="ID", help="hardware: the console to run on (needed when several are set up); report: whose runs to read")
     run.add_argument("--report", action="store_true", help="only report: the names are finished run folders")
     run.add_argument("--take-over", action="store_true", dest="take_over", help="hardware: bind over another client's lease")
     run.add_argument("--bind-wait", type=int, default=300, metavar="S", dest="bind_wait",
@@ -129,8 +143,31 @@ def run_main(args: argparse.Namespace, deps: RunDeps | None = None) -> int:
         print("3ds-mcp run: interrupted", file=sys.stderr)
     except Exception:  # noqa: BLE001 - M-6: after cleanup, a bug is exit 6 with a scrubbed traceback, never a raw one
         _print_traceback(tally, deps, args)
+        written = _finish_after_fault(args, tally)
+        if written is not None:
+            return written
     return exit_code(tally.outcomes, allow_unproven=args.allow_unproven, fail_on_diff=args.fail_on_diff,
                      refused_before_run=False, runner_error=not interrupted, interrupted=interrupted)  # fmt: skip
+
+
+def _finish_after_fault(args: argparse.Namespace, tally: _Tally) -> int | None:
+    """Exit 6 after the batch started: the recipes without an outcome are NOT_RUN 'stopped', then the batch index and the reports
+    are written as usual. Returns the code (3 or 6), or None when there is no batch or it cannot be written."""
+    ctx, scrub = tally.batch, tally.scrub
+    if ctx is None or scrub is None:
+        return None
+    try:
+        from threeds_mcp.runcli.batch import BatchIndex  # noqa: PLC0415
+
+        tally.outcomes = list(tally.outcomes) + [
+            Outcome(f"{s.entry.app}/{s.entry.name}", s.label, s.entry.source, Verdict.NOT_RUN, cause="stopped")
+            for s in ctx.selected[len(tally.outcomes):]]  # fmt: skip
+        index = BatchIndex(ctx.root)
+        batch_id, base_doc = ctx.base or _baseline(None, index, ctx.mode, ctx.started_at)
+        return _finish(args, tally, ctx.mode, batch_id, base_doc, ctx.shas, scrub, ctx.root, index, False, runner_error=True)
+    except Exception:  # noqa: BLE001 - the fault is already reported; a second one must not print a raw traceback
+        print("3ds-mcp run: the batch index and reports could not be written", file=sys.stderr)
+        return None
 
 
 @contextmanager
@@ -172,7 +209,7 @@ def _host(deps: RunDeps, args: argparse.Namespace) -> str:
     try:
         if deps.host:
             return deps.host()
-        if getattr(args, "hardware", False):
+        if getattr(args, "hardware", False) or getattr(args, "console", None) is not None:
             return resolve_host(None, getattr(args, "console", None))
         return resolve_host(getattr(args, "host", None))
     except (ConfigError, OSError):  # m13: an unreadable console.toml is no reason for a raw traceback
@@ -185,7 +222,7 @@ def _execute(args: argparse.Namespace, deps: RunDeps, tally: _Tally) -> int:
         inputs = _inputs(args.input or [])
         _check_console_flags(args, mode)
         loader = deps.loader() if deps.loader else _default_loader()
-        tally.scrub = scrub = _build_scrub(loader, _host(deps, args), args.console or "" if mode == "hardware" else "")
+        tally.scrub = scrub = _build_scrub(loader, _host(deps, args), args.console or "" if mode in ("hardware", "report") else "")
     except _Usage as exc:
         print(f"3ds-mcp run: {exc}", file=sys.stderr)
         return 2
@@ -227,12 +264,13 @@ def _scrubbed_logging(tally: _Tally) -> Iterator[None]:
 
 
 def _check_console_flags(args: argparse.Namespace, mode: str) -> None:
-    """``--console`` goes with ``--hardware`` only and must have the id form; the top-level ``--host`` does not go with it."""
-    if mode != "hardware":
+    """``--console`` goes with ``--hardware`` or ``--report`` and must have the id form; the top-level ``--host`` does not go with
+    ``--hardware``."""
+    if mode not in ("hardware", "report"):
         if args.console is not None:
             raise _Usage(CONSOLE_MODE_TEXT)
         return
-    if getattr(args, "host", None):
+    if mode == "hardware" and getattr(args, "host", None):
         raise _Usage(HOST_WITH_HARDWARE_TEXT)
     if args.console is not None:
         try:
@@ -299,38 +337,47 @@ def _go(args: argparse.Namespace, deps: RunDeps, tally: _Tally, mode: str, input
     from threeds_mcp.runcli.batch import BatchIndex  # noqa: PLC0415
 
     index = BatchIndex(root)
+    started_at = deps.now() if deps.now else datetime.now(UTC)
     shas: dict[str, str] = {}
     forced, interrupted = 0, False
     if mode == "report":
         outcomes, shas = _report(args, root, loader)
-        base = _baseline(args, index, mode, deps)
+        tally.outcomes = list(outcomes)
+        ctx = tally.batch = _Ctx(mode, root, started_at, shas=shas)
+        ctx.base = _baseline(args.baseline, index, mode, started_at)
     else:
         selected = _select(loader, args.targets)
-        base = _baseline(args, index, mode, deps)
+        shas = {f"{s.entry.app}/{s.entry.name}": getattr(s.loaded, "sha256", "") for s in selected}
+        ctx = tally.batch = _Ctx(mode, root, started_at, selected, shas)
+        # the real hardware start names the runs folder, and the baseline is read from it then (still before any guard call)
+        if mode != "hardware" or deps.hardware is not None:
+            ctx.base = _baseline(args.baseline, index, mode, started_at)
         if mode == "hardware":
             ran = _hardware(args, deps, tally, loader, environ, selected, inputs)
             outcomes, forced, interrupted = ran.outcomes, ran.forced, ran.interrupted
             if ran.message:
                 print(f"3ds-mcp run: {(tally.scrub or scrub).text(ran.message)}", file=sys.stderr)
-            if ran.runs_root is not None and ran.runs_root != root:  # the slot's own folder holds the batch index
-                root = ran.runs_root
+            if ran.runs_root is not None:  # the slot's own folder holds the batch index
+                ctx.root = ran.runs_root
+            if ctx.root != root:
+                root = ctx.root
                 index = BatchIndex(root)
             scrub = tally.scrub or scrub
         else:
             build = _read_build(environ)
             runner = deps.emulator or _real_emulator(deps, root, environ, tally)
             outcomes = runner(selected, inputs, root, build, environ, stop_on_fail=args.stop_on_fail)
-        shas = {f"{s.entry.app}/{s.entry.name}": getattr(s.loaded, "sha256", "") for s in selected}
     tally.outcomes = list(outcomes)
-    batch_id, base_doc = base
+    batch_id, base_doc = ctx.base or _baseline(None, index, mode, started_at)  # None: refused before the runs folder was known
     refused_before_run = bool(outcomes) and all(o.cause == "plan" for o in outcomes)
     return _finish(args, tally, mode, batch_id, base_doc, shas, scrub, root, index, refused_before_run, forced=forced,
                    interrupted=interrupted)  # fmt: skip
 
 
 def _default_root(args: argparse.Namespace, mode: str) -> Path:
-    """The runs folder before anything started: the chosen console's own folder in hardware mode (the start returns the real one)."""
-    if mode == "hardware":
+    """The runs folder before anything started: the named console's own folder in hardware and report mode (the hardware start
+    returns the real one)."""
+    if mode == "hardware" or (mode == "report" and args.console is not None):
         return console_state_dir(args.console or ONE_CONSOLE_ID) / "runs"
     return state_dir() / "runs"
 
@@ -411,20 +458,35 @@ def _real_hardware(args: argparse.Namespace, deps: RunDeps, tally: _Tally, loade
 
         root: list[Path] = []
 
-        async def body() -> HwRun | hwstart.HwRefusal:
+        def on_root(runs: Path) -> None:
+            ctx = tally.batch
+            if ctx is not None:
+                from threeds_mcp.runcli.batch import BatchIndex  # noqa: PLC0415
+
+                ctx.root = runs
+                ctx.base = _baseline(args.baseline, BatchIndex(runs), "hardware", ctx.started_at)
+
+        async def body() -> HwRun | hwstart.HwRefusal | _Usage:
             try:
                 started = await hwstart.start_hardware(selected, inputs, console=console, take_over=take_over, bind_wait_s=bind_wait_s,
                                                        environ={**os.environ, **environ}, isatty=os.isatty, guard=AsyncGuard(),
-                                                       clock=_RealClock(), say=say)  # fmt: skip
-            except hwstart.HwRefusal as refusal:
+                                                       clock=_RealClock(), say=say, on_root=on_root)  # fmt: skip
+            except (hwstart.HwRefusal, _Usage) as refusal:  # _Usage: a baseline that cannot be read
                 return refusal
             root.append(started.runs_root)
-            tally.scrub = _build_scrub(loader, _host(deps, args), started.console_id, started.manifest_names)
+            try:
+                chosen = argparse.Namespace(**{**vars(args), "console": started.console_id})  # its address, also without --console
+                tally.scrub = _build_scrub(loader, _host(deps, chosen), started.console_id, started.manifest_names)
+            except BaseException:
+                await started.close()
+                raise
             done = await hardware.run_hardware(started, selected, inputs, stop_on_fail=stop_on_fail, loader=loader, say=say,
                                                outcomes=tally.outcomes)  # fmt: skip
             return HwRun(list(done), runs_root=started.runs_root)
 
         result, interrupted = anyio.run(hardware.with_signals, body)
+        if isinstance(result, _Usage):
+            raise result
         if isinstance(result, hwstart.HwRefusal):
             not_run = [Outcome(f"{s.entry.app}/{s.entry.name}", s.label, s.entry.source, Verdict.NOT_RUN, cause=result.cause) for s in selected]
             return HwRun(not_run, forced=result.code, message=result.text)
@@ -435,15 +497,14 @@ def _real_hardware(args: argparse.Namespace, deps: RunDeps, tally: _Tally, loade
     return run
 
 
-def _baseline(args: argparse.Namespace, index: Any, mode: str, deps: RunDeps) -> tuple[str, dict[str, Any] | None]:
+def _baseline(wanted: str | None, index: Any, mode: str, now: datetime) -> tuple[str, dict[str, Any] | None]:
     """The new batch's id (never one that exists) and the baseline batch, checked before anything runs."""
     from threeds_mcp.runcli.batch import BatchError, BatchIndex, find_baseline  # noqa: PLC0415
 
-    now = deps.now() if deps.now else datetime.now(UTC)
     taken = set(index.ids())
     try:
         batch_id = next(i for i in (BatchIndex.new_id(mode, now + timedelta(seconds=n)) for n in range(BATCH_ID_TRIES)) if i not in taken)
-        return batch_id, (find_baseline(index, mode, batch_id, args.baseline) if args.baseline else None)
+        return batch_id, (find_baseline(index, mode, batch_id, wanted) if wanted else None)
     except (BatchError, StopIteration) as exc:
         raise _Usage(str(exc) or "no free batch id") from None
 
@@ -452,13 +513,14 @@ def _list(args: argparse.Namespace, deps: RunDeps, root: Path, environ: Mapping[
           inputs: Mapping[str, str]) -> int:  # fmt: skip
     """``--list``: the selection with public labels and each plan's lease need; nothing runs, nothing is written."""
     from threeds_mcp.runcli.lease import batch_need_s  # noqa: PLC0415
+    from threeds_mcp.runcli.select import own_inputs  # noqa: PLC0415
 
     selected = _select(loader, args.targets)
-    resolve = deps.resolve or _default_resolve(loader, root, environ)
+    resolve = deps.resolve or _default_resolve(loader, root, environ, args.emulator)
     print(CATALOG_TEXT)
     plans = []
-    for item in selected:
-        planned = resolve(f"{item.entry.app}/{item.entry.name}", inputs)
+    for item, own in zip(selected, own_inputs(selected, inputs), strict=True):
+        planned = resolve(f"{item.entry.app}/{item.entry.name}", own)
         if hasattr(planned, "lease_required_s"):
             plans.append(planned)
             print(f"{item.label}  lease {int(planned.lease_required_s)} s")  # a public label is never scrubbed
@@ -470,11 +532,13 @@ def _list(args: argparse.Namespace, deps: RunDeps, root: Path, environ: Mapping[
     return 0
 
 
-def _default_resolve(loader: Any, root: Path, environ: Mapping[str, str]) -> Callable[[str, Mapping[str, str]], Any]:
+def _default_resolve(loader: Any, root: Path, environ: Mapping[str, str], emulator: bool) -> Callable[[str, Mapping[str, str]], Any]:
+    """The planner of ``--list``. Only with ``--emulator`` does a manifest nobody accepted count, as in the run itself."""
     from threeds_mcp.manifests.registry import ManifestRegistry, default_recipes_dir  # noqa: PLC0415
-    from threeds_mcp.runcli.emuplan import CliEmuBinding  # noqa: PLC0415
+    from threeds_mcp.runcli.emuplan import CliEmuBinding, EmulatorManifests  # noqa: PLC0415
 
-    binding = CliEmuBinding(manifests=ManifestRegistry(state_dir(), recipes_dir=default_recipes_dir()), loader=lambda: loader,
+    registry = ManifestRegistry(state_dir(), recipes_dir=default_recipes_dir())
+    binding = CliEmuBinding(manifests=EmulatorManifests(registry) if emulator else registry, loader=lambda: loader,
                             runs_root=lambda: root, environ=environ, noise=lambda: None, workdir=lambda: root / "_jobs")  # fmt: skip
     return binding.resolve
 
@@ -483,7 +547,7 @@ def _index_doc(outcomes: Sequence[Outcome], shas: Mapping[str, str], mode: str, 
     """The batch index's shape in memory, for ``compare`` (the file is written once, with the final exit code)."""
     return {"batch_id": batch_id, "mode": mode, "recipes": [
         {"key": o.key, "sha256": shas.get(o.key, ""), "source": o.source, "run": o.run_private, "verdict": o.verdict.value,
-         "reason": o.reason, "skipped": list(o.skipped)} for o in outcomes]}  # fmt: skip
+         "reason": o.reason, "skipped": list(o.skipped), "unaccepted": o.unaccepted} for o in outcomes]}  # fmt: skip
 
 
 def _compare(root: Path, tally: _Tally, mode: str, batch_id: str, base: dict[str, Any], shas: Mapping[str, str]) -> str:
@@ -508,15 +572,17 @@ def _compare(root: Path, tally: _Tally, mode: str, batch_id: str, base: dict[str
 
 
 def _finish(args: argparse.Namespace, tally: _Tally, mode: str, batch_id: str, base: dict[str, Any] | None, shas: Mapping[str, str],
-            scrub: Scrub, root: Path, index: Any, refused_before_run: bool, *, forced: int = 0, interrupted: bool = False) -> int:  # fmt: skip
+            scrub: Scrub, root: Path, index: Any, refused_before_run: bool, *, forced: int = 0, interrupted: bool = False, runner_error: bool = False) -> int:  # fmt: skip
     """Compare, decide the code, write the reports and the index, print the summary. ``forced`` is the code a hardware refusal
-    sets (2, 3 or 4; ``exit_code`` alone gives 3 only for an UNKNOWN outcome); ``interrupted`` is a signal that ended the batch."""
+    sets (2, 3 or 4; ``exit_code`` alone gives 3 only for an UNKNOWN outcome); ``interrupted`` is a signal that ended the batch;
+    ``runner_error`` is a fault that ended it."""
+    tally.batch = None  # written once: a fault inside this function must not come back here
     baseline_line = ""
     if args.baseline:
         baseline_line = _compare(root, tally, mode, batch_id, base, shas) if base is not None else "baseline: no baseline"
     outcomes = tally.outcomes
     code = forced or exit_code(outcomes, allow_unproven=args.allow_unproven, fail_on_diff=args.fail_on_diff,
-                               refused_before_run=refused_before_run, runner_error=False, interrupted=interrupted)  # fmt: skip
+                               refused_before_run=refused_before_run, runner_error=runner_error, interrupted=interrupted)  # fmt: skip
     catalog = CATALOG_TEXT if mode == "emulator" else ""
     from threeds_mcp.runcli.batch import BatchError  # noqa: PLC0415
 
@@ -587,6 +653,8 @@ def _summary(scrub: Scrub, outcomes: Sequence[Outcome], mode: str, batch_id: str
             parts.append(f"step {clean.step}")
         if clean.run_public:
             parts.append(f"run {clean.run_public}")
+        if clean.unaccepted:
+            parts.append(UNACCEPTED_TEXT)
         print("  ".join(p for p in parts if p))
     print("counts: " + ", ".join(f"{v.value} {sum(1 for o in outcomes if o.verdict is v)}" for v in Verdict))
     if baseline_line:

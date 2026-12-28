@@ -121,7 +121,7 @@ static void test_fr_layout(void)
 	CHECK_EQ(offsetof(mcpprobe_counters_v2, hash_ticks_sum), 0x530 - 0x440);
 	CHECK_EQ(offsetof(mcpprobe_counters_v2, script_first_tick), 0x538 - 0x440);
 	CHECK_EQ(offsetof(mcpprobe_counters_v2, hash_frames), 0x540 - 0x440);
-	CHECK_EQ(MCPPROBE_ABI_MINOR, 4);
+	CHECK_EQ(MCPPROBE_ABI_MINOR, 7);
 	CHECK_EQ(MCPPROBE_CMD_DUMP_FRAMES, 10);
 	CHECK_EQ(MCPPROBE_CMD_DUMP_TOUCHES, 11);
 	CHECK_EQ(MCPPROBE_CMD_HASH_SCREENS, 12);

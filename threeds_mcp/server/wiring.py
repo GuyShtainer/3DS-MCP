@@ -38,7 +38,7 @@ from threeds_mcp.appprobe.service import ProbeService
 from threeds_mcp.appprobe.tools import build_probe_tools, effect_of
 from threeds_mcp.appprobe.transport_files import FilesTransport, ProbeFailed, RealTime
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
-from threeds_mcp.calibration import Calibration, calibration_path, load_calibration
+from threeds_mcp.calibration import Calibration, load_console_calibration
 from threeds_mcp.config import (
     console_state_dir,
     ENV_FTP_PORT,
@@ -57,6 +57,7 @@ from threeds_mcp.files import SdFiles, build_file_tools
 from threeds_mcp.files.grants import GrantLog, build_grant_tools
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.link import lannet
+from threeds_mcp.server import presence
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
@@ -90,10 +91,14 @@ from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
 from threeds_mcp.manifests.boot import process_key
+from threeds_mcp.netfix.api import NetStop
+from threeds_mcp.netfix.host import FixtureHost
+from threeds_mcp.netfix.tools import build_netfix_tools, stop_async
 from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.armctl import release_link_armed_bits
 from threeds_mcp.link.client import ResultKind, default_link_target
 from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.link.livefiles import FOLDER_NAME
 from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.recipes.emu_bind import EmuBinding
 from threeds_mcp.recipes.emu_tool import build_emu_tools
@@ -144,6 +149,7 @@ class Wiring:
     routes: RouteTable | None = None  # the route table (PLAN 9.2); ``refresh`` it once at server start
     specs: list[ToolSpec] = field(default_factory=list)
     extras: list[Callable[[], Mapping[str, Any]]] = field(default_factory=list)
+    seen_extras: list[Callable[[presence.Presence | None], Mapping[str, Any]]] = field(default_factory=list)  # sections that depend on the ping
     _gates: list[Any] = field(default_factory=list)
     jobs: TreeJobs = field(default_factory=TreeJobs)  # the folder copies of this server
     # The services behind the specs, for a caller that is not the gate (the Phase 3 sitting script, tools/phase3_rig.py). All None
@@ -165,6 +171,8 @@ class Wiring:
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
     switches: SwitchBoard | None = None  # which tools the unattended policy lets run
     oneway: OneWay | None = None  # the look before a press under a keeper
+    net_host: FixtureHost | None = None  # the network fixture of this console; None for an inert console
+    stream_live: Callable[[], bool] | None = None  # True while this server's own stream runs (the live view steps aside)
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
@@ -187,7 +195,11 @@ class Wiring:
                 self.files.close()  # the vFile connection; the next call connects again
 
         gate.renew = renew
+        if self.stream_live is not None:
+            gate.view_probe = self.stream_live
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
+        if self.net_host is not None:
+            gate.add_latch_listener(self._stop_net_on_latch)
         if self.client is not None:
             self._configure_catch(gate)
 
@@ -247,6 +259,23 @@ class Wiring:
             return
         self._gates[0].latch_from_thread(reason, cls=cls)
 
+    def _stop_net_on_latch(self, _reason: str) -> None:
+        """The gate's latch listener: a helper thread stops the fixture; nothing here waits."""
+        self.net_host.stop_in_background("latch", self.net_unconfirmed)
+
+    def net_unconfirmed(self, detail: str) -> None:
+        """Latch for a stop the fixture made by itself that was not confirmed. Runs on the host's helper thread only:
+        ``job_latch`` hops onto the event loop, so a call from the loop's own thread would deadlock."""
+        self.job_latch(f"{Reason.NET_STOP_UNCONFIRMED.value}: {detail}")
+
+    def net_stop(self, reason: str) -> NetStop | None:
+        """The stop of the fixture for a site that is not a tool call (a run's end, a recipe's end, the server's exit), or
+        None when no fixture can be up. A start under way counts, and so does ``stop_unconfirmed``: asking again latches again."""
+        host = self.net_host
+        if host is None or not host.may_be_up:
+            return None
+        return partial(stop_async, host, self._gates[0], self.console_id, reason)
+
     def shutdown_jobs(self, wait_s: float = 3.0) -> str | None:
         """Server exit: cancel a running folder copy, wait briefly, and when a change of its is still out record the pending latch
         (a human clears it). Returns the reason it latched, or None. Blocking: call it in a worker thread."""
@@ -298,10 +327,17 @@ class Wiring:
         counted = max(0, counted - max(0, int(getattr(self.emu_binding, "outer_calls", 0) or 0)))  # the emulator tool's own outer call, while it writes its end line
         return counted + (1 if self.jobs.running() is not None else 0)  # a folder copy is a console call in flight
 
-    def status_extras(self) -> dict[str, Any]:
-        """Every section the lanes add to ``n3ds_status``; one failing section is reported, never raised."""
+    async def presence(self) -> presence.Presence:
+        """Ping this console now and read what is remembered of its module (``n3ds_status``)."""
+        return await presence.look(None if self.routes is None else self.routes.lan_host, self.routes)
+
+    def status_extras(self, seen: presence.Presence | None = None) -> dict[str, Any]:
+        """Every section the lanes add to ``n3ds_status``; one failing section is reported, never raised. ``seen`` is what
+        ``presence`` just found, so the ``route`` section says the same."""
         data: dict[str, Any] = {"link": self.link.describe()}
-        for extra in self.extras:
+        route = [] if self.routes is None else [lambda: {"route": self.routes.describe(seen)}]
+        aged = [lambda add=add: add(seen) for add in self.seen_extras]
+        for extra in [*route, *aged, *self.extras]:
             try:
                 data.update(extra())
             except Exception as exc:  # noqa: BLE001 - status must answer even when one section is broken
@@ -310,12 +346,17 @@ class Wiring:
         return data
 
 
-def _catch_status(client: GdbClient, arming: Any) -> dict[str, Any]:
-    """``n3ds_status``'s catch section: the session's line (running since / STOPPED on / ended) and a debugger the link left on."""
+def _catch_status(client: GdbClient, arming: Any, seen: presence.Presence | None = None) -> dict[str, Any]:
+    """``n3ds_status``'s catch section: the session's line (running since / STOPPED on / ended) and a debugger the link left on.
+    A console that gives no answer now (``seen``) makes a live session's line last known, with the age of what was last heard."""
     session = client.catch_session
     data: dict[str, Any] = {}
     if session is not None:
-        data["catch"] = session.status_line()
+        line = session.status_line()
+        if seen is not None and seen.on_network is False and session.ended is None:
+            line = (f"catch: {session.name} last known {line.removeprefix(f'catch: {session.name} ')}, last heard "
+                    f"{presence.age_words(session.heard_age_s())} ago; the console gives no answer now")
+        data["catch"] = line
     note = arming.describe()
     if note is not None:
         data["catch_arming"] = note
@@ -364,7 +405,7 @@ def build_wiring(
     ``run`` replaces the run store (the sitting script owns its run and hands the services a forwarder to it); and
     ``transport_factory`` builds the probe service's transport (the script's ``RecordingTransport``). Both default to the server's own."""
     where = directory or console_state_dir(console_id)  # ``n1``: today's state folder; any other id: its own folder (MULTI-CONSOLE 2.1)
-    loaded = calibration or load_calibration(calibration_path(console_id))  # per console: an id without a file runs on defaults (S3)
+    loaded = calibration or load_console_calibration(console_id)  # per console: an id but n1 without a file runs on defaults, flags off
     host, host_problem = _resolve_host(console_id)
     if inert_reason is not None:  # a console the set audit barred (CONSOLE_HOST_DUPLICATE, KEY_SHARED): no host, so nothing is sent to it
         host, host_problem = None, inert_reason
@@ -383,7 +424,6 @@ def build_wiring(
     wiring.routes = routes
     wiring.radio = build_radio_gate(routes, lambda: where)
     wiring.release = build_release_watch(routes, console_id, lambda: where)
-    wiring.extras.append(lambda: {"route": routes.describe()})
     # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
     manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
                                  elf_dirs=[where / "elf", default_recipes_dir().parent / "testapp"])  # fmt: skip
@@ -460,7 +500,9 @@ def build_wiring(
     probe_specs, _probe_prechecks = build_probe_tools(console, service, memory)
     wiring.files, wiring.service, wiring.client, wiring.memory = files, service, client, memory
     wiring.overrides_left = service.overrides_left  # B-R1: n3ds_run_end names the apps still overridden; it sends nothing
-    stream_hub = StreamHub(lambda: default_link_target(console_id))
+    # mcp-358: the newest picture of each screen, for the screens window; per console, in that console's state folder
+    stream_hub = StreamHub(lambda: default_link_target(console_id), live_dir=where / FOLDER_NAME)
+    wiring.stream_live = lambda: stream_hub.live() is not None
     inputs = input_specs()
     sequence = next(spec for spec in inputs if spec.name == "n3ds_sequence")
 
@@ -472,7 +514,7 @@ def build_wiring(
     arming = LaunchArming(client, link_hooks)  # R1.11: built once; every launcher and every DISARM goes through it
     wiring.arming, wiring.runner = arming, runner
     wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
-    wiring.extras.append(lambda: _catch_status(client, arming))
+    wiring.seen_extras.append(lambda seen: _catch_status(client, arming, seen))
     if app_close or app_close_note:
         wiring.extras.append(lambda: {"app_close": {"on": app_close, "note": app_close_note}})
     effects = EffectLedger()  # R15: the one ledger of this server; a dead server's open effects are read before any tool is served
@@ -513,6 +555,9 @@ def build_wiring(
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]
+    wiring.net_host = FixtureHost(note=partial(_net_note, console))
+    wiring.specs.extend(build_netfix_tools(console, wiring.net_host, latch_reason=wiring.job_latched,  # the gate's, once bound
+                                           on_unconfirmed=wiring.net_unconfirmed, console_ip=_console_host, state_dir=state_dir()))
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
     wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens, link_hooks, console_id)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
@@ -523,6 +568,14 @@ def build_wiring(
                                         calibrated_noise=binding.calibrated_noise))  # K13-BIND: the seams are bound
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _net_note(console: Console, entry: Mapping[str, Any]) -> None:
+    """The network fixture's own transcript line, from its helper thread (``RunStore.record`` locks). It never raises."""
+    try:
+        console.run.record(dict(entry))
+    except Exception as exc:  # noqa: BLE001 - a line that cannot be written must not keep the fixture up
+        LOG.error("could not record the netfix line: %s", type(exc).__name__)
 
 
 def _run_id_of(run: Any) -> Callable[[], str | None]:
@@ -670,7 +723,7 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         catch_end_budget_s=lambda: 0.0 if calibration is None else catch_end_budget_s(calibration, link_hooks),
         is_running=is_running, install_key=install_key,
         reboot=lambda session, force: fn["n3ds_reboot"](session, force),
-        install=lambda session, path, app: fn["n3ds_title_install"](session, path, app),
+        install=lambda session, path, app, apps_closed: fn["n3ds_title_install"](session, path, app, apps_closed=apps_closed),
         tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path),
         wait_job=wait_job,
         ls=ls,

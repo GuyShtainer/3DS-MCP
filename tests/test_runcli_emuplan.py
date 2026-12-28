@@ -16,7 +16,7 @@ from threeds_mcp.recipes.loader import RecipeLoader
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.runcli import catalog as catalog_module
 from threeds_mcp.runcli.catalog import catalog
-from threeds_mcp.runcli.emuplan import CliEmuBinding
+from threeds_mcp.runcli.emuplan import CliEmuBinding, EmulatorManifests
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult
 
 
@@ -95,3 +95,28 @@ def test_the_factory_seed_and_start_use_the_override(tmp_path, monkeypatch, scra
     bound.harness_factory()
     assert seen["start"]("testapp/look", {"audio": "1"}) == "testapp/booted"
     assert seen["seed_files"]("testapp/look", {"emu_start": "walk"}) == {}  # a resolved plan with no script step: an empty seed
+
+
+def test_the_emulator_view_plans_with_a_manifest_nobody_accepted_and_records_nothing(tmp_path, scratch_catalog):
+    reg = registry(accepted=False)
+    view = EmulatorManifests(reg)
+    bound = binding(tmp_path, accepted=False, cat=scratch_catalog)
+    bound._manifests = view
+    planned = bound.resolve("testapp/look", {})
+    assert isinstance(planned, Plan) and view.unaccepted("testapp")
+    reg.reload()
+    assert reg.names() == [] and reg.get("testapp") is None  # the registry itself still knows no accepted manifest
+    accepted = EmulatorManifests(registry(accepted=True))
+    assert not accepted.unaccepted("testapp") and accepted.digest("testapp") == view.digest("testapp")
+
+
+def test_the_emulator_view_keeps_a_refused_manifest_unknown(tmp_path):
+    folder = state_dir() / "manifests"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "broken.toml").write_text("title_id = 3\n")
+    for name in ("twin1", "twin2"):
+        (folder / f"{name}.toml").write_text('title_id = "000400000F3DE800"\nprocess_name = "twinapp"\n')  # one title, two files
+    view = EmulatorManifests(reg := registry(accepted=False))
+    assert {e.name: e.reason.split(":")[0] for e in reg.report() if e.name.startswith("twin")} == {"twin1": "ambiguous", "twin2": "ambiguous"}
+    for name in ("broken", "twin1", "twin2", "nothere"):
+        assert view.get(name) is None and view.digest(name) is None and not view.unaccepted(name)

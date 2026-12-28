@@ -53,13 +53,18 @@ from threeds_mcp.recipes.backend_emu import (
     Harness,
     LazpyHarness,
     HOST_MAC,
+    NetRun,
     SETTLE_FRAMES,
     run_emulator,
 )
+from threeds_mcp.config import state_dir
+from threeds_mcp.manifests import default_recipes_dir
+from threeds_mcp.netfix import netlog, script as net_scripts, stub as net_stub
 from threeds_mcp.recipes import emu_seed
 from threeds_mcp.recipes.emu_states import HasSha, PickedState, StateRow, StatesError, pick, read_row, recipe_sha
 from threeds_mcp.server.results import Reason
-from threeds_mcp.recipes.plan import Plan
+from threeds_mcp.recipes.plan import NET_TOOL, Plan
+from threeds_mcp.run.evidence import write_evidence
 from threeds_mcp.screens.image import Pixels, encode_png
 
 BOOT_SCRIPT = Path(__file__).with_name("emu_batch_boot.py")
@@ -76,6 +81,8 @@ OWNER = "3dsmcp"  # the pyjob owner: its inputs stage apart from every other own
 EXIT_STATE_REFUSED = 4  # emu_batch_boot.py: the saved state was refused (a StateError at the boot, or another core)
 EXIT_FALLBACK = 75  # lazpy-py --pyjob: the PC cannot take the job (down, paused, busy, stamp mismatch)
 TIMELINE_VERSION = 1
+NET_FILES = ("net.jsonl", "net_counts.json")  # B5: what the job's stub leaves in the job's folder
+NET_LOG_NAME = "net-emu.jsonl"  # the job's request log in the run folder
 _MASK = re.compile(r"[A-Z]{1,6}")
 _SECRETS = re.compile(r"(\b\d{1,3}(?:\.\d{1,3}){3}\b|\S+@\S+|\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b)")
 
@@ -289,6 +296,8 @@ class JobResult:
     audio_error: str = ""  # S2: why the job's audio was not kept (too long)
     fault: Mapping[str, int] | None = None  # B2 explore: the first memory fault of a ``--stop-on-fault`` job, ``{pc, address, frame}``
     message: str = ""  # B2 explore: the library's message of a ``guest_error`` stop (only a ``--stop-on-fault`` job reports it)
+    net: NetRun | None = None  # B5: the stub's counters (None: the job had no network fixture)
+    net_log: bytes = b""
 
 
 WrapperRun = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str, str]"]
@@ -387,6 +396,40 @@ def read_job_audio(path: Path, frames: int = 0) -> AudioClip | None:
     return AudioClip(samples, channels, rate, frames) if len(samples) else None
 
 
+def net_of(plan: Plan) -> tuple[str, str] | None:
+    """B5: ``(the script's JSON plan, the address file's SD-relative path)`` of the plan's ``net_fixture`` step; None without one. The
+    script is found as ``n3ds_net_fixture`` finds it; the planner has already required the manifest's own-build ``net`` key."""
+    for item in plan.steps:
+        if item.step.do != "net_fixture" or "script" not in item.step.params or len(item.calls) != 2 or item.calls[0].tool != NET_TOOL:
+            continue
+        app, name = str(item.calls[0].args["app"]), str(item.calls[0].args["script"])
+        for path in (default_recipes_dir() / app / "net" / f"{name}.toml", state_dir() / "net" / f"{name}.toml"):
+            if re.fullmatch(r"[A-Za-z0-9_-]+", name) and path.is_file():
+                try:
+                    text = json.dumps(net_scripts.load(path))
+                except Exception as exc:  # noqa: BLE001 - any unreadable or refused script: the job cannot be made
+                    raise EmulatorUnavailable(f"the network script {name!r} is not usable: {_scrub(exc, 100)}") from exc
+                return text, str(item.calls[1].args["path"]).removeprefix("sdmc:/")
+        raise EmulatorUnavailable(f"there is no network script {name!r} for this app")
+    return None
+
+
+def read_job_net(folder: Path) -> tuple[NetRun, bytes]:
+    """The job's counters and request log. A missing or torn file makes a ``NetRun`` whose checks are skipped, never an error."""
+    read = netlog.read_log(str(folder / NET_FILES[0]))
+    if not read.ok:
+        return NetRun(why="did not come back: the request log is missing or torn"), b""
+    try:
+        counts = json.loads((folder / NET_FILES[1]).read_text(encoding="utf-8"))
+        numbers = [counts["unexpected"], counts["rejected"], *(row[k] for row in counts["routes"].values() for k in ("requests", "faults_served"))]
+        if not all(type(n) is int for n in numbers):
+            raise ValueError("a counter is not an integer")
+        log = (folder / NET_FILES[0]).read_bytes()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return NetRun(why="did not come back: the counters are missing or torn"), b""
+    return NetRun(counts), log
+
+
 def wrapper_result(out: str, rc: int) -> dict[str, Any]:
     """The wrapper's one JSON line. Exit 75 (or a ``fallback`` key) and an error result are ``EmulatorUnavailable``: ``--pyjob`` has no
     Mac run, so a PC that cannot take the job means no emulator run at all."""
@@ -431,6 +474,8 @@ class BatchHarness:
     start_info: dict[str, Any] | None = None  # how this job begins, for the reply and results.json (None: the recipe named no start state)
     stop_on_fault: bool = False  # B2 explore: end the job at the first memory fault (needs core lazpy.3)
     exact_inputs: bool = False  # B2 explore: every guest read of the pad sees its own frame's input (needs core lazpy.3)
+    net_plan: str = ""  # B5: the stub's JSON plan; "" = the recipe has no network fixture
+    net_address: str = ""  # B5: the SD-relative address file the job's boot script writes
 
     @property
     def deadline_s(self) -> int:
@@ -454,13 +499,18 @@ class BatchHarness:
                 argv += ["--sd-seed", "{I}/seed"]
             for rel in self.state.folders:  # S10: a cas input is a file, so the snapshot's empty folders are made by the job
                 argv += ["--mkdir", rel]
+        pull = ["audio.wav"] if timeline.audio else []
+        if self.net_plan:  # B5: the stub runs in the job; the PC has no threeds_mcp, so its two modules go up as files
+            cas.update({"stub.py": net_stub.__file__, "netlog.py": netlog.__file__, "net_plan.json": str(self.workdir / "net_plan.json")})
+            argv += ["--net-plan", "{I}/net_plan.json", "--net-address", self.net_address]
+            pull += NET_FILES
         if self.stop_on_fault:
             argv.append("--stop-on-fault")
         if self.exact_inputs:
             argv.append("--exact-inputs")
         for address, length in timeline.reads:
             argv += ["--read", f"{address:#x}:{length}"]
-        return {"id": self.workdir.name, "owner": OWNER, "cas": cas, "argv": argv, "cwd": "{W}", "env": {}, "pull": ["audio.wav"] if timeline.audio else [], "copies": 1,
+        return {"id": self.workdir.name, "owner": OWNER, "cas": cas, "argv": argv, "cwd": "{W}", "env": {}, "pull": pull, "copies": 1,
                 "deadline": self.deadline_s, "into": str(self.workdir / "pc")}
 
     def run_job(self, timeline: Timeline) -> JobResult:
@@ -471,6 +521,8 @@ class BatchHarness:
                 seed_paths[name] = self.workdir / "seed" / name
             write_seed(self.workdir / "seed", self.seed)
             (self.workdir / "timeline.json").write_text(json.dumps(timeline.document()), encoding="utf-8")
+            if self.net_plan:
+                (self.workdir / "net_plan.json").write_text(self.net_plan, encoding="utf-8")
             spec_path = self.workdir / "spec.json"
             spec_path.write_text(json.dumps(self.spec(timeline, seed_paths)), encoding="utf-8")
             rc, out, _err = self.run_wrapper([str(self.wrapper), "--pyjob", str(spec_path)], dict(self.environ), self.deadline_s + STAGE_SLACK_S)
@@ -481,6 +533,9 @@ class BatchHarness:
                 raise EmulatorUnavailable(f"the job's output did not come back: {type(exc).__name__}") from exc
             script_rc = res.get("rc")
             job = parse_job(text, script_rc if isinstance(script_rc, int) and not isinstance(script_rc, bool) else -1, timeline.reads, str(res.get("host") or ""))
+            if self.net_plan:
+                net, log = read_job_net(self.workdir / "pc")
+                job = dataclasses.replace(job, net=net, net_log=log)
             if timeline.audio:
                 try:
                     job = dataclasses.replace(job, audio=read_job_audio(self.workdir / "pc" / "audio.wav", job.frames or timeline.frames))
@@ -646,6 +701,8 @@ async def run_emulator_batch(
     recorded again for its lead-in, and its ``start_info`` gains ``state_failed``. That happens only when ``time_left()`` covers a whole job
     (``deadline_s + STAGE_SLACK_S``); otherwise the launch step is REFUSED naming the state failure and "no time left for a walk"."""
 
+    pending = NetRun() if any(item.step.do == "net_fixture" for item in plan.steps) else None
+
     async def record(opener: Callable[[], Harness]) -> tuple[BatchHarness | None, RecordingHarness | None]:
         seen: dict[str, Any] = {"config": None, "rec": None}
 
@@ -661,7 +718,7 @@ async def run_emulator_batch(
 
         scratch = Path(tempfile.mkdtemp(prefix="emu-pass1-"))
         try:
-            await run_emulator(plan, scratch / "run", record_open, run_id=f"{run_id}-rec", build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
+            await run_emulator(plan, scratch / "run", record_open, run_id=f"{run_id}-rec", build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio, net=pending)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         return seen["config"], seen["rec"]
@@ -669,11 +726,15 @@ async def run_emulator_batch(
     config, rec = await record(open_harness)
     first = config
     replay: ReplayHarness | None = None
+    net, net_log = (None, b"") if pending is None else (NetRun(why="did not come back: the job did not run"), b"")
     why = ""
     unproven_start: dict[str, Any] | None = None  # S11: how the job began, kept for the reply when no run was proven (the launch step never ran)
     if config is not None and rec is not None:
         try:
             try:
+                found = net_of(plan)
+                if found is not None:
+                    config.net_plan, config.net_address = found
                 job = await anyio.to_thread.run_sync(config.run_job, rec.timeline(prefetch, config.min_frames))
             except StateRefused as refused:
                 text = str(refused)
@@ -690,6 +751,8 @@ async def run_emulator_batch(
                 config.start_info = {**(config.start_info or {"from": "walk", "lead_frames": config.lead_frames}), "why": f"state refused: {text}", "state_failed": text}
                 job = await anyio.to_thread.run_sync(config.run_job, rec.timeline(prefetch, config.min_frames))
             timeline = rec.timeline(prefetch, config.min_frames)
+            if job.net is not None:
+                net, net_log = job.net, job.net_log
             whole = job.stopped_by == "frames" and job.frames == timeline.frames  # B1: the library's own finish value, and every frame
             replay = ReplayHarness(rec.calls, rec.shot_frames, job.shots, job.reads, call_end=rec.call_end,
                                    reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by, audio=job.audio, audio_error=job.audio_error or timeline.audio_off, initial=rec.initial,
@@ -711,12 +774,15 @@ async def run_emulator_batch(
             raise EmulatorUnavailable(why or "the emulator job did not run")
         return replay
 
-    done = await run_emulator(plan, folder, replay_open, run_id=run_id, build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
+    done = await run_emulator(plan, folder, replay_open, run_id=run_id, build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio, net=net)
+    if net_log:
+        write_evidence(folder / NET_LOG_NAME, net_log)
     if config is not None:
         done = dataclasses.replace(done, host=config.ran_host)
     if done.start is None and unproven_start is not None:
         done = dataclasses.replace(done, start=unproven_start)
-    if replay is not None and replay.leftover:
+    # A missed network check stops the replay early, as it should: the calls after it are not a difference between the two passes.
+    if replay is not None and replay.leftover and not any(r.reason is Reason.NET_CHECK_FAILED for r in done.records):
         return dataclasses.replace(done, verdict="FAIL", reason=f"internal: the replay made {replay.leftover} fewer call(s) than the recording")
     return done
 

@@ -29,8 +29,9 @@ import anyio
 
 from threeds_mcp.recipes import evidence, predicates
 from threeds_mcp.manifests.boot import process_key
+from threeds_mcp.netfix.api import NetStop
 from threeds_mcp.recipes import schema as _schema
-from threeds_mcp.recipes.plan import CATCH_END_TOOL, QUIET_TOOL, Plan, PlannedCall, PlannedStep
+from threeds_mcp.recipes.plan import CATCH_END_TOOL, NET_LOCAL, QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.soak import soak_pass_entry
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
@@ -656,6 +657,9 @@ class Runner:
         todo = item.calls if calls is None else calls
         if step.do == "soak_summary" and self.folder is not None:  # K23: the tool reads this run's own folder
             todo = tuple(dataclasses.replace(c, args={**c.args, "run": self.folder.name}) for c in todo)
+        if step.do == "net_fixture" and self.folder is not None:  # B5: the put sends this run's own address file, by its full path
+            local = str(self.folder / NET_LOCAL)
+            todo = tuple(dataclasses.replace(c, args={**c.args, "local": local}) if c.tool == "n3ds_put" else c for c in todo)
         ids: list[str] = []
         cls, reason, text, data = ResultClass.OK, None, "", {}
         results: list[Mapping[str, Any]] = []
@@ -1412,13 +1416,18 @@ class Runner:
         in_flight: int | Callable[[], int],
         end_run: Callable[[Verdict, str], object],
         pass_refusal: Callable[[], str | None],
+        net_stop: NetStop | None = None,
     ) -> EndOutcome:
         """PLAN 5.8, 5.9. Refuses BUSY while a call is in flight; sets ``closing`` in the same synchronous block. Every reader is awaited
         or called first, each on its own try (a reader that raises is named in "<list> not read" and the run ends UNPROVEN). Then, in one
         synchronous block with no ``await``: ``in_flight`` once more (a call that entered during the readers refuses BUSY and the run
         stays open), the taint, the verdict, the summary and results, and ``end_run`` (``RunStore.end`` with ``owner="recipe"``). PASS
         the store refuses ends UNPROVEN with the store's reason; an ``end_run`` that refuses is retried once as UNPROVEN (point 3f).
-        ``in_flight`` is a count or a callable returning the live count. The runner drops its state even when ``end_run`` raises."""
+        ``in_flight`` is a count or a callable returning the live count. The runner drops its state even when ``end_run`` raises.
+
+        ``net_stop`` (B5; None where there is no network fixture) is the last reader, shielded from cancellation. It latches an
+        unconfirmed stop itself; here that stop, or one that raises, is "not read". A BUSY refusal after it leaves the fixture
+        stopped, so the reopened run can never PASS."""
 
         def flying() -> int:
             return in_flight() if callable(in_flight) else in_flight
@@ -1445,9 +1454,19 @@ class Runner:
             except Exception:  # noqa: BLE001
                 self._ledger = []
                 unread.append("the effects ledger's tags")
+            if net_stop is not None:  # last: a BUSY refusal below leaves the fixture stopped
+                with anyio.CancelScope(shield=True):
+                    try:
+                        stopped = (await net_stop()).stopped
+                    except Exception:  # noqa: BLE001 - a stop that raises is not confirmed
+                        stopped = False
+                    if not stopped:
+                        unread.append("the network fixture's stop")
             # ---- the synchronous block: nothing below awaits ----
             if flying() > 0:  # PLAN 5.9 3b: a call entered while the readers ran
                 self.state = "open"
+                if net_stop is not None:
+                    self.unproven.append("the network fixture was stopped by an end refused BUSY")
                 raise RunnerRefused(Reason.BUSY, "a call entered while the run was ending")
             self._taint_stop()
             verdict, reason = self.verdict()

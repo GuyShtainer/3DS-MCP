@@ -112,7 +112,7 @@ def test_smoke_plans_against_the_make_manifest():
     names = [c.tool for p in result.main_steps for c in p.calls]
     assert names[:3] == ["n3ds_launch", "n3ds_clock_refresh", "n3ds_screenshot"]
     install = next(c for p in result.main_steps for c in p.calls if c.tool == "n3ds_title_install")
-    assert dict(install.args) == {"path": INPUTS["cia"], "app": "testapp", "replace": "own"}
+    assert dict(install.args) == {"path": INPUTS["cia"], "app": "testapp", "replace": "own", "apps_closed": False}
     assert [p.step.do for p in result.final_steps] == ["close", "pull"]
 
 
@@ -559,9 +559,9 @@ def test_guard_questions():
         return run_plan(text, "mini", flags=flags).main_steps[-1].guard_question
 
     assert asked('do = "context"\nname = "test_app"') == ""  # gdb_attach on
-    assert "confirm in the guard window" in asked('do = "context"\nname = "test_app"', flags=flags_of("probe_files", "vrun_titles"))
-    assert "confirm in the guard window" in asked('do = "context"\nname = "home"')
-    assert "guard window" in asked('do = "home"')
+    assert "confirm at the guard" in asked('do = "context"\nname = "test_app"', flags=flags_of("probe_files", "vrun_titles"))
+    assert "confirm at the guard" in asked('do = "context"\nname = "home"')
+    assert "at the guard" in asked('do = "home"')
     assert asked('do = "press"\nbuttons = ["A"]') == ""
     assert asked('do = "ask_human"\nsay = "Is the cable in?"') == "asks you: Is the cable in?"
 
@@ -939,7 +939,7 @@ def test_home_back_asks_what_home_asks():
     got = run_plan(MINI + '[[step]]\ndo = "home_back"\naway_s = 5\n', "mini")
     step = got.main_steps[-1]
     assert dict(step.calls[0].args) == {"app": "testapp", "away_s": 5}
-    assert step.guard_question == "n3ds_home_and_back asks you to confirm in the guard window (the home context)"
+    assert step.guard_question == "n3ds_home_and_back asks you to confirm at the guard (the home context)"
 
 
 def test_the_ranges_the_step_table_copies_are_the_tools_own():
@@ -1012,3 +1012,12 @@ def test_a_launch_without_a_catch_is_noted_also_when_the_build_is_not_identified
     any_build = MINI.replace('expect = "none"', 'expect = "any"')
     for text, noted in ((any_build, True), (MINI, True), (caught, False)):
         assert any("leaves no registers" in n for n in run_plan(text, "mini").notes) is noted
+
+
+# ---------------------------------------------------------------- GAPS-1228: the author states that no app is open
+@pytest.mark.parametrize("stated", [None, True, False])
+def test_the_install_step_passes_apps_closed_true_only_when_the_author_states_it(stated):
+    line = "" if stated is None else f"\napps_closed = {str(stated).lower()}"
+    text = MINI.replace("[build]", '[inputs.c]\nkind = "cia"\n[build]') + "[[step]]\n" + ONE_STEP["install"] + line + "\n"
+    args = run_plan(text, "mini", inputs={"c": "/x/a.cia"}).main_steps[-1].calls[0].args
+    assert args["apps_closed"] is bool(stated)  # unstated is the tool's own default, false: nothing fills in a true

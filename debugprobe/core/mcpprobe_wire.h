@@ -19,7 +19,8 @@ void mcpprobe_put_u16(uint8_t *p, uint16_t v);
 /* ---- file names (3.2): req-<s>-<q>.bin, go-<s>-<q>-<exp>-<crc>, rsp-<s>-<q>.bin / .tmp, boot.txt ----
    Every number is 8 lower-case hex digits. */
 enum { MCPPROBE_NAME_FOREIGN = 0, MCPPROBE_NAME_REQ, MCPPROBE_NAME_GO, MCPPROBE_NAME_RSP, MCPPROBE_NAME_TMP, MCPPROBE_NAME_BOOT,
-       MCPPROBE_NAME_SCR, MCPPROBE_NAME_REC /* ABI 1.2: scr-<s>-<q>.bin (an input script), rec-<s>-<q>.bin (a recording) */ };
+       MCPPROBE_NAME_SCR, MCPPROBE_NAME_REC /* ABI 1.2: scr-<s>-<q>.bin (an input script), rec-<s>-<q>.bin (a recording) */,
+       MCPPROBE_NAME_MIC, MCPPROBE_NAME_CAM /* ABI 1.6: mic-<s>-<q>.bin and cam-<s>-<q>.bin, a feed's file */ };
 typedef struct {
 	int kind;
 	uint32_t session, seq, exp, crc; /* exp and crc only for GO */

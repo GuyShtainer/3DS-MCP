@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from threeds_mcp.appprobe import request as rq
-from threeds_mcp.files.service import FilesFailed, ProbeNameTaken, PutNewResult
+from threeds_mcp.files.service import PUT_NEW_LIMITS, FilesFailed, ProbeNameTaken, PutNewResult, SdFiles
 from threeds_mcp.server.results import Reason, Refused, Unknown
 
 MAILBOX_TOTAL = 0x100 + 0x800 + 0x920 + 16 + 16384 + 32 + 288000
@@ -121,7 +121,10 @@ def _counters(app: FakeApp, t: float) -> bytes:
         struct.pack_into("<II", c, 0x4A0, *app.gpu_hang)
     if app.minor >= 2 and app.ovr_seen:  # K9b's ABI 1.2 group 7: the override state the helper publishes once cmds 6 to 9 ran
         present |= 1 << 7
-        struct.pack_into("<IIIIII", c, 0x4F8, app.ovr_mask, 2 if app.ovr_playing else 0, 0, 0, 0, 0)
+        struct.pack_into("<IIIIII", c, 0x4F8, app.ovr_mask, (2 if app.ovr_playing else 0) | (0x40 if app.lid_sleep else 0), 0, 0, 0, 0)
+    if app.sound_tap:
+        present |= 1 << 9
+        struct.pack_into("<IIIIII", c, 0x548, 1, 0, 0, 0, 0, 0)
     if present:
         struct.pack_into("<I", c, 0x440, present)
     c[0x340:0x346] = b"render"
@@ -191,8 +194,14 @@ class FakeApp:
         self.commands: list[tuple[int, int, bytes]] = []  # (cmd, arg, field bytes) of every cmd 5 to 9 the app acted on
         self.dumps: dict[int, Callable[[int], bytes]] = {}  # K9c: cmd 10 / 11 -> the dump payload for arg
         self.screen_slots = False
-        self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False  # K9b: what the app would publish about cmds 6 to 9
+        self.sound_tap = False  # ABI 1.4: the counters carry the sound group and cmd 13 starts a capture (``on_sound``)
+        self.on_sound: Callable[[int, int], None] | None = None  # (session, seq) of an accepted cmd 13 with seconds > 0
+        self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False
+        self.sense_status, self.lid_sleep = 0, False  # ABI 1.5: cmd 14's status word, and whether a closed lid with sleep is in force  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
+        self.mic_files: list[bytes] = []  # the mic- file each cmd 15 found
+        self.cam_files: list[bytes] = []  # ... and the cam- file (ABI 1.7)
+        self.feed_status = 0  # ABI 1.6: cmd 15's status word
         self.write_rec = True  # a cmd 9 makes the app write its rec- file (a test sets False for an app that never finishes)
         self.build_id = "0123456789ab+probe"
         self.poll_ms = int(poll_s * 1000)
@@ -405,9 +414,34 @@ class FakeApp:
                 if cmd == 6:
                     self.ovr_mask |= struct.unpack_from("<I", raw_fields, 0)[0]
                 elif cmd == 7:
-                    self.ovr_mask, self.ovr_playing = 0, False
+                    self.ovr_mask, self.ovr_playing, self.lid_sleep = 0, False, False
                 elif cmd == 8:
                     self.ovr_playing = True
+        elif cmd == 13 and self.sound_tap:  # ABI 1.4: the sound tap (status, rate, channels, pad, chunk frames, keep, start tick)
+            self.commands.append((cmd, arg, b""))
+            if arg & 0xFFFF and self.on_sound is not None:
+                self.on_sound(cand.session, cand.seq)
+            payload = struct.pack("<IIHHIIQ", 0, 16364, 1, 0, 32728, 16, 0)
+        elif cmd == 14:  # ABI 1.5: lid, sleep and headset
+            self.commands.append((cmd, arg, b""))
+            self.ovr_seen = True
+            if self.sense_status == 0:
+                lid = arg & 3
+                if lid:
+                    self.ovr_mask = self.ovr_mask & ~0x100 | (0x100 if lid != 3 else 0)
+                    self.lid_sleep = lid == 2
+                if arg & 0xC:
+                    self.ovr_mask |= 0x200
+            payload = struct.pack("<II", self.sense_status, self.ovr_mask)
+        elif cmd == 15:  # ABI 1.6: the microphone's file; answered with its size, then deleted by the app
+            kind = "cam" if arg >> 30 == 2 else "mic"
+            name = f"{kind}-{cand.session:08x}-{cand.seq:08x}.bin"
+            (self.cam_files if kind == "cam" else self.mic_files).append(self.sd.names.get(name, b""))
+            self.commands.append((cmd, arg, b""))
+            self.ovr_seen = True
+            if self.feed_status == 0:
+                self.ovr_mask |= 0x800 if kind == "cam" else 0x400
+            payload = struct.pack("<II", self.feed_status, arg & 0x3FFFFFFF if self.feed_status == 0 else 0)
         data = response(cmd, result, self.nonce, cand.session, cand.seq, payload, self.app_ms(sample_t))
         # the answer file in chunks, the expiry checked before each
         self.sd.names[tmp] = b""
@@ -453,7 +487,7 @@ class FakeApp:
         return self.log_head - total, self.log_head, len(self.log), b"".join(lines)
 
     def _parse(self, raw: bytes, cand: Candidate) -> tuple[int, int, int, int, int] | None:
-        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (12 if self.minor >= 3 else 9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
+        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (15 if self.minor >= 6 else 14 if self.minor >= 5 else 12 if self.minor >= 3 else 9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
             return None
         if any(raw[0x34:0x3C] if raw[5] == 6 else raw[0x18:0x3C]) or zlib.crc32(raw[:0x3C]) & 0xFFFFFFFF != struct.unpack_from("<I", raw, 0x3C)[0]:
             return None
@@ -477,6 +511,7 @@ class FakeProbeFiles:
     sd: Sd
     folder_exists: bool = True
     cap_bytes: int = 245760
+    link: bool = False  # True: ``put_new_room`` and ``put_new`` answer as the link route does (no half-cap rule)
     stalls: dict[str, float] = field(default_factory=dict)
     fail_next: dict[str, Exception] = field(default_factory=dict)
     drop_marker_reply: bool = False
@@ -532,9 +567,14 @@ class FakeProbeFiles:
             raise FileNotFoundError(path)
         return data[offset:] if count is None else data[offset : offset + count]
 
+    async def put_new_room(self, kind: str) -> int:
+        return PUT_NEW_LIMITS[kind] if self.link else await SdFiles.put_new_room(self, kind)  # type: ignore[arg-type]  # the real rule
+
     async def put_new(self, path, data, *, time_cap_s, session, seq, proc8, on_sent=None):  # type: ignore[no-untyped-def]
         name = path.rsplit("/", 1)[-1]
-        kind = "go" if name.startswith("go-") else "scr" if name.startswith("scr-") else "req"
+        kind = "go" if name.startswith("go-") else "scr" if name.startswith(("scr-", "mic-", "cam-")) else "req"
+        if not self.link and name.startswith(("mic-", "cam-")) and 2 * len(data) > self.cap_bytes:  # SdFiles' half-cap rule
+            raise Refused(Reason.BAD_ARGUMENT, f"put_new takes at most half the transfer cap, got {len(data)}")
         if kind == "go":
             self.marker_calls.append(self.world.t)
         self._step(f"{kind}_stat", 0.02, name)

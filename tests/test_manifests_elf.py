@@ -28,7 +28,8 @@ def test_real_testapp_elf_symbols_match_the_manifest_sizes() -> None:
     sizes = {"g_frame": 4, "g_ms": 4, "g_shot": 44, "g_loss": 20}
     for name, size in sizes.items():
         assert elf.symbols[name].size == size, name
-    assert "g_build_id" in elf.symbols and elf.symbols["g_build_id"].size == len(elf.text("g_build_id")) + 1
+    build_id = elf.text("g_build_id")
+    assert build_id and elf.symbols["g_build_id"].size == (64 if build_id.endswith("+probe") else len(build_id) + 1)  # testapp/Makefile
 
 
 @pytest.mark.parametrize(

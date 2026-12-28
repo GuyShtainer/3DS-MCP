@@ -44,6 +44,9 @@ class FakeStore:
         self.ended.append((verdict, note, latched, owner))
         return RunInfo(str(self.folder), "x", "now", verdict, owner)
 
+    def current(self) -> RunInfo | None:
+        return None if self.ended or not self.started else RunInfo(str(self.folder), self.started[-1][0], "now", owner=self.started[-1][1])
+
     def pass_refusal(self, latched: str | None) -> str | None:
         return f"refused: {latched}" if latched else None
 

@@ -162,15 +162,10 @@ def test_seed_flag_mismatch_walks_both_ways(tmp_path, flag, needs):
     assert not p.from_state and "seed_flag" in p.why
 
 
-def test_a_script_recipe_always_walks_even_with_a_good_seeded_state(tmp_path):  # Part D ring check 2026-12-10
+def test_a_script_recipe_starts_from_a_good_seeded_state(tmp_path):  # ring check 2026-12-26 on core lazpy.5 (EMU-STATES-PLAN F4b)
     make_folder(tmp_path, "booted-seeded", seed_flag=True)
     p = pick(tmp_path, "testapp/booted-seeded", needs=True, dest=tmp_path / "job")
-    assert not p.from_state and "script recipe walks" in p.why and "opens no new file" in p.why
-
-
-def test_verify_still_loads_a_seeded_state(tmp_path):  # tools/emu_states.py verify loads the state itself, not a recipe start
-    make_folder(tmp_path, "booted-seeded", seed_flag=True)
-    assert es.pick("testapp/booted-seeded", None, Build(), True, "pc", tmp_path, dest=tmp_path / "job", rows=rows_of(), verify=True).from_state
+    assert p.from_state and p.state.seed_flag
 
 
 def test_a_different_build_with_the_same_first_12_walks(tmp_path):

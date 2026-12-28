@@ -47,6 +47,10 @@
 #include "plat.h"
 #include "sense_probe.h"
 #endif
+#ifdef MCP_PROBE_SETSENSE
+#include "menus/sysconfig.h" /* currVolumeSliderOverride, read only */
+#include "sense_probe.h"
+#endif
 
 /* Build switches, one per finished probe (PLAN section 3.5, the first of the order of cuts; S1-2). A probe whose row has
  * been read is off by default: -DMCP_PROBE_<NAME>=1 brings it back when a row needs it. HOLD here is the old H0-11
@@ -2192,6 +2196,312 @@ void McpProbe_NetLevers(void)
 
 #endif /* MCP_PROBE_NETLEVERS */
 
+#ifdef MCP_PROBE_SETSENSE
+/* ---- NH-B1: does a written value stay? (NOHANDS-PLAN B1; rows N5 and N6; debug set h1b-setsense only) ----
+ * Four probes, one per value: the 3D slider and the headset byte of the shared page, the codec's loudness registers and
+ * its output route. sense_probe.c holds the order (originals, write, a look every 20 ms, restore) and the lines; here are
+ * only the console's reads and writes. The restore runs on every way out. The codec session is the probe's own, opened and
+ * closed per probe (never libctru's shared cdc:CHK handle). Luma's forceAudioOutput is never called and the menu's saved
+ * volume is never written (it is read, for the log). */
+const char mcp_tag_probe_setsense[] = "SS"; /* read by every probe of this group */
+
+#define SS_SHARED_SLIDER 0x1FF81080u  /* float */
+#define SS_SHARED_HEADSET 0x1FF810C0u /* byte */
+#define SS_LOOK_NS (20ll * 1000000ll)
+#define SS_LOOK_MS 60000u
+#define SS_STEP_MS 5000u
+#define SS_CODEC_REG(page, reg) (((u32)(page) << 8) | (u32)(reg))
+#define SS_PENDING 12u /* between two result lines: at most a phase's 5 writes, the one rewrite and the 5 restores */
+
+typedef struct
+{
+    const char *row, *name;
+    u32 reg_id[SENSE_HOLD_REGS];
+    Handle cdc; /* 0: the values are in the shared page */
+    u64 t0;
+    u32 reads, read_failed, min_us, max_us;
+    u64 sum_us;
+    u32 pending; /* write calls not yet logged */
+    struct
+    {
+        u32 reg, wrote, res, us;
+    } call[SS_PENDING];
+} SsCtx;
+
+static void ss_emit(SenseLine *l)
+{
+    const char *s = sense_line_end(l);
+    if (s != NULL)
+        plog("%s", s);
+}
+
+/* The write calls' lines. They are logged here and not in the write itself: an SD append there would sit between the
+ * write and the first look and move every first_ms. */
+static void ss_flush(SsCtx *c)
+{
+    for (u32 i = 0; i < c->pending && i < SS_PENDING; i++)
+    {
+        char buf[SENSE_LINE_MAX + 24u];
+        SenseLine l;
+        sense_line_begin(&l, buf, sizeof buf, c->row, c->name, "call");
+        sense_line_hex(&l, "reg", c->call[i].reg);
+        sense_line_hex(&l, "wrote", c->call[i].wrote);
+        sense_line_hex(&l, "res", c->call[i].res);
+        sense_line_dec(&l, "us", c->call[i].us);
+        ss_emit(&l);
+    }
+    c->pending = 0;
+}
+
+void sense_io_line(void *ctx, const char *line)
+{
+    ss_flush(ctx);
+    plog("%s", line);
+}
+
+static u32 ss_us(u64 from)
+{
+    return (u32)((svcGetSystemTick() - from) * 1000000ull / SYSCLOCK_ARM11);
+}
+
+/* cdc:CHK ReadRegisters2 (command 2) and WriteRegisters2 (command 4) on the probe's own handle, one byte, as libctru's
+ * CDCCHK_ReadRegisters2 / CDCCHK_WriteRegisters2 send them. */
+static Result ss_cdc(Handle h, bool write, u32 id, u8 *value)
+{
+    u32 *cmdbuf = getThreadCommandBuffer();
+    u32 *staticbufs = getThreadStaticBuffers();
+    u32 save0 = staticbufs[0], save1 = staticbufs[1];
+    cmdbuf[0] = write ? IPC_MakeHeader(0x4, 3, 2) : IPC_MakeHeader(0x2, 3, 0);
+    cmdbuf[1] = id >> 8;   /* page */
+    cmdbuf[2] = id & 0xFFu; /* register */
+    cmdbuf[3] = 1;
+    if (write)
+    {
+        cmdbuf[4] = IPC_Desc_StaticBuffer(1, 0);
+        cmdbuf[5] = (u32)value;
+    }
+    else
+    {
+        staticbufs[0] = IPC_Desc_StaticBuffer(1, 0);
+        staticbufs[1] = (u32)value;
+    }
+    Result res = svcSendSyncRequest(h);
+    staticbufs[0] = save0;
+    staticbufs[1] = save1;
+    return R_SUCCEEDED(res) ? (Result)cmdbuf[1] : res;
+}
+
+int sense_io_read(void *ctx, uint32_t i, uint32_t *v)
+{
+    SsCtx *c = ctx;
+    u64 from = svcGetSystemTick();
+    Result res = 0;
+    if (c->cdc != 0)
+    {
+        u8 b = 0;
+        res = ss_cdc(c->cdc, false, c->reg_id[i], &b);
+        *v = b;
+    }
+    else if (c->reg_id[i] == SS_SHARED_SLIDER)
+        *v = *(volatile u32 *)SS_SHARED_SLIDER; /* the float's bits */
+    else
+        *v = *(volatile u8 *)SS_SHARED_HEADSET;
+    u32 us = ss_us(from);
+    c->reads++;
+    c->sum_us += us;
+    c->min_us = us < c->min_us ? us : c->min_us;
+    c->max_us = us > c->max_us ? us : c->max_us;
+    if (R_FAILED(res))
+        c->read_failed++;
+    return R_FAILED(res) ? -1 : 0;
+}
+
+int sense_io_write(void *ctx, uint32_t i, uint32_t v)
+{
+    SsCtx *c = ctx;
+    u64 from = svcGetSystemTick();
+    Result res = 0;
+    if (c->cdc != 0)
+    {
+        u8 b = (u8)v;
+        res = ss_cdc(c->cdc, true, c->reg_id[i], &b);
+    }
+    else if (c->reg_id[i] == SS_SHARED_SLIDER)
+        *(volatile u32 *)SS_SHARED_SLIDER = v;
+    else
+        *(volatile u8 *)SS_SHARED_HEADSET = (u8)v;
+    u32 us = ss_us(from);
+    if (c->pending < SS_PENDING)
+    {
+        c->call[c->pending].reg = c->reg_id[i];
+        c->call[c->pending].wrote = v;
+        c->call[c->pending].res = (u32)res;
+        c->call[c->pending].us = us;
+        c->pending++;
+    }
+    return R_FAILED(res) ? -1 : 0;
+}
+
+uint32_t sense_io_ms(void *ctx)
+{
+    return (uint32_t)((svcGetSystemTick() - ((SsCtx *)ctx)->t0) / MS_TICKS);
+}
+
+void sense_io_wait(void *ctx)
+{
+    (void)ctx;
+    svcSleepThread(SS_LOOK_NS);
+}
+
+int sense_io_stop(void *ctx)
+{
+    (void)ctx;
+    return preTerminationRequested ? 1 : 0;
+}
+
+static void ss_plan(SenseHoldPlan *p, SsCtx *c, const char *row, const char *name, u32 regs, const u32 *ids)
+{
+    (void)*(const volatile char *)mcp_tag_probe_setsense;
+    memset(c, 0, sizeof *c);
+    memset(p, 0, sizeof *p);
+    c->row = p->row = row;
+    c->name = p->name = name;
+    c->min_us = 0xFFFFFFFFu;
+    c->t0 = svcGetSystemTick();
+    p->regs = regs;
+    for (u32 i = 0; i < regs && i < SENSE_HOLD_REGS; i++)
+        c->reg_id[i] = p->reg_id[i] = ids[i];
+}
+
+/* The probe's own cdc:CHK session. false = logged, and the probe ends with nothing written. */
+static bool ss_open_codec(SsCtx *c)
+{
+    srvSetBlockingPolicy(true); /* a full port is an error, not a wait; Rosalina's default is true, so it stays true */
+    Result res = srvGetServiceHandle(&c->cdc, "cdc:CHK");
+    char buf[SENSE_LINE_MAX + 24u];
+    SenseLine l;
+    sense_line_begin(&l, buf, sizeof buf, c->row, c->name, "open");
+    sense_line_hex(&l, "res", (u32)res);
+    ss_emit(&l);
+    if (R_FAILED(res))
+        c->cdc = 0;
+    return c->cdc != 0;
+}
+
+/* Runs the plan, logs the read calls' times, closes the codec session. */
+static void ss_finish(SsCtx *c, const SenseHoldPlan *p, const u32 *orig)
+{
+    (void)sense_hold_run(c, p, orig);
+    ss_flush(c);
+    char buf[SENSE_LINE_MAX + 24u];
+    SenseLine l;
+    sense_line_begin(&l, buf, sizeof buf, c->row, c->name, "calls");
+    sense_line_dec(&l, "reads", c->reads);
+    sense_line_dec(&l, "failed", c->read_failed);
+    sense_line_dec(&l, "min_us", c->reads != 0u ? c->min_us : 0u);
+    sense_line_dec(&l, "max_us", c->max_us);
+    sense_line_dec(&l, "avg_us", c->reads != 0u ? (u32)(c->sum_us / c->reads) : 0u);
+    ss_emit(&l);
+}
+
+static void ss_close(SsCtx *c)
+{
+    if (c->cdc != 0)
+        (void)svcCloseHandle(c->cdc);
+    c->cdc = 0;
+}
+
+static void McpProbe_Slider(void)
+{
+    static const u32 ids[1] = {SS_SHARED_SLIDER};
+    SsCtx c;
+    SenseHoldPlan p;
+    u32 orig[SENSE_HOLD_REGS];
+    ss_plan(&p, &c, "N5", "slider", 1u, ids);
+    if (sense_hold_orig(&c, &p, orig) != 0)
+        return;
+    p.phases = 1u;
+    p.phase[0].val[0] = 0x3F800000u; /* 1.0f */
+    p.phase[0].look_ms = SS_LOOK_MS;
+    p.rewrite_once = 1;
+    ss_finish(&c, &p, orig);
+}
+
+static void McpProbe_Headset(void)
+{
+    static const u32 ids[1] = {SS_SHARED_HEADSET};
+    SsCtx c;
+    SenseHoldPlan p;
+    u32 orig[SENSE_HOLD_REGS];
+    ss_plan(&p, &c, "N5", "headset", 1u, ids);
+    if (sense_hold_orig(&c, &p, orig) != 0)
+        return;
+    p.phases = 1u;
+    p.phase[0].val[0] = orig[0] != 0u ? 0u : 1u; /* the opposite of what it holds */
+    p.phase[0].look_ms = SS_LOOK_MS;
+    ss_finish(&c, &p, orig);
+}
+
+static void McpProbe_Loudness(void)
+{
+    static const u32 ids[SENSE_HOLD_REGS] = {SS_CODEC_REG(0, 65), SS_CODEC_REG(0, 66), SS_CODEC_REG(100, 123),
+                                             SS_CODEC_REG(0, 116), SS_CODEC_REG(100, 49)};
+    static const u32 percent[SENSE_HOLD_PHASES] = {10u, 50u, 100u, 50u};
+    SsCtx c;
+    SenseHoldPlan p;
+    u32 orig[SENSE_HOLD_REGS], fixed[SENSE_HOLD_REGS];
+    ss_plan(&p, &c, "N6", "loudness", SENSE_HOLD_REGS, ids);
+    if (!ss_open_codec(&c))
+        return;
+    if (sense_hold_orig(&c, &p, orig) == 0)
+    {
+        char buf[SENSE_LINE_MAX + 24u];
+        SenseLine l;
+        sense_line_begin(&l, buf, sizeof buf, c.row, c.name, "menu");
+        sense_line_sdec(&l, "override", currVolumeSliderOverride);
+        ss_emit(&l);
+        sense_loud_fixed(orig[3], orig[4], fixed);
+        for (u32 i = 0; i < SENSE_HOLD_REGS; i++)
+        {
+            sense_line_begin(&l, buf, sizeof buf, c.row, c.name, "fixed");
+            sense_line_hex(&l, "reg", ids[i]);
+            sense_line_hex(&l, "fixed", fixed[i]);
+            sense_line_hex(&l, "orig", orig[i]);
+            sense_line_dec(&l, "differs", fixed[i] != orig[i] ? 1u : 0u);
+            ss_emit(&l);
+        }
+        p.phases = SENSE_HOLD_PHASES;
+        for (u32 k = 0; k < SENSE_HOLD_PHASES; k++)
+        {
+            sense_loud_values(percent[k], orig[3], orig[4], p.phase[k].val);
+            p.phase[k].look_ms = k + 1u < SENSE_HOLD_PHASES ? SS_STEP_MS : SS_LOOK_MS;
+        }
+        ss_finish(&c, &p, orig);
+    }
+    ss_close(&c);
+}
+
+static void McpProbe_Route(void)
+{
+    static const u32 ids[1] = {SS_CODEC_REG(100, 69)};
+    SsCtx c;
+    SenseHoldPlan p;
+    u32 orig[SENSE_HOLD_REGS];
+    ss_plan(&p, &c, "N6", "route", 1u, ids);
+    if (!ss_open_codec(&c))
+        return;
+    if (sense_hold_orig(&c, &p, orig) == 0)
+    {
+        p.phases = 2u;
+        p.phase[0].val[0] = 0x20u; /* speakers (Luma shell.c forceAudioOutput, option 2) */
+        p.phase[1].val[0] = 0x30u; /* headphones (option 1) */
+        p.phase[0].look_ms = p.phase[1].look_ms = SS_LOOK_MS;
+        ss_finish(&c, &p, orig);
+    }
+    ss_close(&c);
+}
+#endif /* MCP_PROBE_SETSENSE */
+
 #ifdef MCP_PROBE_SENSE
 /* ---- SN-1: the sensor probes (SENSORS.md 25.9a; rows H1b-15 to H1b-20; debug set h1b-sense only) ----
  * Each probe writes result lines of numbers and codes only (sense_probe.c writes them and refuses anything else). No
@@ -3386,6 +3696,12 @@ static const ProbeDef k_probes[] = {
 #endif
 #ifdef MCP_PROBE_NETLEVERS
     {"net-levers", "H1a-12", McpProbe_NetLevers},
+#endif
+#ifdef MCP_PROBE_SETSENSE
+    {"slider", "N5", McpProbe_Slider},
+    {"headset", "N5", McpProbe_Headset},
+    {"loudness", "N6", McpProbe_Loudness},
+    {"route", "N6", McpProbe_Route},
 #endif
 #ifdef MCP_PROBE_SENSE
     {"sense-hold", "H1b-15", McpProbe_SenseHold},

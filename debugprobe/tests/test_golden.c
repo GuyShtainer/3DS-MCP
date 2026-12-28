@@ -234,6 +234,67 @@ static void test_requests_markers(void)
 	free(names);
 }
 
+/* 1.5: the one new record; the older files stay as they were */
+static void test_sense_request_golden(void)
+{
+	size_t n;
+	uint8_t *gold = read_hex("request-sense.hex", &n), buf[64];
+	mcpprobe_req rq;
+	CHECK_EQ(n, 64);
+	CHECK_EQ(mcpprobe_req_parse(gold, n, &rq), MCPPROBE_REQ_OK);
+	CHECK_EQ(rq.cmd, MCPPROBE_CMD_SENSE);
+	CHECK_EQ(rq.seq, 4);
+	CHECK_EQ(rq.arg, 0x0A0A);
+	mcpprobe_req_build(buf, &rq);
+	CHECK(memcmp(buf, gold, 64) == 0);
+	free(gold);
+}
+
+/* 1.6: the request and the feed file it names (the server's writer is compared with the same bytes) */
+static void test_feed_golden(void)
+{
+	size_t n, nf;
+	uint8_t *gold = read_hex("request-feed.hex", &n), *file = read_hex("feed-mic.hex", &nf), buf[64];
+	mcpprobe_req rq;
+	CHECK_EQ(n, 64);
+	CHECK_EQ(mcpprobe_req_parse(gold, n, &rq), MCPPROBE_REQ_OK);
+	CHECK_EQ(rq.cmd, MCPPROBE_CMD_FEED);
+	CHECK_EQ(rq.seq, 5);
+	CHECK_EQ(rq.arg, 0x40000028u);
+	CHECK_EQ(rq.arg & MCPPROBE_FEED_SIZE_MASK, nf);
+	CHECK_EQ(mcpprobe_feed_check(file, (uint32_t)nf, (uint32_t)nf, MCPPROBE_FEED_MIC), MCPPROBE_OVR_OK);
+	mcpprobe_req_build(buf, &rq);
+	CHECK(memcmp(buf, gold, 64) == 0);
+	free(gold);
+	free(file);
+}
+
+/* 1.7: the request and the header of the picture file it names; the data is a frame of one colour, 0xF800 (too big to
+   keep as a golden), so the header's CRC pins it */
+static void test_feed_cam_golden(void)
+{
+	static uint8_t file[MCPPROBE_CAM_FILE_BYTES];
+	size_t n, nh;
+	uint8_t *gold = read_hex("request-feed-cam.hex", &n), *head = read_hex("feed-cam-header.hex", &nh), buf[64];
+	uint32_t i;
+	mcpprobe_req rq;
+	CHECK_EQ(n, 64);
+	CHECK_EQ(nh, MCPPROBE_FEED_HDR_BYTES);
+	CHECK_EQ(mcpprobe_req_parse(gold, n, &rq), MCPPROBE_REQ_OK);
+	CHECK_EQ(rq.cmd, MCPPROBE_CMD_FEED);
+	CHECK_EQ(rq.arg >> MCPPROBE_FEED_KIND_SHIFT, MCPPROBE_FEED_CAM);
+	CHECK_EQ(rq.arg & MCPPROBE_FEED_SIZE_MASK, MCPPROBE_CAM_FILE_BYTES);
+	memcpy(file, head, MCPPROBE_FEED_HDR_BYTES);
+	for (i = 0; i < MCPPROBE_CAM_BYTES; i += 2u) {
+		mcpprobe_put_u16(file + MCPPROBE_FEED_HDR_BYTES + i, 0xF800u);
+	}
+	CHECK_EQ(mcpprobe_feed_check(file, sizeof file, sizeof file, MCPPROBE_FEED_CAM), MCPPROBE_OVR_OK);
+	mcpprobe_req_build(buf, &rq);
+	CHECK(memcmp(buf, gold, 64) == 0);
+	free(gold);
+	free(head);
+}
+
 static void test_responses_built(void)
 {
 	size_t n;
@@ -554,6 +615,9 @@ void run_golden(void)
 	RUN(test_row_major_rgba8_golden_is_read_not_made);
 	RUN(test_layout_and_header_counters_pub);
 	RUN(test_requests_markers);
+	RUN(test_sense_request_golden);
+	RUN(test_feed_golden);
+	RUN(test_feed_cam_golden);
 	RUN(test_responses_built);
 	RUN(test_core_makes_golden_answers);
 }

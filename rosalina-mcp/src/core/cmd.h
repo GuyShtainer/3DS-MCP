@@ -196,6 +196,12 @@ typedef struct CmdCtx {
      * read by cmd_status (mcp_net): both under plat_lock. The rest is the worker's bookkeeping for when to read again. */
     uint64_t sd_free;
     uint32_t sd_read_ms;   /* plat_now_ms() of the last reading */
+    /* The stored free memory (cmd_mem_tick, STATUS), by PLAT_REGION_*; written by mcp_net, read by the menu
+     * page too (cmd_mem_shown). mem_have: bit i set once read. */
+    uint64_t mem_free[3];
+    uint32_t mem_ms[3];
+    uint8_t mem_have;
+    uint32_t mem_hold_ms; /* no first read before this long after link_start_ms; CMD_MEM_HOLD_MS, 0 in host tests */
 #ifdef MCP_LAUNCH
     /* LF-2B F1: the running application's title id STATUS byte 94 sends (all ones = not read, 0 = none). Written by cmd_title_poll
      * (the worker), read by cmd_status: both under plat_lock. */
@@ -272,6 +278,19 @@ int shot_jpeg_quiesced(const CmdCtx *c);
 
 void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sys_floor, uint32_t link_start_ms);
 
+/* Free memory is stored, not read on a short period: the kernel walks its free lists for it without a lock, which crashed
+ * a console (INSTALL-CRASH-359). A stored value is renewed at most this often, and never while a job runs. */
+#define CMD_MEM_RENEW_MS 30000u
+#define CMD_MEM_HOLD_MS 15000u /* after the start: HOME may be opening an application (OPEN-APP L5) */
+
+/* mcp_net, about once a second: renews the stored SYSTEM value when due, and on a renewal sets CmdCtx.low_memory and
+ * stops a running stream that is under the floor. */
+void cmd_mem_tick(CmdCtx *c, uint32_t now_ms);
+
+/* The stored free memory of region (below 3), or UINT64_MAX before its first read. Reads no region, so any thread may ask at
+ * any time; the status page does while the link is up (STREAMFIX F2). Takes plat_lock. */
+uint64_t cmd_mem_shown(const CmdCtx *c, unsigned region);
+
 /* Answer one authenticated frame (never HELLO, AUTH, PAIR_*, BYE or DATA: the session handles those). Returns 0 to keep
  * the connection, 1 to close it. A failed send is a close. */
 int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
@@ -325,6 +344,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #endif
 #define CMD_CAP_RADIO (1u << 14) /* capability bit 14: RADIO_OFF exists (WO-1); set at run time from plat_radio_state.usable */
 #define CMD_CAP_APP (1u << 15)    /* capability bit 15: APP_LAUNCH and APP_CLOSE exist (LF-1); cmd_app_init sets it from plat_app_available */
+#define CMD_CAP_APP_FRONT (1u << 18) /* capability bit 18: APP_LAUNCH mode 2 (bit 17 is kept for another plan); cmd_app_init sets it */
 #define CMD_CAP_PAIROPS (1u << 2)  /* capability bit 2: OP_QUERY, QUIET, KEEP_AWAKE, NET_RELEASE; cmd_init sets it (cmd.c is always in the build) */
 #define CMD_CAP_FILES (1u << 4)    /* capability bit 4: the file commands; cmd_fs_init sets it */
 #define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */

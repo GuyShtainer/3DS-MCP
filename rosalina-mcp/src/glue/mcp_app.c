@@ -349,6 +349,88 @@ int plat_app_taken(void)
     return taken;
 }
 
+/* ---- mode 2, front: HOME's note and the restart that keeps it (APP-FRONT-PLAN 3, Route 1) ------------------------------- */
+
+extern bool isN3DS; /* main.c */
+
+/* One APT command on a session of its own: APT:S, else APT:A, else APT:U. No APT lock is taken and no APT session exists in
+ * Rosalina (as APT_HardwareResetAsync, mcp_plat.c). The result of the send, else the service's. */
+static Result apt_send(const u32 *cmd, unsigned words)
+{
+    Handle h = 0;
+    Result r;
+    srvSetBlockingPolicy(true);
+    r = srvGetServiceHandle(&h, "APT:S");
+    if (R_FAILED(r))
+        r = srvGetServiceHandle(&h, "APT:A");
+    if (R_FAILED(r))
+        r = srvGetServiceHandle(&h, "APT:U");
+    if (R_SUCCEEDED(r))
+    {
+        u32 *cb = getThreadCommandBuffer();
+        memcpy(cb, cmd, words * sizeof *cmd);
+        r = svcSendSyncRequest(h);
+        if (R_SUCCEEDED(r))
+            r = (Result)cb[1];
+        svcCloseHandle(h);
+    }
+    return r;
+}
+
+static u8 g_note_buf[PLAT_APP_NOTE_LEN]; /* what the kernel reads from or writes to; worker thread only */
+
+int plat_app_note_store(const uint8_t note[PLAT_APP_NOTE_LEN])
+{
+    u32 cmd[4];
+    memcpy(g_note_buf, note, PLAT_APP_NOTE_LEN);
+    cmd[0] = IPC_MakeHeader(0x37, 1, 2); /* APT StoreSysMenuArg 0x00370042 */
+    cmd[1] = PLAT_APP_NOTE_LEN;
+    cmd[2] = IPC_Desc_StaticBuffer(PLAT_APP_NOTE_LEN, 0);
+    cmd[3] = (u32)(uintptr_t)g_note_buf;
+    return R_SUCCEEDED(apt_send(cmd, 4u)) ? PLAT_OK : PLAT_E_IO;
+}
+
+int plat_app_note_load(uint8_t note[PLAT_APP_NOTE_LEN])
+{
+    u32 cmd[2];
+    u32 *statics = getThreadStaticBuffers();
+    u32 saved0 = statics[0], saved1 = statics[1];
+    Result r;
+    memset(g_note_buf, 0xAA, PLAT_APP_NOTE_LEN); /* "nothing was written" cannot look like the note */
+    statics[0] = IPC_Desc_StaticBuffer(PLAT_APP_NOTE_LEN, 0);
+    statics[1] = (u32)(uintptr_t)g_note_buf;
+    cmd[0] = IPC_MakeHeader(0x36, 1, 0); /* APT LoadSysMenuArg 0x00360040 */
+    cmd[1] = PLAT_APP_NOTE_LEN;
+    r = apt_send(cmd, 2u);
+    statics[0] = saved0;
+    statics[1] = saved1;
+    memcpy(note, g_note_buf, PLAT_APP_NOTE_LEN);
+    return R_SUCCEEDED(r) ? PLAT_OK : PLAT_E_IO;
+}
+
+/* NS RebootSystem without a launch: the restart under which HOME read the note (measured 2026-12-26 from an application). */
+int plat_app_restart(void)
+{
+    Handle h = 0;
+    Result r = ns_open(&h);
+    if (R_SUCCEEDED(r))
+    {
+        u32 *cb = getThreadCommandBuffer();
+        cb[0] = IPC_MakeHeader(0x10, 6, 0); /* NSS RebootSystem 0x00100180 */
+        cb[1] = 0;                          /* no title to launch */
+        cb[2] = 0;                          /* words 2..5: the program info, unused without a launch */
+        cb[3] = 0;
+        cb[4] = 0;
+        cb[5] = 0;
+        cb[6] = isN3DS ? 6u : 0u; /* memory type */
+        r = svcSendSyncRequest(h);
+        if (R_SUCCEEDED(r))
+            r = (Result)cb[1];
+        svcCloseHandle(h);
+    }
+    return McpPlat_AwaitReset(R_SUCCEEDED(r));
+}
+
 #ifdef MCP_APP_CLOSE
 /* A debug build only (never a release): the old close, back behind its switch. On the console it ended the app and HOME kept its card (R3c). */
 /* LF-7a (plan 1.4, review M1/M2): APT OrderToCloseApplication, the order HOME gives (no kill: Guy's ruling Q2). APT:S, else APT:A,

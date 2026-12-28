@@ -316,6 +316,15 @@ int mcpprobe_core_init(mcpprobe_core *c, const mcpprobe_params *p)
 	c->p = *p;
 	c->wh = -1;
 	mcpprobe_ovr_init(&c->ovr, p->script_buf, p->script_frames, p->rec_buf, p->rec_frames);
+	if (p->sense != NULL) {
+		mcpprobe_sense_reset(p->sense);
+	}
+	if (p->feed != NULL) {
+		mcpprobe_feed_reset(p->feed, p->feed->buf, p->feed->buf_bytes);
+	}
+	if (p->cam != NULL) {
+		mcpprobe_feed_reset(&p->cam->f, p->cam->f.buf, p->cam->f.buf_bytes);
+	}
 	good = p->mailbox != NULL && p->mailbox_bytes >= MCPPROBE_HEADER_BYTES && (((uintptr_t)p->mailbox) & 7u) == 0u;
 	if (!good) {
 		return -1;
@@ -662,6 +671,18 @@ void mcpprobe_core_frame_end(mcpprobe_core *c)
 	if (!c->ok) {
 		return;
 	}
+	if (c->p.feed != NULL) {
+		mcpprobe_feed_pump(c->p.feed); /* ABI 1.6: the samples due by this frame */
+		if (MP_LD(&c->p.feed->faked) != 0u && c->p.feed->noted == 0u) {
+			c->p.feed->noted = mcpprobe_core_log(c, "mic feed: the microphone event is not signalled by the feed") == 0;
+		}
+	}
+	if (c->p.cam != NULL) {
+		mcpprobe_cam_pump(c->p.cam); /* ABI 1.7: after a clear the real camera captures again */
+		if (MP_LD(&c->p.cam->missed) != 0u && c->p.cam->noted == 0u) {
+			c->p.cam->noted = mcpprobe_core_log(c, "cam feed: not 400x240 RGB565 on one outer port, the real camera answers") == 0;
+		}
+	}
 	t = mcpprobe_i_ticks(c);
 	mcpprobe_i_fring_frame_end(c, t); /* before last_frame_ticks moves: the entry's tick_delta is this frame's end minus the last one's */
 	if (c->have_last_frame) {
@@ -754,6 +775,15 @@ void mcpprobe_core_stop(mcpprobe_core *c)
 	if (c->ok) {
 		MP_ST_REL(&c->stop, 1u);
 		mcpprobe_ovr_exit(&c->ovr); /* B1: an override or a script never outlives the probe */
+		if (c->p.sense != NULL) {
+			mcpprobe_sense_exit(c->p.sense);
+		}
+		if (c->p.feed != NULL) {
+			mcpprobe_feed_exit(c->p.feed);
+		}
+		if (c->p.cam != NULL) {
+			mcpprobe_cam_exit(c->p.cam);
+		}
 	}
 }
 
@@ -761,6 +791,15 @@ void mcpprobe_core_finish(mcpprobe_core *c)
 {
 	if (c->ok) {
 		mcpprobe_ovr_exit(&c->ovr); /* the probe thread is gone: a request it was applying when stop came is undone too */
+		if (c->p.sense != NULL) {
+			mcpprobe_sense_exit(c->p.sense);
+		}
+		if (c->p.feed != NULL) {
+			mcpprobe_feed_exit(c->p.feed);
+		}
+		if (c->p.cam != NULL) {
+			mcpprobe_cam_exit(c->p.cam);
+		}
 		mcpprobe_i_publish(c);      /* S-R1: single-threaded here, so the mailbox now reads no override (the tick no longer publishes) */
 	}
 	if (c->ok && c->wh_open) {
@@ -893,6 +932,9 @@ uint32_t mcpprobe_core_tick(mcpprobe_core *c)
 		}
 	}
 	mcpprobe_i_ovr_tick(c);
+	if (c->p.sense != NULL && MP_LD_ACQ(&c->p.sense->full) != 0u && c->p.sense->full_logged == 0u) {
+		c->p.sense->full_logged = mcpprobe_core_log(c, "sense: more app hooks than the copy holds, lid sleep is refused") == 0;
+	}
 	mcpprobe_i_snd_pump(c); /* ABI 1.4: a finished sound chunk goes to the card before the next request is looked at */
 	mcpprobe_i_poll(c);
 	if (c->wait.active) {

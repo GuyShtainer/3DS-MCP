@@ -1,0 +1,42 @@
+# H3: a route that never answers (/ping) and a slow one (/data), the two paths the app asks for (net/slow.toml). The app's own deadline is 5 s for each wait.
+format = 1
+name = "net-slow"
+revision = 1
+title = "Network: a timeout and a slow reply"
+app = "netfix"
+title_id = "000400000F3DEA00"
+
+[build]
+expect = "none"
+
+[[step]]
+do = "net_fixture"
+script = "slow"
+
+[[step]]
+do = "launch"
+
+[[step]]
+do = "sleep"
+seconds = 3
+
+[[step]]
+do = "press"
+buttons = ["A"]
+
+[[step]]
+do = "sleep"
+seconds = 15
+
+[[step]]
+do = "expect_net"
+service = "api"
+route = "GET /ping"
+faults_served = { op = "ge", value = 1 }
+
+[[step]]
+do = "expect_net"
+service = "api"
+route = "GET /data"
+count = 1
+op = "ge"

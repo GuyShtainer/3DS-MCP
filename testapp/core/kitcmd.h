@@ -32,6 +32,13 @@ int mcp_kit_tone_seconds(const char *arg);
 /* The command an argv[1] names ("crash", ..., "plant", "plant=1"); anything else is MCP_KIT_NONE. */
 mcp_kit_cmd mcp_kit_from_arg(const char *arg);
 
+/* NH-A3: the launch words "mic=1" (the microphone level line) and "qr=1" (the camera's QR line). The word's bit, or 0 for
+ * anything else ("mic=2", "mic=01", "mic", NULL). Not commands: both may be on at once, and no button chord starts them.
+ * Only MCPPROBE builds act on them. */
+#define MCP_KIT_SENSE_MIC 1
+#define MCP_KIT_SENSE_QR  2
+int mcp_kit_sense_arg(const char *arg);
+
 /* The argv[1] name of a command ("" for NONE and out of range). */
 const char *mcp_kit_name(mcp_kit_cmd cmd);
 

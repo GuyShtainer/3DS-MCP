@@ -2,7 +2,7 @@
 
 Autouse: HOME, XDG_CONFIG_HOME, XDG_STATE_HOME and the three THREEDS_MCP_* variables
 point into a per-test temp dir, and any connect/sendto/sendmsg to a non-loopback
-address fails the test.
+address fails the test. ``n3ds_status``'s ping is pointed at a program that does not exist, so no test pings.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import ipaddress
 import os
 import shutil
 import socket
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -99,6 +100,7 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("THREEDS_MCP_ALLOW_LOOPBACK", "1")  # tests aim at 127.0.0.1
     VIOLATIONS.clear()
     _install_fence(monkeypatch)
+    monkeypatch.setattr("threeds_mcp.link.lannet.PRESENCE_PING", str(root / "no-ping"))  # no test sends a ping
     yield root
     shutil.rmtree(root, ignore_errors=True)
     assert not VIOLATIONS, f"network fence violations: {VIOLATIONS}"
@@ -178,6 +180,15 @@ def fence_violations() -> list[str]:
 def anyio_backend() -> str:
     """The async tests (``@pytest.mark.anyio``) run on asyncio only."""
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _no_launchctl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``unattended off`` and ``status`` reach the keeper's launchd job through the default parts, in any test that runs
+    them. Here ``launchctl`` answers that no job is loaded; no test calls the real one."""
+    from threeds_mcp.unattended import launchd
+
+    monkeypatch.setattr(launchd, "_launchctl", lambda args: subprocess.CompletedProcess(args, 113, b"", b""))
 
 
 @pytest.fixture(autouse=True)

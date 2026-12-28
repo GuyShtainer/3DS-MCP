@@ -26,6 +26,8 @@ typedef struct {
 } DebugEventInfo; /* LF-7a: only what the release loop passes through */
 typedef u32 DebugFlags;
 u32 *getThreadCommandBuffer(void);
+u32 *getThreadStaticBuffers(void);
+#define IPC_Desc_StaticBuffer(size, id) (((u32)(size) << 14) | (((u32)(id) & 0xFu) << 10) | 0x2u)
 Result svcSendSyncRequest(Handle h);
 Result svcCloseHandle(Handle h);
 Result svcGetProcessDebugEvent(DebugEventInfo *info, Handle debug);

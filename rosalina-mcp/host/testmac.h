@@ -234,6 +234,7 @@ static inline int loop_world(Session *s, CmdCtx *c, MacSide *m, unsigned role)
     cmd_init(c, 3u, 17u, 1024u * 1024u, px.now_ms);
 #ifdef MCP_HOST_TEST
     c->allow_no_journal = 1; /* S7: these tests run S commands without a journal */
+    c->mem_hold_ms = 0u;     /* the hold before the first memory read has its own test (test_session) */
 #endif
     session_init(s, PX_LOOP_BASE, c);
     mac_init(m);

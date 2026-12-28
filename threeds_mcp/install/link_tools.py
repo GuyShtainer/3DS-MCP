@@ -23,8 +23,9 @@ from threeds_mcp.install.cia import CiaError, InstallFacts, inspect_install
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.install.link_install import MODES, LinkTitles, TitleListing, decide_replace
 from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
 from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
-from threeds_mcp.link.detect import CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
+from threeds_mcp.link.detect import CAP_APP_LAUNCH, CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
 from threeds_mcp.link.frames import TITLE_SCAN_MAX, TitleEntry
 from threeds_mcp.screens.consent import guard_error
 from threeds_mcp.server import lastwrite
@@ -43,6 +44,11 @@ UPLOAD_BYTES_PER_S = 200 * 1024  # a slow Wi-Fi floor for the budget, not a prom
 INSTALL_MAX_BUDGET_S = 1800.0
 REBOOT_FIRST = "If an install was cancelled in FBI or another installer since the last boot, reboot first."
 ROUTE = "link"  # the install confirm's route (Phase 2 AMENDMENT-1): the link asks its own question
+APP_OPEN_TEXT = "an app is open on the console: close it first, then ask again"
+APP_UNREPORTED_TEXT = ("the console does not say whether an app is open: close any app first, look at the screens with n3ds_screenshot, "
+                       "then ask again with apps_closed=true (in a recipe: apps_closed = true on the install step)")
+APP_UNREAD = -1  # a build that does report the open app gave no reading: not the same as a build that never reports it
+APP_UNREAD_TEXT = "the console could not read whether an app is open: close any app, wait a few seconds, then ask again"
 ADOPT_STEP = "delete the old copy once at the console"
 INCOMPLETE_NOTE = (f"the list can be incomplete: the console's AM scan stops at {TITLE_SCAN_MAX} SD titles, and this list "
                    "holds that many")
@@ -83,6 +89,29 @@ def delete_budget(_args: Mapping[str, Any]) -> ToolBudget:
     return ToolBudget.of(CONFIRM_BOUND_S + 90.0)
 
 
+def app_problem(running_title: int | None, apps_closed: bool) -> str | None:
+    """Why an install must not go on, from STATUS ``running_title`` (0: no app, None: this build never reports it, ``APP_UNREAD``: it
+    does, but has no reading); None: go on. The running title's id is never put in the text (privacy). ``apps_closed`` speaks only
+    for a build that never reports it."""
+    if running_title == APP_UNREAD:
+        return APP_UNREAD_TEXT
+    if running_title:
+        return APP_OPEN_TEXT
+    if running_title is None and not apps_closed:
+        return APP_UNREPORTED_TEXT
+    return None
+
+
+def _read_running(lk: link.Link) -> link.Settled:
+    """A fresh STATUS; OK carries the running title in ``value`` (None: this build never reports it, ``APP_UNREAD``: no reading)."""
+    def read(client: link.LinkClient) -> int | None:
+        title = client.status_info().running_title
+        reports = client.hello is not None and bool(client.hello.caps >> CAP_APP_LAUNCH & 1)
+        return APP_UNREAD if title is None and reports else title
+
+    return lk.read_only(frames.ROLE_CONTROL, read)
+
+
 def parse_title_id(text: str) -> int | None:
     """16 hex digits (an optional 0x), or None."""
     raw = text.strip().lower().removeprefix("0x")
@@ -104,11 +133,18 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
     ``kitapp/REVIEWED-HASHES.txt`` read at each install). ``policy`` decides installs and deletes while nobody is at the
     guard window (None: they are REFUSED then)."""
 
-    async def read_listing(session: GateSession, tool: str, decision) -> tuple[TitleListing | None, ToolResult | None]:  # noqa: ANN001
-        """The title list as one read-only link call: (listing, None), or (None, the rendered failure)."""
+    async def read_listing(session: GateSession, tool: str, decision,  # noqa: ANN001
+                           running: list[int | None] | None = None) -> tuple[TitleListing | None, ToolResult | None]:
+        """The title list as one read-only link call: (listing, None), or (None, the rendered failure). With ``running`` the
+        same call first reads STATUS and puts the running title in it."""
         box: list[TitleListing] = []
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
+            if running is not None:
+                seen = _read_running(lk)
+                if seen.kind is not link.ResultKind.OK:
+                    return seen
+                running.append(seen.value)  # type: ignore[arg-type]
             got = LinkTitles(lk).list(budget_s)
             if got.kind is link.ResultKind.OK:
                 box.append(got.value)  # type: ignore[arg-type]
@@ -190,7 +226,7 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         return ok(f"{len(listing.entries)} SD titles" + (f"; {note}" if note else ""),
                   titles=[entry_dict(e) for e in listing.entries], incomplete=listing.truncated, route="link")
 
-    async def n3ds_title_install(session: GateSession, path: str, app: str, replace: str = "own") -> ToolResult:
+    async def n3ds_title_install(session: GateSession, path: str, app: str, replace: str = "own", apps_closed: bool = False) -> ToolResult:
         """Install a .cia from this computer on the console through the link (no FBI). Phase 2's rules apply first, before any
         byte is sent: app must have an accepted manifest whose title id is the CIA's, the CIA must carry no save archive
         (SaveDataSize 0), and the first install of a manifest asks the human at the guard window once (the agent cannot answer).
@@ -198,7 +234,9 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         title is REFUSED) or any (replace any SD title: a human at the guard window must say yes first). A replace deletes the
         installed copy first, and if the install then fails no copy is left. The CIA's content must not need a seed, and content 0 must be unencrypted (NoCrypto) so its save size can be read. A system
         title, a running title and a protected title are refused by the console. After an OK the title list is read again and
-        must show the title with the TMD's version. If an install was cancelled in FBI or another installer since the last
+        must show the title with the TMD's version. No install goes while an app is open on the console: that is REFUSED before anyone
+        is asked and again before the first byte. Only for a console that does not say whether an app is open, apps_closed=true
+        says that none is: look at n3ds_screenshot first. It never overrides a console that reports an open app. If an install was cancelled in FBI or another installer since the last
         boot, reboot first. If AM refuses a cancel, the next install needs a reboot: call n3ds_reboot. With nobody at the guard
         window nothing is asked: the unattended policy must list the app, the title ID and every scan find, and the slot must be empty or ours."""
         if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
@@ -245,9 +283,13 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             except InstallRefused as exc:
                 return refused(exc.reason, exc.text)
         decision = await runner.decide(tool, bit=CAP_INSTALL, link_only=True)
-        listing, failure = await read_listing(session, tool, decision)
+        running: list[int | None] = []
+        listing, failure = await read_listing(session, tool, decision, running)
         if listing is None:
             return failure  # type: ignore[return-value]
+        problem_text = app_problem(running[0], apps_closed)  # before anyone is asked
+        if problem_text is not None:
+            return refused(Reason.APP_RUNNING, f"{problem_text}; nothing was sent")
         entry = listing.find(facts.title_id)
         if unattended:
             denied = policy_slot(facts, listing, entry, replace)
@@ -266,8 +308,12 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         note = ""
         if manifest.install_proof == "build_id":
             note += "; the build id is read at the next launch"
+        if replace_old and entry is not None and not entry.owned:  # the console keeps it unowned (cmd_title.c, INSTALL_END)
+            note += ("; the link did not install the copy this replaced, so the new one does not count as the link's either: the next "
+                     "update needs 'delete any' on the console's MCP page again")
         what = f"install {_tid_text(facts.title_id)}"
         changed: list[bool] = []
+        blocked: list[bool] = []
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             titles = LinkTitles(lk)
@@ -282,12 +328,22 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             problem, stopped_bits = release_link_armed_bits(lk, max(end - lk.clock.now(), 0.0), arm_carried=runner.arm_carried)  # PLAN 2.5: an install disarms what the link armed first
             if problem is not None:
                 return after_disarm(problem, stopped_bits)
+            seen = _read_running(lk)  # again, right before the first byte: an app may have been opened since
+            if seen.kind is not link.ResultKind.OK:
+                return after_disarm(seen, stopped_bits)
+            late = app_problem(seen.value, apps_closed)  # type: ignore[arg-type]
+            if late is not None:
+                blocked.append(True)
+                return after_disarm(link._refused("app_open", f"{late}; the install was not sent"), stopped_bits)
             return after_disarm(titles.install(data, facts, replace_old=replace_old, before=now, budget_s=max(end - lk.clock.now(), 0.0)),
                                 stopped_bits)  # a refusal after the DISARM (no budget left) is FAILED, naming what was stopped
 
         def done(settled: link.Settled) -> ToolResult:
             if changed:
                 return refused(Reason.FILES_CHANGED, f"{what}: {settled.message}")
+            if blocked:  # FAILED instead of REFUSED when the link's input or debugger was stopped first
+                how = refused if settled.kind is link.ResultKind.REFUSED else failed
+                return how(Reason.APP_RUNNING, settled.message)
             if settled.kind is link.ResultKind.OK:
                 shown = settled.value
                 return ok(f"{what}: installed{note}", title=entry_dict(shown) if isinstance(shown, TitleEntry) else None,

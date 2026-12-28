@@ -25,6 +25,8 @@ import anyio
 
 from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, using_console
+from threeds_mcp.guardapp import words
+from threeds_mcp.server import presence
 from threeds_mcp.server.groupfiles import GroupBook
 from threeds_mcp.server.groupruns import GroupRuns
 from threeds_mcp.server.groupslots import GROUP_TOOL, FenceMismatch, action_budget_s, hold_gates, members_for
@@ -33,6 +35,7 @@ from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.run.grouptool import GroupTool
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.server.together import TOGETHER_TOOL, run_together
 from threeds_mcp.server.wiring import Wiring
 
 LOG = logging.getLogger("threeds_mcp.server")
@@ -41,7 +44,7 @@ LOG = logging.getLogger("threeds_mcp.server")
 NO_CONSOLE_TOOLS = frozenset({
     "n3ds_stopwatch", "n3ds_cia_inspect", "n3ds_camera_frame", "n3ds_run_diff",
     "n3ds_show_picture", "n3ds_play_sound", "n3ds_recipe_check", "n3ds_stereo_depth",
-    "n3ds_soak_summary", "n3ds_record_video", "n3ds_group",
+    "n3ds_soak_summary", "n3ds_record_video", "n3ds_group", "n3ds_together",
     "n3ds_unattended_switch",  # this Mac's keeper, not a console's
 })  # fmt: skip
 #: S5: the folder-copy job tools take ``console`` and, without it, find the slot whose ``TreeJobs`` holds the job id.
@@ -214,6 +217,13 @@ class Dispatcher:
             if self.rebuilding:
                 return refused(Reason.BUSY, "the server is still reading its saved state; ask again in a moment")
             return await self._group(spec, kwargs, tool_use_id, token)
+        if spec.name == TOGETHER_TOOL:  # mc-together: each step passes its own console's gate with a step token of this one
+            if console is not None:
+                return refused(Reason.BAD_ARGUMENT, "n3ds_together names its consoles in plans; it takes no console")
+            if self.rebuilding:
+                return refused(Reason.BUSY, "the server is still reading its saved state; ask again in a moment")
+            assert token is not None  # noqa: S101 - a CONSOLE tool always has its token here
+            return await run_together(self, kwargs, tool_use_id, token)
         plan = self.plan(spec, console, kwargs)
         if plan.refusal is not None:
             return plan.refusal
@@ -266,7 +276,7 @@ class Dispatcher:
             blocked = consoles.enable_blocked_by(slot.console_id, judged=False)
             if blocked:
                 text = "; ".join(f"{r.name}: {r.reason}" for r in blocked)
-                return self._tag(slot, refused(Reason.LATCH_SET, f"{slot.console_id} has a latched record ({text}); clear it with c in the guard window"))
+                return self._tag(slot, refused(Reason.LATCH_SET, f"{slot.console_id} has a latched record ({text}); {words.UNLOCK}"))
         if slot.registry.spec(spec.name) is None:
             return self._tag(slot, refused(Reason.INTERNAL, f"{spec.name} is not built for {slot.console_id}"))
         with using_console(slot.console_id):
@@ -352,18 +362,29 @@ class Dispatcher:
             return ok("host and console clocks", host_utc=first.get("host_utc"), consoles=per)
         from threeds_mcp.unattended import switch  # noqa: PLC0415 - deferred, as in tools.py
 
-        lines = [self._status_line(cid) for cid in self.configured]
-        return ok(f"{len(self.configured)} consoles", consoles=lines, problems=self.problems, unattended=switch.status_fields())
+        seen: dict[str, presence.Presence] = {}
 
-    def _status_line(self, cid: str) -> dict[str, Any]:
+        async def look(cid: str) -> None:
+            slot = self.slots.get(cid)
+            routes = None if slot is None else slot.wiring.routes
+            host = consoles.host_of(cid) if slot is None else getattr(routes, "lan_host", None)
+            seen[cid] = await presence.look(host, routes)
+
+        async with anyio.create_task_group() as tasks:  # one ping each, side by side
+            for cid in self.configured:
+                tasks.start_soon(look, cid)
+        text = "; ".join(f"{cid}: {seen[cid].words()}{'' if cid in self.slots else ' (not enabled)'}" for cid in self.configured)
+        lines = [self._status_line(cid, seen[cid]) for cid in self.configured]
+        return ok(text, consoles=lines, problems=self.problems, unattended=switch.status_fields())
+
+    def _status_line(self, cid: str, seen: presence.Presence) -> dict[str, Any]:
         slot = self.slots.get(cid)
         if slot is None:
-            return {"id": cid, "enabled": False}
+            return {"id": cid, "enabled": False, **seen.fields()}
         latch = slot.gate.latch_reason()
         holder = slot.gate.lock.holder()
-        routes = slot.wiring.routes
         return {"id": cid, "enabled": True, "inert": slot.wiring.console.calibration.inert,
-                "link": "up" if routes is not None and routes.detection is not None else "down",
+                **seen.fields(),
                 "latched": latch is not None, "latch_reasons": 0 if latch is None else 1,
                 "lock": "free" if holder is None else f"held by pid {holder.pid}"}  # fmt: skip
 

@@ -51,7 +51,7 @@ def test_probe_is_a_widening_field_present_in_the_snapshot_only_when_the_manifes
 
 def test_a_manifest_without_probe_keeps_the_digest_it_had_before_phase_3():
     """The snapshot of a manifest accepted before Phase 3 has no ``probe`` key and the new code builds the same one."""
-    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind", "app_folder", "max_hold_ms"}
+    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind", "app_folder", "max_hold_ms", "net"}
     assert "probe" not in ok().widening
 
 

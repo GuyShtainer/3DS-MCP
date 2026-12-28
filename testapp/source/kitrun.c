@@ -17,6 +17,11 @@
 #include "appident.h"
 #include "kitcmd.h"
 #include "kitrun.h"
+#ifdef THREEDS_MCP_PROBE
+#include "kitgray.h"
+#include "kitmic.h"
+#include "kitqr.h"
+#endif
 
 /* KIT-PLAN 2.K9a (review S7): in an MCPPROBE=1 build the tone's buffers go through the probe wrapper, so the sound group (queued,
    late, dry) can be present; the release build calls ndspChnWaveBufAdd exactly as before (R4 pattern). */
@@ -51,6 +56,10 @@
 #define STARVE_END_MS 4500u   // 3 s of tone plus seven 100 ms gaps, with room to spare
 #define LAST_LINE_MAX 40
 #define LAST_LINE_ROW 28
+#define MIC_ROW 22       // NH-A3: under the edge counters, above the getters (rows 26 to 28)
+#define QR_ROW 23
+#define LID_ROW 24
+#define SENSE_LINE_MAX (MCP_QR_TEXT_MAX + 8u)   // the longest: "qr=" and the text
 #define PLANT_X 150u
 #define PLANT_Y 100u
 #define PLANT_SIZE 32u
@@ -91,6 +100,11 @@ static int g_tone_loop_next;       // loop: the wave to queue next (0 or 1)
 static uint8_t g_tone_loop_q[TONE_LOOP_WAVES];   // loop: that wave has been queued once
 static uint64_t g_tone_queue_end_ms;             // loop: no new buffer after this
 #endif
+#ifdef THREEDS_MCP_PROBE
+static int g_sense;                  // MCP_KIT_SENSE_* bits from argv ("mic=1", "qr=1")
+static char g_mic_line[LAST_LINE_MAX];
+static char g_qr_line[LAST_LINE_MAX];
+#endif
 
 static void kit_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void kit_log(const char *fmt, ...) {
@@ -109,6 +123,41 @@ static void kit_log(const char *fmt, ...) {
 	fputc('\n', fp);
 	fclose(fp);
 }
+
+#ifdef THREEDS_MCP_PROBE
+// NH-A3: a once-a-second sensor line: kept for its own row of the bottom screen and appended to kit.log.
+static void kit_sense_line(char *row, size_t cap, const char *line) {
+	FILE *fp;
+	(void)snprintf(row, cap, "%.*s", (int)(cap - 1u), line);	/* the screen row is cut; kit.log has the whole line */
+	fp = fopen(KIT_LOG, "ab");
+	if (fp != NULL) {
+		fprintf(fp, "%s\n", line);
+		fclose(fp);
+	}
+}
+
+static void kit_sense_start(uint64_t now) {
+	char line[LAST_LINE_MAX];
+	if ((g_sense & MCP_KIT_SENSE_MIC) != 0) {
+		kitmic_start(now, line, sizeof(line));
+		kit_log("%s", line);
+	}
+	if ((g_sense & MCP_KIT_SENSE_QR) != 0) {
+		kitqr_start(line, sizeof(line));
+		kit_log("%s", line);
+	}
+}
+
+static void kit_sense_frame(uint64_t now) {
+	char line[SENSE_LINE_MAX];
+	if (kitmic_poll(now, line, sizeof(line))) {
+		kit_sense_line(g_mic_line, sizeof(g_mic_line), line);
+	}
+	if (kitqr_poll(line, sizeof(line))) {
+		kit_sense_line(g_qr_line, sizeof(g_qr_line), line);
+	}
+}
+#endif
 
 // ---- crash: a data abort in a function the symbolizer can name
 __attribute__((noinline)) static void kit_crash_here(void) {
@@ -420,6 +469,30 @@ static uint64_t kit_now_ms(void) {
 // S4: once a second, one line with each overridden getter, on the bottom screen and in kit.log.
 static uint64_t g_getters_next_ms;
 static char g_getters_line[96];
+#ifdef THREEDS_MCP_PROBE
+// NOHANDS-PLAN A1: what the app sees of the lid, the headset and its sleep and wake hooks. The hook runs inside aptMainLoop, so it only counts.
+static aptHookCookie g_apt_cookie;
+static unsigned g_sleep_hooks, g_wake_hooks;
+static int g_ptmu_ok;
+static char g_lid_line[48];
+static void kit_apt_hook(APT_HookType hook, void *param) {
+	(void)param;
+	if (hook == APTHOOK_ONSLEEP) {
+		g_sleep_hooks++;
+	} else if (hook == APTHOOK_ONWAKEUP) {
+		g_wake_hooks++;
+	}
+}
+static void kit_lid_line(void) {
+	u8 open = 0;
+	int lid = -1;   // 1 open, 0 closed, -1 not known (no ptm:u)
+	if (g_ptmu_ok && R_SUCCEEDED(PTMU_GetShellState(&open))) {
+		lid = open != 0;
+	}
+	snprintf(g_lid_line, sizeof(g_lid_line), "lid=%d head=%d slept=%u woke=%u", lid, mcpprobe_get_headset() ? 1 : 0,
+	         g_sleep_hooks, g_wake_hooks);
+}
+#endif
 static void kit_getters_line(uint64_t now) {
 	accelVector a = {0, 0, 0};
 	angularRate g = {0, 0, 0};
@@ -443,9 +516,16 @@ static void kit_getters_line(uint64_t now) {
 	snprintf(g_getters_line, sizeof(g_getters_line), "get a=%d,%d,%d g=%d,%d,%d s3d=%.2f v=%u l=%u r=%u t=%lu",
 	         a.x, a.y, a.z, g.x, g.y, g.z, (double)s3d, (unsigned)vol, (unsigned)lang,
 	         (unsigned)reg, (unsigned long)time(NULL));
+#ifdef THREEDS_MCP_PROBE
+	kit_lid_line();
+#endif
 	fp = fopen(KIT_LOG, "ab");
 	if (fp != NULL) {
+#ifdef THREEDS_MCP_PROBE
+		fprintf(fp, "%s %s\n", g_getters_line, g_lid_line);
+#else
 		fprintf(fp, "%s\n", g_getters_line);
+#endif
 		fclose(fp);
 	}
 }
@@ -462,6 +542,7 @@ void kit_init(int argc, char **argv) {
 		if (mcp_kit_tone_seconds(argv[i]) != 0) {
 			g_tone_loop_s = mcp_kit_tone_seconds(argv[i]);
 		}
+		g_sense |= mcp_kit_sense_arg(argv[i]);
 #endif
 		if (cmd == MCP_KIT_PLANT) {
 			g_plant = 1;
@@ -477,6 +558,9 @@ void kit_init(int argc, char **argv) {
 			g_seed_flag = 1;
 		}
 	}
+	g_ptmu_ok = R_SUCCEEDED(ptmuInit());
+	aptHook(&g_apt_cookie, kit_apt_hook, NULL);
+	kit_sense_start(kit_now_ms());
 #endif
 	kit_run(first);
 }
@@ -496,6 +580,7 @@ void kit_frame(uint32_t held, uint32_t down) {
 	}
 	kit_getters_line(now);
 #ifdef THREEDS_MCP_PROBE
+	kit_sense_frame(now);
 	{   // KIT-PLAN 2.K9c: the frame ring's hooks. Slot 0 hashes the scripted input of the frame (F2), slot 1 is marked GPU-rendered;
 		// a touch is reported back as the app's own mapped point (here: the point itself).
 		touchPosition tp;
@@ -531,6 +616,17 @@ void kit_draw_bottom(void) {
 		printf("\x1b[%d;1H%.39s\x1b[K\x1b[%d;1H%.39s\x1b[K", LAST_LINE_ROW - 2, g_getters_line,
 		       LAST_LINE_ROW - 1, g_getters_line + (strlen(g_getters_line) > 39u ? 39 : strlen(g_getters_line)));
 	}
+#ifdef THREEDS_MCP_PROBE
+	if (g_mic_line[0] != '\0') {
+		printf("\x1b[%d;1H%.39s\x1b[K", MIC_ROW, g_mic_line);
+	}
+	if (g_qr_line[0] != '\0') {
+		printf("\x1b[%d;1H%.39s\x1b[K", QR_ROW, g_qr_line);
+	}
+	if (g_lid_line[0] != '\0') {
+		printf("\x1b[%d;1H%.39s\x1b[K", LID_ROW, g_lid_line);
+	}
+#endif
 	if (g_last_line[0] != '\0') {   // HK1-7: the app's last kit log line, one row at the bottom (the bottom console is selected)
 		printf("\x1b[%d;1Hkit: %.35s\x1b[K", LAST_LINE_ROW, g_last_line);
 	}
@@ -552,6 +648,15 @@ void kit_draw_bottom(void) {
 
 void kit_exit(void) {
 	tone_stop();
+#ifdef THREEDS_MCP_PROBE
+	kitmic_stop();
+	kitqr_stop();
+	aptUnhook(&g_apt_cookie);
+	if (g_ptmu_ok) {
+		ptmuExit();
+		g_ptmu_ok = 0;
+	}
+#endif
 	if (g_listen_fd >= 0) {
 		close(g_listen_fd);
 		g_listen_fd = -1;

@@ -1157,6 +1157,168 @@ static void test_stop_while_sending(void)
 }
 
 /* S1: a waiting READY frame is replaced at rung 0. S2: pins. */
+/* A slow network thread and a slow encoder on one clock, as two threads run them: mcp_enc takes a frame as soon as one is
+ * due and is busy for enc ms (it loops straight back without a sleep, as McpEnc_ThreadMain does after work); mcp_net looks
+ * only every `look` ms. Every case must deliver frames with no stop. */
+typedef struct {
+    unsigned frames;
+    uint32_t max_gap_ms;
+    int stopped;
+} SlowOut;
+
+static SlowOut run_slow(const uint8_t *start, uint32_t enc, uint32_t look, uint32_t span)
+{
+    SlowOut o;
+    RFrame r;
+    int closed = 0;
+    int busy = 0;
+    uint32_t done_at = 0u;
+    uint32_t t;
+    uint32_t last = 0u;
+    unsigned k = 0u;
+    memset(&o, 0, sizeof o);
+    if (world(MCP_ROLE_STREAM) != 0 || command(CMD_T_STREAM_START, start, 4, &r, &closed) != 1) {
+        o.stopped = 1;
+        return o;
+    }
+    g_st.inject_enc_ms = 0u;
+    for (t = 1u; t <= span; t++) {
+        tick(1);
+        if (busy && t >= done_at) {
+            /* the real encode takes enc ms of this clock: the manual clock has already run, so the measured time is injected */
+            g_st.inject_enc_ms = enc;
+            (void)stream_encode(&g_c);
+            busy = 0;
+        }
+        if (!busy && stream_want_frame(&g_c, px.now_ms) == 1) {
+            busy = 1;
+            done_at = t + enc;
+            poke(k++);
+        }
+        if (t % look == 0u) {
+            int cnt;
+            int i;
+            if (stream_pump(&g_c, &g_s) != 0) {
+                o.stopped = 1;
+            }
+            cnt = collect(g_f, 8);
+            if (cnt < 0) {
+                o.stopped = 1;
+            }
+            for (i = 0; i < cnt; i++) {
+                if ((g_f[i].h.flags & STREAM_F_STOPPED) != 0u) {
+                    o.stopped = 1;
+                } else {
+                    o.frames++;
+                    if (t - last > o.max_gap_ms) {
+                        o.max_gap_ms = t - last;
+                    }
+                    last = t;
+                }
+            }
+        }
+    }
+    if (span - last > o.max_gap_ms) {
+        o.max_gap_ms = span - last;
+    }
+    if (!stream_running(&g_c)) {
+        o.stopped = 1;
+    }
+    stream_stop(&g_c);
+    if (busy) {
+        (void)stream_encode(&g_c); /* the encoder gives the arena back */
+    }
+    return o;
+}
+
+static void test_slow_network(void)
+{
+    static const uint32_t looks[3] = { 5u, 200u, 500u };
+    static const uint32_t encs[4] = { 40u, 80u, 250u, 450u };
+    static const uint8_t fps[3] = { 15u, 12u, 4u };
+    unsigned a;
+    unsigned b;
+    unsigned f;
+    for (f = 0; f < 3u; f++) {
+        for (a = 0; a < 3u; a++) {
+            for (b = 0; b < 4u; b++) {
+                const uint8_t start[4] = { 3, MJ_Q_HIGH, 1, fps[f] };
+                SlowOut o = run_slow(start, encs[b], looks[a], 10000u);
+                /* one frame at least every encode + look + the longest period (2 fps, the ladder's floor) */
+                uint32_t worst = encs[b] + looks[a] + 500u;
+                int ok = !o.stopped && o.frames >= 10000u / worst - 1u && o.max_gap_ms <= worst;
+                if (!ok) {
+                    printf("slow: fps %u look %u enc %u: frames %u, max gap %u, stopped %d\n", (unsigned)fps[f],
+                           (unsigned)looks[a], (unsigned)encs[b], o.frames, (unsigned)o.max_gap_ms, o.stopped);
+                }
+                expect(ok, "slow network and encoder: frames keep arriving, no stop");
+            }
+        }
+    }
+}
+
+/* A waiting frame is replaced only when it is too old to be sent (stale_ms), and each such replacement is a ladder step's
+ * input, so a network side that stays away this long steps the rate down; the stream does not stop. */
+static void test_held_frame(void)
+{
+    RFrame r;
+    int closed = 0;
+    int cnt;
+    unsigned k;
+    const uint32_t hold = STREAM_TUNE_DEFAULT.stale_ms;
+    const uint8_t start[4] = { 3, MJ_Q_HIGH, 1, 15 };
+    expect(world(MCP_ROLE_STREAM) == 0, "held: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "held: START");
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && g_st.state == STREAM_READY, "held: a frame waits");
+    poke(1);
+    tick(hold);
+    expect(stream_want_frame(&g_c, px.now_ms) == 0 && g_st.n_drop_replaced == 0u && g_st.state == STREAM_READY,
+           "held: still waiting at stale_ms");
+    /* the ladder needs queue_hi drops, then down_after calls in a row: the 4th replacement steps it */
+    for (k = 0; k < 4u; k++) {
+        tick((k == 0u) ? 1u : hold + 1u);
+        expect(stream_want_frame(&g_c, px.now_ms) == 1 && g_st.n_drop_replaced == k + 1u, "held: replaced past stale_ms");
+        poke(2u + k);
+        expect(stream_encode(&g_c) == 0 && g_st.state == STREAM_READY, "held: the new one waits");
+    }
+    expect(g_st.lad.rung > 0u && stream_running(&g_c), "held: the replaced frames step the ladder, no stop");
+    expect(stream_pump(&g_c, &g_s) == 0, "held: pump");
+    cnt = collect(g_f, 4);
+    expect(cnt == 1 && g_f[0].h.type == PT_FRAME && (g_f[0].h.flags & (STREAM_F_SAME | STREAM_F_STOPPED)) == 0u,
+           "held: the newest frame goes out");
+}
+
+/* INSTALL-CRASH-359: reading free memory walks the kernel's lists without a lock. The check mcp_net calls every second reads
+ * at most every CMD_MEM_RENEW_MS and never during a job; the stream still stops on low memory, that much later. */
+static void test_mem_stored(void)
+{
+    const uint8_t start[4] = { 3, MJ_Q_HIGH, 1, 15 };
+    RFrame r;
+    int closed = 0;
+    unsigned long reads;
+    unsigned k;
+    expect(world(MCP_ROLE_STREAM) == 0, "mem: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "mem: START");
+    cmd_mem_tick(&g_c, px.now_ms);
+    reads = px.region_reads[PLAT_REGION_SYSTEM];
+    px.free_bytes[PLAT_REGION_SYSTEM] = g_c.sys_floor - 1u;
+    for (k = 1u; k < CMD_MEM_RENEW_MS / 1000u; k++) {
+        tick(1000);
+        cmd_mem_tick(&g_c, px.now_ms);
+    }
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads, "mem: no read inside the renew time");
+    expect(stream_running(&g_c), "mem: the stored value still says enough");
+    g_c.job.active = 1u;
+    tick(2u * CMD_MEM_RENEW_MS);
+    cmd_mem_tick(&g_c, px.now_ms);
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads && stream_running(&g_c), "mem: no read while a job runs");
+    g_c.job.active = 0u;
+    cmd_mem_tick(&g_c, px.now_ms);
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads + 1u, "mem: one read once the job is over");
+    expect(!stream_running(&g_c) && !g_arena_used && g_c.low_memory == 1u, "mem: low memory stops the stream");
+}
+
 static void test_newest_and_pins(void)
 {
     const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
@@ -1170,8 +1332,10 @@ static void test_newest_and_pins(void)
     expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && g_st.state == STREAM_READY, "a frame waits");
     poke(5);
     tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 0 && g_st.n_dropped == 0u, "a due capture does not replace the waiting frame");
+    tick(STREAM_TUNE_DEFAULT.stale_ms);
     expect(stream_want_frame(&g_c, px.now_ms) == 1 && g_st.n_dropped == 1u && g_st.lad.rung == 0u,
-           "rung 0: the waiting frame is replaced by the newer capture");
+           "too old to be sent: the newer capture replaces it");
     expect(stream_encode(&g_c) == 0 && g_st.state == STREAM_READY, "and the new one is ready");
 
     q.pin = (1u << RUNG_FPS) | (1u << RUNG_QUAL);
@@ -1515,7 +1679,7 @@ static void test_refused_stop_with_older_replaced(void)
     expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "f1a: START");
     for (k = 0; k < 5; k++) { /* the encoder runs and mcp_net does not: each new frame replaces the waiting one */
         poke(500u + (unsigned)k);
-        tick(100);
+        tick(STREAM_TUNE_DEFAULT.stale_ms + 1u); /* only a frame too old to be sent is replaced */
         expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0, "f1a: a frame is ready");
     }
     expect(g_st.n_drop_replaced == 4u, "f1a: four replaced drops");
@@ -1662,6 +1826,9 @@ int main(void)
     test_resumable();
     test_stop_no_note();
     test_stop_while_sending();
+    test_slow_network();
+    test_held_frame();
+    test_mem_stored();
     test_newest_and_pins();
     test_modes();
     test_ring_ticks();

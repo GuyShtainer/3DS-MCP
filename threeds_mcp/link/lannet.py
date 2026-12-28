@@ -4,19 +4,71 @@ When this server's Python is denied under System Settings > Privacy & Security >
 fails with "no route to host" while ``ping`` still reaches it. So: one ICMP ping. ICMP reaches no TCP port, so the fork is
 never touched. Pure and injectable; nothing here runs inside a routed call (``detect`` does not import this module): only
 the status tool asks, and the verdict is cached per host for ``PING_CACHE_S`` seconds.
+
+:func:`reach` is the other question, asked by ``n3ds_status`` on every call and never cached: does this console answer on the
+network now? An answer means only that, never that the module works.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 
 PING_CACHE_S = 60.0
 PING_TIMEOUT_S = 1.1  # with ping -t 1: the status tool waits at most about 1.1 s, once per PING_CACHE_S, only with a cached no_route
 
+PRESENCE_PING = "/sbin/ping"
+# Three echoes, 0.3 s apart, ended by the first answer (-o): one lost packet must not read as a console that is off.
+PRESENCE_ARGS = ("-c", "3", "-o", "-i", "0.3", "-t", "2")
+PRESENCE_TIMEOUT_S = 2.2
+_PING_NO_REPLY = 2  # macOS ping: sent, nothing came back; any other non-zero exit is an error of ping itself
+
 _cache: dict[str, tuple[float, bool]] = {}
+
+
+@dataclass(frozen=True)
+class Reach:
+    """``on_network`` True or False when the console was asked, None when it was not; ``why`` then says why not."""
+
+    on_network: bool | None
+    why: str = ""
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
+def reach(host: str | None, *, platform: str | None = None) -> Reach:
+    """Ping ``host`` now (blocking, at most ``PRESENCE_TIMEOUT_S``). Never raises for a network or ping problem, never guesses."""
+    if not host:
+        return Reach(None, "no address")
+    if (platform or sys.platform) != "darwin":
+        return Reach(None, "only asked on macOS")
+    if _is_loopback(host):
+        return Reach(None, "the address is this Mac itself")
+    try:
+        done = subprocess.run(
+            [PRESENCE_PING, *PRESENCE_ARGS, "--", host],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=PRESENCE_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return Reach(False)
+    except OSError:
+        return Reach(None, "ping is not available")
+    if done.returncode == 0:
+        return Reach(True)
+    return Reach(False) if done.returncode == _PING_NO_REPLY else Reach(None, "ping could not ask")
 
 
 def run_ping(host: str) -> bool:

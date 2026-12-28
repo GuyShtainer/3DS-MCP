@@ -12,7 +12,7 @@ from tests.fakes.console import make_rig
 from tests.fakes.files import FakeVFileStub, build_sdfiles, open_run
 from threeds_mcp.files.service import FilesFailed, ProbeNameTaken, SdFiles
 from threeds_mcp.files.vfile import O_CREAT, O_EXCL, O_WRONLY
-from threeds_mcp.server.results import Refused, Unknown
+from threeds_mcp.server.results import Reason, Refused, Unknown
 
 pytestmark = pytest.mark.anyio
 
@@ -407,6 +407,15 @@ async def test_a_script_we_put_is_deleted_with_a_line_before_the_packet_and_a_re
         await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
 
 
+async def test_a_mic_file_over_a_requests_size_is_put_and_deleted_like_a_script(env):
+    sd, stub, _rig = env
+    mic = SCR.replace("/scr-", "/mic-")
+    await sd.put_new(mic, b"M" * 32760, time_cap_s=30.0, **OWN)  # over the 256 bytes of a request: the kind has its own limit
+    assert stub.files[mic] == b"M" * 32760
+    assert await sd.delete_probe_own(mic, cap_s=5.0, **DEL) is True
+    assert stub.unlinked == [mic] and mic not in stub.files
+
+
 async def test_the_deleting_line_is_on_the_transcript_before_the_unlink_packet(env):
     sd, stub, rig = env
     await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
@@ -668,3 +677,13 @@ async def test_an_ask_proof_never_opens_a_scr(env):  # [F]
     with pytest.raises(Refused):
         await sd.delete_probe_own(SCR, cap_s=5.0, ask=ask, **DEL)
     assert stub.unlinked == []
+
+
+async def test_the_room_of_one_upload_is_the_kinds_limit_or_half_the_transfer_cap(env):
+    sd = env[0]
+    assert sd.cap_bytes == 245760 and await sd.put_new_room("cam") == 122880 == await sd.put_new_room("mic")  # the default throughput
+    assert await sd.put_new_room("req") == 256
+    cam = SCR.replace("/scr-", "/cam-")
+    with pytest.raises(Refused) as caught:
+        await sd.put_new(cam, b"C" * (32 + 2 * 400 * 240), time_cap_s=30.0, **OWN)
+    assert caught.value.reason is Reason.BAD_ARGUMENT and not env[1].files.get(cam)

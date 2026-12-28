@@ -1,6 +1,7 @@
 # Build output (release binaries go to GitHub releases, never into git)
 build/
 build-fixture/
+build-netfix/
 *.3dsx
 *.smdh
 *.elf
@@ -14,6 +15,8 @@ dist/
 __pycache__/
 *.pyc
 .pytest_cache/
+.testmondata*
+.testpick.log
 
 # Machine-local state: console address, lease, lock, run evidence (frames, clips, pulled logs)
 runs/

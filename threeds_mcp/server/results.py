@@ -269,6 +269,15 @@ class Reason(str, Enum):
     FTP_UNSETTLED = "ftp_unsettled"  # UNKNOWN (latches): a change over FTP could not be proven either way
     FTP_NOT_PROVEN = "ftp_not_proven"  # REFUSED: the link or the console set cannot prove FTP is talking to this console; no change sent
     SWITCH_FORBIDDEN = "switch_forbidden"  # REFUSED: the person's setting keeps agents from the unattended switch
+    # n3ds_net_fixture (B5 N3b1): the eight of netfix.api.REASONS
+    NET_NO_RUN = "net_no_run"  # REFUSED: no run is open, so the request log has no folder
+    NET_NO_ROUTE = "net_no_route"  # REFUSED: no private IPv4 route to the console
+    NET_PORT_BUSY = "net_port_busy"  # REFUSED / FAILED: a fixed port of the script is taken
+    NET_NOT_RUNNING = "net_not_running"  # REFUSED: no fixture of this run
+    NET_CHECK_FAILED = "net_check_failed"  # FAILED: the requests counted are not what the check asked
+    NET_LOG_UNREADABLE = "net_log_unreadable"  # UNKNOWN (latches): the request log is missing or torn after the stop
+    NET_STOP_UNCONFIRMED = "net_stop_unconfirmed"  # UNKNOWN (latches): the fixture's stop was not confirmed
+    NET_NOT_OWN_BUILD = "net_not_own_build"  # REFUSED: the app is not one of your own builds
 
 
 #: LF-CLOSE (LAUNCH-FIX-PLAN 4.4): the one text of every refusal of a close, and the question a caller asks the person (FIX1 step 1).

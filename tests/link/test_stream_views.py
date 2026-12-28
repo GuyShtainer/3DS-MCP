@@ -232,7 +232,8 @@ async def test_ntr_without_a_receiver_is_refused(rig):
 
 
 # ---- the review fixes (M8c follow-up) -----------------------------------------------------------------------------------
-async def test_watch_and_record_on_a_stalled_stream_are_stale_never_ok(rig):
+async def test_watch_and_record_on_a_stalled_stream_are_stale_never_ok(rig, monkeypatch):
+    monkeypatch.setattr(streamview, "STOP_NOTE_S", 0.0)  # no wait for the console's note (test_live_view.py): this fake closes at 3 s
     r = rig("--stream", "--stream-stall-after", "1", "--stream-stall-for", "9000", silence=20.0)
     assert (await r.text("n3ds_stream_start")).startswith("OK")
     assert wait_until(lambda: r.hub.session.counts["real"] >= 1)

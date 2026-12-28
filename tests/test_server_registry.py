@@ -11,7 +11,7 @@ pytestmark = pytest.mark.anyio
 
 INERT_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_run_start", "n3ds_run_end", "n3ds_neutral", "n3ds_stop",
                "n3ds_unattended_switch"}
-CALIBRATED_TOOLS = INERT_TOOLS | {"n3ds_release", "n3ds_run_diff", "n3ds_soak_summary", "n3ds_group"}
+CALIBRATED_TOOLS = INERT_TOOLS | {"n3ds_release", "n3ds_run_diff", "n3ds_soak_summary", "n3ds_group", "n3ds_together"}
 
 
 async def listed(h):

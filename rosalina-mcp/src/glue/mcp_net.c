@@ -547,19 +547,12 @@ static void park(void)
     resume_if_quiet();
 }
 
-/* The page's "low memory (an applet may be open)" line (PLAN 2.4) lasts while free SYSTEM is under the floor. This thread
- * reads it once a second and sets or clears CmdCtx.low_memory, so the flag follows the memory even before a burst or a
- * send is refused, and it heals the u8 race against the refusal paths in the core. */
+/* The page's "low memory (an applet may be open)" line (PLAN 2.4) and the stream's stop on low memory. Called once a
+ * second; the core reads free SYSTEM only every CMD_MEM_RENEW_MS and never during a job (INSTALL-CRASH-359), so both
+ * follow the memory that much later. */
 static void low_memory_check(void)
 {
-    CmdCtx *c = McpWork_Cmd();
-    uint64_t freeb = 0;
-    if (plat_region_free(PLAT_REGION_SYSTEM, &freeb) == PLAT_OK)
-    {
-        c->low_memory = (freeb < c->sys_floor) ? 1u : 0u;
-        if (c->stream != NULL)
-            stream_mem_poll(c, freeb);
-    }
+    cmd_mem_tick(McpWork_Cmd(), plat_now_ms());
 }
 
 /* One round while the listener is up: false when the listener or Wi-Fi is lost. */

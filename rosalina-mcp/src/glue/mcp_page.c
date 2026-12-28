@@ -314,6 +314,28 @@ static const char k_debug_tools[] = "debug tools:"
     ;
 #endif
 
+/* STREAMFIX F2: a region read walks a system list, so never twice a second. While the link is up its own stored value
+ * (renewed every CMD_MEM_RENEW_MS, never around a job), and UINT64_MAX ("not read yet") before its first read, so the page
+ * adds none then (OPEN-APP L5); with no link, this page's own reading, no more often than that. */
+static uint64_t page_system_free(const CmdCtx *c, PageLink link)
+{
+    static uint64_t own;
+    static u32 own_ms;
+    static bool own_have;
+    uint64_t f = 0;
+    if (link == PG_READY || link == PG_LOW_MEMORY)
+        return cmd_mem_shown(c, PLAT_REGION_SYSTEM);
+    u32 now = plat_now_ms();
+    if (!own_have || (u32)(now - own_ms) >= CMD_MEM_RENEW_MS)
+    {
+        if (plat_region_free(PLAT_REGION_SYSTEM, &f) == PLAT_OK)
+            own = f;
+        own_ms = now;
+        own_have = true;
+    }
+    return own;
+}
+
 static void draw_page(PageLink link, bool paired)
 {
     PageLinkIn li;
@@ -321,7 +343,7 @@ static void draw_page(PageLink link, bool paired)
     u32 st_code = 0;
     (void)McpMain_State(&st_code);
     CmdCtx *c = McpWork_Cmd();
-    uint64_t freeb = 0;
+    uint64_t freeb;
     int a_mode;
     PageKeyIn ka;
     u32 upd_build = 0;
@@ -332,7 +354,7 @@ static void draw_page(PageLink link, bool paired)
     li.clients = McpMain_ClientCount();
     li.paired = paired ? 1 : 0;
     keys_fill(&ka, link);
-    (void)plat_region_free(PLAT_REGION_SYSTEM, &freeb);
+    freeb = page_system_free(c, link);
 #ifdef MCP_RADIO
     if (radio_page(link))
     {

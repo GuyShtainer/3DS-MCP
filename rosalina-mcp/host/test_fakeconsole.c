@@ -964,8 +964,11 @@ static void test_trials(const char *bin, const char *au)
     {
         int w2 = au_quiet(&a, 100u);
         printf("info B2: link closed after %d loops\n", w2);
-        /* 400 ms of real time per loop at --fake-clock 50 is about 6.7 s of the console's time (measured here: the deadline falls at 27 loops); B6 and B7 count their loops by it. */
-        expect(w2 >= 20 && w2 <= 40, "B2: the link drops by itself at the 180 s deadline (loop count about 27, measured)");
+        /* The fake clock moves 50 x 50 ms = 2.5 s per pass of the console's loop, however long the pass really took, so the
+         * console's time per 400 ms loop here depends on the Mac: 6.7 s when this was written (27 loops), 12.9 s on 2026-12-26
+         * (14 loops, the same with the old code). At most 9 passes fit in one loop (22.5 s), so 180 s is never under 8 loops:
+         * fewer means the link dropped before its deadline. */
+        expect(w2 >= 8 && w2 <= 40, "B2: the link drops by itself at the 180 s deadline (8 to 40 loops)");
     }
     expect(au_connect(&a) == 0 && g_hello_build == 5u, "B2: HELLO says build 5 again");
     n = au_status(&a, st, sizeof st);

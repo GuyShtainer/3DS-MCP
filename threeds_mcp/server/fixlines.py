@@ -77,7 +77,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # mcp-336: sound over the link
     Reason.SOUND_TAP_ABSENT: ("The running app has no sound tap; build it with the sound tap on, or use the cable input.", frozenset({R})),
     Reason.SOUND_RATE_TOO_HIGH: ("Stereo and full are refused while the debugger is on; use mono.", frozenset({R})),
-    Reason.SOUND_NONE_RECEIVED: ("No sound chunk arrived over the link; the human looks at the console and the link, and clears the latch in the guard window, before any new capture.", frozenset({U})),
+    Reason.SOUND_NONE_RECEIVED: ("No sound chunk arrived over the link; the human looks at the console and the link, and clears the latch at the guard, before any new capture.", frozenset({U})),
     Reason.SOUND_STARTED_SILENT: ("The capture started but no sound chunk came and it was stopped; check the link and the app, then ask again.", frozenset({F})),
     Reason.SOUND_PARTIAL: ("Some sound chunks never arrived; the clip names the link gaps.", frozenset({F})),
     # K15
@@ -156,6 +156,14 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.NOT_PROVEN_YET: ("Report it and go on with other work; a person runs it attended until it is proven.", R_ONLY),
     Reason.SWITCHED_OFF: ("Report it and go on with other work; a person switches it on in the policy file if they want it.", R_ONLY),
     Reason.SWITCH_FORBIDDEN: ("Report it and go on with other work; a person allows agents in the menu bar icon.", R_ONLY),
+    Reason.NET_NO_RUN: ("Open a run with n3ds_run_start, then start the fixture again.", R_ONLY),
+    Reason.NET_NO_ROUTE: ("Check the console is on your own network and this Mac has a route to it, then start again.", R_ONLY),
+    Reason.NET_PORT_BUSY: ("Free the script's fixed port or set it to 0 in the script, then start the fixture again.", RF),
+    Reason.NET_NOT_RUNNING: ("Start the fixture in the open run with action='start', then ask again.", R_ONLY),
+    Reason.NET_CHECK_FAILED: ("Read the counts in the data and the request log, then fix the app or the check.", F_ONLY),
+    Reason.NET_LOG_UNREADABLE: ("Read the run's net folder; the human who checks it clears the latch.", U_ONLY),
+    Reason.NET_STOP_UNCONFIRMED: ("Restart this server to close the fixture; the human who checks it clears the latch.", U_ONLY),
+    Reason.NET_NOT_OWN_BUILD: ("Use the manifest of a build of your own that has a net key.", R_ONLY),
     Reason.QUIET_HOURS: ("Go on with other work and ask again after the quiet hours; a person may change them in the policy file.", R_ONLY),
     Reason.NOT_REGISTERED: ("That tool is not registered on this server; check its name and the tool group the server started with, then ask again.", R_ONLY),
     Reason.INERT: ("The server is inert; fix the console setting its start-up report names, restart it, then ask again.", R_ONLY),  # no raise site today
@@ -169,9 +177,9 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.LATCH_SET: ("An earlier UNKNOWN latched the server; a person opens the guard, looks at the console and the human clears the latch there first.", R_ONLY),
     Reason.GUARD_UNREACHABLE: ("The guard did not answer; a person starts it (its window, or the unattended keeper), then ask again.", R_ONLY),
     Reason.GUARD_TOO_OLD: ("The guard app is older than this server needs; update the guard app, then ask again.", R_ONLY),
-    Reason.GUARD_NOT_BOUND: ("Press b in the guard window and answer its bind prompt (the client's code is named), then ask again.", R_ONLY),
-    Reason.LEASE_NONE: ("Grant a lease in the guard window, then ask again.", R_ONLY),
-    Reason.LEASE_SHORT: ("The guard's lease is shorter than this call needs; grant a longer lease in the guard window, then ask again.", R_ONLY),
+    Reason.GUARD_NOT_BOUND: ("A person clicks \"Allow 2 hours\" in the guard app, or presses b in the guard window (the client's code is named); then ask again.", R_ONLY),
+    Reason.LEASE_NONE: ("A person gives time: \"Allow 2 hours\" in the guard app, or g in the guard window; then ask again.", R_ONLY),
+    Reason.LEASE_SHORT: ("The guard's lease is shorter than this call needs; a person gives more time at the guard, then ask again.", R_ONLY),
     Reason.LUMA_VERSION: ("This Luma3DS version is not accepted (the accepted ones are named); update or roll back Luma by hand, then ask again.", RF),
     Reason.DEBUGGER_OFF: ("The debugger is off or did not answer; check it in Rosalina's menu on the console, then ask again.", RF),
     Reason.GDB_UNAVAILABLE: ("The debugger connection is not usable; check that the debugger is on and the console answers, then ask again.", RF),
@@ -215,7 +223,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.SAVE_MISSING: ("A required save file is missing (named above); start the app once so it writes it, then ask again.", R_ONLY),
     Reason.SAVE_TOO_LARGE: ("The save copy is over the size or time allowed; lower save_copy_kib in the manifest, then ask again.", RF),
     Reason.SAVE_COPY_SHORT: ("The save copy is shorter than the save; copy it again.", F_ONLY),  # no raise site today
-    Reason.APP_RUNNING: ("The app is running; close it first, then ask again.", R_ONLY),
+    Reason.APP_RUNNING: ("An app is open, or may be: close it first, then ask again.", R_ONLY),
     Reason.NOT_KILL_SAFE: ("The app is not safe to close right now; wait until it is idle, then ask again.", R_ONLY),  # no raise site today
     Reason.NOT_SUSPENDED: ("The app is not suspended; suspend it, then ask again.", R_ONLY),  # no raise site today
     Reason.NOT_QUIET: ("The console is not quiet; wait until nothing runs on it, then ask again.", R_ONLY),  # no raise site today
@@ -272,13 +280,13 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
 
 # What an UNKNOWN result of a reason whose REFUSED/FAILED line says "ask again" must say instead (K16-FIXA M1, m4): the send
 # may have landed, so nothing is repeated before the human has looked; only the guard's clear_latch clears the latch.
-UNKNOWN_LOOK_LINE = "Outcome unknown, server latched: the human looks at the console and clears the latch in the guard window; find out what landed before repeating the call."
+UNKNOWN_LOOK_LINE = "Outcome unknown, server latched: the human looks at the console and clears the latch at the guard; find out what landed before repeating the call."
 UNKNOWN_LINES: Mapping[Reason, str] = {
     Reason.DEADLINE: UNKNOWN_LOOK_LINE,
     Reason.CANCELLED: UNKNOWN_LOOK_LINE,
     Reason.INTERNAL: UNKNOWN_LOOK_LINE,
     Reason.PLAY_FAILED: UNKNOWN_LOOK_LINE,
-    Reason.CONTEXT_UNKNOWN: "The screen is unknown and the server is latched: the human looks at the console and clears the latch in the guard window; then call n3ds_context.",
+    Reason.CONTEXT_UNKNOWN: "The screen is unknown and the server is latched: the human looks at the console and clears the latch at the guard; then call n3ds_context.",
 }
 
 #: MULTI-CONSOLE's own fix lines (not KIT-PLAN's table, so kept apart from ``FIX_LINES``: ``test_fixlines`` checks that

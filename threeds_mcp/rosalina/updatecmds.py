@@ -12,6 +12,8 @@ the ledger (``autoupdate.end_of`` holds the words). It works while the UNKNOWN l
 ``--apply`` (AU4c2, plan 4.7) runs the whole update (``autoupdate.run_flow``) after a person at a Terminal typed the new build's first 8
 SHA digits. The same caveat holds: this check stops accidents, not an agent; the lock is the auto-update switch on the console. It
 refuses (exit 2, nothing sent) without a Terminal, while the UNKNOWN latch is set, and while another process holds the console's lock.
+``--apply`` refuses an `o` id (an Old console takes a new build by card only) and the `old` set for any other id;
+``--record-running`` refuses a set that does not fit the id (``install.set_family_problem``).
 Exit codes of ``--apply``: 0 updated (a fresh read says the new module runs), 1 failed or unknown, 2 refused before any frame that
 changes the console went out.
 
@@ -29,6 +31,7 @@ from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp import config
+from threeds_mcp.guardapp import words
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.frames import Status, TrialState
@@ -92,6 +95,10 @@ def _record_running(out, err, name, target, set_name, build_dir, cid, ask, link_
         build = install.load_build(build_dir or install.DEFAULT_BUILD_DIR, False, set_name)
     except install.InstallError as exc:
         print(f"{name}: {exc}. Nothing was changed.", file=err)
+        return 2
+    wrong = install.set_family_problem(cid, install.manifest_set(build.manifest or {}))
+    if wrong:
+        print(f"{name}: {wrong}. Nothing was changed.", file=err)
         return 2
     key = str((build.manifest or {}).get("frozen_key", "")).lower()
     if not build.build_number or not frozen_key_ok(key):
@@ -237,7 +244,8 @@ def _latch_unknown(err: TextIO, name: str, end: autoupdate.End, cid: str) -> Non
     except OSError as exc:
         print(f"{name}: the latch record could not be written ({exc.__class__.__name__}); latch the server by hand.", file=err)
         return
-    print("the server is latched. After a later `--settle` gives a clear end, run `3ds-mcp guard` and press c to clear it.", file=err)
+    print("the server is latched. After a later `--settle` gives a clear end, clear it: "
+          f"click {words.UNLOCK_BUTTON}, or run `3ds-mcp guard` and press c.", file=err)
 
 
 def _settle(out, err, name, target, cid, link_factory, now) -> int:
@@ -303,6 +311,10 @@ def run_apply(
     """Run one module update to the end. Exit 0 updated; 1 failed or unknown (the words say which, and what to do); 2 nothing was sent."""
     name = "3ds-mcp rosalina update --apply"
     cid = console_id or config.ONE_CONSOLE_ID
+    by_card = install.self_update_problem(cid)
+    if by_card:
+        print(f"{name}: {by_card}. Nothing was sent.", file=err)
+        return 2
     if no_commit and not sitting:
         print(f"{name}: --no-commit is only for --sitting. Nothing was sent.", file=err)
         return 2
@@ -320,7 +332,7 @@ def run_apply(
         latch = latchfiles.read_latch(config.console_state_dir(cid))  # under the lock: a run that just ended has written its own
         if latch is not None:
             print(f"{name}: a past update or restart ended without a known result ({latch}). Check the console, then use "
-                  f"`3ds-mcp rosalina update --settle` and clear the latch in the guard window (`3ds-mcp guard`, then c). Nothing was sent.", file=err)
+                  f"`3ds-mcp rosalina update --settle` and clear the latch (click {words.UNLOCK_BUTTON}, or `3ds-mcp guard`, then c). Nothing was sent.", file=err)
             return 2
         with stop_signals_raise():  # a closed Terminal ends like Ctrl-C: UNKNOWN, latch, the update record kept
             return _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now)
@@ -333,6 +345,10 @@ def _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit,
         build = install.load_build(build_dir or install.DEFAULT_BUILD_DIR, False, set_name)
     except install.InstallError as exc:
         print(f"{name}: {exc}. Nothing was sent.", file=err)
+        return 2
+    wrong = install.set_family_problem(cid, install.manifest_set(build.manifest or {}))
+    if wrong:
+        print(f"{name}: {wrong}. Nothing was sent.", file=err)
         return 2
     store = LedgerStore(config.console_state_dir(cid))
 

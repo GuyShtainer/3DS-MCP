@@ -28,8 +28,9 @@ from typing import Any, Protocol
 import anyio
 import anyio.to_thread
 
-from threeds_mcp.recipes.plan import Plan, PlannedCall
+from threeds_mcp.recipes.plan import NET_LOCAL, NET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.runner import Runner, StepRecord, TaintWatch, start_run
+from threeds_mcp.recipes.steps import INPUT_STEPS
 from threeds_mcp.run.evidence import write_evidence
 from threeds_mcp.run.results import ResultsContext
 from threeds_mcp.server.gate import StepOutcome, StepTag
@@ -49,13 +50,61 @@ MAX_QUIET_S = 600  # a quiet window longer than this is refused (it would run 36
 # The step kinds this back end runs. Everything else is skipped. ``sleep`` has no tool call in the plan: ``skip_unsupported`` gives
 # it one (``emu_sleep``, guest frames). ``context`` is skipped: on the console it verifies the app runs, and the emulator would
 # only note a name and report OK for a check it never made (B4). ``home`` is left out on purpose (no HOME button on the harness).
-SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "screenshot", "sleep", "audio"})
+SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "screenshot", "sleep", "audio", "net_fixture", "expect_net"})
 SLEEP_TOOL = "emu_sleep"
+# B5: the steps that run guest time. The app may send requests in any of them, so a check is late only after the last one.
+GUEST_TIME_STEPS = INPUT_STEPS | {"launch", "sleep", "audio"}
 AUDIO_TOOL = "emu_audio"  # K13b ruling 2: an ``audio`` step with input "cable" runs ``seconds`` x 60 frames with the audio kept
 AUDIO_MARGIN_S = 60.0  # B1: the emulator keeps about this much audio each side of an audio step (the console's clip starts later than the step)
 EMU_CLIP_MAX_S = 600.0  # S2: a run's audio past this is not kept (the cable capture is 300 s; the rest is boot and slack)
 PAD_BUTTONS = frozenset({"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT"})
 _PLAIN_KEY = re.compile(r"[a-z][a-z0-9_]{0,19}")
+
+
+@dataclass(frozen=True)
+class NetRun:
+    """B5: the stub that ran inside the emulator job. ``counters`` are its final ones; None with an empty ``why`` is the recording
+    pass (the job has not run yet), and a ``why`` says the job's files cannot be judged."""
+
+    counters: Mapping[str, Any] | None = None
+    why: str = ""
+
+
+def _net_skip(item: PlannedStep, late: bool, net: NetRun | None) -> str:
+    """Why a net step is not run here, or "". The stub's counters are read once, after the job: only a check of the whole run
+    (``since`` "start") placed after the last step that runs guest time can be judged on them, and nothing can switch a phase while the job runs."""
+    if net is None:
+        return SKIP_WHY
+    if item.step.do == "net_fixture":
+        return "" if "script" in item.step.params else SKIP_WHY
+    if not late or item.step.params.get("since", "start") != "start":
+        return SKIP_WHY
+    return f"the stub's result {net.why}" if net.why else ""
+
+
+def judge_net(check: Mapping[str, Any], counters: Mapping[str, Any]) -> ToolResult:
+    """``n3ds_net_fixture``'s check of one ``expect_net`` step (netfix/tools.py, ``since`` "start") on the job's final counters."""
+    service, routes = check.get("service"), counters["routes"]
+    keys = [key for key in routes if key.startswith(f"{service}/")]
+    item = check.get("route", check.get("exchange"))
+    if not keys or (item is not None and f"{service}/{item}" not in keys):
+        return refused(Reason.BAD_ARGUMENT, "the script has no such service, route or exchange")
+    keys = keys if item is None else [f"{service}/{item}"]
+    counts = {name: sum(routes[key][name] for key in keys) for name in ("requests", "faults_served")}
+    counts.update(unexpected=counters["unexpected"], rejected=counters["rejected"])
+    wanted = {"requests": check.get("count", {"op": "ge", "value": 1})}
+    if "faults_served" in check:
+        wanted["faults_served"] = check["faults_served"]
+    misses = []
+    for name, want in wanted.items():
+        got, op, value = counts[name], want["op"], want["value"]
+        if not (got == value if op == "eq" else got >= value if op == "ge" else got <= value):
+            misses.append(f"{name} is {got}, wanted {op} {value}")
+    if counts["unexpected"] and not check.get("unexpected_ok", False):
+        misses.append(f"{counts['unexpected']} request(s) were off the script")
+    if misses:
+        return failed(Reason.NET_CHECK_FAILED, f"{EMULATOR_TAG}: {'; '.join(misses)}", **counts)
+    return _tagged("the check is met", **counts)
 
 
 class HarnessError(RuntimeError):
@@ -278,14 +327,20 @@ def unavailable_factory(host: str, recipe: str, args: Mapping[str, str]) -> Harn
 
 
 # ---------------------------------------------------------------------------------------------------- the plan
-def skip_unsupported(plan: Plan, audio: bool = True) -> tuple[Plan, tuple[str, ...]]:
+def skip_unsupported(plan: Plan, audio: bool = True, net: NetRun | None = None) -> tuple[Plan, tuple[str, ...]]:
     """The plan with every step the emulator cannot do marked ``skipped`` (no call is made), and the ids of those steps.
     A ``launch`` that asks for a catch is skipped too: nothing on the emulator is a catch. With ``audio`` False (the tool was not asked for
-    audio) an ``audio`` step runs as a plain sleep of the same frames, so the later steps stay in lockstep, and is listed as skipped."""
+    audio) an ``audio`` step runs as a plain sleep of the same frames, so the later steps stay in lockstep, and is listed as skipped.
+    ``net`` is the job's stub (None: this back end has none, so every net step is skipped)."""
     skipped: list[str] = []
     steps = []
-    for item in plan.steps:
+    last_run = max((i for i, item in enumerate(plan.steps) if item.step.do in GUEST_TIME_STEPS), default=-1)
+    for index, item in enumerate(plan.steps):
         do = item.step.do
+        if do in ("net_fixture", "expect_net") and not item.skipped and (why := _net_skip(item, index > last_run, net)):
+            skipped.append(item.step.id)
+            steps.append(dataclasses.replace(item, calls=(), skipped=why))
+            continue
         wants_catch = do == "launch" and any(bool(c.args.get("catch")) for c in item.calls)
         room = do == "audio" and item.step.params.get("input", "cable") not in ("cable", "link")  # no room on the emulator; the link is the cable there (SW-2c)
         if item.skipped or (do in SUPPORTED_DO and not wants_catch and not room):
@@ -337,8 +392,9 @@ class EmuExecutor:
     never called again until a ``n3ds_kill`` has closed it. Shots are written into ``folder`` as
     ``shot-emu-<n>_<top|bottom>.png``, the names ``run/results.py`` lines up between two runs."""
 
-    def __init__(self, open_harness: Callable[[], Harness], folder: Path) -> None:
+    def __init__(self, open_harness: Callable[[], Harness], folder: Path, net: NetRun | None = None) -> None:
         self._open = open_harness
+        self._net = net
         self._folder = Path(folder)
         self._harness: Harness | None = None
         self._calls = 0
@@ -349,7 +405,7 @@ class EmuExecutor:
         self._table: dict[str, Callable[[Mapping[str, Any]], Awaitable[ToolResult]]] = {
             "n3ds_launch": self._launch, "n3ds_kill": self._kill, "n3ds_press": self._press, "n3ds_sequence": self._sequence,
             "n3ds_touch": self._touch, "n3ds_swipe": self._swipe, SLEEP_TOOL: self._sleep, AUDIO_TOOL: self._audio,
-            "n3ds_screenshot": self._screenshot, "n3ds_quiet": self._quiet,
+            "n3ds_screenshot": self._screenshot, "n3ds_quiet": self._quiet, NET_TOOL: self._net_fixture, "n3ds_put": self._net_address,
         }
 
     async def __call__(self, parent: Any, call: PlannedCall, tag: StepTag) -> StepOutcome:  # noqa: ARG002
@@ -386,6 +442,21 @@ class EmuExecutor:
         return await anyio.to_thread.run_sync(lambda: fn(*args))
 
     # ---- one handler per tool -------------------------------------------------------------------------------
+    async def _net_fixture(self, args: Mapping[str, Any]) -> ToolResult:
+        if args.get("action") == "start":
+            return _tagged("the stub runs inside the emulator job")
+        if args.get("action") != "check" or self._net is None:
+            return refused(Reason.INTERNAL, f"this fixture action is {SKIP_WHY}")
+        if self._net.counters is None:  # the recording pass: the job has not run, the replay judges
+            return _tagged("the check is judged after the job")
+        return judge_net(args["check"], self._net.counters)
+
+    async def _net_address(self, args: Mapping[str, Any]) -> ToolResult:
+        """The one ``n3ds_put`` this back end answers: the fixture step's address file, which the job's boot script writes."""
+        if Path(str(args.get("local", ""))).parts[-2:] != Path(NET_LOCAL).parts:
+            return refused(Reason.INTERNAL, f"a file copy is {SKIP_WHY}")
+        return _tagged("the job writes the address file")
+
     async def _launch(self, args: Mapping[str, Any]) -> ToolResult:
         if args.get("catch"):
             return refused(Reason.INTERNAL, f"a catch is {SKIP_WHY}")
@@ -530,6 +601,7 @@ async def run_emulator(
     max_run_s: float | None = None,
     before_close: Callable[[Harness | None], None] | None = None,
     audio: bool = True,
+    net: NetRun | None = None,
 ) -> EmuRun:
     """Run ``plan`` on the emulator back end and write its ``results.json`` (route ``emulator``, tag ``EMULATOR``) into ``folder``.
 
@@ -538,8 +610,8 @@ async def run_emulator(
     the factory becomes a REFUSED step, so the run ends UNPROVEN there. ``before_close`` is called once with the open harness (None
     when the recipe already closed it) before the instance is closed, in a worker thread: the ring compare reads memory there."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    skipped_plan, skipped = skip_unsupported(plan, audio)
-    executor = EmuExecutor(open_harness, folder)
+    skipped_plan, skipped = skip_unsupported(plan, audio, net)
+    executor = EmuExecutor(open_harness, folder, net)
     kw: dict[str, Any] = {
         "digest_now": lambda: skipped_plan.digest, "catch_state": _no_catch, "left_on": lambda: (), "overrides_left": lambda: (),
         "state_check": lambda: None, "ledger_tags": lambda: (), "emulator": True, "folder": folder, "console_id": ROUTE,
@@ -560,7 +632,7 @@ async def run_emulator(
         for step_id in skipped:
             item = next(i for i in skipped_plan.steps if i.step.id == step_id)
             if not item.step.final:
-                runner.unproven.append(f"step {step_id} skipped: {SKIP_WHY}")
+                runner.unproven.append(f"step {step_id} skipped: {item.skipped}")
         with anyio.CancelScope(shield=True):
             ended = await runner.end(in_flight=0, end_run=lambda verdict, note: None, pass_refusal=lambda: None)
     finally:
@@ -574,6 +646,6 @@ async def run_emulator(
 
 
 __all__ = [
-    "AUDIO_TOOL", "EMULATOR_TAG", "EMU_CLIP_MAX_S", "AudioClip", "ClipTooLong", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessError", "HarnessFactory", "LazpyHarness",
+    "AUDIO_TOOL", "EMULATOR_TAG", "EMU_CLIP_MAX_S", "AudioClip", "ClipTooLong", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessError", "HarnessFactory", "LazpyHarness", "NetRun", "judge_net",
     "SKIP_WHY", "SLEEP_TOOL", "SUPPORTED_DO", "emu_host", "run_emulator", "skip_unsupported", "unavailable_factory",
 ]

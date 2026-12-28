@@ -10,6 +10,7 @@ import re
 import signal
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -87,6 +88,15 @@ async def test_a_full_batch_passes_with_the_fence_armed_for_every_call_and_nothi
     assert batch.disp.calls[0][1]["recipe"] == NAMES[0] and batch.disp.calls[0][1]["console"] == "n1"
     assert (await batch.start.fence.consume("n3ds_recipe_end")).allowed is False  # nothing is left armed
     assert batch.releases_after_aclose() and batch.guard.closes == 1
+
+
+async def test_each_recipe_starts_with_its_own_inputs(batch: Batch) -> None:
+    items = fake_selected(*NAMES[:2])
+    items[0].loaded = SimpleNamespace(recipe=SimpleNamespace(inputs={}))
+    items[1].loaded = SimpleNamespace(recipe=SimpleNamespace(inputs={"cia": None}))
+    batch.start.plans = batch.start.plans[:2]
+    await run_hardware(batch.start, items, {"cia": "a.cia"}, stop_on_fail=False, loader=None, say=batch.said.append, outcomes=batch.outcomes)
+    assert [a["inputs"] for t, a, _ in batch.disp.calls if t == "n3ds_recipe_start"] == [{}, {"cia": "a.cia"}]
 
 
 async def test_t2_a_batch_uses_only_the_listed_guard_ops(batch: Batch) -> None:
@@ -169,7 +179,7 @@ async def test_a_refused_end_is_not_run_end_and_stops(batch: Batch) -> None:
     out = await batch.run()
     assert [(o.verdict, o.cause) for o in out] == [(Verdict.NOT_RUN, "end")] * 3 and out[0].reason == "busy"
     assert batch.disp.tools().count("n3ds_recipe_end") == 2  # the finally tried once more (the run was still open)
-    assert batch.disp.calls[-1][1] == {"note": "batch stopped: interrupted"}
+    assert batch.disp.calls[-1][1] == {"note": "batch stopped: end refused"}  # m3: nothing interrupted it
 
 
 async def test_a_refused_start_is_not_run_start_with_the_reason_code_only(batch: Batch) -> None:
@@ -204,7 +214,7 @@ async def test_t8_the_guard_closes_before_the_locks_on_pass_fail_exception_and_c
     boom.disp.raise_on = "n3ds_recipe_next"
     with pytest.raises(RuntimeError):
         await boom.run()
-    assert boom.releases_after_aclose() and boom.disp.calls[-1] == ("n3ds_recipe_end", {"note": "batch stopped: interrupted"}, True)
+    assert boom.releases_after_aclose() and boom.disp.calls[-1] == ("n3ds_recipe_end", {"note": "batch stopped: runner fault"}, True)
 
     hung = Batch(monkeypatch)
     hung.disp.hang_on = "n3ds_recipe_next"
@@ -315,7 +325,7 @@ async def test_m1_a_refused_end_after_an_unknown_step_is_unknown_not_not_run(bat
     out = await batch.run()
     assert [(o.verdict, o.cause) for o in out] == [(Verdict.UNKNOWN, "unknown"), (Verdict.NOT_RUN, "unknown"), (Verdict.NOT_RUN, "unknown")]
     assert batch.code() == 3
-    assert batch.disp.calls[-1][1] == {"note": "batch stopped: interrupted"}  # the finally still retried the end
+    assert batch.disp.calls[-1][1] == {"note": "batch stopped: UNKNOWN"}  # the finally still retried the end
 
 
 async def test_m1_a_start_refused_with_latch_set_is_unknown_and_exit_three(batch: Batch) -> None:

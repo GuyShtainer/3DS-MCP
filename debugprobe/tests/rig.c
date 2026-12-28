@@ -541,6 +541,9 @@ int rig_init(rig *r, const rig_opts *o)
 	snprintf(r->bid_src, sizeof r->bid_src, "%s", "0123456789ab+probe");
 	r->p.proc8 = r->proc8_src;
 	r->p.build_id = r->bid_src;
+	r->p.sense = o->sense;
+	r->p.feed = o->feed;
+	r->p.cam = o->cam;
 	if (o->script_frames != 0u) {
 		r->script_buf = calloc(MCPPROBE_SCR_HDR_V2_BYTES + (size_t)MCPPROBE_SCR_FRAME_BYTES * o->script_frames + 1u, 1);
 		r->p.script_buf = r->script_buf;

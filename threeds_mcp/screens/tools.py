@@ -180,8 +180,8 @@ def build_screen_specs(
     async def n3ds_context(session: GateSession, name: ContextName) -> ToolResult:
         """Tell the server what is in front of the console, verified without a screenshot.
         test_app: the test app's process is running and its frame counter advances (or, without gdb_attach,
-        you confirm in the guard window). home: you confirm in the guard window; needs the home_navigation flag.
-        fbi_main_0: you confirm in the guard window that FBI was just started, main menu, cursor on the first item;
+        you confirm at the guard). home: you confirm at the guard; needs the home_navigation flag.
+        fbi_main_0: you confirm at the guard that FBI was just started, main menu, cursor on the first item;
         needs fbi_main_0 in the shot_contexts flag. The other fbi_* names are entered by the install and launch
         steps, never set by hand (REFUSED).
         A screenshot is refused until a context is set; any other input or any latch drops it to unknown."""
@@ -290,7 +290,7 @@ def build_screen_specs(
         on the link route). A 3D top image sent without its right eye says "the top screen was in 3D; this shot has the left
         eye only; ask again with right_eye=true for both eyes".
         A shot that cannot prove the menu closed
-        latches the server: clear it with c in the guard window. Without gdb_attach a shot cannot be tied to this
+        latches the server: a person clears it at the guard. Without gdb_attach a shot cannot be tied to this
         run, so the files stay on the SD card (the reply's left_on_sd names them); with gdb_attach they are deleted.
         scale (1, 2 or 4) shrinks only the inline copy (a box filter); the full-size PNG stays in the run folder and
         `paths` points at it. At scale 4 text cannot be read; use it for polling, not for reading.
@@ -420,6 +420,12 @@ def build_screen_specs(
         live = stream.live() if stream is not None else None
         if live is not None and live.asks(screen):  # a stream that did not ask for this screen leaves the shot road; the road is fixed here: a stream that dies mid-wait is this call's FAILED result
             return await _poll_stream(live, screen, area, timeout, judge, exhausted, extra)
+        if session.call.joint is not None:  # a stock shot goes through the Rosalina menu, which n3ds_together never opens
+            raise Refused(
+                Reason.NO_STREAM,
+                "a wait step of n3ds_together reads a running stream of that screen only: start one with n3ds_stream_start, "
+                "or make this wait a single call",
+            )
         if screens.provider_for(console.context.current().name) != GFRAME:
             raise Refused(
                 Reason.FLAG_OFF,

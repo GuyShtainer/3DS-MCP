@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.guardapp import words
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.frames import TrialState
@@ -102,7 +103,7 @@ def _remove(out: TextIO, err: TextIO, target: link.LinkTarget, link_factory, lat
 def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None, console_id: str | None = None) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
         latchfiles.write_pending(f"rosalina remove: {code}", latch_dir, console_id=console_id or latchfiles.ONE_CONSOLE_ID)
-        latched = "the server is latched: clear it with c in the guard window after the check."
+        latched = f"the server is latched: after the check, {words.UNLOCK}."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
     print(f"3ds-mcp rosalina remove: UNKNOWN ({code}): {message} Check the SD card for "

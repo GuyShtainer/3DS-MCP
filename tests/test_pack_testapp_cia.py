@@ -21,6 +21,7 @@ import pytest
 from tests.fakes.cia import make_cia, sd_title
 from tests.kit6_support import kit_elf
 from threeds_mcp.initcmd.makefile import read_makefile
+from threeds_mcp.install import scan
 from threeds_mcp.standing.log import StandingLog
 from threeds_mcp.testapp import TEST_APP_TITLE_ID
 from threeds_mcp.unattended import installs
@@ -68,11 +69,11 @@ class Repo:
         self.root = root
         self.app = root / "testapp"
         self.app.mkdir(parents=True)
-        for name in ("Makefile", "app.rsf", "banner.png", "banner.wav"):
+        for name in ("Makefile", "app.rsf", "app-kit.rsf", "banner.png", "banner.wav"):
             shutil.copyfile(CHECKOUT / "testapp" / name, self.app / name)
         (root / "debugprobe").mkdir()
         (root / "debugprobe" / "probe.c").write_text("int probe;\n")
-        (root / ".gitignore").write_text("build/\n*.elf\n*.smdh\n*.cia\nbuild-record.json\n")
+        (root / ".gitignore").write_text("build/\n*.elf\n*.smdh\n*.cia\n*.3dsx\nbuild-record.json\n")
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "test")
         self.git("config", "user.email", "test@example.invalid")
@@ -164,6 +165,8 @@ def test_p1_a_clean_pack_writes_the_sum_of_the_cia(repo, capsys, suffix):
     assert out.splitlines() == [f"build id: {build_id}", f".cia SHA-256: {hashlib.sha256(cia).hexdigest()}",
                                 f"clean: commit {repo.head()[:12]}"]
     assert [Path(argv[0]).name for argv, _ in fake.calls] == ["bannertool", "makerom"]
+    makerom = fake.calls[1][0]  # a +probe build gets the Makefile's MCPPROBE=1 permissions
+    assert makerom[makerom.index("-rsf") + 1] == ("app-kit.rsf" if suffix == "+probe" else "app.rsf")
     for _argv, kwargs in fake.calls:
         assert kwargs["cwd"] == repo.app.resolve() and kwargs["stdin"] is subprocess.DEVNULL and kwargs["timeout"] == 120
         assert kwargs["capture_output"] is True and "shell" not in kwargs
@@ -297,3 +300,41 @@ def test_p7_the_default_tools_folder_is_the_first_that_holds_both(tmp_path, hold
         (folder / "makerom").write_text("")
     (folders[holding] / "bannertool").write_text("")
     assert tool.default_tools(root) == folders[holding]
+
+
+def _homebrew(repo: Repo, build_id: str) -> Path:
+    path = repo.app / "0MCPTEST.3dsx"
+    path.write_bytes(b"3DSX" + bytes(60) + build_id.encode() + b"\0code")
+    return path
+
+
+def test_h1_the_record_of_a_3dsx_passes_the_launch_check(repo, capsys):
+    """Red when the record holds another file's sum, id or ELF: ``scan.vet`` is what ``n3ds_3dsx_run`` asks."""
+    path = _homebrew(repo, repo.build(repo.build_id("+probe")))
+    assert tool.main(["--3dsx"], root=repo.root) == 0
+    vetted = scan.vet(path, repo.root)
+    assert (vetted.data, vetted.record.commit, vetted.record.dirty) == (path.read_bytes(), repo.head(), False)
+    out = capsys.readouterr().out
+    assert ".3dsx SHA-256: " in out and "clean: commit" in out and str(repo.root) not in out
+
+
+def test_h2_an_uncommitted_change_makes_the_3dsx_record_dirty(repo):
+    """Red when ``--3dsx`` skips the commit check."""
+    path = _homebrew(repo, repo.build())
+    (repo.root / "debugprobe" / "probe.c").write_text("int changed;\n")
+    assert tool.main(["--3dsx"], root=repo.root) == 0
+    with pytest.raises(scan.Untracked, match="dirty"):
+        scan.vet(path, repo.root)
+
+
+@pytest.mark.parametrize("content", [None, b"3DSX of another build", b"ELF?"])
+def test_h3_a_missing_or_foreign_3dsx_leaves_no_record(repo, capsys, content):
+    """Red when a .3dsx of another build gets this ELF's record, or an old record survives a failure."""
+    path = _homebrew(repo, repo.build())
+    assert tool.main(["--3dsx"], root=repo.root) == 0
+    path.unlink()
+    if content is not None:
+        path.write_bytes(content)
+    assert tool.main(["--3dsx"], root=repo.root) == 1
+    assert not (repo.root / "build-record.json").exists()
+    assert "no record: " in capsys.readouterr().err

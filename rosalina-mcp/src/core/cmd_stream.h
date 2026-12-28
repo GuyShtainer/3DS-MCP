@@ -8,7 +8,8 @@
  *   mcp_enc   loop: if (stream_want_frame(c, now)) stream_encode(c). It touches only the buffers StreamCtx owns.
  *   host      stream_step(c) does both in one thread (the fake console and the unit tests).
  * Threads meet only through StreamCtx.state under plat_lock: IDLE -> ENCODING (mcp_enc owns the buffer) -> READY ->
- * SENDING (mcp_net owns it) -> IDLE; a READY frame goes back to ENCODING when a newer capture is due (newest wins), and
+ * SENDING (mcp_net owns it) -> IDLE; a READY frame waits for mcp_net and goes back to ENCODING only when a capture is due
+ * and the frame is older than tune.stale_ms, so it could no longer be sent, and
  * SENDING lasts over many stream_pump calls when the socket takes a frame in pieces. The lock is never held across a
  * plat_* call except plat_now_ms. An arena is given back by the one thread that is using it when a stop comes (mcp_enc
  * while it encodes, mcp_net while it sends), else by the stopping thread.
@@ -75,7 +76,7 @@
  * level down (to low at the least), half size (2 x 2 average), top screen only. */
 enum {
     RUNG_FULL = 0, /* the settings asked for */
-    RUNG_DROP,     /* the reported state "frames are being dropped"; newest wins at every rung (PLAN 5.4), so this changes nothing */
+    RUNG_DROP,     /* the reported state "frames are being dropped"; this changes nothing in the settings */
     RUNG_FPS,      /* max fps halved, not under tune.fps_floor */
     RUNG_QUAL,     /* quality one level down */
     RUNG_LOW,      /* quality low */
@@ -261,7 +262,8 @@ void stream_session_gone(struct CmdCtx *c, const Session *s);
 int stream_running(const struct CmdCtx *c);
 
 /* mcp_enc: is a frame due? 1 = the caller must now call stream_encode (state is ENCODING). 0 when QUIET is on (mcp_net's
- * stream_pump does the stop). A READY frame that is waiting is replaced (newest wins, every rung). */
+ * stream_pump does the stop). A READY frame that is waiting holds the next capture off; past tune.stale_ms it is replaced,
+ * counted as dropped and given to the ladder. */
 int stream_want_frame(struct CmdCtx *c, uint32_t now_ms);
 /* mcp_enc: capture and encode one frame into the arena. 0 = a frame is READY, or nothing is to be sent (an unchanged
  * picture inside same_ms); else a negative MCP_E_ code and the frame is counted as dropped. */

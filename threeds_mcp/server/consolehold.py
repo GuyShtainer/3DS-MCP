@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from threeds_mcp.guardapp import words
 from threeds_mcp.server import latchfiles
 from threeds_mcp.server.machinelock import MachineLock
 
@@ -62,8 +63,8 @@ def signals_held() -> contextlib.AbstractContextManager[None]:
 
 def latched_text(reason: str) -> str:
     """The sentence for a set latch."""
-    return (f"the server is locked after an unclear answer ({reason}). Look at the console first; then a person clears it in the "
-            f"guard window with c, then y. Nothing was sent.")
+    return (f"the server is locked after an unclear answer ({reason}). Look at the console first; then a person unlocks: "
+            f"{words.UNLOCK} (c, then y). Nothing was sent.")
 
 
 def _unusable_text(exc: OSError) -> str:

@@ -573,6 +573,14 @@ def test_off_nothing_runs():
     assert said(made) == ["close the guard window, then run off again"]
 
 
+def test_off_a_wanted_keeper_behind_a_window_was_asked_to_end_so_it_is_waited_for():
+    """Red when `off` says it failed although taking the job away ends the keeper."""
+    world = LateWorld(lambda now, question: a_window())
+    world.ends_at = 3
+    assert world.off() == (0, STOPPED)
+    assert world.kills == [] and world.clock.now == 3
+
+
 class LateWorld:
     """``keeper.lock`` is held; ``answers(now, question)`` says what is on the socket. After a SIGTERM the keeper frees the
     lock 3 s later, and its process ends ``lingers`` s after that."""
@@ -716,7 +724,7 @@ def test_unpark_latch_never(pty_fds):
     made = unpark_parts(pty_fds)
     assert controlcmd.unpark(made, "n1") == 1
     assert said(made)[-1] == ("this command never clears a latch and does not remove this park: "
-                              "open 3ds-mcp guard and press c")
+                              "unlock it in the guard app (click \"Take over\" first if it shows that), or open 3ds-mcp guard and press c")
     assert [(folder / name).read_bytes() for name in ("parked.json", "latch.json")] == before
 
 
@@ -745,7 +753,7 @@ def test_unpark_latch_stays_behind_another_park(pty_fds):
     made = unpark_parts(pty_fds)
     assert controlcmd.unpark(made, "n1") == 0
     assert read_park(folder) is None and (folder / "latch.json").read_bytes() == latch
-    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; open 3ds-mcp guard and press c"
+    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; unlock it in the guard app (click \"Take over\" first if it shows that), or open 3ds-mcp guard and press c"
 
 
 def test_unpark_tty_no_terminal(pty_fds):
@@ -936,7 +944,7 @@ def test_off_waits_for_a_keeper_that_does_not_answer_yet():
 
 
 def test_the_command_line_reaches_each_command(monkeypatch, capsys):
-    """Red when a branch of ``main`` calls the wrong command. The loader is replaced; there is no way, so nothing starts."""
+    """Red when a branch of ``main`` calls the wrong command. The loader is replaced, so nothing starts; conftest answers for launchctl."""
     monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
     monkeypatch.setattr(caller, "process_table", lambda: f"{os.getpid()} 1 /made/up/python3\n")  # who asks: a person
     monkeypatch.setattr(keeper, "installed_policy", refuses("absent"))
@@ -1030,4 +1038,4 @@ def test_unpark_a_pending_latch_is_spoken_of(pty_fds):
     (folder / "latch-pending.json").write_text(json.dumps({"reason": "made-up reason"}))
     made = unpark_parts(pty_fds)
     assert controlcmd.unpark(made, "n1") == 0
-    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; open 3ds-mcp guard and press c"
+    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; unlock it in the guard app (click \"Take over\" first if it shows that), or open 3ds-mcp guard and press c"

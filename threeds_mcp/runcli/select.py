@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Protocol
@@ -43,6 +44,14 @@ def public_label(entry: LoadEntry | LoadedRecipe) -> str:
         return f"{entry.app}/{entry.name}"
     sha = getattr(entry, "sha256", "") or hashlib.sha256(f"{entry.app}/{entry.name}".encode()).hexdigest()
     return f"local/{sha[:8]}"
+
+
+def own_inputs(selected: Sequence[Selected], inputs: Mapping[str, str]) -> list[dict[str, str]]:
+    """The inputs of each chosen recipe, in order: an input that only another chosen recipe declares is left out (the planner
+    refuses an input its recipe does not declare). One that no chosen recipe declares stays, so the planner still refuses it."""
+    declared = [set(getattr(getattr(item.loaded, "recipe", None), "inputs", ())) for item in selected]
+    known = set().union(*declared)
+    return [{k: v for k, v in inputs.items() if k in mine or k not in known} for mine in declared]
 
 
 def _split(pattern: str) -> tuple[str, str]:

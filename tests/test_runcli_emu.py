@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from tests.test_emu_vs_hw import FakeHarness, plan_of
+from threeds_mcp.config import state_dir
 from threeds_mcp.recipes.backend_emu import EmulatorUnavailable
 from threeds_mcp.recipes.emu_bind import EmuBuild
 from threeds_mcp.recipes.loader import LoadEntry
@@ -183,11 +184,12 @@ def test_a_recipe_that_cannot_be_planned_stops_the_whole_batch_before_any_run(tm
     assert not (tmp_path / "runs").exists()
 
 
-def test_the_real_planner_refuses_when_no_manifest_is_accepted(tmp_path):
-    outcomes = run_emulator_cli([pick("look")], {}, tmp_path / "runs", BUILD, {}, factory=lambda h, r, a: Harness(), busy=lambda: None,
+def test_the_real_planner_takes_a_manifest_nobody_accepted_and_the_outcome_says_so(tmp_path):
+    look = Selected(LoadEntry("testapp", "look", "repo", "", "ok"), SimpleNamespace(), "testapp/look")
+    outcomes = run_emulator_cli([look], {}, tmp_path / "runs", BUILD, {}, factory=lambda h, r, a: Harness(), busy=lambda: None,
                                 lock_dir=tmp_path / "state")  # fmt: skip
-    assert [(o.verdict, o.cause) for o in outcomes] == [(Verdict.NOT_RUN, "plan")]
-    assert outcomes[0].reason in {"recipe_mismatch", "recipe_invalid"}
+    assert outcomes[0].verdict is not Verdict.NOT_RUN and outcomes[0].unaccepted, outcomes
+    assert not (state_dir() / "manifests-accepted.json").exists()
 
 
 def test_inputs_reach_the_planner_and_the_factory(tmp_path):
@@ -203,6 +205,24 @@ def test_inputs_reach_the_planner_and_the_factory(tmp_path):
 
     run(tmp_path, [pick("one")], factory, resolve=resolve, inputs={"k": "v"})
     assert seen == [("plan", {"k": "v"}), ("factory", {"k": "v"})]
+
+
+def test_a_batch_gives_each_recipe_its_own_inputs_and_still_refuses_an_unknown_one(tmp_path):
+    from threeds_mcp.manifests.registry import default_recipes_dir
+    from threeds_mcp.recipes.loader import RecipeLoader
+    from threeds_mcp.runcli.select import select
+
+    both = select(RecipeLoader(default_recipes_dir(), tmp_path / "none"), ["testapp/look", "testapp/smoke"])
+    seen: dict[str, dict[str, str]] = {}
+
+    def go(inputs: dict[str, str]):
+        return run_emulator_cli(both, inputs, tmp_path / "runs", BUILD, {}, busy=lambda: None, lock_dir=tmp_path / "state",
+                                factory=lambda h, r, a: seen.update({r: dict(a)}) or Harness())  # fmt: skip
+
+    given = {"cia": "a.cia", "build_id": "0123456789ab+kit"}
+    assert Verdict.NOT_RUN not in {o.verdict for o in go(given)}
+    assert seen == {"testapp/look": {}, "testapp/smoke": given}
+    assert {(o.verdict, o.cause, o.reason) for o in go(given | {"typo": "1"})} == {(Verdict.NOT_RUN, "plan", "bad_argument")}
 
 
 def test_t11b_planted_secrets_never_reach_stdout_stderr_logs_or_reports(tmp_path, capsys, caplog):

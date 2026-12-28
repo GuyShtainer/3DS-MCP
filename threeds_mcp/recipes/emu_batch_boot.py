@@ -31,6 +31,11 @@ says it was set). Exit 4 = the state was refused (a ``StateError`` at the boot, 
 line then holds ``state_refused``. A ``StateError`` anywhere else is exit 3 like every library error.
 
 As a pyjob it runs under the PC's base Python (3.10, so keep it 3.10-safe) with the deployed libazahar-py on ``sys.path`` (``$LAZ_ROOT/python``).
+Network fixture (B5): ``--net-plan PLAN.json --net-address REL`` runs the toolkit's stub (``stub.py`` and ``netlog.py``, uploaded beside the
+plan) on 127.0.0.1, port 0, on its own thread and loop, started before the boot. Its address file (a fresh nonce and one ``name=host:port``
+line per service) goes to ``<SD folder>/REL`` after the boot, so after a state's SD copy too. The job's folder gets ``net.jsonl`` (one line
+per request) and ``net_counts.json`` (the stub's final counters).
+
 No STAMP mirror or boot-script sha is involved: the wrapper uploads this file with the job and the PC runs that copy.
 """
 import argparse
@@ -43,6 +48,80 @@ import time
 TIMELINE_VERSION = 1
 EXIT_STATE_REFUSED = 4
 CORE_VERSION_LINE = "state core version"
+
+
+NET_START_S = 30.0
+NET_STOP_S = 10.0
+NET_HOST = "127.0.0.1"  # the guest's sockets are this PC's sockets, so loopback reaches the stub and nothing else can
+
+
+class NetStub:
+    """The toolkit's network stub beside the emulator: its own thread, its own loop."""
+
+    def __init__(self, plan_path, log_path, counts_path):
+        import asyncio
+        import threading
+
+        folder = os.path.dirname(os.path.abspath(plan_path))
+        if folder not in sys.path:
+            sys.path.insert(0, folder)
+        import netlog  # the job's upload, beside the plan
+        import stub
+        with open(plan_path, encoding="utf-8") as handle:
+            plan = json.load(handle)
+        for service in plan["services"]:
+            service["port"] = 0
+        self._asyncio, self._netlog, self._counts_path = asyncio, netlog, counts_path
+        self._log_path, self._log_file, self._logged = log_path, None, 0
+        self._stub = stub.Stub(plan, bind_host=NET_HOST, peer=NET_HOST, log=self._log)
+        self._loop = asyncio.SelectorEventLoop()  # the stub's UDP server needs add_reader, which Windows' default loop has not
+        self._thread = threading.Thread(target=self._loop.run_forever, name="net-stub", daemon=True)
+        self._ports = {}
+        self._began = time.monotonic()
+
+    def _log(self, entry):
+        """One line per request, as the server's host writes it: the stub reports no headers and no body, so no line claims any."""
+        fault = entry["fault"]
+        reply = " ".join(filter(None, (str(entry["status"] or ""), "fault %s" % fault if fault else "")))
+        record = self._netlog.build_entry(
+            t_ms=int((time.monotonic() - self._began) * 1000), service=entry["service"], peer="emulator", method=entry["method"],
+            path=entry["path"], headers=(), body=b"", matched=entry["route"], reply=reply, unexpected=entry["route"] is None)
+        for key in ("header_names", "body_len", "body_sha256", "body_head"):
+            del record[key]
+        line = self._netlog.encode_line(record)  # not netlog's LogWriter: it needs os.fchmod, which this PC's Python has not
+        if self._logged + len(line) > self._netlog.LOG_CAP_BYTES:
+            self._stub.note_log_capped()
+        elif self._log_file.write(line) != len(line):  # unbuffered: a short write leaves a torn line, which the reader reports
+            raise OSError("the request log could not be written")
+        else:
+            self._logged += len(line)
+
+    def _call(self, coro, timeout):
+        return self._asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
+
+    def start(self):
+        self._log_file = open(self._log_path, "wb", buffering=0)  # the log exists even when the app never asks for anything
+        self._thread.start()
+        self._ports = self._call(self._stub.start(), NET_START_S)
+
+    def write_address(self, sd_folder, rel):
+        path = os.path.join(sd_folder, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        lines = ["nonce=" + os.urandom(16).hex()] + ["%s=%s:%d" % (name, NET_HOST, port) for name, port in self._ports.items()]
+        with open(path, "w", encoding="ascii", newline="\n") as handle:
+            handle.write("".join(line + "\n" for line in lines))
+        return path
+
+    def stop(self):
+        """The final counters into their file, then the stub and its thread end."""
+        try:
+            with open(self._counts_path, "w", encoding="utf-8") as handle:
+                json.dump(self._stub.counters(), handle)
+            self._call(self._stub.stop(), NET_STOP_S)
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join(NET_STOP_S)
+            self._log_file.close()
 
 
 def parse_range(spec):
@@ -213,6 +292,8 @@ def main(argv):
     ap.add_argument("--shots-after-save", action="store_true")
     ap.add_argument("--stop-on-fault", action="store_true")
     ap.add_argument("--exact-inputs", action="store_true")
+    ap.add_argument("--net-plan")
+    ap.add_argument("--net-address")
     try:
         a = ap.parse_args(argv)
         doc = load_timeline(a.options)
@@ -224,6 +305,8 @@ def main(argv):
             raise ValueError("--mkdir needs --state")
         if a.shots_after_save and not a.save_state:
             raise ValueError("--shots-after-save needs --save-state")
+        if bool(a.net_plan) != bool(a.net_address):
+            raise ValueError("--net-plan and --net-address come together")
     except (ValueError, OSError, KeyError, SystemExit) as exc:
         print("emu_batch_boot.py: bad arguments: %s" % exc, file=sys.stderr)
         return 2
@@ -241,9 +324,16 @@ def main(argv):
         print(json.dumps(out))
         return 3
     emu = None
+    net = None
     code = 0
     out["any_app_env_removed"] = os.environ.pop("LAZ_STATE_ANY_APP", None) is not None  # S3: a state of another app is never loaded
     try:
+        if a.net_plan:
+            try:
+                net = NetStub(a.net_plan, "net.jsonl", "net_counts.json")
+                net.start()
+            except Exception as exc:  # noqa: BLE001 - without its stub the job is not the run that was asked for
+                raise LibAzaharError("the network stub did not start: %s: %s" % (type(exc).__name__, str(exc)[:100]))
         if a.state:
             make_state_folders(a.state, mkdirs)
             try:
@@ -260,6 +350,8 @@ def main(argv):
                 return EXIT_STATE_REFUSED
         else:
             emu = libazahar.Emulator(a.app, a.workdir, sd_seed=a.sd_seed, boot_timeout=a.boot_timeout, timeout=a.timeout)
+        if net is not None:
+            net.write_address(str(emu.sd), a.net_address)
         out.update(run_timeline(libazahar, emu, doc, a.wall, reads, a.stop_on_fault, a.exact_inputs))
         if a.save_state:
             if out["stopped_by"] != "frames":
@@ -275,6 +367,11 @@ def main(argv):
                 emu.close()
         except Exception:  # noqa: BLE001 - closing a dead instance is not an error of the run
             pass
+        try:
+            if net is not None:
+                net.stop()
+        except Exception as exc:  # noqa: BLE001 - the pulled files are then missing or torn, and the checks are not judged
+            print("emu_batch_boot.py: the network stub did not stop cleanly: %s" % exc, file=sys.stderr)
         out["wall_s"] = out["wall_s"] or round(time.time() - started, 3)
     print(json.dumps(out))
     return code

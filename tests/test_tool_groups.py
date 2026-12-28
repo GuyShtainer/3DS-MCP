@@ -74,9 +74,9 @@ DEFAULT_ADDS = {"n3ds_unattended_switch", "n3ds_stopwatch", "n3ds_swipe", "n3ds_
                 "n3ds_stream_stop", "n3ds_watch", "n3ds_mkdir", "n3ds_rename", "n3ds_hash", "n3ds_crash_list", "n3ds_crash_get", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel",
                 "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete", "n3ds_3dsx_run", "n3ds_run_diff", "n3ds_sheet",
                 "n3ds_catch_log", "n3ds_catch_end", "n3ds_hang_check", "n3ds_peek", "n3ds_wait_value",
-                "n3ds_home_and_back", "n3ds_restart", "n3ds_hold"}  # fmt: skip
+                "n3ds_home_and_back", "n3ds_restart", "n3ds_hold", "n3ds_net_fixture"}  # fmt: skip
 ALL_ADDS = {"n3ds_camera_frame", "n3ds_probe_status", "n3ds_probe_counters", "n3ds_probe_log",
-            "n3ds_probe_hush", "n3ds_probe_frame", "n3ds_probe_mem", "n3ds_reboot", "n3ds_module_update", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet",
+            "n3ds_probe_hush", "n3ds_probe_frame", "n3ds_probe_mem", "n3ds_reboot", "n3ds_app_front", "n3ds_module_update", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet",
             "n3ds_net_release", "n3ds_wireless_off", "n3ds_record", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
             "n3ds_errf_check", "n3ds_catch_attach", "n3ds_audio_capture", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound",
             "n3ds_regs", "n3ds_threads", "n3ds_backtrace", "n3ds_memmap", "n3ds_var",
@@ -85,7 +85,8 @@ ALL_ADDS = {"n3ds_camera_frame", "n3ds_probe_status", "n3ds_probe_counters", "n3
             "n3ds_wait_for_global", "n3ds_reset_to",
             "n3ds_kit_status", "n3ds_kit_save", "n3ds_kit_locale", "n3ds_plugin_run", "n3ds_mod_run",
             "n3ds_stereo_depth", "n3ds_probe_ring",
-            "n3ds_record_video", "n3ds_emu_vs_hw", "n3ds_soak_summary", "n3ds_explore", "n3ds_explore_emu", "n3ds_group"}  # fmt: skip
+            "n3ds_record_video", "n3ds_emu_vs_hw", "n3ds_soak_summary", "n3ds_explore", "n3ds_explore_emu", "n3ds_group",
+            "n3ds_together"}  # fmt: skip
 PHASE_2_NOT_BUILT = {"n3ds_install_cia", "n3ds_close", "n3ds_return_to", "n3ds_nsa_cleanup"}
 IDENT = ServerIdentity(4711, "test", "KQZT")
 
@@ -259,7 +260,7 @@ def test_a_non_string_tools_key_stays_bad_after_a_setup_rewrite(capsys):
 # ------------------------------------------------------------------------------------------------ the table
 def test_every_built_tool_has_a_group_and_nothing_else_is_listed():
     built = set(wired(selection_for("all"))._specs)  # noqa: SLF001
-    assert len(built) == 119 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
+    assert len(built) == 122 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
     assert not built - set(TOOL_GROUP), sorted(built - set(TOOL_GROUP))
     assert set(TOOL_GROUP) - built == PHASE_2_NOT_BUILT  # the entries for the tools Phase 2 will add
     check_complete(list(built))  # raises on a gap
@@ -274,7 +275,7 @@ def test_the_groups_nest_and_have_the_planned_sizes():
         names = shown_by(registry)
         assert previous < names
         sizes[value], previous = len(names), names
-    assert sizes == {"core": 20, "default": 66, "all": 119}
+    assert sizes == {"core": 20, "default": 67, "all": 122}
     registry._selection = selection_for("core")  # noqa: SLF001
     assert shown_by(registry) == CORE_TOOLS
     registry._selection = selection_for("default")  # noqa: SLF001
@@ -580,5 +581,5 @@ async def test_tools_list_size_per_group_is_recorded(capsys):
         sizes[value] = (len(tools), len(payload.encode()))
     with capsys.disabled():
         print("\ntools/list size per group (tools, bytes): " + ", ".join(f"{k}={v}" for k, v in sizes.items()), file=sys.stderr)
-    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 119
+    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 122
     assert sizes["core"][1] < sizes["default"][1] < sizes["all"][1]

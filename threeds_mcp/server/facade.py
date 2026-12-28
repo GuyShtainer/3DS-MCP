@@ -44,6 +44,7 @@ class GuardStatus:
     policy: dict[str, Any] | None = None  # keeper only: {code, days_left, warn}
     refused: dict[str, str] | None = None  # keeper only, per console id: "" or "<code>: <text>"
     parks: dict[str, dict[str, Any]] | None = None  # keeper only, per console id: the park summary (absent: it could not be read)
+    person_stops: int = 0  # the e, n and q keys pressed in the guard window so far; a guard that does not say reads 0
 
     @property
     def unattended(self) -> bool:
@@ -410,6 +411,7 @@ class Manifest:
     break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (never a data symbol)
     kind: str = ""  # K4b: "hbldr_host" for the title the loader runs a .3dsx in; "" for an app
     max_hold_ms: int = 0  # AT1a: the longest n3ds_hold may hold in this app (the user accepted it); 0 = no hold
+    net_address_file: str = ""  # B5: where a net fixture's address is written (the recipe planner reads it); "" = no net key
 
 
 class ManifestsFacade(Protocol):

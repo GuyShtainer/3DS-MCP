@@ -155,6 +155,10 @@ int cmd_title_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
 /* LF-1 (cmd_app.c): the protect list and the owned list by id alone, no AM call and no version or size (the launch is no install). */
 int cmd_title_is_protected(const struct CmdCtx *c, uint64_t tid);
 int cmd_title_owned_id(const struct CmdCtx *c, uint64_t tid);
+#ifdef MCP_LAUNCH
+/* APP_LAUNCH mode 2: 0 when the SD title is installed (AM), else NOT_FOUND or AM_BUSY, detail in *detail. Worker thread. */
+unsigned cmd_title_installed(struct CmdCtx *c, uint64_t tid, uint32_t *detail);
+#endif
 int cmd_title_busy(const struct CmdCtx *c); /* a title transfer is in flight (cmd_fs refuses its own begin then) */
 
 /* mcp_net: DATA. Same contract as cmd_fs_data; CMD_FS_E_* codes. */

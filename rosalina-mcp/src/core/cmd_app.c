@@ -54,6 +54,13 @@ void cmd_app_init(CmdCtx *c)
     } else {
         c->caps_extra &= ~CMD_CAP_APP;
     }
+#ifdef MCP_TITLES
+    if ((c->caps_extra & CMD_CAP_APP) != 0u) {
+        c->caps_extra |= CMD_CAP_APP_FRONT;
+        return;
+    }
+#endif
+    c->caps_extra &= ~CMD_CAP_APP_FRONT; /* no title code: nothing can say whether the title is installed */
 }
 
 /* ---- journal lines ----------------------------------------------------------------------------------------------- */
@@ -126,9 +133,13 @@ int cmd_app_dispatch(Session *s, const ProtoHeader *h, const uint8_t *pl)
     }
     a = &c->app;
     if (h->type == CMD_T_APP_LAUNCH) {
-        if (h->len != APP_LAUNCH_LEN || pl[27] != 0u || pl[34] != 0u || pl[35] != 0u || pl[25] > 1u || pl[26] > 1u) {
+        if (h->len != APP_LAUNCH_LEN || pl[27] != 0u || pl[34] != 0u || pl[35] != 0u || pl[25] > APP_MODE_FRONT || pl[26] > 1u ||
+            (pl[25] == APP_MODE_FRONT && (pl[26] != 0u || rd_u32(pl + 28) != 0u))) {
             (void)session_err(s, MCP_E_BAD_FRAME, h->type);
             return 1;
+        }
+        if (pl[25] == APP_MODE_FRONT && (c->caps_extra & CMD_CAP_APP_FRONT) == 0u) {
+            return refuse(s, MCP_E_UNSUPPORTED, h->type);
         }
         if (pl[24] != 1u) {
             return refuse(s, MCP_E_POLICY, pl[24]); /* only the SD card */
@@ -396,6 +407,127 @@ static int exec_launch(CmdCtx *c, CmdPend *p, const CmdApp *r)
     return 0;
 }
 
+/* ---- mode 2, front: HOME's own note, then one restart (APP-FRONT-PLAN 3, Route 1) -------------------------------- */
+
+/* The note HOME reads when it starts: u32 3, u32 0x98, the title, u32 media (1 = SD), u32 0xFFFFFFFF; zeros to 0x40. */
+static void build_note(uint8_t note[PLAT_APP_NOTE_LEN], uint64_t tid)
+{
+    memset(note, 0, PLAT_APP_NOTE_LEN);
+    wr_u32(note, 3u);
+    wr_u32(note + 4, 0x98u);
+    wr_u64(note + 8, tid);
+    wr_u32(note + 16, 1u);
+    wr_u32(note + 20, 0xFFFFFFFFu);
+}
+
+/* A note that stays stored would open the title at some later restart, so every path that does not restart zeroes it. */
+static int clear_note(void)
+{
+    static const uint8_t zero[PLAT_APP_NOTE_LEN];
+    return plat_app_note_store(zero);
+}
+
+/* The title is on the SD card: 0, or the ERR code. A build without the title code never gets here (no capability bit). */
+static unsigned installed_refusal(CmdCtx *c, uint64_t tid, uint32_t *detail)
+{
+#ifdef MCP_TITLES
+    return cmd_title_installed(c, tid, detail);
+#else
+    (void)c;
+    (void)tid;
+    *detail = 0u;
+    return MCP_E_UNSUPPORTED;
+#endif
+}
+
+/* Stores the note, reads it back and compares all of it. The post step restarts, after the OK has gone out. */
+static int exec_front(CmdCtx *c, CmdPend *p, const CmdApp *r)
+{
+    uint8_t note[PLAT_APP_NOTE_LEN];
+    uint8_t back[PLAT_APP_NOTE_LEN];
+    static const uint8_t out[APP_LAUNCH_REPLY]; /* nothing was launched yet: all zero */
+    unsigned err;
+    uint32_t detail = 0u;
+    uint64_t tid = r->tid;
+    int rc;
+    err = refusal(c, p, tid, 1, 0, &detail);
+    if (err == 0u) {
+        err = installed_refusal(c, tid, &detail);
+    }
+    if (err != 0u) {
+        cmd_pend_err(p, err, detail);
+        return 0;
+    }
+    rc = wline(c, p->type, p->op_id, JSTEP_BEGIN, tid, 0u);
+    if (rc != JOURNAL_OK) {
+        cmd_pend_err(p, (rc == JOURNAL_E_DUP) ? MCP_E_BAD_OP_ID : MCP_E_JOURNAL, (uint32_t)(-rc));
+        return 0;
+    }
+    if (wline(c, p->type, p->op_id, JSTEP_LAUNCH, tid, 0u) != JOURNAL_OK) {
+        return fail(c, p, tid, MCP_E_JOURNAL, 0u);
+    }
+    build_note(note, tid);
+    rc = plat_app_note_store(note);
+    if (rc == PLAT_OK) {
+        memset(back, 0xAA, sizeof back); /* a read that writes nothing cannot look like a match */
+        rc = plat_app_note_load(back);
+        if (rc == PLAT_OK && memcmp(back, note, sizeof note) != 0) {
+            rc = PLAT_E_IO;
+        }
+    }
+    if (rc != PLAT_OK) {
+        return fail(c, p, tid, MCP_E_IO, (clear_note() == PLAT_OK) ? APP_IO_NOTE : APP_IO_NOTE_LEFT);
+    }
+    p->post = 1u;
+    p->reply_close = 1u;
+    cmd_pend_ok(p, out, APP_LAUNCH_REPLY);
+    return 0;
+}
+
+static uint64_t staged_tid(CmdCtx *c)
+{
+    uint64_t tid;
+    plat_lock();
+    tid = c->app.tid; /* still this entry's: the request is freed with it, after the post step */
+    plat_unlock();
+    return tid;
+}
+
+/* The post step of mode 2: the OK has gone out. As REBOOT (cmd_sys.c), with the restart that keeps HOME's note. The running
+ * title is read once more: an application opened since the first check (or a read that fails) is never cut by the restart. */
+void cmd_post_app(CmdCtx *c, CmdPend *p)
+{
+    PlatArmResult r;
+    uint64_t tid = staged_tid(c);
+    uint64_t run = 0u;
+    if (plat_running_title(&run) != PLAT_OK || run != 0u) {
+        (void)clear_note();
+        wdone(c, p->type, p->op_id, tid, MCP_E_RUNNING_TITLE);
+        return;
+    }
+    memset(&r, 0, sizeof r);
+    (void)plat_disarm(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER, &r);
+    if (plat_stop_link() != PLAT_OK) {
+        (void)clear_note();
+        wdone(c, p->type, p->op_id, tid, MCP_E_IO);
+        return;
+    }
+    wdone(c, p->type, p->op_id, tid, 0u);
+    if (plat_app_restart() != PLAT_OK) {
+        (void)clear_note(); /* the console is still up */
+    }
+}
+
+/* The OK never reached the Mac: no restart, no note, and the journal says the command was undone. */
+void cmd_app_undelivered(CmdCtx *c, const CmdPend *p)
+{
+    if (c == NULL || p == NULL || !cmd_app_is_type(p->type) || p->post == 0u) {
+        return;
+    }
+    (void)clear_note();
+    (void)wline(c, p->type, p->op_id, JSTEP_CANCEL, staged_tid(c), 0u);
+}
+
 static int exec_close(CmdCtx *c, CmdPend *p, const CmdApp *r)
 {
     unsigned err;
@@ -462,7 +594,10 @@ int cmd_exec_app(CmdCtx *c, CmdPend *p)
         cmd_pend_err(p, MCP_E_IO, 0u);
         return 0;
     }
-    return (p->type == CMD_T_APP_LAUNCH) ? exec_launch(c, p, &r) : exec_close(c, p, &r);
+    if (p->type != CMD_T_APP_LAUNCH) {
+        return exec_close(c, p, &r);
+    }
+    return (r.mode == APP_MODE_FRONT) ? exec_front(c, p, &r) : exec_launch(c, p, &r);
 }
 
 /* The deadline (LAUNCH-FIX-PLAN 4.3 step 7): a caught context that no client took in APP_DEADLINE_MS is released, so the

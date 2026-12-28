@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 
 from threeds_mcp.config import ONE_CONSOLE_ID
+from threeds_mcp.guardapp import words
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import CAP_TRIAL_UPDATE, LinkError, ResultKind, Settled, settle_connect_error
@@ -338,7 +339,7 @@ TRIAL_NOT_APPLIED_DETAILS = (1, 2, 3, 5)  # ERR TRIAL detail: trial_open, no_tri
 TRIAL_DUPLICATE = 4
 DISARM_CHECK = "the input disarm"
 SCREEN_SIZES = {"top": ((400, 240), (800, 240)), "bottom": ((320, 240),)}
-LATCH_NOTE = "The server is latched: after the check, clear it in the guard window (`3ds-mcp guard`, then c)."
+LATCH_NOTE = f"The server is latched: after the check, clear it (click {words.UNLOCK_BUTTON}, or `3ds-mcp guard`, then c)."
 
 
 @dataclass(frozen=True)

@@ -368,6 +368,7 @@ class CatchSession:
         self.stops_collected = 0  # collects that are done (explore waits for it); two can run at once, so it names no file
         self.hangs = 0  # K3: hang reports of this session (a count: the file has its own number)
         self.started = self.last_used = clock()
+        self.heard = self.started  # when the console last sent anything on this session: the age of what ``status_line`` says
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
         self._send_lock = anyio.Lock()  # one packet and its reply
         # The packets that share the stub's one selected thread (``Hg`` then ``g`` or ``Pf=``; a ``c`` clears it) or its one place in the
@@ -391,6 +392,9 @@ class CatchSession:
         self._unhooks: list[Callable[[], None]] = []
         self._scope: anyio.CancelScope | None = None
         self._reader_gone = False  # N2: set when the reader task has ended (its group was cancelled at shutdown); requests then read inline
+
+    def heard_age_s(self) -> float:
+        return self._clock() - self.heard
 
     def status_line(self, wall: Callable[[], float] = time.time) -> str:
         """The ``n3ds_status`` / ``n3ds_catch_log`` line: ``catch: <app> running since <t>``, ``catch: <app> STOPPED on <kind> since <t>``
@@ -547,6 +551,7 @@ class CatchSession:
                     packet = await self.stream.poll_packet(READER_POLL_S)
                     if packet is None:
                         continue
+                    self.heard = self._clock()
                     if self._touch is not None:
                         self._touch()
                     await self._sort(packet)

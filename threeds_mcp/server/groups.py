@@ -74,9 +74,10 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "catch_log", "catch_end",  # K1
              "hang_check",  # K3
              "peek", "wait_value",  # AT3: peek moved up from all
-             "hold"),  # AT1b
+             "hold",  # AT1b
+             "net_fixture"),  # B5 N3b1
     everything=("camera_frame", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",
-                "probe_mem", "probe_override", "probe_override_clear", "probe_script", "probe_record", "probe_record_get", "probe_ring", "reboot", "module_update", "soak_summary", "preflight", "keep_awake", "quiet", "net_release", "wireless_off", "record", "grant_folder", "grant_revoke",
+                "probe_mem", "probe_override", "probe_override_clear", "probe_script", "probe_record", "probe_record_get", "probe_ring", "reboot", "app_front", "module_update", "soak_summary", "preflight", "keep_awake", "quiet", "net_release", "wireless_off", "record", "grant_folder", "grant_revoke",
                 "grants",
                 "errf_check",  # K2
                 "catch_attach",  # K1
@@ -93,7 +94,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "record_video",  # K24
                 "emu_vs_hw",  # K13
                 "explore", "explore_emu",  # B2
-                "group"),  # MC-3: n3ds_group
+                "group",  # MC-3: n3ds_group
+                "together"),  # mc-together
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

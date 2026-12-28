@@ -94,6 +94,8 @@ _PROBE_NAMES = {
     "go": re.compile(rf"go-({_HEX8})-({_HEX8})-({_HEX8})-({_HEX8})"),
     "rsp": re.compile(rf"rsp-({_HEX8})-({_HEX8})\.bin"),
     "scr": re.compile(rf"scr-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.2 (K9b): the input script a ``script`` request names
+    "mic": re.compile(rf"mic-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.6: the microphone's file a ``feed`` request names
+    "cam": re.compile(rf"cam-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.7: the camera's picture a ``feed`` request names
     "snd": re.compile(rf"snd-({_HEX8})-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.4 (mcp-336): a sound chunk the app writes
     "rec": re.compile(rf"rec-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.2 (K9b): the recording the app writes for a ``record`` request
 }
@@ -101,6 +103,9 @@ _PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")
 PROBE_BOOT_NAME = "boot.txt"
 PUT_NEW_MAX_BYTES = 256  # a request is 64 bytes and a marker 4: anything bigger is a caller bug
 PUT_NEW_SCRIPT_MAX_BYTES = 32 + 16 * 36000  # a ``scr-`` file: the 32-byte (v2) header and at most 36,000 frames of 16 bytes
+PUT_NEW_MIC_MAX_BYTES = 32 + 2 * 4 * 16364  # a ``mic-`` file: the 32-byte header and at most 4 s of 16-bit samples
+PUT_NEW_CAM_MAX_BYTES = 32 + 2 * 400 * 240  # a ``cam-`` file: the 32-byte header and one 400x240 RGB565 frame
+PUT_NEW_LIMITS = {"scr": PUT_NEW_SCRIPT_MAX_BYTES, "mic": PUT_NEW_MIC_MAX_BYTES, "cam": PUT_NEW_CAM_MAX_BYTES}  # any other kind: PUT_NEW_MAX_BYTES
 PROBE_DELETE_CAP_S = 5.0  # the most one tidy delete may take on either route (SDL-A2)
 
 
@@ -112,21 +117,21 @@ def probe_delete_cap(cap_s: float, vfile_timeout_s: float) -> float:
 
 
 def probe_seq_of(canon: str) -> int | None:
-    """The seq field of a ``scr-<session>-<seq>.bin`` or ``rec-<session>-<seq>.bin`` name, else None."""
+    """The seq field of a ``scr-``, ``mic-``, ``cam-`` or ``rec-<session>-<seq>.bin`` name, else None."""
     name = canon.rpartition("/")[2]
-    found = _PROBE_NAMES["scr"].fullmatch(name) or _PROBE_NAMES["rec"].fullmatch(name)
+    found = _PROBE_NAMES["scr"].fullmatch(name) or _PROBE_NAMES["mic"].fullmatch(name) or _PROBE_NAMES["cam"].fullmatch(name) or _PROBE_NAMES["rec"].fullmatch(name)
     return None if found is None else int(found.group(2), 16)
 
 
 def probe_delete_kind(canon: str) -> str:
-    """``scr`` or ``rec``: the kind of file ``delete_probe_own`` may remove, from the name; ``Refused`` for any other.
+    """``scr``, ``mic``, ``cam`` or ``rec``: the kind of file ``delete_probe_own`` may remove, from the name; ``Refused`` for any other.
 
-    A ``scr-`` entry must carry the route of its put (``stock`` or ``link``), a ``rec-`` entry the route ``app`` (an ``asked`` line)."""
+    A ``scr-``, ``mic-`` or ``cam-`` entry must carry the route of its put (``stock`` or ``link``), a ``rec-`` entry the route ``app`` (an ``asked`` line)."""
     name = canon.rpartition("/")[2]
-    for kind in ("scr", "rec"):
+    for kind in ("scr", "mic", "cam", "rec"):
         if _PROBE_NAMES[kind].fullmatch(name):
             return kind
-    raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may delete (scr, rec)")
+    raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may delete (scr, mic, cam, rec)")
 
 
 def ask_proof_entry(
@@ -141,7 +146,7 @@ def ask_proof_entry(
 
 
 def probe_delete_route_ok(kind: str, route: str) -> bool:
-    """True when a fence entry's route belongs to the kind: ``scr`` was put (``stock``/``link``), ``rec`` was asked for (``app``)."""
+    """True when a fence entry's route belongs to the kind: ``scr`` and ``mic`` were put (``stock``/``link``), ``rec`` was asked for (``app``)."""
     return route == "app" if kind == "rec" else route in ("stock", "link")
 
 
@@ -834,6 +839,10 @@ class SdFiles:
                 return head, kind, fields
         raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may use ({', '.join(kinds)})")
 
+    async def put_new_room(self, kind: str) -> int:
+        """The most one ``put_new`` of a ``kind`` file may hold on this route: the kind's limit, and half the transfer cap."""
+        return min(PUT_NEW_LIMITS.get(kind, PUT_NEW_MAX_BYTES), self.cap_bytes // 2)
+
     async def put_new(
         self, path: str, data: bytes, *, time_cap_s: float, session: int, seq: int, proc8: str,
         on_sent: Callable[[], None] | None = None,
@@ -847,8 +856,8 @@ class SdFiles:
         ``open_confirmed`` (see :func:`_tag`): not confirmed means the file may exist anyway. The whole call is capped
         at ``time_cap_s`` seconds. ``session``, ``seq`` and ``proc8`` are required and must match the name and its folder."""
         canon = self._canon(path)
-        _, kind, _fields = self._probe_name(canon, ("req", "go", "scr"), proc8=proc8, session=session, seq=seq)
-        biggest = PUT_NEW_SCRIPT_MAX_BYTES if kind == "scr" else PUT_NEW_MAX_BYTES
+        _, kind, _fields = self._probe_name(canon, ("req", "go", "scr", "mic", "cam"), proc8=proc8, session=session, seq=seq)
+        biggest = PUT_NEW_LIMITS.get(kind, PUT_NEW_MAX_BYTES)
         if not data or len(data) > biggest or 2 * len(data) > self.cap_bytes:
             raise Refused(Reason.BAD_ARGUMENT, f"put_new of a {kind} file takes 1 to {biggest} bytes (and at most half the transfer cap), got {len(data)}")
         state = _PutState(created=True)

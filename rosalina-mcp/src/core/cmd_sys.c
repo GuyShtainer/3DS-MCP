@@ -7,6 +7,7 @@
 
 #include "cmd.h"
 #include "cmd_fs.h"
+#include "cmd_stream.h"
 #include "plat.h"
 #include "sha256.h"
 #include "shot_timing.h"
@@ -106,6 +107,78 @@ static void status_tail(const CmdCtx *c, uint8_t *t)
 #endif
 }
 
+/* No job, no transfer and nothing the worker holds or is about to take. Only mcp_net hands the worker work, so none of those
+ * can begin while mcp_net reads. It narrows the window of INSTALL-CRASH-359 and does not close it: the read is made after
+ * the unlock, and other threads and processes can still allocate during it (STREAMFIX F4). Call under plat_lock. */
+static int mem_quiet(const CmdCtx *c)
+{
+    unsigned i;
+    if (c->job.active || c->link.bulk_running) {
+        return 0;
+    }
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        uint8_t st = c->pend[i].state;
+        if (st == PEND_QUEUED || st == PEND_TAKEN || st == PEND_RUNNING || st == PEND_POST) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Renews stored region i when it is due and the worker is quiet (mem_quiet). The first read also waits mem_hold_ms from
+ * the start, while HOME may still be opening an application (OPEN-APP L5). A new SYSTEM value is acted on here, whoever
+ * asked for it: the low-memory line and a running stream's stop. mcp_net only; the page reads the value under plat_lock. */
+static void mem_renew(CmdCtx *c, unsigned i, uint32_t now)
+{
+    uint64_t f = 0;
+    int quiet;
+    if ((c->mem_have & (1u << i)) != 0u ? (uint32_t)(now - c->mem_ms[i]) < CMD_MEM_RENEW_MS
+                                        : (uint32_t)(now - c->link_start_ms) < c->mem_hold_ms) {
+        return;
+    }
+    plat_lock();
+    quiet = mem_quiet(c);
+    plat_unlock();
+    if (!quiet || plat_region_free(i, &f) != PLAT_OK) {
+        return; /* the stored value stays, and the next call tries again */
+    }
+    plat_lock();
+    c->mem_free[i] = f;
+    c->mem_ms[i] = now;
+    c->mem_have |= (uint8_t)(1u << i);
+    plat_unlock();
+    if (i == PLAT_REGION_SYSTEM) {
+        c->low_memory = (f < c->sys_floor) ? 1u : 0u;
+        if (c->stream != NULL) {
+            stream_mem_poll(c, f);
+        }
+    }
+}
+
+uint64_t cmd_mem_shown(const CmdCtx *c, unsigned region)
+{
+    uint64_t v;
+    plat_lock();
+    v = (c->mem_have & (1u << region)) != 0u ? c->mem_free[region] : ~(uint64_t)0;
+    plat_unlock();
+    return v;
+}
+
+void cmd_mem_tick(CmdCtx *c, uint32_t now_ms)
+{
+    unsigned i;
+    if (c == NULL) {
+        return;
+    }
+    if (c->mem_have == 0u) { /* the first round after the hold: all three, so STATUS soon has each value */
+        for (i = 0; i < 3u; i++) {
+            mem_renew(c, i, now_ms);
+        }
+        return;
+    }
+    mem_renew(c, PLAT_REGION_SYSTEM, now_ms);
+}
+
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
     uint8_t out[CMD_STATUS_LEN];
@@ -133,10 +206,10 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
     c = s->cmd;
+    now = plat_now_ms();
     for (i = 0; i < 3u; i++) {
-        if (plat_region_free(i, &fr[i]) != PLAT_OK) {
-            fr[i] = 0;
-        }
+        mem_renew(s->cmd, i, now);
+        fr[i] = cmd_mem_shown(s->cmd, i); /* not read yet: all ones, which sat32 sends as 0xFFFFFFFF (STREAMFIX F5) */
     }
     plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
     job = c->job;
@@ -145,7 +218,6 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     run_title = c->running_title;
 #endif
     jline = (c->journal != NULL) ? journal_current_line(c->journal) : c->journal_line; /* the worker advances next_line under the lock */
-    now = plat_now_ms();
     tm[0] = timer_left(c->link.quiet_on, c->link.quiet_until_ms, now, CMD_STATUS_QUIET_MAX_MS);
     tm[1] = timer_left(c->link.keep_on, c->link.keep_until_ms, now, CMD_STATUS_KEEP_MAX_MS);
     tm[2] = timer_left(c->link.release_on, c->link.release_until_ms, now, CMD_STATUS_RELEASE_MAX_MS);
@@ -574,11 +646,18 @@ int cmd_exec_sys(CmdCtx *c, CmdPend *p)
     }
 }
 
-/* REBOOT after OK: disarm what the link armed, the stop path, `done`, the reset call (which returns only on failure). */
+/* REBOOT after OK: disarm what the link armed, the stop path, `done`, the reset call (which returns only on failure).
+ * Without force the running title is read once more first, as in cmd_post_app: an application opened since the worker's
+ * check, or a read that fails, ends it with RUNNING_TITLE and nothing is stopped (OPEN-APP L3). */
 int cmd_post_sys(CmdCtx *c, CmdPend *p)
 {
     PlatArmResult r;
+    uint64_t run = 0u;
     int rc;
+    if ((p->arg8 & REBOOT_FORCE) == 0u && (plat_running_title(&run) != PLAT_OK || run != 0u)) {
+        cmd_journal_done(c, p, MCP_E_RUNNING_TITLE);
+        return PLAT_OK;
+    }
     memset(&r, 0, sizeof r);
     (void)plat_disarm(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER, &r);
     rc = plat_stop_link();

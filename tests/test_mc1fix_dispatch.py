@@ -101,7 +101,8 @@ def test_s3_a_second_console_runs_on_defaults_while_the_first_has_flags_on(isola
     n2 = build_wiring(neutral=no_neutral, console_id="n2")
     assert n2.console.calibration.path == calibration_path("n2")
     assert not n2.console.calibration.flag("gdb_attach")  # defaults, not n1's flags
-    assert is_accepted(n2.console.calibration, console_state_dir("n2")) is False  # inert: no file there
+    assert not n2.console.calibration.inert  # no file there: the defaults with every flag off (MC-NOW lane 1)
+    assert is_accepted(n2.console.calibration, console_state_dir("n2")) is True  # nothing to accept
     assert is_accepted(first, state_dir()) is True  # n1's acceptance record stays n1's
     n1 = build_wiring(neutral=no_neutral, console_id="n1")
     assert n1.console.calibration.flag("gdb_attach")

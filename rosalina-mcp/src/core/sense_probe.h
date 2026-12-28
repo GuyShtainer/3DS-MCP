@@ -120,4 +120,68 @@ int sense_any_nonzero16(const uint16_t *v, uint32_t n);
 /* the box list of cecd (MBoxList____): the number of non-empty 16-byte names from offset 0xC, at most 24 */
 uint32_t sense_cec_box_count(const uint8_t *list, uint32_t len);
 
+/* ---- does a written value stay? (NOHANDS-PLAN B1; the debug set h1b-setsense) ----
+ * The judge of one written value (a float's bits, a byte, a codec register): the probe writes it, looks every 20 ms and
+ * gives each sample here. A change is a sample unlike what the probe last wrote or saw. The module cannot see who wrote. */
+#define SENSE_HELD_STAYS 0
+#define SENSE_HELD_CHANGED 1   /* changed once: the log gives first_ms */
+#define SENSE_HELD_REWRITTEN 2 /* changed twice or more */
+
+typedef struct {
+    uint32_t last;     /* what the probe wrote or last saw */
+    uint32_t changes;
+    uint32_t first_ms, first_val; /* of the first change */
+    uint32_t at[3];    /* the value at 1, 10 and 60 s */
+    uint32_t at_set;   /* bit i: at[i] is set */
+} SenseHeld;
+
+/* The probe wrote v (the first write, on a zeroed struct, or its own write again): not a change. */
+void sense_held_wrote(SenseHeld *h, uint32_t v);
+/* One look, ms after the first write. 1 = this look found a change. */
+int sense_held_look(SenseHeld *h, uint32_t ms, uint32_t v);
+int sense_held_verdict(const SenseHeld *h);
+/* `<row> <name> stays|changed|rewritten reg= wrote= changes= [first_ms= first=] [v1s=] [v10s=] [v60s=]` */
+void sense_held_line(SenseLine *l, char *buf, uint32_t cap, const char *row, const char *name, const SenseHeld *h,
+                     uint32_t reg, uint32_t wrote);
+
+/* ---- one hold probe: write, look, restore (the order is here so the host test runs it) ---- */
+#define SENSE_HOLD_REGS 5u
+#define SENSE_HOLD_PHASES 4u
+
+typedef struct {
+    uint32_t val[SENSE_HOLD_REGS]; /* written in index order */
+    uint32_t look_ms;
+} SenseHoldPhase;
+
+typedef struct {
+    const char *row, *name;
+    uint32_t regs, phases;
+    uint32_t reg_id[SENSE_HOLD_REGS]; /* for the log: an address, or page * 256 + register */
+    SenseHoldPhase phase[SENSE_HOLD_PHASES];
+    int rewrite_once; /* write once more after the first change (the slider only) */
+} SenseHoldPlan;
+
+/* The console's side of a hold probe, fixed at link time (mcp_probe.c; the host test has its own), so the stack check
+ * follows every call. Built only with MCP_PROBE_SETSENSE. */
+#ifdef MCP_PROBE_SETSENSE
+int sense_io_read(void *ctx, uint32_t i, uint32_t *v); /* 0 = read */
+int sense_io_write(void *ctx, uint32_t i, uint32_t v); /* 0 = written */
+uint32_t sense_io_ms(void *ctx);                       /* a millisecond clock */
+void sense_io_wait(void *ctx);                         /* one look period (20 ms) */
+int sense_io_stop(void *ctx);                          /* 1 = end now; the restore still runs */
+void sense_io_line(void *ctx, const char *line);
+#endif
+
+/* Reads and logs the originals (`orig reg= value=`). 0 = all read; else nothing may be written. */
+int sense_hold_orig(void *ctx, const SenseHoldPlan *p, uint32_t orig[SENSE_HOLD_REGS]);
+/* Each phase: write, look, one verdict line per register (with phase=). Then ALWAYS the restore and `restored reg= orig=
+ * now= ok=`, then `end stopped= write_failed= rewrites=`. Returns the registers that did not read back as before. */
+uint32_t sense_hold_run(void *ctx, const SenseHoldPlan *p, const uint32_t orig[SENSE_HOLD_REGS]);
+
+/* The five codec values in the write order 0/65, 0/66, 100/123, 0/116, 100/49. */
+/* percent 0 to 100, as Luma v13.4 SysConfigMenu_ApplyVolumeOverride computes it for a menu override */
+void sense_loud_values(uint32_t percent, uint32_t mux116, uint32_t mux49, uint32_t out[SENSE_HOLD_REGS]);
+/* what the same function writes with no menu override (fixed volumes, the two mux bits) */
+void sense_loud_fixed(uint32_t mux116, uint32_t mux49, uint32_t out[SENSE_HOLD_REGS]);
+
 #endif

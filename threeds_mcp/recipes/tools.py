@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from threeds_mcp.guardapp import words
 from threeds_mcp.recipes import evidence
 from threeds_mcp.recipes.loader import LoadedRecipe
 from threeds_mcp.recipes.plan import Plan, plan as make_plan
@@ -191,7 +192,7 @@ def build_recipe_tools(services: Callable[[], RecipeServices], *, open_probe: Ca
                     return refused(Reason.RECIPE_CONSOLE, f"step {item.id!r} names console {item.console!r}; this run is pinned to {pin!r}")
             latched = svc.gate.latch_reason()
             if latched:
-                return refused(Reason.LATCH_SET, f"the latch is set ({latched}); clear it with c in the guard window")
+                return refused(Reason.LATCH_SET, f"the latch is set ({latched}); {words.UNLOCK}")
             await session.recheck(plan.lease_required_s)  # the lease against the whole plan (D6); raises Refused, nothing sent
             if runner_now() is not None:  # another start opened a run while this one waited
                 return refused(Reason.BUSY, "a recipe run is open; n3ds_recipe_end closes it")

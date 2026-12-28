@@ -70,6 +70,16 @@ typedef struct {
     unsigned wait_catch;   /* the last wait's catch argument */
     uint32_t wait_ms;      /* the last wait's wait_ms */
     unsigned late_calls;   /* plat_app_late calls (LF-2B F5) */
+    /* mode 2 (front): HOME's note and the NS restart */
+    int note_store_err;    /* plat_app_note_store answers PLAT_E_IO, nothing stored */
+    int note_store_err_after; /* the same, only after this many stores worked (0 = the knob above alone) */
+    int note_load_err;     /* plat_app_note_load answers PLAT_E_IO */
+    int note_bad;          /* the note reads back with one bit changed */
+    int restart_fail;      /* plat_app_restart returns PLAT_E_IO: the console is still up */
+    uint8_t note[0x40];    /* what is stored now */
+    uint8_t note_sent[0x40]; /* the last note stored that was not all zeros */
+    unsigned note_stores, note_loads, restart_calls;
+    uint64_t front_title;  /* set by a restart that worked: the title of the note, 0 for none */
 } PxApp;
 #endif
 
@@ -114,6 +124,7 @@ typedef struct {
     PlatFbRegs regs[3];
     uint8_t *vram; /* SHOT_VRAM_SIZE bytes at SHOT_VRAM_PA */
     uint64_t free_bytes[3];
+    unsigned long region_reads[3]; /* plat_region_free calls per region */
     int menu_open;
     int arena_fail; /* the next this-many plat_arena_take calls return NULL */
     int arena_live;

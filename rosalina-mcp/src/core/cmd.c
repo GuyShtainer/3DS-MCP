@@ -31,6 +31,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->held_cap = 0u;
     c->held_total = NULL;
     c->link_start_ms = link_start_ms;
+    c->mem_hold_ms = CMD_MEM_HOLD_MS;
     c->perm_bits = 0xFFu; /* not read until the glue has read mcp.ini (STATUS byte 108) */
     c->delete_setting = 0xFFu;
     c->launch_setting = 0xFFu;
@@ -553,6 +554,7 @@ static void finish(CmdCtx *c, CmdPend *p)
             }
             cmd_fs_undelivered(c, p);
             cmd_title_undelivered(c, p);
+            cmd_app_undelivered(c, p);
 #ifdef MCP_RADIO
             cmd_radio_undelivered(c, p);
 #endif
@@ -644,6 +646,7 @@ static void run_post(CmdCtx *c, CmdPend *p)
     if (!p->delivered) { /* the Mac never heard OK: the link stays as it is */
         cmd_fs_undelivered(c, p);
         cmd_title_undelivered(c, p);
+        cmd_app_undelivered(c, p);
 #ifdef MCP_RADIO
         cmd_radio_undelivered(c, p);
 #endif
@@ -656,6 +659,8 @@ static void run_post(CmdCtx *c, CmdPend *p)
         cmd_post_fs(c, p);
     } else if (cmd_title_is_type(p->type)) {
         (void)cmd_post_title(c, p);
+    } else if (cmd_app_is_type(p->type)) {
+        cmd_post_app(c, p);
     } else if (p->type == CMD_T_NET_RELEASE) {
         (void)cmd_post_link(c, p);
 #ifdef MCP_RADIO

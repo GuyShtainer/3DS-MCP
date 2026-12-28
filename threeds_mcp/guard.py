@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from threeds_mcp import __version__, guardclient
 from threeds_mcp.config import ONE_CONSOLE_ID
 from threeds_mcp.config import state_dir as default_state_dir
+from threeds_mcp.guardapp import words
 from threeds_mcp.hostdigest import digests_equal, host_digest
 from threeds_mcp.ir import neutral_packet, send_neutral_sequence
 from threeds_mcp.server.latchfiles import (
@@ -313,6 +314,8 @@ class GuardEngine:
         self._tail_next_at = 0.0
         self.actions: deque[str] = deque(maxlen=10)
         self.send_errors = 0
+        self.person_stops = 0  # the e, n and q keys so far; only the root's is counted
+        self.front = words.WINDOW  # which guard a person acts in; the guard app's host says APP
         self.packets_sent = 0
         self._closed = False  # set by close()/shutdown_neutral(): no play packet may follow
         self._closed_neutral_sent = False
@@ -524,16 +527,19 @@ class GuardEngine:
         """
         return self._clear(shown, strict=False)[0]
 
-    def clear_if_unchanged(self, shown: tuple[str | None, list[Entry]]) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
+    def clear_if_unchanged(self, shown: tuple[str | None, list[Entry]], *,
+                           lock_wait_s: float | None = None) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
         """Re-read the reasons and clear ``shown``, all under ``latch.lock`` (m2-3). Returns ``(cleared, fresh)``: when the reasons on
         disk are no longer the ones shown, nothing is cleared and ``fresh`` holds them (the caller shows them again); otherwise ``fresh``
         is None and ``cleared`` says whether the console is free."""
-        return self._clear(shown, strict=True)
+        return self._clear(shown, strict=True, lock_wait_s=lock_wait_s)
 
-    def _clear(self, shown: tuple[str | None, list[Entry]] | None, *, strict: bool) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
+    def _clear(self, shown: tuple[str | None, list[Entry]] | None, *, strict: bool,
+               lock_wait_s: float | None = None) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
+        wait = {} if lock_wait_s is None else {"wait_s": lock_wait_s}  # None: latch_lock's own, long wait
         with self._lock:
             try:
-                with latch_lock(self.state):
+                with latch_lock(self.state, **wait):
                     current = self.latch_snapshot()
                     if strict and current != shown:
                         return False, current
@@ -763,7 +769,7 @@ class GuardEngine:
         self.last_refusal_pid = pid
         self.last_refusal_at = self._clock()
         # no code here: a code is a secret to the redactor, and n3ds_status shows it (M4)
-        return "not the bound client: press b in the guard window and pick this server's code (n3ds_status shows it)"
+        return f"not the bound client: {words.allow_client(self.root.front)}"
 
     def _authorized(self, pid: int | None, secret: object) -> bool:
         """The bound client, by pid AND per-hello token (caller holds the lock)."""
@@ -1039,6 +1045,11 @@ class GuardEngine:
         return PlayOutcome(ok, play.status or "", error, list(play.sent_ms),
                            play.anchor_wall, play.anchor_mono)  # fmt: skip
 
+    def note_person_stop(self) -> None:
+        """A person pressed e, n or q. STATUS carries the count, so a server's call over several consoles can end all its lists."""
+        with self._lock:
+            self.root.person_stops += 1
+
     def abort(self, reason: str = "abort", console_id: str | None = None) -> bool:
         """Abort script(s) and send neutral NOW (not on the next tick), then the tail.
 
@@ -1288,12 +1299,15 @@ class GuardEngine:
                 "latches": {engine.console_id: engine._latch_reason for engine in latched},
                 "ids": ids,
                 "lease_s": lease,
+                "person_stops": self.root.person_stops,
                 "playing": any(entry["playing"] for entry in ids.values()),
                 "tail": any(entry["tail"] for entry in ids.values()),
                 "send_errors": sum(entry["send_errors"] for entry in ids.values()),
                 "last_actions": [f"{engine.console_id}: {a}" if len(engines) > 1 else a
                                  for engine in engines for a in engine.actions][-10:],
             }
+            if self.root.front == words.APP:
+                reply["front"] = words.APP
             if rules is not None:
                 hello = self.root._hello.values()
                 reply["mode"], reply["policy"] = "unattended", policy
@@ -1423,6 +1437,7 @@ class KeyHandler:
         if key in ("e", "n", "q"):
             request = self.active_confirm()
             self._close_prompt()
+            self.engine.note_person_stop()  # counted first: a play that ends by the abort already sees it
             self.engine.abort(f"key {key}")  # abort-first
             if request is not None:
                 self.engine.answer_confirm(request, False, f"key {key}")
@@ -1811,9 +1826,12 @@ class GuardServer:
 
     def __init__(self, engine: GuardEngine, path: Path,
                  peer_pid_of: Callable[[socket.socket], int | None] = peer_pid,
-                 peer_of: Callable[[socket.socket], Peer | None] | None = None) -> None:  # fmt: skip
-        """``peer_of`` is asked in keeper mode only; without it a keeper admits nobody."""
+                 peer_of: Callable[[socket.socket], Peer | None] | None = None,
+                 question_s: float = CONFIRM_DEFAULT_S) -> None:  # fmt: skip
+        """``peer_of`` is asked in keeper mode only; without it a keeper admits nobody. ``question_s`` is how long a question
+        that names no time of its own waits for an answer (never more than ``CONFIRM_MAX_S``)."""
         self.engine = engine
+        self._question_s = question_s
         self._peer_pid_of = peer_pid_of
         self._peer_of = peer_of
         self._clients: dict[socket.socket, Client] = {}
@@ -2034,7 +2052,7 @@ class GuardServer:
         question, tool, timeout = request.get("question"), request.get("tool"), request.get("timeout_s")
         if not (isinstance(question, str) and isinstance(tool, str)):
             return self._reply(conn, {"ok": False, "error": "question and tool must be strings"})
-        wait_s = CONFIRM_DEFAULT_S
+        wait_s = min(self._question_s, CONFIRM_MAX_S)
         if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout >= 0:
             wait_s = min(float(timeout), CONFIRM_MAX_S)
         peer = self._peer_pid_of(conn)
@@ -2516,6 +2534,12 @@ def listener_mode(sock_path: Path) -> str | None:
     "unattended" for a keeper). It asks ``status`` and nothing else."""
     reply = guardclient.status(sock_path)
     return str(reply.get("mode", "")) if reply.get("reachable") else None
+
+
+def current_front(sock_path: Path | None = None) -> str:
+    """Which guard answers now (``words.front_of``), for the words that say what a person does there. It asks ``status`` and
+    nothing else, and blocks for that read."""
+    return words.front_of(guardclient.status(sock_path))
 
 
 def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False,

@@ -504,9 +504,9 @@ def cmd_status(connect: Connect) -> int:
         print(f"FAIL status: {type(exc).__name__}: {exc}")
         return 1
     for name, value in vars(info).items():
-        print(f"{name} = {value}")
-    print(f"RECORDED H1a-8/H1a-10: free_system={info.free_system} free_base={info.free_base} "
-          f"free_application={info.free_application} last_error={info.last_error}")
+        print(f"{name} = {frames.memory_shown(value) if name.startswith('free_') else value}")
+    print(f"RECORDED H1a-8/H1a-10: free_system={frames.memory_shown(info.free_system)} free_base={frames.memory_shown(info.free_base)} "
+          f"free_application={frames.memory_shown(info.free_application)} last_error={info.last_error}")
     return 0
 
 

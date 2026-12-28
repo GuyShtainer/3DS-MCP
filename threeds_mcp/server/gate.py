@@ -40,6 +40,8 @@ import anyio.from_thread
 import anyio.lowlevel
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.guardapp import words
+from threeds_mcp.link.livefiles import FOLDER_NAME, showing
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
@@ -73,6 +75,10 @@ LET_GO_DISARM_S = 5.0  # the time ``let_go`` gives the DISARM before the lock is
 JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long before the pending record is written
 LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"})  # an OK one opened an app (``OneWay``)
 LOOK_TOOLS = frozenset({"n3ds_screen", "n3ds_screenshot"})  # their pictures are what the agent was shown
+# CONSOLE tools that only send input: the screens window's live view stays on through them. Every other one takes the link for itself.
+VIEW_STAYS = frozenset({"n3ds_press", "n3ds_touch", "n3ds_swipe", "n3ds_circle", "n3ds_cstick", "n3ds_sequence"})
+VIEW_WAIT_S = 1.5  # a tool waits at most this long for the live view to step aside, then goes on
+VIEW_POLL_S = 0.05
 JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
 # Every lost catch is a person's. The lighter ``catch_lost`` would let a check restart the console, and a restart froze it once while the app
@@ -167,6 +173,18 @@ class ArmOutcome:
 
 
 @dataclass(frozen=True)
+class MenuProof:
+    """What one ``ARM`` of input said about the Rosalina menu (the console refuses ``ARM`` with BUSY while the menu is open, also
+    when input is already on). ``kind``: ``closed`` (the console itself answered started or already on), ``open_or_busy``,
+    ``unproven`` (no ARM capability, no answer, an answer settled from STATUS, any other answer) or ``unknown`` (the outcome
+    could not be proven: the gate latches). ``started``: ``closed`` only, this ARM started input."""
+
+    kind: str
+    text: str = ""
+    started: bool = False
+
+
+@dataclass(frozen=True)
 class Look:
     """One look at the console: the running title (0: none, None: the build does not say) and, when a picture was asked for and
     is whole, the pixels by "top" and "bottom"."""
@@ -189,6 +207,8 @@ class ArmService(Protocol):
     async def arm_debugger(self, session: GateSession) -> ArmOutcome: ...
 
     async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome: ...
+
+    async def prove_menu_closed(self, session: GateSession) -> MenuProof: ...
 
     async def delete_setting(self, session: GateSession) -> str | None: ...
 
@@ -218,6 +238,7 @@ class CallInfo:
     tag: StepTag | None = None  # a recipe step's call: which step (the transcript line carries it)
     record_failed: bool = False  # the transcript line of this call could not be written (``_record`` latched)
     by_client: bool = False  # the client called this tool itself (its fence token says so); False for a step, a recipe, a runner (CLOSE-SWITCH part B)
+    joint: JointCall | None = None  # a step of ``n3ds_together``
 
     @classmethod
     def new(cls, console: Console, tool_use_id: str | None = None) -> CallInfo:
@@ -461,7 +482,14 @@ class GateSession:
         self._gdb_checked = False
 
     async def recheck(self, lease_required_s: float | None = None) -> GuardStatus:
-        """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget."""
+        """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget. A step of
+        ``n3ds_together`` is also refused here once a stop came: this runs before the step and again before each play."""
+        status = await self._recheck(lease_required_s)
+        if self.call.joint is not None:
+            self.call.joint.check(self._gate.console_id, status.person_stops if status.reachable else None)
+        return status
+
+    async def _recheck(self, lease_required_s: float | None) -> GuardStatus:
         required = self.budget.lease_required_s if lease_required_s is None else lease_required_s
         guard = self._gate.console.guard
         if self._gate.memory_latch is not None:
@@ -480,14 +508,14 @@ class GateSession:
                     if why is None and not status.reachable:
                         raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
-                raise Refused(Reason.GUARD_NOT_BOUND, f"press b in the guard window (code {ident.code}); with two or more waiting it lists them")
+                raise Refused(Reason.GUARD_NOT_BOUND, f"click \"Allow 2 hours\" in the guard app, or press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
         self._gate._after_new_hello()  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
         self.unattended = status.unattended
         if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
             return status
         if status.lease_s is None or status.lease_s <= 0:
-            raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
+            raise Refused(Reason.LEASE_NONE, words.GIVE_LEASE)
         if self.call.lease_left_s is None:
             self.call.lease_left_s = status.lease_s  # the lease when the call started (transcript)
         if status.lease_s < required:
@@ -506,7 +534,7 @@ class GateSession:
         if update is not None:
             self.latch_seen = update
             how = ("a person settles the update on this Mac; nothing is pressed until then" if status.unattended else
-                   "nothing is pressed until the update is settled on this Mac; c in the guard does not clear it")
+                   "nothing is pressed until the update is settled on this Mac; an unlock in the guard does not clear it")
             raise Refused(Reason.LATCH_SET, how)
         need = 3 if getattr(self._gate.console.guard, "needs_protocol_3", False) else GUARD_PROTOCOL  # protocol 2 serves one console, n1 (B1)
         if status.protocol < need:
@@ -549,7 +577,9 @@ class GateSession:
 
         ``origin`` (``macro`` / ``a_probe`` / ``tool``) tells the context tracker whose input this is: while the
         Rosalina menu is deferred ``admit`` refuses what PLAN 3.1 does not allow, before any packet. Inside a call
-        that already played, that refusal is classed UNKNOWN + latch by ``_classified`` (input was already sent)."""
+        that already played, that refusal is classed UNKNOWN + latch by ``_classified`` (input was already sent).
+        A ``tool`` play under a deferred menu first asks the link for a proof that the menu is closed (``MenuProof``);
+        the proof covers this one play, and the menu is deferred again when it is over."""
         try:
             steps = validate_script(script)
         except ScriptError as exc:
@@ -568,7 +598,52 @@ class GateSession:
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
-        self._gate.console.context.admit(names, origin)  # Refused(MENU_UNPROVEN) before any packet
+        proof = await self._prove_menu(names, origin, lease_required_s)
+        try:
+            return await self._admit_and_send(steps, names, origin, place, listed is not None, proof)
+        finally:
+            if proof is not None and proof.kind == "closed":
+                self._drop_menu_proof()
+
+    async def _prove_menu(self, names: Sequence[str], origin: Origin, lease_required_s: float | None) -> MenuProof | None:
+        """For a ``tool`` input under a deferred menu on the link route: ask for the proof, and on ``closed`` settle the menu.
+        None when nothing is asked. Raises ``Unknown`` (the ARM's outcome is unproven) or ``Refused`` (the ARM itself started
+        input, so a health check is owed and nothing is sent in this call)."""
+        context, arm_link = self._gate.console.context, self._gate.arm_link
+        if origin != "tool" or not names or arm_link is None or context.menu().state != "deferred":
+            return None
+        if await self.is_unattended():  # with nobody at the guard a deferred menu stays refused, as before, until the owner says otherwise
+            return None
+        proof = await arm_link.prove_menu_closed(self)
+        if proof.kind == "unknown":
+            raise Unknown(Reason.LINK_UNSETTLED, f"ARM of input could not be proven: {proof.text}")
+        if proof.kind != "closed":
+            return proof
+        if proof.started:
+            link = self._gate.link
+            link.owe(proof.text)
+            if self.spec.name not in HEALTH_TOOLS:
+                raise Refused(Reason.HEALTH_DUE, f"{link.due}; nothing was sent; run n3ds_screenshot first, then ask again")
+        await self.recheck(lease_required_s)  # the ARM took time of its own: the lease may be over (as after check 7's ARM)
+        context.settle_menu("arm")
+        return proof
+
+    def _drop_menu_proof(self) -> None:
+        """An ARM proof speaks for one play only: that input, or a hand, may open the menu afterwards."""
+        context = self._gate.console.context
+        menu = context.menu()
+        if menu.state == "closed" and menu.reason == "arm":  # a latch during the play has already deferred with its own reason
+            context.defer("the last proof of a closed menu covered one input only")
+
+    async def _admit_and_send(
+        self, steps: Sequence[Step], names: Sequence[str], origin: Origin, place: str | None, listed: bool, proof: MenuProof | None
+    ) -> PlayOutcome:
+        try:
+            self._gate.console.context.admit(names, origin)  # Refused(MENU_UNPROVEN) before any packet
+        except Refused as exc:
+            if proof is None:
+                raise
+            raise Refused(exc.reason, f"{exc.text}. No proof from the link: {proof.text}") from exc
         self._gate.console.context.note_input(names, origin)
         was_played, was_settled = self.played, self.settled
         self.played = True
@@ -576,7 +651,7 @@ class GateSession:
         self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
         if place is not None:  # noted before the send: a call cut in the middle of its script still has it
             self.call.places.append(place)
-        if listed is not None:  # the real guard client names the console; a protocol-2 guard ignores the id
+        if listed:  # the real guard client names the console; a protocol-2 guard ignores the id
             outcome = await self._gate.console.guard.play(steps, console_id=self._gate.console_id)
         else:
             outcome = await self._gate.console.guard.play(steps)
@@ -615,6 +690,22 @@ class _GuardView:
 
 
 @dataclass
+class JointCall:
+    """What the steps of one ``n3ds_together`` call share. A step that carries it cannot look (the one-way rule treats it as
+    a recipe step) and is refused once a stop came."""
+
+    stopped_by: str = ""  # "" until something stopped the call
+    person_stops: dict[str, int] = field(default_factory=dict)  # per console id: the guard's count when the call started
+
+    def check(self, console_id: str, person_stops: int | None = None) -> None:
+        """``Refused`` when a stop came. ``person_stops`` is the guard's count now, when the caller has just read it."""
+        if not self.stopped_by and person_stops is not None and person_stops != self.person_stops.get(console_id, person_stops):
+            self.stopped_by = "a person at the guard"
+        if self.stopped_by:
+            raise Refused(Reason.CANCELLED, f"{self.stopped_by} ended this n3ds_together call; this step sent nothing")
+
+
+@dataclass
 class FenceToken:
     """The dispatcher's proof that one call's hook record was consumed (MULTI-CONSOLE 2.2, R2-N2). Good for one call and the
     one fan-out of it: ``take`` checks the tool name and tool-use id and counts the gates that took it; it is never stored."""
@@ -623,6 +714,8 @@ class FenceToken:
     tool_use_id: str | None
     taken: int = 0
     by_client: bool = False  # set True only by ``Dispatcher.call(by_client=True)``; ``for_step`` tokens are always False
+    entered: float = 0.0  # ``time.monotonic`` when the gate that took it had its console's mutex (``n3ds_together``'s timing)
+    joint: JointCall | None = None  # set on a step of ``n3ds_together``
 
     def take(self, tool: str, tool_use_id: str | None) -> bool:
         """True when this token is for ``tool`` and ``tool_use_id``. A fan-out (one gate per console) takes it once each."""
@@ -640,8 +733,18 @@ class FenceToken:
         self.taken += 1
         return FenceToken(tool, self.tool_use_id)
 
+    def for_together_step(self, tool: str, joint: JointCall) -> FenceToken:
+        """``for_step`` for a step of ``n3ds_together``, which has its own frozen list."""
+        if tool not in TOGETHER_STEP_TOOLS:
+            raise ValueError(f"{tool} is not a step of n3ds_together")
+        self.taken += 1
+        return FenceToken(tool, self.tool_use_id, joint=joint)
+
 
 GROUP_STEP_TOOLS = frozenset({"n3ds_put", "n3ds_launch", "n3ds_kill", "n3ds_keep_awake", "n3ds_net_release", "n3ds_get", "n3ds_rm", "n3ds_preflight"})
+# mc-together: nothing here removes, installs, restarts, launches or nests another call
+TOGETHER_STEP_TOOLS = frozenset({"n3ds_screenshot", "n3ds_ls", "n3ds_exists", "n3ds_hash", "n3ds_get", "n3ds_put", "n3ds_title_list",
+                                 "n3ds_press", "n3ds_wait_for_change"})  # fmt: skip
 
 
 class GateBusy(Exception):
@@ -689,6 +792,7 @@ class Gate:
         self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
         self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
+        self.view_probe: Callable[[], bool] = lambda: False  # True while this server's own stream runs
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
         self.group_mirror: Callable[[str, str], None] | None = None  # L2: a latch here is mirrored into the open group's other members
         self.release: Any = None  # L5 (``releaserecord.ReleaseWatch``): a console away on a release; None: none is looked for
@@ -701,6 +805,7 @@ class Gate:
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
         self._observers: list[Observer] = []
+        self._latch_listeners: list[Callable[[str], None]] = []  # told of every latch (``add_latch_listener``)
         self.observer_faults = 0  # observers that raised; a taint source for the runner (fail closed)
         self._validate: Callable[[ToolSpec, Mapping[str, Any]], dict[str, Any]] | None = None
         self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
@@ -763,6 +868,11 @@ class Gate:
         """Tell the gate how to see a background job: ``probe()`` is the running job's id, or None."""
         self._job_probe = probe
 
+    def add_latch_listener(self, listener: Callable[[str], None]) -> None:
+        """Call ``listener(reason)`` after every latch this gate sets. It is called on the event loop or on a worker thread, so it
+        must not block, take the run lock or the mutex, or latch by ``latch_from_thread``. What it raises is logged only."""
+        self._latch_listeners.append(listener)
+
     def latch_reason(self) -> str | None:
         """The reason of any latch (the in-memory one, then the two on-disk records of this console, then the group's derived
         latch), or None. No network; any thread."""
@@ -808,9 +918,9 @@ class Gate:
     def latch_how(self, unattended: bool) -> str:
         """The words of a ``latch_set`` refusal: what a person does about it. A latch that missed the disk needs a restart too."""
         if self.memory_latch is not None:
-            after = "a person clears the latch" if unattended else "c in the guard"
+            after = "a person clears the latch" if unattended else "a person unlocks in the guard"
             return f"the durable latch could not be written; restart the server after {after}"
-        return "open 3ds-mcp guard, look at the console, press c" if unattended else "clear it with c in the guard window"
+        return "look at the console, then unlock in the guard app, or open 3ds-mcp guard and press c" if unattended else words.UNLOCK
 
     def _keeper(self) -> bool:
         """True when the guard's last mode is ``unattended``: nobody is at the window. It asks nothing."""
@@ -1035,6 +1145,7 @@ class Gate:
             if not fence_token.take(spec.name, tool_use_id):  # one call, one fan-out; a token for another call or a used-up one is nothing
                 return self._finish(refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call"))
             call.by_client = fence_token.by_client
+            call.joint = fence_token.joint
         elif self.token_only:  # R2-N2: under a dispatcher a SAFETY or CONSOLE call without its token never reaches the fence
             return self._finish(refused(Reason.FENCE_NO_RECORD, "no fence token from the dispatcher"))
         else:
@@ -1054,9 +1165,13 @@ class Gate:
             if (turned_away := self._after_new_lock()) is not None:
                 return turned_away
             self._token = anyio.lowlevel.current_token()
+            if fence_token is not None:
+                fence_token.entered = time.monotonic()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
             try:
+                if spec.name not in VIEW_STAYS:
+                    await self._take_view()
                 try:
                     budget = spec.budget_for(args)  # SR-3: the budget of the console as it is NOW, not as it was queued
                 except ValueError as exc:
@@ -1069,7 +1184,28 @@ class Gate:
                     if self._current_token is token:
                         self._current_token = None  # cleared before the mutex is released
             finally:
+                self._lock.mark(self._view_held())
                 self._lock.touch()
+
+    # ---- the screens window's live view ----------------------------------------------------
+    async def _take_view(self) -> None:
+        """Ask the live view to step aside (the lock file's ``in_use``) and wait, briefly, until its pictures are gone."""
+        self._lock.mark(True)
+        if self.view_probe():
+            return  # the pictures are of this server's own stream
+        folder = self.directory / FOLDER_NAME
+        with anyio.move_on_after(VIEW_WAIT_S):
+            while showing(folder):
+                await anyio.sleep(VIEW_POLL_S)
+
+    def _view_held(self) -> bool:
+        """True while the link stays taken between calls: a background job or this server's own stream."""
+        return self._job_probe() is not None or self.view_probe()
+
+    def refresh_view(self) -> None:
+        """Bring ``in_use`` up to date after a job or a stream ended by itself; a running tool says so itself."""
+        if not self._mutex.locked():
+            self._lock.mark(self._view_held())
 
     def _take_lock(self) -> ToolResult | None:
         """Take the machine lock, or refresh it when it is held. None on success, else the refusal. Under a keeper a latched
@@ -1159,7 +1295,8 @@ class Gate:
                 oneway.note_launch()
             shown = (result.cls is ResultClass.OK and name in LOOK_TOOLS) or result.reason is Reason.LOOK_FIRST
             png = dict(getattr(result, "images", ())).get("bottom")
-            if session.call.tag is None and shown and png is not None:
+            # a joint call's picture reaches the agent only with the reply, after its later steps: never a look
+            if session.call.tag is None and session.call.joint is None and shown and png is not None:
                 from threeds_mcp.screens.image import decode_png  # noqa: PLC0415 - deferred: the screens import the gate
 
                 oneway.note_shown(decode_png(png))
@@ -1401,7 +1538,10 @@ class Gate:
         async def look(wants_picture: Callable[[int | None], bool]) -> Look | None:
             return None if self.arm_link is None else await self.arm_link.look(session, wants_picture)
 
-        return await oneway.before_play(session, steps, look)
+        place = await oneway.before_play(session, steps, look)
+        if session.call.joint is not None:
+            session.call.joint.check(self._console_id)  # a stop may have come while the title was read
+        return place
 
     # ---- check 7 -------------------------------------------------------------------------
     async def check_gdb(self, session: GateSession | None = None) -> None:
@@ -1895,6 +2035,11 @@ class Gate:
             self.console.run.note_latch(reason)
         except Exception as exc:  # noqa: BLE001 - bookkeeping must never hide the latch itself
             LOG.error("run.note_latch failed: %r", exc)
+        for listener in tuple(self._latch_listeners):
+            try:
+                listener(reason)
+            except Exception as exc:  # noqa: BLE001 - a listener never breaks the latch path
+                LOG.error("a latch listener failed: %s", type(exc).__name__)
 
 
 ARTIFACT_KEYS = ("paths", "saved")  # result data keys that name host files this call wrote

@@ -30,7 +30,7 @@ MAX_RECORD_BYTES = 1024 * 1024
 # The guard shows a confirm question cut to this many characters (guard.MAX_QUESTION). A question
 # longer than this would be shown cut, so such a manifest is refused instead (W1-6): fail closed, never truncate.
 GUARD_QUESTION_MAX = MAX_QUESTION
-QUESTION_TOO_LARGE = "manifest too large to confirm in the guard window; shrink it"
+QUESTION_TOO_LARGE = "manifest too large to confirm at the guard; shrink it"
 VERSION = 1
 LOCK_FILE = f".{ACCEPTED_FILE}.lock"
 
