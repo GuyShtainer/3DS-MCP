@@ -708,7 +708,7 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         catch_end_budget_s=lambda: 0.0 if calibration is None else catch_end_budget_s(calibration, link_hooks),
         is_running=is_running, install_key=install_key,
         reboot=lambda session, force: fn["n3ds_reboot"](session, force),
-        install=lambda session, path, app: fn["n3ds_title_install"](session, path, app),
+        install=lambda session, path, app, apps_closed: fn["n3ds_title_install"](session, path, app, apps_closed=apps_closed),
         tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path),
         wait_job=wait_job,
         ls=ls,

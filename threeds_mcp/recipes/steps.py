@@ -597,7 +597,8 @@ def _unbuilt(do: str, tool: str, kind: StepKind, **kw: Any) -> tuple[str, StepTy
 STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("install", ("n3ds_title_install",), "irreversible", proves_closed=True, overrun_s=INSTALL_OVERRUN_S, no_catch=True,
        params=(Param("path", _pattern(re.compile(r".+"), "a path"), True, frozenset({"cia"})),
-               Param("replace", _enum("own"))),
+               Param("replace", _enum("own")),
+               Param("apps_closed", _bool)),
        retired_keys=(("route", "the link has one install route; leave route out"),)),
     _t("launch", ("n3ds_launch",), "act", timed_ok=True, overrun_s=GDB_OVERRUN_S, opens_catch=True,
        params=(Param("catch", _bool),)),

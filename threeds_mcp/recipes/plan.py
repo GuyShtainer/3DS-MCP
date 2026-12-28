@@ -296,7 +296,8 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
     if do == "ask_human":
         return _ask_calls(ctx, step), 0.0
     if do == "install":
-        return [("n3ds_title_install", {"path": ctx.value(step, "path"), "app": app, "replace": p.get("replace", "own")})], 0.0
+        stated = {"apps_closed": p["apps_closed"]} if "apps_closed" in p else {}  # the author says it on purpose; never filled in here
+        return [("n3ds_title_install", {"path": ctx.value(step, "path"), "app": app, "replace": p.get("replace", "own"), **stated})], 0.0
     if do in ("launch", "catch"):
         return [("n3ds_launch", {"app": app, "catch": resolves_catch(step, ctx.recipe.catch)})], 0.0
     if do == "catch_end":

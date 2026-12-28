@@ -112,7 +112,7 @@ def test_smoke_plans_against_the_make_manifest():
     names = [c.tool for p in result.main_steps for c in p.calls]
     assert names[:3] == ["n3ds_launch", "n3ds_clock_refresh", "n3ds_screenshot"]
     install = next(c for p in result.main_steps for c in p.calls if c.tool == "n3ds_title_install")
-    assert dict(install.args) == {"path": INPUTS["cia"], "app": "testapp", "replace": "own"}
+    assert dict(install.args) == {"path": INPUTS["cia"], "app": "testapp", "replace": "own", "apps_closed": False}
     assert [p.step.do for p in result.final_steps] == ["close", "pull"]
 
 
@@ -1012,3 +1012,12 @@ def test_a_launch_without_a_catch_is_noted_also_when_the_build_is_not_identified
     any_build = MINI.replace('expect = "none"', 'expect = "any"')
     for text, noted in ((any_build, True), (MINI, True), (caught, False)):
         assert any("leaves no registers" in n for n in run_plan(text, "mini").notes) is noted
+
+
+# ---------------------------------------------------------------- GAPS-1228: the author states that no app is open
+@pytest.mark.parametrize("stated", [None, True, False])
+def test_the_install_step_passes_apps_closed_true_only_when_the_author_states_it(stated):
+    line = "" if stated is None else f"\napps_closed = {str(stated).lower()}"
+    text = MINI.replace("[build]", '[inputs.c]\nkind = "cia"\n[build]') + "[[step]]\n" + ONE_STEP["install"] + line + "\n"
+    args = run_plan(text, "mini", inputs={"c": "/x/a.cia"}).main_steps[-1].calls[0].args
+    assert args["apps_closed"] is bool(stated)  # unstated is the tool's own default, false: nothing fills in a true

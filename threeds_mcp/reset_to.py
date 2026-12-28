@@ -18,6 +18,7 @@ Every console action goes through ``ResetDeps``: the wiring hands it the existin
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ import anyio
 import anyio.to_thread
 
 from threeds_mcp.config import current_console_id
+from threeds_mcp.install.link_tools import APP_UNREPORTED_TEXT
 from threeds_mcp.server.budgets import bulk_lock
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
@@ -48,6 +50,8 @@ KNOWN_KEYS = frozenset({"app", "cia", "save", "sd", "time_offset_ms", "reboot_fi
 MAX_EXTRAS_WALK = 2000  # entries listed on the console for the extras walk; more is REFUSED before any delete
 MAX_DEPTH = 8
 JOB_POLL_S = 1.0
+RESET_UNREPORTED_STEP = ("In a reset: set reboot_first = true in the profile (after a reboot that ends OK no app is open), or take cia out of the "
+                         "profile and install it with n3ds_title_install")
 PART_ORDER = ("reboot", "install", "save", "sd", "launch", "time")
 WORST = {ResultClass.UNKNOWN: 3, ResultClass.FAILED: 2, ResultClass.REFUSED: 1, ResultClass.OK: 0}
 
@@ -72,7 +76,7 @@ class ResetDeps:
     catch_held: Callable[[], ToolResult | None]  # catch_guard of the client: REFUSED catch_live (running) or catch_stopped while a catch run is live
     is_running: Callable[[str], Awaitable[bool]]  # is the app's process in the process list
     reboot: Call  # (session, force)
-    install: Call  # (session, path, app)
+    install: Call  # (session, path, app, apps_closed)
     tree_put: Call  # (session, local, console_path): starts a job, data["job_id"]
     wait_job: Callable[[str], Awaitable[tuple[str, str]]]  # job id -> (final state, message); waits while it runs
     ls: Call  # (session, path): data["entries"] = [{"name", "is_dir"}]; lists with the delete wall (S5), so a granted folder can be walked
@@ -216,7 +220,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         except Unknown as exc:
             return unknown(exc.reason, exc.text, latch=f"{exc.reason.value}: {exc.text}"[:200])
 
-    async def part_install(session: GateSession, profile: Profile) -> ToolResult:
+    async def part_install(session: GateSession, profile: Profile, apps_closed: bool) -> ToolResult:
         assert profile.cia is not None
         try:
             digest = await anyio.to_thread.run_sync(_hash_file, profile.cia)
@@ -228,7 +232,9 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
             forget_hash(profile)  # S1: cleared before the attempt, so a failed or unproven install leaves no record of an older one
         except OSError as exc:
             return failed(Reason.RESET_PART_FAILED, f"the install record of {profile.app} cannot be cleared ({exc}); nothing was installed")
-        result = await guarded(deps.install(session, profile.cia, profile.app))
+        result = await guarded(deps.install(session, profile.cia, profile.app, apps_closed))
+        if APP_UNREPORTED_TEXT in result.text:
+            result = dataclasses.replace(result, text=f"{result.text}. {RESET_UNREPORTED_STEP}")
         if result.cls is ResultClass.OK:
             try:
                 remember_hash(profile, digest)
@@ -337,7 +343,8 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
     async def n3ds_reset_to(session: GateSession, profile: str, app: str | None = None) -> ToolResult:
         """Put the console and an app into a known state from a profile (a local file in the config folder's profiles folder,
         never tracked: app, and any of cia, save, sd, time_offset_ms, reboot_first). The parts run in this order and each listed one
-        reports its own result: reboot (reboot_first), install (the cia, only when its hash differs from the one installed last),
+        reports its own result: reboot (reboot_first), install (the cia, only when its hash differs from the one installed last; a
+        reboot that ended OK in this call is what tells it no app is open),
         save (a kit copy; REFUSED kit_absent until the kit app exists), sd (the folders copied, then the extras deleted inside the
         granted folder only), launch (uncaught, always) and time (time_offset_ms, never the system clock). OK only when every
         part is OK; else the worst kind of the parts. Once any part has run, a refused part makes the call FAILED as reset_part_failed
@@ -386,7 +393,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         if prof.reboot_first:
             plan.append(("reboot", lambda: deps.reboot(session, running)))  # force only for the app being reset
         if prof.cia is not None:
-            plan.append(("install", lambda: part_install(session, prof)))
+            plan.append(("install", lambda: part_install(session, prof, rebooted)))
         if prof.save_seq is not None:
             plan.append(("save", lambda: part_save(session, prof)))
         if prof.sd:
@@ -394,6 +401,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         plan.append(("launch", lambda: deps.launch(session, prof.app, False)))  # N8: uncaught, also after the catch flip
         if prof.time_offset_ms is not None:
             plan.append(("time", lambda: deps.time_offset(session, prof.app, prof.time_offset_ms)))  # type: ignore[arg-type]
+        rebooted = False  # the reboot of THIS call ended OK: the console restarted, so no app is open
         files_note = ""  # S2: set when the reboot did not end cleanly and the app may still hold its files
         bulk = contextlib.ExitStack()  # MC-1b2: the reboot, the install, the save copy and the sd copy are bulk; one such job at a time across all consoles
         if any(part in ("reboot", "install", "save", "sd") for part, _ in plan):
@@ -410,7 +418,9 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
                     rows.append(_entry(part, status="SKIPPED", text=files_note))
                     continue
                 await run(part, make())
-                if part == "reboot" and results[-1][1].cls is not ResultClass.OK:
+                if part == "reboot":
+                    rebooted = results[-1][1].cls is ResultClass.OK
+                if part == "reboot" and not rebooted:
                     try:
                         still = await deps.is_running(prof.app)
                     except Exception:  # noqa: BLE001 - not sure whether the app runs: treat it as running

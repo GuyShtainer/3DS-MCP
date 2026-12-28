@@ -45,7 +45,7 @@ REBOOT_FIRST = "If an install was cancelled in FBI or another installer since th
 ROUTE = "link"  # the install confirm's route (Phase 2 AMENDMENT-1): the link asks its own question
 APP_OPEN_TEXT = "an app is open on the console: close it first, then ask again"
 APP_UNREPORTED_TEXT = ("the console does not say whether an app is open: close any app first, look at the screens with n3ds_screenshot, "
-                       "then ask again with apps_closed=true")
+                       "then ask again with apps_closed=true (in a recipe: apps_closed = true on the install step)")
 ADOPT_STEP = "delete the old copy once at the console"
 INCOMPLETE_NOTE = (f"the list can be incomplete: the console's AM scan stops at {TITLE_SCAN_MAX} SD titles, and this list "
                    "holds that many")
