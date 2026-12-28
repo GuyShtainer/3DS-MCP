@@ -1181,8 +1181,9 @@ private enum Main {
 
 #if GUARD_TEST
 /// Real yes-buttons without a window, and the events of a JSON list: {"button": n, "do": "blue" | "grey" | "down" |
-/// "up" | "ax", "source": pid, "number": n, "inside": bool, "button_time": "before" | "after"}. Prints one line per step:
-/// "pressed", a verdict or "nothing".
+/// "up" | "ax", "source": pid, "number": n, "inside": bool, "button_time": "before" | "after", "seen": bool, "window":
+/// "none"}. "seen" is what the button finds from this step on; a button first named with "window": "none" asks for
+/// itself, as the installed app does. Prints one line per step: "pressed", a verdict or "nothing".
 @MainActor
 private func eventsTest(_ file: URL) -> Int32 {
     NSApplication.shared.setActivationPolicy(.prohibited)
@@ -1197,13 +1198,14 @@ private func eventsTest(_ file: URL) -> Int32 {
         let button = buttons[index] ?? {
             let button = ClickView(id: "yes", label: "Yes", style: .main, ledger: ledger)
             button.frame = NSRect(x: 0, y: 0, width: 200, height: 60)
-            button.seenForTest = true
+            button.seenForTest = step["window"] as? String == "none" ? nil : true
             button.onPress = { happened = "pressed" }
             button.onRefused = { happened = $0.rawValue }
             buttons[index] = button
             return button
         }()
         happened = "nothing"
+        if let seen = step["seen"] as? Bool { button.seenForTest = seen }
         switch step["do"] as? String {
         case "blue":
             blueAt[index] = now()

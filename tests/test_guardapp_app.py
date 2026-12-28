@@ -96,6 +96,24 @@ def test_only_a_press_by_hand_on_a_blue_button_counts(testing, tmp_path):
     }
 
 
+def test_a_window_that_does_not_show_takes_no_yes(testing, tmp_path):
+    """Red when a yes counts on a button in no window, hidden at the press, or hidden by the time of the release."""
+    steps = [
+        # in no window: the button asks for itself
+        press(0, "blue", window="none"), press(0, "down", number=1), press(0, "up", number=1),
+        # hidden at the press, showing again at the release
+        press(1, "blue"), press(1, "down", number=2, seen=False), press(1, "up", number=2, seen=True),
+        # showing at the press, hidden at the release
+        press(2, "blue"), press(2, "down", number=3), press(2, "up", number=3, seen=False),
+    ]  # fmt: skip
+    events = tmp_path / "events.json"
+    events.write_text(json.dumps(steps))
+    done = run(testing, "--events", str(events))
+    assert done.returncode == 0, done.stdout + done.stderr
+    said = [word for word in done.stdout.splitlines() if word != "nothing"]
+    assert said == ["notSeen", "notSeen", "notSeen"], done.stdout
+
+
 def test_the_installed_app_does_not_take_its_home_from_the_environment(testing, tmp_path, monkeypatch):
     """Red when a made-up HOME picks the settings file that names the Python to run, or reaches the app's children."""
     monkeypatch.setenv("HOME", str(tmp_path))
