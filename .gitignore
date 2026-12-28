@@ -15,6 +15,8 @@ dist/
 __pycache__/
 *.pyc
 .pytest_cache/
+.testmondata*
+.testpick.log
 
 # Machine-local state: console address, lease, lock, run evidence (frames, clips, pulled logs)
 runs/
