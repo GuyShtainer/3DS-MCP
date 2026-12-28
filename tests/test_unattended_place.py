@@ -57,13 +57,13 @@ def line(b: Bench, tool: str = "n3ds_t_script") -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     ("title", "word"),
-    [(LISTED, "app"), (0, "home"), (UNLISTED, "other"), (None, "unknown")],
-    ids=["a listed app", "HOME", "not listed", "not said"],
+    [(LISTED, "app"), (0, "home"), (LISTED, "other"), (None, "unknown")],
+    ids=["a listed app", "HOME", "listed, not seen to arrive", "not said"],
 )
 async def test_w1_a_touch_logs_its_place(title, word):
     """Red when the reading is dropped."""
     b, _ = placed()
-    if title == LISTED:
+    if word == "app":
         await arrive(b)
         assert "place" not in line(b)  # the refused press of ``arrive`` played nothing
     else:
@@ -92,14 +92,14 @@ async def test_w1h_home_out_of_an_app_says_where_it_started():
 
 
 @pytest.mark.parametrize(("title", "word"), [(LISTED, "app"), (0, "home")], ids=["a listed app", "HOME"])
-async def test_w1s_a_script_with_no_touch_and_no_a_takes_no_look(title, word):
-    """Red when a look is made."""
+async def test_w1s_a_script_with_no_touch_and_no_a_takes_no_picture(title, word):
+    """Red when a picture is taken, or the word is no longer the kept STATUS's."""
     b, routes = placed()
     assert (await b.h.text("n3ds_launch")).startswith("OK")
     routes.note_status(status(title))
     b.now[0] += 1
     assert (await b.press(PRESS_B)).startswith("OK")
-    assert line(b)["place"] == [word] and b.console.looks == 0
+    assert line(b)["place"] == [word] and b.console.pictures == 0
 
 
 async def test_w1s_an_old_status_is_unknown_and_takes_no_reading():
@@ -109,7 +109,7 @@ async def test_w1s_an_old_status_is_unknown_and_takes_no_reading():
     routes.note_status(status(LISTED))
     b.now[0] += 6
     assert (await b.press(PRESS_B)).startswith("OK")
-    assert line(b)["place"] == ["unknown"] and b.console.looks == 0
+    assert line(b)["place"] == ["unknown"] and b.console.pictures == 0
     b.console.title = LISTED
     assert (await b.press()).startswith("OK")
     assert line(b)["place"] == ["app"]

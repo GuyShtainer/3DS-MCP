@@ -243,11 +243,91 @@ async def test_w2e_one_protected_hold_per_call(script, said):
         assert reply.startswith("OK") and b.plays == 1, reply
 
 
-async def test_other_buttons_need_no_look():
-    """Red when every press looks."""
+async def test_other_buttons_need_no_picture():
+    """Red when every press takes a picture."""
     b = bench()
     assert (await b.press([Step(("DOWN",), 100), Step(ms=200), Step(("B",), 100)])).startswith("OK")
-    assert (b.plays, b.console.looks) == (1, 0)
+    assert (b.plays, b.console.looks, b.console.pictures) == (1, 1, 0)
+
+
+# ---- apps the policy does not list ------------------------------------------------------------------------------------------------
+
+DOWN = [Step(("DOWN",), 100)]
+CIRCLE = [Step(ms=100, cpad=(1.0, 0.0))]
+CSTICK = [Step(ms=100, cstick=(0.0, 1.0))]
+HOLD_B = [Step(("B",), 2000), Step(("B",), 2000)]
+HOME_AND_DOWN = [*HOME, Step(ms=200), *DOWN]
+EVERY_INPUT = [TOUCH, SWIPE, PRESS_A, TWO_A, DOWN, CIRCLE, CSTICK, HOLD_B, HOME_AND_DOWN]
+EVERY_NAME = ["touch", "swipe", "A", "two A", "d-pad", "circle", "c-stick", "hold", "HOME then d-pad"]
+
+
+@pytest.mark.parametrize("script", EVERY_INPUT, ids=EVERY_NAME)
+async def test_an_app_the_policy_does_not_list_gets_no_input(script):
+    """Red when the list is not asked for that kind of input."""
+    b = bench()
+    b.console.title = UNLISTED
+    await b.show()
+    reply = await b.press(script)
+    assert reply.startswith("REFUSED app_not_listed") and "only HOME is sent" in reply, reply
+    assert (b.plays, b.console.pictures) == (0, 0) and f"{UNLISTED:016X}" not in reply.upper(), reply
+
+
+@pytest.mark.parametrize("title", [LISTED, 0], ids=["a listed app", "the HOME menu"])
+async def test_a_listed_app_and_home_get_input(title):
+    """Red when the rule refuses a listed app, or HOME."""
+    b = bench()
+    b.console.title = title
+    assert (await b.press(DOWN)).startswith("OK")
+    await b.show()
+    reply = await b.press()
+    assert reply.startswith("OK") and b.plays == 2, reply
+
+
+async def test_home_leaves_any_app_and_the_suspended_one_stays_walled():
+    """The console keeps naming a suspended app. Red when HOME itself is refused, or when HOME lifts the rule."""
+    b = bench()
+    b.console.title = UNLISTED
+    assert (await b.press(HOME)).startswith("OK") and (b.plays, b.console.looks) == (1, 0)
+    b.now[0] += 7
+    await b.show()
+    for script in (TOUCH, DOWN):
+        reply = await b.press(script)
+        assert reply.startswith("REFUSED app_not_listed") and b.plays == 1, reply
+
+
+@pytest.mark.parametrize("how", ["gone", "not said"])
+async def test_a_title_that_cannot_be_read_refuses_nothing_new(how):
+    """As before the rule: other buttons go out, and a touch needs its look. Red when unknown counts as unlisted."""
+    b = bench()
+    if how == "gone":
+        b.console.gone = True
+    else:
+        b.console.title = None
+    assert (await b.press(DOWN)).startswith("OK") and b.plays == 1
+    reply = await b.press(TOUCH)
+    assert look_first(reply) and b.plays == 1, reply
+
+
+async def test_with_a_person_at_the_window_an_unlisted_app_gets_input():
+    """Red when the rule reaches a window."""
+    b = bench(FakeGuard())
+    b.console.title = UNLISTED
+    assert (await b.press(DOWN)).startswith("OK") and (await b.press(TOUCH)).startswith("OK")
+    assert (b.plays, b.console.looks) == (2, 0)
+
+
+async def test_with_no_readable_policy_other_buttons_stop_in_an_app():
+    """Red when a list that cannot be read lets the press through."""
+
+    def gone() -> pol.Policy:
+        raise pol.PolicyError("expired", "expires: that day has passed")
+
+    b = bench(load=gone)
+    b.console.title = LISTED
+    reply = await b.press(DOWN)
+    assert reply.startswith("REFUSED policy_refused") and b.plays == 0, reply
+    b.console.title = 0
+    assert (await b.press(DOWN)).startswith("OK") and b.plays == 1
 
 
 async def arrive(b: Bench) -> None:
@@ -297,7 +377,7 @@ async def test_an_app_this_server_launched_is_in_front(from_home, title, plays):
     assert (await b.h.text("n3ds_launch")).startswith("OK")
     b.console.title = title
     reply = await b.press()
-    assert reply.startswith("OK") if plays else look_first(reply), reply
+    assert reply.startswith("OK" if plays else "REFUSED app_not_listed"), reply
 
 
 async def test_a_launch_inside_a_step_counts_too():

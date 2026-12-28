@@ -153,6 +153,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.FIRST_SETUP_MISSING: ("Report it and go on with other work; a person does the first set-up step named.", R_ONLY),
     Reason.ONE_WAY_SCREEN: ("Send no input there; report it and go on with other work; a person takes the console on from that screen.", R_ONLY),
     Reason.LOOK_FIRST: ('Look at the lower screen (n3ds_screen which="bottom" scale=1), then ask again; if still refused, report it and a person looks.', R_ONLY),
+    Reason.APP_NOT_LISTED: ("Only n3ds_home is sent while that app runs or is suspended; go on with other work; a person closes it or lists it in the policy.", R_ONLY),
     Reason.NOT_PROVEN_YET: ("Report it and go on with other work; a person runs it attended until it is proven.", R_ONLY),
     Reason.SWITCHED_OFF: ("Report it and go on with other work; a person switches it on in the policy file if they want it.", R_ONLY),
     Reason.SWITCH_FORBIDDEN: ("Report it and go on with other work; a person allows agents in the menu bar icon.", R_ONLY),
