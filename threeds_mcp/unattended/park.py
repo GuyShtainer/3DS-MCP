@@ -50,7 +50,7 @@ HAND_STEPS: dict[str, str] = {
         "The check failed 6 times: hold POWER until the console turns off, then turn it on. It checks again by itself."
     ),
     "recover_cap": "Paused until midnight. Nothing to do.",
-    "latched_wait": "A result is unclear: on the Mac run 3ds-mcp guard, look at the console, press c.",
+    "latched_wait": "A result is unclear: look at the console, then on the Mac unlock in the guard app, or press c in the window of 3ds-mcp guard.",
     "module_update_open": "In Terminal, run: 3ds-mcp rosalina update --settle",
     "park_file_unreadable": "In Terminal, run: 3ds-mcp unpark",
 }

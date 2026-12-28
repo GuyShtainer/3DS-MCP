@@ -716,7 +716,7 @@ def test_unpark_latch_never(pty_fds):
     made = unpark_parts(pty_fds)
     assert controlcmd.unpark(made, "n1") == 1
     assert said(made)[-1] == ("this command never clears a latch and does not remove this park: "
-                              "open 3ds-mcp guard and press c")
+                              "unlock it in the guard app, or open 3ds-mcp guard and press c")
     assert [(folder / name).read_bytes() for name in ("parked.json", "latch.json")] == before
 
 
@@ -745,7 +745,7 @@ def test_unpark_latch_stays_behind_another_park(pty_fds):
     made = unpark_parts(pty_fds)
     assert controlcmd.unpark(made, "n1") == 0
     assert read_park(folder) is None and (folder / "latch.json").read_bytes() == latch
-    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; open 3ds-mcp guard and press c"
+    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; unlock it in the guard app, or open 3ds-mcp guard and press c"
 
 
 def test_unpark_tty_no_terminal(pty_fds):
@@ -1030,4 +1030,4 @@ def test_unpark_a_pending_latch_is_spoken_of(pty_fds):
     (folder / "latch-pending.json").write_text(json.dumps({"reason": "made-up reason"}))
     made = unpark_parts(pty_fds)
     assert controlcmd.unpark(made, "n1") == 0
-    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; open 3ds-mcp guard and press c"
+    assert said(made)[-1] == "n1 is still latched: this command never clears a latch; unlock it in the guard app, or open 3ds-mcp guard and press c"

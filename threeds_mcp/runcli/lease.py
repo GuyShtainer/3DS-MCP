@@ -55,7 +55,7 @@ def takeover_refusal(status: GuardStatus, take_over: bool) -> str | None:
 
 
 async def wait_bound(guard: _Guard, need_s: float, wait_s: float, clock: _Clock,
-                     say: Callable[[str], None]) -> BindWait:
+                     say: Callable[[str], None], ask: str = "") -> BindWait:
     """Poll ``status`` each second until bound with ``lease_s >= need_s``, a latch, an unreachable guard or ``wait_s``."""
     start = clock.monotonic()
     last_said = start
@@ -72,6 +72,6 @@ async def wait_bound(guard: _Guard, need_s: float, wait_s: float, clock: _Clock,
         if now - start >= wait_s:
             return BindWait(False, "timeout", status)
         if now - last_said >= SAY_EVERY_S:
-            say(f"still waiting: press g for at least {minutes} min")
+            say(f"still waiting: {ask or f'press g for at least {minutes} min'}")
             last_said = now
         await clock.sleep(min(POLL_S, max(0.0, wait_s - (now - start))))

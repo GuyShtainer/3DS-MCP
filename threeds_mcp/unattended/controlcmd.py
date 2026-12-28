@@ -54,7 +54,7 @@ EXAMPLE = "docs/user/unattended-policy.example.toml"
 NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
 FORBID_LINE = "delete the policy file to forbid it for good"
 QUESTION = "have you done this? y/N "
-LATCH_HINT = "open 3ds-mcp guard and press c"
+LATCH_HINT = "unlock it in the guard app, or open 3ds-mcp guard and press c"
 NOT_ANSWERING = (
     "a keeper process is there but does not answer: it is starting, stopping, or waits for a console or a guard window"
 )

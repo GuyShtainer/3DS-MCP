@@ -24,7 +24,9 @@ import anyio.to_thread
 
 from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, state_dir, using_console
+from threeds_mcp import guard as guard_process
 from threeds_mcp.gdb.catchrecord import pid_alive
+from threeds_mcp.guardapp import words
 from threeds_mcp.run.effects import LIVE_PREFIX, LIVE_SUFFIX
 from threeds_mcp.run.transcript import OPEN_MARKER, _safe_pid
 from threeds_mcp.runcli import lease
@@ -163,6 +165,11 @@ def _keep_recovered_effects(dispatcher: Any, pids: Mapping[tuple[str, str, str],
     return count
 
 
+async def _front(guard: Any) -> str:
+    """Which guard answers on this runner's socket, for the words that say what to click or press."""
+    return await anyio.to_thread.run_sync(guard_process.current_front, getattr(guard, "path", None))
+
+
 async def start_hardware(
     selected: Sequence[Any],
     inputs: Mapping[str, str],
@@ -228,9 +235,10 @@ async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mappin
     status = await guard.status()
     need_protocol = 3 if getattr(guard, "needs_protocol_3", False) else GUARD_PROTOCOL
     if not status.reachable or status.protocol < need_protocol:
-        raise HwRefusal(4, "guard", "the guard is not running or is too old; start the guard window (3ds-mcp guard)")
+        raise HwRefusal(4, "guard", "the guard is not running or is too old; start the guard app, or the guard window (3ds-mcp guard)")
     if status.latch or slot.gate.status_latch(status) or read_latch(slot.gate.directory):
-        raise HwRefusal(3, "latch", "a latch is set; clear it with c in the guard window, then start again")
+        how = words.unlock(await _front(guard))
+        raise HwRefusal(3, "latch", f"a latch is set; {how}, then start again")
     if module_update_latch(slot.gate.directory):  # its reason may name a file, so it is not printed
         raise HwRefusal(3, "latch", "a module update is open or its record cannot be read; run `3ds-mcp rosalina update --settle`, "
                                     "then start again")
@@ -274,18 +282,21 @@ async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mappin
     identity = started.identity
     await guard.hello(pid=identity.pid, name=identity.name, code=identity.code)
     minutes = max(1, int(-(-need_s // 60)))
-    say(f"bind code {identity.code}: press g for at least {minutes} min (pick {RUNNER_NAME} if the chooser opens)")
+    front = await _front(guard)
+    ask = words.give_time(front, minutes, RUNNER_NAME)
+    say(f"bind code {identity.code}: {ask}")
     if take_over and not status.bound and (status.lease_s or 0) > 0:
         say("the other client's lease will end when this runner binds")
-    waited = await lease.wait_bound(guard, need_s, bind_wait_s, clock, say)
+    waited = await lease.wait_bound(guard, need_s, bind_wait_s, clock, say, words.give_time(front, minutes))
     if waited.ok:
         return
     if waited.why == "latched":
-        raise HwRefusal(3, "latch", "a latch was set while waiting; clear it with c in the guard window, then start again")
+        raise HwRefusal(3, "latch", f"a latch was set while waiting; {words.unlock(front)}, then start again")
     if waited.why == "unreachable":
         raise HwRefusal(4, "guard", "the guard stopped answering while waiting")
     last = waited.status
     if last is not None and last.bound:
         have = int((last.lease_s or 0) // 60)
         raise HwRefusal(4, "lease_short", f"lease short: {have} min granted, {minutes} min needed")
-    raise HwRefusal(4, "bind", "nobody pressed g in time; start again and press g in the guard window")
+    nobody = "nobody clicked in time" if front == words.APP else "nobody pressed g in time"
+    raise HwRefusal(4, "bind", f"{nobody}; start again and {words.give_time(front, minutes)}")

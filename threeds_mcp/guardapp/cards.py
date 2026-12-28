@@ -28,7 +28,9 @@ from threeds_mcp.server.gate import module_update_latch
 from threeds_mcp.server.latchfiles import Entry
 from threeds_mcp.server.machinelock import LockHolder, MachineLock
 
-SERVE_NAME = "3ds-mcp serve"  # any other hello'd name is a helper: it may ask, it gets no time
+SERVE_NAME = "3ds-mcp serve"
+RUN_NAMES = frozenset({"3ds-mcp run", "3ds-mcp stress"})  # test runs: a click gives them time, as it does a chat
+TIME_NAMES = RUN_NAMES | {SERVE_NAME}  # any other hello'd name is a helper: it may ask, it gets no time
 STARTUP_HELLO_S = 60.0  # a server's first hello this soon after its process began is its own start, not a question
 NOT_NOW_QUIET_S = 600.0
 WARN_LEASE_S = 600.0
@@ -42,6 +44,12 @@ TIMEOUT_REASON = "timeout"
 ABSENT_SHOWN_S = 2.0  # how long a chat that asks stays on its card without a connection
 RECONNECT_WAIT_S = 1.0  # how long a click waits for that new hello
 RECONNECT_POLL_S = 0.02
+UNLOCK_LATCH_WAIT_S = 1.0  # how long an unlock waits for latch.lock: longer and the window stands still
+LOST_WITHIN_S = 10.0  # a connection that closes this soon after a give took the time the owner just saw given
+LOST_SHOWN_S = 120.0
+LOST_HEADLINE = "The time you just gave is lost."
+LOST_NOTE = ("The connection closed right after DONE. Nothing has time on the console. "
+             "Click Allow again when it asks.")
 
 
 @dataclass(frozen=True)
@@ -91,6 +99,7 @@ ALLOW_LONG = Button("allow_120", "Allow 2 hours", True)
 ALLOW_SHORT = Button("allow_30", "Allow 30 minutes", True, "second")
 BACK_TO_LONG = Button("allow_120", "Back to 2 hours", True)
 GIVE = Button("give_120", "Give it to this chat for 2 hours", True)
+GIVE_RUN = Button("give_120", "Give it to this test run for 2 hours", True)
 LET_ASK = Button("let_ask", "Let it ask", True)
 NOT_NOW = Button("not_now", "Not now", place="second")
 YES = Button("yes", "Yes", True)
@@ -168,6 +177,7 @@ class _Chat:
     parent_started: float | None
     tokens: set[int] = field(default_factory=set)
     quiet_until: float = 0.0  # after "Not now"
+    run: bool = False  # it says it is a test run
 
 
 class Cards:
@@ -203,6 +213,9 @@ class Cards:
         self._lock_seen: tuple = ()  # the lock card answered "Not yet": shown on, without a ring
         self._again = 0
         self._not_now = 0
+        self._given: tuple[Client, float] | None = None  # who the last give went to, and when
+        self._lost_until = 0.0  # until when the window says that the time just given is lost
+        self._hurry_until = 0.0  # a Stop waits: until then a click waits for no reconnect
 
     # -- what the host reads ---------------------------------------------------------
     def marks(self) -> dict[str, int]:
@@ -224,6 +237,8 @@ class Cards:
             if self._network_down:
                 headline, tone = "Nothing reaches the network.", "locked"
                 note = "macOS may be blocking this app: System Settings, Privacy & Security, Local Network."
+            elif self._clock() < self._lost_until and view.tone != "locked" and view.kind != "question":
+                headline, tone, note = LOST_HEADLINE, "warn", LOST_NOTE
             card = self._draw(view)
             return {"t": "state", "headline": headline, "tone": tone, "note": note, "more": more, "card": card}
 
@@ -243,6 +258,18 @@ class Cards:
         self._watch_hellos()
         self._watch_questions()
         self._watch_sends()
+        self._watch_given()
+
+    def _watch_given(self) -> None:
+        """Say so when the connection a give went to closes right after: the engine ended that time with it."""
+        if self._given is None:
+            return
+        client, when = self._given
+        if self._clock() - when >= LOST_WITHIN_S:
+            self._given = None
+        elif not self._engine.is_connected(client):
+            self._given = None
+            self._lost_until = self._clock() + LOST_SHOWN_S
 
     def _watch_hellos(self) -> None:
         for client in reversed(self._engine.hello_clients()):  # oldest first, so "a second time" is the later one
@@ -253,6 +280,7 @@ class Cards:
             if chat.info is not None:
                 age = self._wall() - chat.info.started - (self._engine.now() - client.hello_at)
             chat.tokens.add(client.token)
+            chat.run = client.name in RUN_NAMES
             self._asking[client.token] = (client.name != SERVE_NAME or age is None or age > STARTUP_HELLO_S
                                           or len(chat.tokens) > 1)  # fmt: skip
 
@@ -279,7 +307,7 @@ class Cards:
             elif request.reason == TIMEOUT_REASON:
                 self._ran_out_serial += 1
                 self._ran_out.append(_RanOut(self._ran_out_serial, request.client.pid,
-                                             request.client.name != SERVE_NAME, request.tool, request.question))  # fmt: skip
+                                             request.client.name not in TIME_NAMES, request.tool, request.question))  # fmt: skip
         self._watched = still
 
     def _watch_sends(self) -> None:
@@ -299,6 +327,8 @@ class Cards:
     def _name(self, pid: int) -> str:
         """"the chat opened at 17:23": when the server's parent began (the chat's own process)."""
         chat = self._chats.get(pid) or self._chat_of(pid)
+        if chat.run:
+            return "the test run you started"
         if chat.parent_started is None:
             return "a chat whose opening time is not known"
         return f"the chat opened at {self._clock_text(chat.parent_started)}"
@@ -327,7 +357,7 @@ class Cards:
             view = self._asker_view(askers[0], bound, lease)
         elif self._ran_out:
             view = self._ran_out_view(self._ran_out[0])
-        elif bound is not None and bound.name == SERVE_NAME and lease is not None:
+        elif bound is not None and bound.name in TIME_NAMES and lease is not None:
             view = self._running_view(bound, lease)
         else:
             view = self._quiet_view(bound)
@@ -346,10 +376,11 @@ class Cards:
             if not self._stopped:
                 headline = "Ready. Nobody has time on the console."
             return _View(headline, tone, "Tell Claude in any chat that you are ready. It asks here.")
-        if bound.name != SERVE_NAME:
+        if bound.name not in TIME_NAMES:
             return _View(headline, tone, "A helper of Claude was let in to ask its question.")
         return _View(headline, tone, kind="bound", key=("bound", bound.pid, bound.code),
-                     title=f"{_sentence(self._name(bound.pid))} had it last.", buttons=(ALLOW_LONG, ALLOW_SHORT),
+                     title=f"{_sentence(self._name(bound.pid))} had it last.",
+                     buttons=(ALLOW_LONG,) if bound.name in RUN_NAMES else (ALLOW_LONG, ALLOW_SHORT),
                      subject=_Who(bound.pid, bound.code))  # fmt: skip
 
     def _running_view(self, bound: Client, lease: float) -> _View:
@@ -382,24 +413,28 @@ class Cards:
 
     def _asker_view(self, asker: Client, bound: Client | None, lease: float | None) -> _View:
         ring = not self._is_quiet(asker)
-        holder = bound if bound is not None and lease is not None and bound.name == SERVE_NAME else None
-        if asker.name != SERVE_NAME:
+        holder = bound if bound is not None and lease is not None and bound.name in TIME_NAMES else None
+        if asker.name not in TIME_NAMES:
             lines = ("The chat that has the console loses its time.",) if holder is not None else ()
             return _View("Claude wants to ask you one question.", "warn", kind="helper", ring=ring,
                          key=("helper", asker.pid, asker.code, holder is not None), title="A helper of Claude",
                          body="It gets no time. The chat has to ask again afterwards.", lines=lines,
                          buttons=(LET_ASK, NOT_NOW), subject=_Who(asker.pid, asker.code))  # fmt: skip
+        run = asker.name in RUN_NAMES
         title = f"{_sentence(self._name(asker.pid))}."
+        wants = "A test run you started wants the console."
         if holder is None:
-            return _View("A chat wants to use the console.", "warn", kind="ask", ring=ring, key=("ask", asker.pid, asker.code),
-                         title=title, buttons=(ALLOW_LONG, ALLOW_SHORT, NOT_NOW), subject=_Who(asker.pid, asker.code))  # fmt: skip
-        return _View("Another chat wants the console.", "warn", kind="ask", ring=ring,
+            return _View(wants if run else "A chat wants to use the console.", "warn", kind="ask", ring=ring,
+                         key=("ask", asker.pid, asker.code), title=title,
+                         buttons=(ALLOW_LONG, NOT_NOW) if run else (ALLOW_LONG, ALLOW_SHORT, NOT_NOW),
+                         subject=_Who(asker.pid, asker.code))  # fmt: skip
+        return _View(wants if run else "Another chat wants the console.", "warn", kind="ask", ring=ring,
                      key=("take", asker.pid, asker.code, holder.pid), title=title,
                      body=f"This takes it from {self._name(holder.pid)}, and answers its open questions with no.",
-                     buttons=(GIVE, NOT_NOW), subject=_Who(asker.pid, asker.code))  # fmt: skip
+                     buttons=(GIVE_RUN if run else GIVE, NOT_NOW), subject=_Who(asker.pid, asker.code))  # fmt: skip
 
     def _question_view(self, request: ConfirmRequest, *, locked: bool) -> _View:
-        helper = request.client.name != SERVE_NAME
+        helper = request.client.name not in TIME_NAMES
         left = request.timeout_s - (self._engine.now() - request.asked_at)
         return _View(f"{_sentence(self._who(request.client.pid, helper))} asks:", "locked" if locked else "warn",
                      "The console is locked." if locked else "", kind="question", ring=True,
@@ -419,6 +454,9 @@ class Cards:
             if holder is None or holder.pid == asker or (bound is not None and lease is not None and holder.pid == bound.pid):
                 continue
             who = _sentence(self._name(holder.pid))
+            chat = self._chats.get(holder.pid)
+            if chat is not None and chat.run:
+                return f"{who} still holds the console. It lets go when it ends."
             if holder.last_used_wall is None:
                 return f"{who} still holds the console. Tell Claude in that chat: let the console go."
             free = self._clock_text(holder.last_used_wall + LOCK_IDLE_RELEASE_S)
@@ -467,7 +505,8 @@ class Cards:
             for engine, each in zip(engines, shown, strict=True):
                 if not (each.latched or each.owed):
                     continue
-                cleared, _fresh = engine.clear_if_unchanged((each.reasons[0], list(each.reasons[1])))
+                cleared, _fresh = engine.clear_if_unchanged((each.reasons[0], list(each.reasons[1])),
+                                                            lock_wait_s=UNLOCK_LATCH_WAIT_S)
                 if not cleared:
                     return False, "NOT UNLOCKED. Something new arrived or could not be written. Read the card again."
         if any(each.locked for each in self._lock_states()):
@@ -510,16 +549,21 @@ class Cards:
             return self._unlock(view.subject)
         return True, "Still locked. Nothing was changed."
 
+    def hurry(self) -> None:
+        """A Stop is waiting behind the click that runs: end that click's wait for a reconnect. Takes no lock."""
+        self._hurry_until = time.monotonic() + RECONNECT_WAIT_S
+
     def _newest(self, who: _Who) -> Client | None:
         """The server's newest hello: a click goes to it even when the card was drawn for an older one. Same pid AND
         same code, so no other program gets what the card was about (P6). A server that is just saying hello again is
-        waited for, ``RECONNECT_WAIT_S`` at most."""
+        waited for, ``RECONNECT_WAIT_S`` at most, and not at all while a Stop waits (``hurry``)."""
         deadline = time.monotonic() + RECONNECT_WAIT_S
         while True:
             for client in self._engine.hello_clients():
                 if _Who(client.pid, client.code) == who:
                     return client
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline or now < self._hurry_until:
                 return None
             self._pause(RECONNECT_POLL_S)
 
@@ -535,7 +579,7 @@ class Cards:
     def _give(self, who: _Who, minutes: int) -> tuple[bool, str]:
         gone = False, "NOT GIVEN. The chat is gone. Tell Claude to try again."
         client = self._newest(who)
-        if client is None or client.name != SERVE_NAME:
+        if client is None or client.name not in TIME_NAMES:
             return gone
         bound = self._engine.bound_client()
         if not self._engine.grant_and_bind(minutes, client):
@@ -544,8 +588,10 @@ class Cards:
         self._handled.add(client.token)
         self._recent.pop(who, None)
         self._stopped = ""
+        self._given, self._lost_until = (client, self._clock()), 0.0
         lease = self._engine.lease_remaining() or 0.0
-        return True, f"DONE. The chat has the console until {self._clock_text(self._wall() + math.ceil(lease))}."
+        owner = "test run" if client.name in RUN_NAMES else "chat"
+        return True, f"DONE. The {owner} has the console until {self._clock_text(self._wall() + math.ceil(lease))}."
 
     def _let_ask(self, who: _Who) -> tuple[bool, str]:
         client = self._newest(who)
@@ -557,6 +603,7 @@ class Cards:
         self._take_from_others(client, bound)
         self._handled.add(client.token)
         self._recent.pop(who, None)
+        self._lost_until = 0.0
         return True, "DONE. It can ask now. It has no time."
 
     def _say_not_now(self, who: _Who) -> tuple[bool, str]:
@@ -566,6 +613,7 @@ class Cards:
         if chat is not None:
             chat.quiet_until = self._clock() + NOT_NOW_QUIET_S
         self._not_now += 1
+        self._lost_until = 0.0
         return True, "Not now. Nothing was given."
 
     def _answer(self, request: ConfirmRequest, yes: bool) -> tuple[bool, str]:
@@ -589,11 +637,13 @@ class Cards:
             self._observe()
             errors = sum(each.send_errors for each in self._engine.all_engines())
             self._engine.end_lease()  # first: no new script can start after the abort
+            self._engine.note_person_stop()  # counted first: a play that ends by the abort already sees it
             self._engine.abort(STOP_REASON)
             self._engine.answer_all_confirms(STOP_REASON)
             sent = sum(each.send_errors for each in self._engine.all_engines()) == errors
             self._stopped = ("STOPPED. Neutral was sent." if sent else
                              "STOPPED. Neutral could not be sent. Look at the console.")  # fmt: skip
+            self._given, self._lost_until = None, 0.0
             self._spent = True  # a card drawn before the stop cannot be clicked any more
             return _result(0, "stop", sent, self._stopped)
 

@@ -49,7 +49,7 @@ from threeds_mcp.guard import (
     make_udp_sender,
     pid_is_alive,
 )
-from threeds_mcp.guardapp import waitcmd
+from threeds_mcp.guardapp import waitcmd, words
 from threeds_mcp.server.answers import REASK_GAP_S
 from threeds_mcp.unattended import controlcmd, windowlock
 from threeds_mcp.unattended.keeper import KeeperTicker, sleep_seconds
@@ -265,9 +265,10 @@ class _Writer:
 class _Reader:
     """The thread that reads the app. Any good line is a sign of life; the clicks queue up for the main loop."""
 
-    def __init__(self, fd: int, clock: Callable[[], float]) -> None:
+    def __init__(self, fd: int, clock: Callable[[], float], stopping: Callable[[], None] | None = None) -> None:
         self._fd = fd
         self._clock = clock
+        self._stopping = stopping  # told of a Stop or a Quit before the main loop gets to it
         self.alive_at = clock()
         self.gone = threading.Event()
         self.inbox: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
@@ -294,6 +295,8 @@ class _Reader:
         if not isinstance(message, dict) or message.get("t") not in ("click", "stop", "alive", "quit"):
             return
         self.alive_at = self._clock()
+        if message["t"] in ("stop", "quit") and self._stopping is not None:
+            self._stopping()
         if message["t"] != "alive":
             self.inbox.put(message)
 
@@ -333,6 +336,7 @@ class Host:
             else:
                 engine.add_console(ident, sender, address, folder or state_dir())
         assert engine is not None
+        engine.front = words.APP
         self.engine = engine
         self.cards = parts.cards(engine)
         self.sock_path = Path(guard_socket_path())
@@ -343,7 +347,7 @@ class Host:
         self._tick_stop = threading.Event()
         self._parent = parts.getppid()
         self._writer = _Writer(out_fd, parts.clock)
-        self._reader = _Reader(in_fd, parts.clock)
+        self._reader = _Reader(in_fd, parts.clock, getattr(self.cards, "hurry", None))
         self._hung = False
         self._shown: dict[str, Any] | None = None
         self._next_look = 0.0

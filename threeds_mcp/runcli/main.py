@@ -114,7 +114,7 @@ def add_run(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     run.add_argument("targets", nargs="*", metavar="RECIPE", help="recipes (<app>/<name> or a glob); with --report: run folder names")
     run.add_argument("--emulator", action="store_true", help="run on the headless emulator (no console, no guard)")
     run.add_argument("--hardware", action="store_true", help="run on the console (a terminal only, never inside Claude Code; "
-                     "the guard window grants the lease)")  # fmt: skip
+                     "the guard app or window grants the lease)")  # fmt: skip
     run.add_argument("--console", metavar="ID", help="hardware: the console to run on (needed when several are set up); report: whose runs to read")
     run.add_argument("--report", action="store_true", help="only report: the names are finished run folders")
     run.add_argument("--take-over", action="store_true", dest="take_over", help="hardware: bind over another client's lease")
