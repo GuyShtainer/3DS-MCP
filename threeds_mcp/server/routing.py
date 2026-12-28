@@ -479,7 +479,8 @@ class RouteTable:
             s = self._status
             data["console"] = {
                 "age_s": round(self._now() - self._status_at, 1), "boot_count": s.boot_count, "uptime_s": s.uptime_s,
-                "free_system": s.free_system, "free_base": s.free_base, "free_application": s.free_application,
+                "free_system": frames.memory_shown(s.free_system), "free_base": frames.memory_shown(s.free_base),
+                "free_application": frames.memory_shown(s.free_application),
                 "floor": s.floor, "job": s.job, "job_done": s.job_done, "job_total": s.job_total,
                 "seconds_in_current_call": s.call_seconds, "last_error": s.last_error,
             }  # fmt: skip

@@ -120,6 +120,7 @@ RADIO_END_MAX = 9  # byte 130: 0 none, 1 timer, 2 hand, 3 page, 4 not confirmed,
 STATUS_LEN = STATUS_MIN_LEN  # the length of the base part (``cmd.h`` CMD_STATUS_LEN)
 DELETE_SETTINGS = ("off", "own", "any")  # byte 109: 0, 1, 2
 LOW_MEMORY_TEXT = "low memory (an applet may be open)"
+MEMORY_UNREAD = 0xFFFFFFFF  # STATUS bytes 34 to 45 before the module's first reading (PROTOCOL.md 8.1); an older module sends 0
 _U8, _U16, _U32, _U64 = 0xFF, 0xFFFF, 0xFFFFFFFF, 2**64 - 1
 
 
@@ -652,6 +653,11 @@ def pack_burst_arg(screen: int, half: bool, count: int) -> int:
     if screen not in (0, 1, 2) or not 1 <= count <= 0xFFFF:
         raise FrameError("a burst is of the top (0), bottom (1) or right-eye (2) screen and 1 to 65535 frames")
     return screen | (int(half) << 2) | (count << 8)
+
+
+def memory_shown(value: int) -> int | str:
+    """A free-memory figure of STATUS for a reader: ``unknown`` until the module has read it."""
+    return "unknown" if value == MEMORY_UNREAD else value
 
 
 @dataclass(frozen=True)

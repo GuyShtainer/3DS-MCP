@@ -88,9 +88,6 @@ def _wireless_off_budget(arguments: Mapping[str, Any]) -> ToolBudget:
     return ToolBudget.of(min(seconds + RETURN_WINDOW_S + REARM_ALLOWANCE_S + SETTLE_MARGIN_S, WIRELESS_OFF_BUDGET_CAP_S))
 
 
-MEMORY_UNREAD = 0xFFFFFFFF  # STATUS bytes 34 to 45 before the module's first reading (PROTOCOL.md 8.1); an older module sends 0
-
-
 def preflight_problems(status: frames.Status) -> list[str]:
     """The reasons a long run should not start, from one STATUS (PLAN 9.4): an empty list is a go. A reading the console did
     not send or could not read counts as a problem: a go needs the evidence."""
@@ -116,7 +113,7 @@ def preflight_problems(status: frames.Status) -> list[str]:
         problems.append("sd_unreadable: the SD card's free space could not be read")
     elif status.sd_free is not None and status.sd_free < PREFLIGHT_MIN_SD_FREE:
         problems.append(f"sd_low: {status.sd_free // (1024 * 1024)} MB free (needs {PREFLIGHT_MIN_SD_FREE // (1024 * 1024)} MB)")
-    if status.free_system == MEMORY_UNREAD:
+    if status.free_system == frames.MEMORY_UNREAD:
         problems.append("system_unread: free system memory not read yet (the module reads it some seconds after its start, never during a job)")
     elif status.free_system < status.floor:
         problems.append(f"system_low: {status.free_system} bytes of system memory free, under the floor of {status.floor}")

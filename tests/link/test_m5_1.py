@@ -560,6 +560,15 @@ def test_the_route_table_keeps_the_notice_after_a_loss_until_a_status_shows_noth
     assert "arm_notice" not in table.describe().get("console", {})
 
 
+def test_memory_the_module_has_not_read_yet_is_shown_as_unknown_never_as_a_number():
+    table = RouteTable(lambda: det(), lambda: 0.0)
+    table.refresh()
+    table.note_status(dataclasses.replace(frames.decode_status(status_payload()), free_system=0xFFFFFFFF, free_base=0xFFFFFFFF, free_application=7))
+    shown = table.describe()["console"]
+    assert (shown["free_system"], shown["free_base"], shown["free_application"]) == ("unknown", "unknown", 7)
+    assert "low_memory" not in shown
+
+
 # ---- N8: the fake's own usage rule ----------------------------------------------------------------------------------------
 @pytest.mark.parametrize("args", [["--arm-hand", "1"], ["--arm-byte-input", "2"], ["--arm-byte-debugger", "2"]])
 def test_the_fake_refuses_arm_hand_and_arm_byte_without_arm(fakeconsole, args):
