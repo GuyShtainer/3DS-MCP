@@ -130,6 +130,7 @@ async def test_preflight_go(make, isolated_env):
         (ext_status(battery=101), "battery_out_of_range"),  # R-S4
         (ext_status(charging=2), "charging_out_of_range"),
         (status_payload(free_system=100, floor=200, tail={"battery_pct": 80, "charging": 0, "sd_free": 4096 * MB}), "system_low"),
+        (status_payload(free_system=0xFFFFFFFF, floor=200, tail={"battery_pct": 80, "charging": 0, "sd_free": 4096 * MB}), "system_unread"),
         (status_payload(call_seconds=int(link.STALL_S) + 1, tail={"battery_pct": 80, "charging": 0, "sd_free": 4096 * MB}), "call_stalled"),
     ],
 )

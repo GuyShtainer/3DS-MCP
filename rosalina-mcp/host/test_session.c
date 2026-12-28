@@ -36,6 +36,7 @@ static void fresh(int paired)
     tm_key(px.key);
     cmd_init(&g_c, 3u, 17u, 1024u * 1024u, px.now_ms);
     g_c.allow_no_journal = 1; /* S7: these tests run S commands without a journal */
+    g_c.mem_hold_ms = 0u;     /* the hold before the first memory read has its own test */
     session_init(&g_s, PX_LOOP_BASE, &g_c);
     mac_init(&g_m);
 }
@@ -365,6 +366,30 @@ static void test_status_stored(void)
            "STATUS past the renew time: read once");
 }
 
+/* OPEN-APP L5 and STREAMFIX F5: no free-memory read for CMD_MEM_HOLD_MS after the start, and a value not read yet goes out
+ * as 0xFFFFFFFF, never as 0. */
+static void test_status_hold(void)
+{
+    const uint32_t NONE = 0xFFFFFFFFu;
+    unsigned long reads;
+    open_ok(1);
+    cmd_init(&g_c, 3u, 17u, 1024u * 1024u, px.now_ms); /* the command layer as at the start: the hold on */
+    px.free_bytes[PLAT_REGION_SYSTEM] = 111u;
+    px.free_bytes[PLAT_REGION_BASE] = 222u;
+    px.free_bytes[PLAT_REGION_APPLICATION] = 333u;
+    reads = px.region_reads[PLAT_REGION_SYSTEM] + px.region_reads[PLAT_REGION_BASE] + px.region_reads[PLAT_REGION_APPLICATION];
+    px.now_ms += CMD_MEM_HOLD_MS - 1u;
+    cmd_mem_tick(&g_c, px.now_ms);
+    expect(status_mem_is(NONE, NONE, NONE), "inside the hold: all three unknown");
+    expect(px.region_reads[PLAT_REGION_SYSTEM] + px.region_reads[PLAT_REGION_BASE] + px.region_reads[PLAT_REGION_APPLICATION] == reads,
+           "inside the hold: nothing read, by the tick or by STATUS");
+    px.now_ms += 1u;
+    g_c.job.active = 1u;
+    expect(status_mem_is(NONE, NONE, NONE), "a job runs and nothing was read yet: unknown");
+    g_c.job.active = 0u;
+    expect(status_mem_is(111u, 222u, 333u), "past the hold: read");
+}
+
 static void test_status(void)
 {
     RFrame f[2];
@@ -535,6 +560,7 @@ int main(void)
     test_frame_refusals();
     test_commands();
     test_status();
+    test_status_hold();
     test_timing_and_io();
     if (g_failed != 0) {
         printf("test_session: %d FAILED of %lu checks\n", g_failed, g_checks);

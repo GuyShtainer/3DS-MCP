@@ -315,21 +315,21 @@ static const char k_debug_tools[] = "debug tools:"
 #endif
 
 /* STREAMFIX F2: a region read walks a system list, so never twice a second. While the link is up its own stored value
- * (renewed every CMD_MEM_RENEW_MS, never around a job); otherwise this page's own reading, no more often than that. */
+ * (renewed every CMD_MEM_RENEW_MS, never around a job), and UINT64_MAX ("not read yet") before its first read, so the page
+ * adds none then (OPEN-APP L5); with no link, this page's own reading, no more often than that. */
 static uint64_t page_system_free(const CmdCtx *c, PageLink link)
 {
     static uint64_t own;
     static u32 own_ms;
     static bool own_have;
     uint64_t stored = 0, f = 0;
-    bool have;
-    plat_lock();
-    have = (link == PG_READY || link == PG_LOW_MEMORY) && (c->mem_have & (1u << PLAT_REGION_SYSTEM)) != 0u;
-    if (have)
-        stored = c->mem_free[PLAT_REGION_SYSTEM];
-    plat_unlock();
-    if (have)
+    if (link == PG_READY || link == PG_LOW_MEMORY)
+    {
+        plat_lock();
+        stored = (c->mem_have & (1u << PLAT_REGION_SYSTEM)) != 0u ? c->mem_free[PLAT_REGION_SYSTEM] : UINT64_MAX;
+        plat_unlock();
         return stored;
+    }
     u32 now = plat_now_ms();
     if (!own_have || (u32)(now - own_ms) >= CMD_MEM_RENEW_MS)
     {

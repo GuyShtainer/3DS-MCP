@@ -200,6 +200,7 @@ typedef struct CmdCtx {
     uint64_t mem_free[3];
     uint32_t mem_ms[3];
     uint8_t mem_have;
+    uint32_t mem_hold_ms; /* no first read before this long after link_start_ms; CMD_MEM_HOLD_MS, 0 in host tests */
 #ifdef MCP_LAUNCH
     /* LF-2B F1: the running application's title id STATUS byte 94 sends (all ones = not read, 0 = none). Written by cmd_title_poll
      * (the worker), read by cmd_status: both under plat_lock. */
@@ -279,6 +280,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
 /* Free memory is stored, not read on a short period: the kernel walks its free lists for it without a lock, which crashed
  * a console (INSTALL-CRASH-359). A stored value is renewed at most this often, and never while a job runs. */
 #define CMD_MEM_RENEW_MS 30000u
+#define CMD_MEM_HOLD_MS 15000u /* after the start: HOME may be opening an application (OPEN-APP L5) */
 
 /* mcp_net, about once a second: renews the stored SYSTEM value when due, and on a renewal sets CmdCtx.low_memory and
  * stops a running stream that is under the floor. */

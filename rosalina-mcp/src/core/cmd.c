@@ -31,6 +31,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->held_cap = 0u;
     c->held_total = NULL;
     c->link_start_ms = link_start_ms;
+    c->mem_hold_ms = CMD_MEM_HOLD_MS;
     c->perm_bits = 0xFFu; /* not read until the glue has read mcp.ini (STATUS byte 108) */
     c->delete_setting = 0xFFu;
     c->launch_setting = 0xFFu;
