@@ -148,14 +148,18 @@ def test_p10b_on_on_off_through_the_command_line(launchctl, monkeypatch, tmp_pat
     assert (policy.read_bytes(), policy.stat().st_mtime_ns) == before
 
 
-def test_after_a_kill_the_loaded_job_is_started_at_once(launchctl, tmp_path):
-    """Red when `on` sees the job and does nothing, or stops a running one with -k."""
+@pytest.mark.parametrize("shown, calls", [
+    (b"\tstate = spawn scheduled\n", [["bootout", TARGET], ["bootstrap", DOMAIN]]),
+    (b"\tstate = running\n\tpid = 1\n", [["kickstart", TARGET]]),
+])
+def test_after_a_kill_the_loaded_job_is_started_at_once(launchctl, tmp_path, shown, calls):
+    """Red when `on` sees the job and does nothing, waits a minute in `kickstart`, or unloads one that has a process."""
     write_job()
-    fake = launchctl(loaded=True)
+    fake = launchctl(loaded=True, print=(0, shown, b""))
     made = parts(way=launchd.LaunchdWay(), root=checkout(tmp_path),
-                 ask=lambda sock: a_keeper() if "kickstart" in fake.verbs() else None)  # fmt: skip
+                 ask=lambda sock: a_keeper() if {"kickstart", "bootstrap"} & set(fake.verbs()) else None)  # fmt: skip
     assert controlcmd.on(made) == 0
-    assert fake.calls == [["print", TARGET], ["kickstart", TARGET]]
+    assert [call[:2] for call in fake.calls] == [["print", TARGET], *calls]
 
 
 @pytest.mark.parametrize("answer, note, code", [

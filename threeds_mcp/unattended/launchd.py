@@ -106,8 +106,10 @@ class LaunchdWay:
         return job_file().exists()
 
     def start(self) -> None:
-        """Write the job file, then load the job, or start the one that is loaded and does not run. Raises ``StartError``;
-        after a failed ``launchctl`` call the file stays, so the keeper stays wanted."""
+        """Write the job file, then load the job. One that is loaded without a process is loaded anew: ``kickstart`` would
+        wait until ``THROTTLE_S`` after the last start (58 s, measured 2026-12-28), a new load starts at once. ``on`` has
+        seen before that no keeper holds the lock. Raises ``StartError``; after a failed ``launchctl`` call the file stays,
+        so the keeper stays wanted."""
         for name in ELSEWHERE:
             if os.environ.get(name):
                 raise StartError(f"{name} is set in this shell and launchd does not pass it on to the keeper: "
@@ -116,9 +118,12 @@ class LaunchdWay:
             _write_job()
         except OSError as exc:
             raise StartError(f"the job file cannot be written (error {exc.errno}). Nothing was started.") from exc
-        if _call("print", _target()).returncode == 0:
+        shown = _call("print", _target())
+        if shown.returncode == 0 and PID_LINE.search(shown.stdout):
             args = ("kickstart", _target())  # never -k: that would stop a keeper that runs
         else:
+            if shown.returncode == 0:
+                _call("bootout", _target())  # what it answers does not matter: a job still there fails the next call
             args = ("bootstrap", _domain(), str(job_file()))
         done = _call(*args)
         if done.returncode != 0:
@@ -126,7 +131,8 @@ class LaunchdWay:
 
     def unwant(self) -> None:
         """Remove the job file, then unload the job. Raises ``StartError``. A job that is not loaded is no error, and
-        nor is an unload that takes longer than the call's time: it waits for the keeper's end."""
+        nor is an unload that takes longer than the call's time. It asks the keeper to end and does not wait for that
+        (measured 2026-12-28; the manual does not say): ``off`` waits."""
         try:
             job_file().unlink(missing_ok=True)
         except OSError as exc:
