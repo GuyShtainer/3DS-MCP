@@ -330,6 +330,84 @@ async def test_with_no_readable_policy_other_buttons_stop_in_an_app():
     assert (await b.press(DOWN)).startswith("OK") and b.plays == 1
 
 
+# ---- key combinations that are never sent ---------------------------------------------------------------------------------------
+
+OTHER = 0x000400000F3DE702
+COMBO = ("UP", "SELECT", "B")
+EXACT = [Step(COMBO, 100)]
+ONE_MORE = [Step((*COMBO, "L"), 100)]
+TWO_STEPS = [Step(("UP", "SELECT"), 100), Step(("B",), 100)]
+BY_CIRCLE = [Step(("SELECT", "B"), 100, cpad=(0.0, 1.0))]
+B_ALONE = [Step(("B",), 100)]
+APART = [Step(("UP", "SELECT"), 100), Step(ms=50), Step(("B",), 100)]
+NEVER_TEXT = "holds UP+SELECT+B, which the policy says is never sent"
+
+
+def guarded(title: int | None = LISTED, *, gone: bool = False) -> Bench:
+    """A bench whose listed app never gets UP+SELECT+B; a second listed app has no such row."""
+    with_row = pol.Title((f"{LISTED:016X}",), "", (), ("UP+SELECT+B",))
+    plain_app = pol.Title((f"{OTHER:016X}",), "", ())
+    b = bench(load=lambda: SimpleNamespace(titles={"app": with_row, "other": plain_app}))
+    b.console.title, b.console.gone = title, gone
+    return b
+
+
+@pytest.mark.parametrize("script", [EXACT, ONE_MORE, TWO_STEPS, BY_CIRCLE], ids=["exact", "one key more", "over two steps", "circle"])
+async def test_a_never_sent_combination_is_refused_whole(script):
+    """Red when that way of holding the keys gets through."""
+    b = guarded()
+    reply = await b.press(script)
+    assert reply.startswith("REFUSED never_keys") and NEVER_TEXT in reply and b.plays == 0, reply
+
+
+@pytest.mark.parametrize("script", [B_ALONE, APART, DOWN], ids=["B alone", "let go first", "another key"])
+async def test_part_of_a_combination_is_sent(script):
+    """Red when a subset, or keys never down together, is refused."""
+    b = guarded()
+    reply = await b.press(script)
+    assert reply.startswith("OK") and b.plays == 1, reply
+
+
+@pytest.mark.parametrize("title", [OTHER, 0], ids=["another listed app", "the HOME menu"])
+async def test_the_combination_belongs_to_its_own_app(title):
+    """Red when one app's row reaches another app, or HOME."""
+    b = guarded(title)
+    assert (await b.press(EXACT)).startswith("OK") and b.plays == 1
+
+
+@pytest.mark.parametrize("how", ["gone", "not said", "just after HOME", "just after a launch"])
+async def test_with_a_title_that_cannot_be_trusted_every_apps_combinations_count(how):
+    """Red when an unread or possibly old title lets the combination through."""
+    b = guarded(None if how == "not said" else 0, gone=how == "gone")
+    if how == "just after HOME":
+        assert (await b.press(HOME)).startswith("OK")
+    if how == "just after a launch":
+        b.oneway.note_launch()
+    plays = b.plays
+    reply = await b.press(EXACT)
+    assert reply.startswith("REFUSED never_keys") and NEVER_TEXT in reply and b.plays == plays, reply
+    assert (await b.press(B_ALONE)).startswith("OK") and b.plays == plays + 1
+
+
+async def test_a_combination_that_cannot_be_looked_up_is_not_sent():
+    """Red when a policy that cannot be read lets keys through while the title is unknown."""
+
+    def gone() -> pol.Policy:
+        raise pol.PolicyError("expired", "expires: that day has passed")
+
+    b = bench(load=gone)
+    b.console.title = None
+    reply = await b.press(EXACT)
+    assert reply.startswith("REFUSED policy_refused") and b.plays == 0, reply
+
+
+async def test_with_a_person_at_the_window_the_combination_is_sent():
+    """Red when the rule reaches a window."""
+    b = bench(FakeGuard(), load=lambda: SimpleNamespace(titles={"app": pol.Title((f"{LISTED:016X}",), "", (), ("UP+SELECT+B",))}))
+    b.console.title = LISTED
+    assert (await b.press(EXACT)).startswith("OK") and b.plays == 1
+
+
 async def arrive(b: Bench) -> None:
     """This server sees the listed app arrive: a reading of 0 (refused, nothing shown yet), then the title."""
     assert look_first(await b.press())

@@ -1,7 +1,7 @@
 """The unattended policy file: read it, judge it, answer questions about it (UNATTENDED-PLAN revision 4, 3.3 to 3.9).
 
 The owner writes one file once. It says which consoles, projects and apps may run with nobody there, and until when.
-Only the standard library and ``threeds_mcp.config`` are imported: ``cli.py`` will import this on the fence hook's path
+Only the standard library, ``threeds_mcp.config`` and the button table (``threeds_mcp.buttons``) are imported: ``cli.py`` will import this on the fence hook's path
 (docs/map/rules.md). No error message repeats a value from the file: it may be an address, a title id or an app's name.
 """
 
@@ -21,6 +21,7 @@ from datetime import date, datetime, time
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
+from threeds_mcp.buttons import is_button
 from threeds_mcp.config import CONSOLE_ID_PATTERN
 
 # ---------------------------------------------------------------------------------------------- constants and errors
@@ -62,11 +63,13 @@ class PolicyError(ValueError):
 # ------------------------------------------------------------------------------------------------- the parsed policy
 @dataclass(frozen=True)
 class Title:
-    """One app: its title ids (upper case), its save folder ("" for none) and what the safety scan may find in it."""
+    """One app: its title ids (upper case), its save folder ("" for none), what the safety scan may find in it, and the key
+    combinations (``"L+R+START"``) the keeper never sends to it."""
 
     title_ids: tuple[str, ...]
     save_folder: str
     scan_ok: tuple[str, ...]
+    never_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,14 +149,14 @@ def _require(ok: bool, where: str, rule: str) -> None:
         raise PolicyError("bad_value", f"{where}: {rule}")
 
 
-def _table(value: object, where: str, keys: tuple[str, ...]) -> dict:
-    """``value`` as a table holding exactly ``keys``. The one place that refuses a missing or unknown key."""
+def _table(value: object, where: str, keys: tuple[str, ...], optional: tuple[str, ...] = ()) -> dict:
+    """``value`` as a table holding every one of ``keys``, any of ``optional`` and nothing else. The one place that refuses a missing or unknown key."""
     _require(isinstance(value, dict), where, "must be a table")
     for key in keys:
         if key not in value:
             raise PolicyError("missing_key", f"{where}: the key {key} is missing")
-    if set(value) - set(keys):
-        raise PolicyError("unknown_key", f"{where}: holds a key that is not one of {', '.join(keys)}")
+    if set(value) - set(keys) - set(optional):
+        raise PolicyError("unknown_key", f"{where}: holds a key that is not one of {', '.join(keys + optional)}")
     return value
 
 
@@ -178,9 +181,21 @@ def _ids(value: object, where: str) -> tuple[str, ...]:
     return ids
 
 
+def _never_keys(value: object, where: str) -> tuple[str, ...]:
+    """Each combination as upper-case button names joined by ``+``."""
+    combos = []
+    for text in _texts(value, where):
+        names = [name.strip().upper() for name in text.split("+")]
+        _require(all(names), where, 'a combination is empty or malformed: write it like "L+R+START"')
+        for name in names:
+            _require(is_button(name), where, f"{name!r} is not a button name")
+        combos.append("+".join(names))
+    return tuple(combos)
+
+
 def _title(value: object) -> Title:
     where = "titles.<app>"  # the app's own name is private
-    table = _table(value, where, ("title_ids", "save_folder", "scan_ok"))
+    table = _table(value, where, ("title_ids", "save_folder", "scan_ok"), ("never_keys",))
     title_ids = _texts(table["title_ids"], f"{where}.title_ids")
     _require(all(_TITLE_ID.fullmatch(item) for item in title_ids), f"{where}.title_ids", "each must be 16 hex digits")
     folder = table["save_folder"]
@@ -190,7 +205,8 @@ def _title(value: object) -> Title:
     finds = _texts(table["scan_ok"], f"{where}.scan_ok")
     _require(all(_SCAN_FIND.fullmatch(item) for item in finds), f"{where}.scan_ok",
              "each must be 'service <name>' or 'svc <name>'")
-    return Title(tuple(item.upper() for item in title_ids), folder, finds)
+    never = _never_keys(table.get("never_keys", []), f"{where}.never_keys")
+    return Title(tuple(item.upper() for item in title_ids), folder, finds, never)
 
 
 def _hour(value: object, where: str) -> time:
@@ -496,12 +512,15 @@ def describe(policy: Policy) -> list[str]:
     finds = sorted({find for title in policy.titles.values() for find in title.scan_ok})
     found = f" ({', '.join(finds)})" if finds else ""
     hours = f"{policy.quiet_hours.start:%H:%M} to {policy.quiet_hours.end:%H:%M}"
+    never = sorted({combo for title in policy.titles.values() for combo in title.never_keys})
+    held = f" ({', '.join(never)})" if never else ""
     return [
         f"Runs until the end of {policy.expires}",
         f"Consoles: {consoles}",
         f"Projects: {len(policy.projects)}",
         f"Apps: {_count(len(policy.titles), 'app')}",
         f"Scan finds allowed: {len(finds)}{found}",
+        f"Key combinations never sent: {len(never)}{held}",
         *(f"{_SWITCH_NAMES[key]}: {_yes(policy.tools[key])}" for key in _TOOL_KEYS),
         f"Quiet hours: {hours}",
         f"Latch: {policy.latch.mode}, at most {policy.latch.max_recoveries_per_day} recoveries a day",

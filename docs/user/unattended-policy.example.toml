@@ -10,6 +10,7 @@ notify_command = []                  # your phone message: ["/full/path/of/progr
 title_ids = ["000400000F3DE7E0"]     # made up: put your own app's title id
 save_folder = ""                     # its folder on the SD card, for example "sdmc:/3ds/my-app"; "" for none
 scan_ok = []                         # what the safety scan may find; `policy check` prints the line to paste
+never_keys = ["L+R+START"]           # optional: keys never sent together to this app (made up); a circle pad counts as the d-pad
 
 [tools]                              # ten switches, true or false
 input = true
