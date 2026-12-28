@@ -30,6 +30,7 @@ import anyio
 
 from threeds_mcp.appprobe.request import RING_MAX_LAST
 from threeds_mcp.appprobe.ring import FrameEntry, RingDump
+from threeds_mcp.guardapp import words
 from threeds_mcp.recipes import emu_seed
 from threeds_mcp.recipes.backend_emu import HarnessFactory
 from threeds_mcp.recipes.backend_emu_batch import batch_factory
@@ -162,7 +163,7 @@ class EmuBinding:
                     return refused(Reason.RECIPE_CONSOLE, f"step {item.id!r} names console {item.console!r}; this run is pinned to {pin!r}")
             latched = svc.gate.latch_reason()
             if latched:
-                return refused(Reason.LATCH_SET, f"the latch is set ({latched}); clear it with c in the guard window")
+                return refused(Reason.LATCH_SET, f"the latch is set ({latched}); {words.UNLOCK}")
             await session.recheck(plan.lease_required_s)
             runner = start_recipe(svc, plan, loaded, dict(inputs), run_id=secrets.token_hex(4), watch=watch, in_flight=0)
             opened = True

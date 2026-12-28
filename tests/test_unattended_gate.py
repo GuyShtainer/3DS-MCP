@@ -61,7 +61,7 @@ def harness(guard: FakeGuard, *, console_id: str = "n1", directory: Path | None 
 @pytest.mark.parametrize(
     ("latch", "refused", "parks", "reason", "text"),
     [
-        ("lost a play", {"n1": "parked: app_open: x"}, {"n1": PARK}, "latch_set", "open 3ds-mcp guard, look at the console, press c"),
+        ("lost a play", {"n1": "parked: app_open: x"}, {"n1": PARK}, "latch_set", "look at the console, then unlock in the guard app, or open 3ds-mcp guard and press c"),
         (None, {"n1": "parked: app_open: x"}, {"n1": PARK}, "parked", f"app_open: {HAND_STEP}"),
         (None, {"n1": "expired: expires: that day has passed"}, {"n1": FREE}, "policy_refused", "expired: expires"),
         (None, {}, {}, "policy_refused", "policy_unreadable"),

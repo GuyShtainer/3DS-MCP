@@ -39,6 +39,7 @@ import anyio.from_thread
 import anyio.lowlevel
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.guardapp import words
 from threeds_mcp.link.livefiles import FOLDER_NAME, showing
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
@@ -481,7 +482,7 @@ class GateSession:
         if self._gate.memory_latch is not None:
             self.latch_seen = self._gate.memory_latch
             keeper = (await guard.status()).unattended
-            after = "a person clears the latch" if keeper else "c in the guard"
+            after = "a person clears the latch" if keeper else "a person unlocks in the guard"
             raise Refused(Reason.LATCH_SET, f"the durable latch could not be written; restart the server after {after}")
         status = await guard.status()
         self._check_status(status)
@@ -496,14 +497,14 @@ class GateSession:
                     if why is None and not status.reachable:
                         raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
-                raise Refused(Reason.GUARD_NOT_BOUND, f"press b in the guard window (code {ident.code}); with two or more waiting it lists them")
+                raise Refused(Reason.GUARD_NOT_BOUND, f"click \"Allow\" in the guard app, or press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
         self._gate._after_new_hello()  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
         self.unattended = status.unattended
         if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
             return status
         if status.lease_s is None or status.lease_s <= 0:
-            raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
+            raise Refused(Reason.LEASE_NONE, words.GIVE_LEASE)
         if self.call.lease_left_s is None:
             self.call.lease_left_s = status.lease_s  # the lease when the call started (transcript)
         if status.lease_s < required:
@@ -517,13 +518,13 @@ class GateSession:
         latch = self._gate.status_latch(status) or read_latch(self._gate.directory) or self._gate.group_latch_reason()
         if latch is not None:
             self.latch_seen = latch
-            how = "open 3ds-mcp guard, look at the console, press c" if status.unattended else "clear it with c in the guard window"
+            how = "look at the console, then unlock in the guard app, or open 3ds-mcp guard and press c" if status.unattended else words.UNLOCK
             raise Refused(Reason.LATCH_SET, how)
         update = module_update_latch(self._gate.directory)
         if update is not None:
             self.latch_seen = update
             how = ("a person settles the update on this Mac; nothing is pressed until then" if status.unattended else
-                   "nothing is pressed until the update is settled on this Mac; c in the guard does not clear it")
+                   "nothing is pressed until the update is settled on this Mac; an unlock in the guard does not clear it")
             raise Refused(Reason.LATCH_SET, how)
         need = 3 if getattr(self._gate.console.guard, "needs_protocol_3", False) else GUARD_PROTOCOL  # protocol 2 serves one console, n1 (B1)
         if status.protocol < need:
@@ -689,7 +690,7 @@ class JointCall:
     def check(self, console_id: str, person_stops: int | None = None) -> None:
         """``Refused`` when a stop came. ``person_stops`` is the guard's count now, when the caller has just read it."""
         if not self.stopped_by and person_stops is not None and person_stops != self.person_stops.get(console_id, person_stops):
-            self.stopped_by = "a key in the guard window"
+            self.stopped_by = "a person at the guard"
         if self.stopped_by:
             raise Refused(Reason.CANCELLED, f"{self.stopped_by} ended this n3ds_together call; this step sent nothing")
 

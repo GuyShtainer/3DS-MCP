@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp.config import ONE_CONSOLE_ID, state_dir
+from threeds_mcp.guardapp import words
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
@@ -152,7 +153,7 @@ def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
         with signals_held():
             latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
-        latched = "the server is latched: clear it with c in the guard window after the check."
+        latched = f"the server is latched: after the check, {words.UNLOCK}."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
     with contextlib.suppress(OSError):  # a closed Terminal: the latch is already written

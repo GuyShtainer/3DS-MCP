@@ -46,6 +46,10 @@ def unlock(front: str) -> str:
     return keys if front == WINDOW else f"{app}, or {keys}"
 
 
+UNLOCK = unlock(UNKNOWN)  # for a text written where nobody has asked which guard answers
+GIVE_LEASE = 'click "Allow 2 hours" in the guard app, or press g in the guard window'
+
+
 def allow_client(front: str) -> str:
     """The refusal to a client the guard does not have bound."""
     app = 'click "Allow" in the guard app'

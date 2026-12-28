@@ -25,6 +25,7 @@ import anyio
 
 from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, using_console
+from threeds_mcp.guardapp import words
 from threeds_mcp.server import presence
 from threeds_mcp.server.groupfiles import GroupBook
 from threeds_mcp.server.groupruns import GroupRuns
@@ -275,7 +276,7 @@ class Dispatcher:
             blocked = consoles.enable_blocked_by(slot.console_id, judged=False)
             if blocked:
                 text = "; ".join(f"{r.name}: {r.reason}" for r in blocked)
-                return self._tag(slot, refused(Reason.LATCH_SET, f"{slot.console_id} has a latched record ({text}); clear it with c in the guard window"))
+                return self._tag(slot, refused(Reason.LATCH_SET, f"{slot.console_id} has a latched record ({text}); {words.UNLOCK}"))
         if slot.registry.spec(spec.name) is None:
             return self._tag(slot, refused(Reason.INTERNAL, f"{spec.name} is not built for {slot.console_id}"))
         with using_console(slot.console_id):

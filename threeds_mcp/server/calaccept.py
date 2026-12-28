@@ -129,7 +129,7 @@ async def confirm_and_record(
         if not await client.hello(pid=os.getpid(), name="3ds-mcp accept-calibration", code=code):
             print("the guard is not running: start `python -m threeds_mcp guard` first", file=out)
             return 1
-        print(f"bind code {code} in the guard window (press g), then answer the question there", file=out)
+        print(f"bind code {code}: click \"Allow\" in the guard app, or press g in the guard window; then answer the question there", file=out)
         with anyio.move_on_after(bind_wait_s):
             while not (await client.status()).bound:
                 await anyio.sleep(0.2)

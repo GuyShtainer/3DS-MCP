@@ -178,10 +178,11 @@ async def test_j7_without_a_cap_in_the_way_every_page_is_read(make, isolated_env
     assert got["seen"] == 12 and got["truncated"] is False and [s for _, s in log] == [0, 5, 10]
 
 
-def test_j9_the_not_bound_fix_line_names_the_b_key():
+def test_j9_the_not_bound_fix_line_names_the_b_key_and_the_app_button():
     from threeds_mcp.server.fixlines import FIX_LINES  # noqa: PLC0415
     from threeds_mcp.server.results import Reason  # noqa: PLC0415
-    assert "Press b in the guard window" in FIX_LINES[Reason.GUARD_NOT_BOUND][0]
+    line = FIX_LINES[Reason.GUARD_NOT_BOUND][0]
+    assert "presses b in the guard window" in line and "\"Allow\" in the guard app" in line
 
 
 # -- R-1 to R-4: the re-check of the fixes ----------------------------------------------------------------------------------

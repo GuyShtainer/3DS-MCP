@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp import config
+from threeds_mcp.guardapp import words
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.frames import Status, TrialState
@@ -243,7 +244,8 @@ def _latch_unknown(err: TextIO, name: str, end: autoupdate.End, cid: str) -> Non
     except OSError as exc:
         print(f"{name}: the latch record could not be written ({exc.__class__.__name__}); latch the server by hand.", file=err)
         return
-    print("the server is latched. After a later `--settle` gives a clear end, run `3ds-mcp guard` and press c to clear it.", file=err)
+    print("the server is latched. After a later `--settle` gives a clear end, clear it: "
+          f"click {words.UNLOCK_BUTTON}, or run `3ds-mcp guard` and press c.", file=err)
 
 
 def _settle(out, err, name, target, cid, link_factory, now) -> int:
@@ -330,7 +332,7 @@ def run_apply(
         latch = latchfiles.read_latch(config.console_state_dir(cid))  # under the lock: a run that just ended has written its own
         if latch is not None:
             print(f"{name}: a past update or restart ended without a known result ({latch}). Check the console, then use "
-                  f"`3ds-mcp rosalina update --settle` and clear the latch in the guard window (`3ds-mcp guard`, then c). Nothing was sent.", file=err)
+                  f"`3ds-mcp rosalina update --settle` and clear the latch (click {words.UNLOCK_BUTTON}, or `3ds-mcp guard`, then c). Nothing was sent.", file=err)
             return 2
         with stop_signals_raise():  # a closed Terminal ends like Ctrl-C: UNKNOWN, latch, the update record kept
             return _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit, ask, link_factory, now)
