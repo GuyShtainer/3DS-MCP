@@ -840,6 +840,38 @@ static void reset_hook(void)
     g_line_at_reset = journal_current_line(&g_j);
 }
 
+/* Its own frame: inlined into main it took the sanitizer build past the 1 MB stack of the build PC (2026-12-28). */
+__attribute__((noinline)) static void test_reboot_late_app(void)
+{
+    uint8_t id[16];
+    uint8_t pl[32];
+    uint8_t fl;
+    int closed;
+    int n;
+    /* OPEN-APP L3: an application opened, or a title that cannot be read, after the OK: nothing is stopped or restarted */
+    for (int unread = 0; unread < 2; unread++) {
+        world(1);
+        expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
+        mkid(id, 9);
+        fl = 0;
+        expect(send_only(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u)) == 0, "late app: accepted");
+        work();
+        px.running_title = unread ? 0u : 0x0004000000123400ull;
+        px.running_title_fail = unread;
+        n = collect(0, &closed);
+        work();
+        expect(n == 1 && g_f[0].h.type == PT_OK, "late app: the OK had already been made");
+        expect(px.reboot_calls == 0u && px.stop_calls == 0u && px.disarm_calls == 0u, "late app: no disarm, no stop, no reset");
+        drop(0);
+        px.running_title_fail = 0;
+        expect(open_role(2, MCP_ROLE_CONTROL) == 0, "ctl2");
+        {
+            unsigned code = 0u;
+            expect(query(2, id, &code) == JOP_DONE_ERR && code == MCP_E_RUNNING_TITLE, "late app: the journal says done, RUNNING_TITLE");
+        }
+    }
+}
+
 static void test_reboot(void)
 {
     uint8_t id[16];
@@ -895,28 +927,6 @@ static void test_reboot(void)
     expect(px.order_disarm < px.order_stop && px.order_stop < px.order_reboot, "in that order");
     g_done_before_reset = (g_line_at_reset == 2u);
     expect(g_done_before_reset, "the journal's done line is on the card before the reset call");
-    /* OPEN-APP L3: an application opened, or a title that cannot be read, after the OK: nothing is stopped or restarted */
-    for (int unread = 0; unread < 2; unread++) {
-        world(1);
-        expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
-        mkid(id, 9);
-        fl = 0;
-        expect(send_only(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u)) == 0, "late app: accepted");
-        work();
-        px.running_title = unread ? 0u : 0x0004000000123400ull;
-        px.running_title_fail = unread;
-        n = collect(0, &closed);
-        work();
-        expect(n == 1 && g_f[0].h.type == PT_OK, "late app: the OK had already been made");
-        expect(px.reboot_calls == 0u && px.stop_calls == 0u && px.disarm_calls == 0u, "late app: no disarm, no stop, no reset");
-        drop(0);
-        px.running_title_fail = 0;
-        expect(open_role(2, MCP_ROLE_CONTROL) == 0, "ctl2");
-        {
-            unsigned code = 0u;
-            expect(query(2, id, &code) == JOP_DONE_ERR && code == MCP_E_RUNNING_TITLE, "late app: the journal says done, RUNNING_TITLE");
-        }
-    }
     /* at HOME no force is needed */
     world(1);
     expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
@@ -1171,6 +1181,7 @@ int main(void)
     test_progress_five_minute_hash();
     test_progress_stalled_call_and_queued();
     test_reboot();
+    test_reboot_late_app();
     test_drop_during_begin();
     test_net_release_dropped();
     test_self_remove_cuts();

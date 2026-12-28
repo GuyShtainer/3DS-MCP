@@ -803,7 +803,7 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), o->floor, plat_now_ms());
     g_cmd.journal = &g_journal;
     g_cmd.auto_worker = 0; /* the fake runs the worker itself, between pumps */
-    g_cmd.mem_hold_ms = 0u; /* its tests ask STATUS right after the start; test_ops proves the hold */
+    g_cmd.mem_hold_ms = 0u; /* its tests ask STATUS right after the start; test_session proves the hold */
     g_cmd.test_job_secs = o->hash_s;
 #ifdef MCP_SELFTEST
     g_cmd.burst_take = px_burst_take;
