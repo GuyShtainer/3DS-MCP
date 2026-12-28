@@ -223,7 +223,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.SAVE_MISSING: ("A required save file is missing (named above); start the app once so it writes it, then ask again.", R_ONLY),
     Reason.SAVE_TOO_LARGE: ("The save copy is over the size or time allowed; lower save_copy_kib in the manifest, then ask again.", RF),
     Reason.SAVE_COPY_SHORT: ("The save copy is shorter than the save; copy it again.", F_ONLY),  # no raise site today
-    Reason.APP_RUNNING: ("The app is running; close it first, then ask again.", R_ONLY),
+    Reason.APP_RUNNING: ("An app is open, or may be: close it first, then ask again.", R_ONLY),
     Reason.NOT_KILL_SAFE: ("The app is not safe to close right now; wait until it is idle, then ask again.", R_ONLY),  # no raise site today
     Reason.NOT_SUSPENDED: ("The app is not suspended; suspend it, then ask again.", R_ONLY),  # no raise site today
     Reason.NOT_QUIET: ("The console is not quiet; wait until nothing runs on it, then ask again.", R_ONLY),  # no raise site today
