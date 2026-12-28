@@ -25,6 +25,7 @@ import anyio
 
 from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, using_console
+from threeds_mcp.server import presence
 from threeds_mcp.server.groupfiles import GroupBook
 from threeds_mcp.server.groupruns import GroupRuns
 from threeds_mcp.server.groupslots import GROUP_TOOL, FenceMismatch, action_budget_s, hold_gates, members_for
@@ -360,18 +361,29 @@ class Dispatcher:
             return ok("host and console clocks", host_utc=first.get("host_utc"), consoles=per)
         from threeds_mcp.unattended import switch  # noqa: PLC0415 - deferred, as in tools.py
 
-        lines = [self._status_line(cid) for cid in self.configured]
-        return ok(f"{len(self.configured)} consoles", consoles=lines, problems=self.problems, unattended=switch.status_fields())
+        seen: dict[str, presence.Presence] = {}
 
-    def _status_line(self, cid: str) -> dict[str, Any]:
+        async def look(cid: str) -> None:
+            slot = self.slots.get(cid)
+            routes = None if slot is None else slot.wiring.routes
+            host = consoles.host_of(cid) if slot is None else getattr(routes, "lan_host", None)
+            seen[cid] = await presence.look(host, routes)
+
+        async with anyio.create_task_group() as tasks:  # one ping each, side by side
+            for cid in self.configured:
+                tasks.start_soon(look, cid)
+        text = "; ".join(f"{cid}: {seen[cid].words()}{'' if cid in self.slots else ' (not enabled)'}" for cid in self.configured)
+        lines = [self._status_line(cid, seen[cid]) for cid in self.configured]
+        return ok(text, consoles=lines, problems=self.problems, unattended=switch.status_fields())
+
+    def _status_line(self, cid: str, seen: presence.Presence) -> dict[str, Any]:
         slot = self.slots.get(cid)
         if slot is None:
-            return {"id": cid, "enabled": False}
+            return {"id": cid, "enabled": False, **seen.fields()}
         latch = slot.gate.latch_reason()
         holder = slot.gate.lock.holder()
-        routes = slot.wiring.routes
         return {"id": cid, "enabled": True, "inert": slot.wiring.console.calibration.inert,
-                "link": "up" if routes is not None and routes.detection is not None else "down",
+                **seen.fields(),
                 "latched": latch is not None, "latch_reasons": 0 if latch is None else 1,
                 "lock": "free" if holder is None else f"held by pid {holder.pid}"}  # fmt: skip
 

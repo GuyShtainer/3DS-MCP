@@ -18,6 +18,7 @@ from threeds_mcp.config import ConfigError
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity
+from threeds_mcp.server.presence import Presence
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -60,7 +61,7 @@ class Stopwatches:
         return ok(f"{name}: {elapsed:.3f} s", name=name, elapsed_s=round(elapsed, 3), lap_s=round(lap, 3))
 
 
-StatusExtras = Callable[[], Mapping[str, Any]]
+StatusExtras = Callable[..., Mapping[str, Any]]  # takes the Presence when a ``presence`` asker is given too
 
 
 def build_small_tools(
@@ -70,18 +71,25 @@ def build_small_tools(
     tool_names: Callable[[], list[str]],
     status_extras: StatusExtras | None = None,
     tools_status: StatusExtras | None = None,
+    presence: Callable[[], Awaitable[Presence]] | None = None,
 ) -> list[ToolSpec]:
     """Return the specs of the small tools, bound to ``console`` and ``gate``.
 
     ``status_extras`` adds sections to ``n3ds_status`` (the wiring's manifests, files and link state); it must
     not touch the console and must not raise. ``tools_status`` (``Registry.tools_status``) is the ``tools`` section: the
-    tool group, where it came from, how many tools are shown and which are hidden (or why the server started narrow)."""
+    tool group, where it came from, how many tools are shown and which are hidden (or why the server started narrow).
+    ``presence`` pings the console: the reply's text and ``on_network`` / ``module`` / ``module_age_s`` come from it."""
     stopwatches = Stopwatches(console.clock.mono)
 
     async def n3ds_status() -> ToolResult:
-        """Server state: latch first, then fence, lock, guard, lease, last-seen Luma, flags, run. Sends no frame to the console (one ICMP echo to its address, no TCP, only when the cached route code is no_route)."""
+        """Is the console there, then the server's state: latch, fence, lock, guard, lease, last-seen Luma, flags, run.
+
+        Each call pings the console (ICMP only, at most about 2 s, no TCP, no frame to the module). "On the network" means only that the
+        ping was answered, never that the module works or is ready. What is known of the module is from earlier and carries its age.
+        """
         from threeds_mcp.unattended import switch  # noqa: PLC0415 - deferred: the keeper's modules load with their first use
 
+        seen = None if presence is None else await presence()
         guard = await console.guard.status()
         record = gate.peek_latch()
         guard_latch = gate.status_latch(guard)  # this console's own (R2-S1)
@@ -111,7 +119,9 @@ def build_small_tools(
         if tools_status is not None:
             data["tools"] = dict(tools_status())
         if status_extras is not None:
-            data.update(status_extras())
+            data.update(status_extras() if seen is None else status_extras(seen))
+        if seen is not None:
+            data.update(seen.fields())
         if guard.reachable:
             data["guard"]["mode"] = guard.mode
         if guard.unattended:
@@ -126,15 +136,17 @@ def build_small_tools(
         pinned = gate.pin()  # S4, R2-N8: the lock is held by an open group, a release or a wireless-off; "away" is the word for the last two
         if pinned is not None:
             data["pinned"] = pinned[1]
-        return ToolResult(ResultClass.OK, None, "server status", data, latch)
+        text = "server status" if seen is None else f"{gate.console_id}: {seen.words()}"
+        return ToolResult(ResultClass.OK, None, text, data, latch)
 
     async def n3ds_now() -> ToolResult:
-        """Host time and, when a good clock sample is young enough, the console's estimated time."""
+        """Host time and, when a good clock sample is young enough, the console's estimated time. The console is not asked."""
         wall = console.clock.wall()
         estimate = console.clock.console_time()
         console_part = (
             {"console_utc": None, "console_note": "no clock sample young enough"} if estimate is None else
-            {"console_utc": _iso(estimate.utc), "console_age_s": round(estimate.age_s, 1), "console_source": estimate.source}
+            {"console_utc": _iso(estimate.utc), "console_age_s": round(estimate.age_s, 1), "console_source": estimate.source,
+             "console_note": "estimated from an earlier clock sample; the console was not asked"}
         )  # fmt: skip
         return ok(f"host {_iso(wall)}", host_utc=_iso(wall), host_epoch=round(wall, 3), **console_part)
 

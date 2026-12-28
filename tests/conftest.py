@@ -2,7 +2,7 @@
 
 Autouse: HOME, XDG_CONFIG_HOME, XDG_STATE_HOME and the three THREEDS_MCP_* variables
 point into a per-test temp dir, and any connect/sendto/sendmsg to a non-loopback
-address fails the test.
+address fails the test. ``n3ds_status``'s ping is pointed at a program that does not exist, so no test pings.
 """
 
 from __future__ import annotations
@@ -98,6 +98,7 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("THREEDS_MCP_ALLOW_LOOPBACK", "1")  # tests aim at 127.0.0.1
     VIOLATIONS.clear()
     _install_fence(monkeypatch)
+    monkeypatch.setattr("threeds_mcp.link.lannet.PRESENCE_PING", str(root / "no-ping"))  # no test sends a ping
     yield root
     shutil.rmtree(root, ignore_errors=True)
     assert not VIOLATIONS, f"network fence violations: {VIOLATIONS}"

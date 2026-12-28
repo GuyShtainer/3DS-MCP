@@ -55,6 +55,7 @@ from threeds_mcp.files import SdFiles, build_file_tools
 from threeds_mcp.files.grants import GrantLog, build_grant_tools
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.link import lannet
+from threeds_mcp.server import presence
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
@@ -312,10 +313,16 @@ class Wiring:
         counted = max(0, counted - max(0, int(getattr(self.emu_binding, "outer_calls", 0) or 0)))  # the emulator tool's own outer call, while it writes its end line
         return counted + (1 if self.jobs.running() is not None else 0)  # a folder copy is a console call in flight
 
-    def status_extras(self) -> dict[str, Any]:
-        """Every section the lanes add to ``n3ds_status``; one failing section is reported, never raised."""
+    async def presence(self) -> presence.Presence:
+        """Ping this console now and read what is remembered of its module (``n3ds_status``)."""
+        return await presence.look(None if self.routes is None else self.routes.lan_host, self.routes)
+
+    def status_extras(self, seen: presence.Presence | None = None) -> dict[str, Any]:
+        """Every section the lanes add to ``n3ds_status``; one failing section is reported, never raised. ``seen`` is what
+        ``presence`` just found, so the ``route`` section says the same."""
         data: dict[str, Any] = {"link": self.link.describe()}
-        for extra in self.extras:
+        route = [] if self.routes is None else [lambda: {"route": self.routes.describe(seen)}]
+        for extra in [*route, *self.extras]:
             try:
                 data.update(extra())
             except Exception as exc:  # noqa: BLE001 - status must answer even when one section is broken
@@ -397,7 +404,6 @@ def build_wiring(
     wiring.routes = routes
     wiring.radio = build_radio_gate(routes, lambda: where)
     wiring.release = build_release_watch(routes, console_id, lambda: where)
-    wiring.extras.append(lambda: {"route": routes.describe()})
     # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
     manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
                                  elf_dirs=[where / "elf", default_recipes_dir().parent / "testapp"])  # fmt: skip

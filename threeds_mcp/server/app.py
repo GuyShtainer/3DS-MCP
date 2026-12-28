@@ -13,7 +13,7 @@ import secrets
 import string
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from threeds_mcp.recipes.sheettool import build_sheet_tool
 from threeds_mcp.recipes.soak import build_soak_tools
 from threeds_mcp.run.diff import build_diff_tools
 from threeds_mcp.run.tools import build_run_tools
+from threeds_mcp.server.presence import Presence
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
@@ -98,6 +99,7 @@ def assemble(
     extra_specs: Sequence[ToolSpec] = (),
     directory: Path | None = None,
     status_extras: StatusExtras | None = None,
+    presence: Callable[[], Awaitable[Presence]] | None = None,
     link: LinkWatch | None = None,
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
@@ -114,7 +116,7 @@ def assemble(
     gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory, link=link,
                 not_registered_hint=group_hint, console_id=console_id)  # fmt: skip
     registry = Registry(gate, console.calibration)
-    registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
+    registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status, presence))
     registry.add(*build_run_tools(console, gate.latch_reason, overrides_left=overrides_left,
                                   effects_left=effects_left, status_latch=gate.status_latch, net_stop=net_stop))
     registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
@@ -176,7 +178,7 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
     latch files, ledger and machine lock in its own folder (``<state>/consoles/<id>/``)."""
     folder = None if wiring.console_id == ONE_CONSOLE_ID else console_state_dir(wiring.console_id)
     registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs, directory=folder,
-                              status_extras=wiring.status_extras, link=wiring.link, overrides_left=wiring.overrides_left,
+                              status_extras=wiring.status_extras, presence=wiring.presence, link=wiring.link, overrides_left=wiring.overrides_left,
                               effects_left=wiring.effects_left, console_id=wiring.console_id, net_stop=wiring.net_stop)  # fmt: skip
     wiring.bind_gate(gate)
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused

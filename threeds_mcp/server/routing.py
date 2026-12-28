@@ -19,7 +19,7 @@ failure inside a call is that call's result; nothing here re-runs a call on the 
 Detection runs at server start (``refresh``), again after a link call found the connection lost (``mark_lost``), and again when a
 cached "no" is old (``redetect_due``: 10 s for an asleep or unreachable console, 30 s for a pairing problem): at the
 start of the next routed call, inside its body, before the tool reads its budget; never inside a settle window or a reply wait. ``describe`` is the ``route`` section of ``n3ds_status``: it reads what was cached
-and never connects.
+and never connects. Whether the console is there NOW is not the route table's to say: ``server/presence.py`` pings for that.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused, 
 if TYPE_CHECKING:  # link.client reaches screens.image, which this module is imported from: no runtime import at the top
     from threeds_mcp.link import client as link
     from threeds_mcp.link.detect import Detection
+    from threeds_mcp.server.presence import Presence
 
 Requested = Literal["auto", "link", "ftp", "stock"]
 ROUTES = ("auto", "link", "ftp", "stock")
@@ -251,6 +252,8 @@ class RouteTable:
         self._lost_why = ""
         self._status: frames.Status | None = None
         self._status_at = 0.0
+        self._heard_at: float | None = None  # when the module last answered anything
+        self._lost_since_heard = False  # the link was lost, or the console restarted, after that answer
         self.refreshes = 0
         self._lost_hooks: list[Callable[[], None]] = []
         self._status_hooks: list[Callable[[frames.Status], None]] = []
@@ -280,6 +283,9 @@ class RouteTable:
         found = self._detector()
         self.refreshes += 1
         self._detection, self._stale, self._lost_why = found, False, ""
+        self._lost_since_heard = False  # a new look replaces what the loss left open
+        if found.route == "link" or found.hello is not None:
+            self._heard_at = found.at
         if found.status is not None:
             self.note_status(found.status)
         return found
@@ -288,6 +294,7 @@ class RouteTable:
         """A link call found the connection lost (or the console rebooted): detect again before the next call."""
         self._stale = True
         self._lost_why = why
+        self._lost_since_heard = True
         self._arm_check_due = True
         for hook in self._lost_hooks:
             hook()
@@ -309,6 +316,7 @@ class RouteTable:
         """Remember the newest STATUS any link call read, for ``describe``."""
         if status is not None:
             self._status, self._status_at = status, self._now()
+            self._heard_at, self._lost_since_heard = self._status_at, False
             if self._arm_check_due:
                 self._arm_check_due = False
                 self.arm_notice = arm_notice(status)  # PLAN 4.4: the link ended by itself (low memory) and left a service on
@@ -317,6 +325,31 @@ class RouteTable:
                 self.arm_notice, self._notice_unshown = None, False  # it was stopped (by hand, or by the Mac's own DISARM)
             for hook in self._status_hooks:
                 hook(status)
+
+    @property
+    def lan_host(self) -> str | None:
+        """The console's address, for the status ping only: never put in a reply."""
+        return self._lan_host
+
+    def module_memory(self, on_network: bool | None) -> tuple[str, float | None, float | None]:
+        """What is remembered of the module: ``(module, seconds since it last answered, seconds since it was looked for)``, ``module`` as
+        in ``presence.Presence``. ``on_network`` False (no ping answer now): an old answer or code is ``not_looked``, never present."""
+        from threeds_mcp.server import presence  # noqa: PLC0415 - presence imports the link package
+
+        found, heard, now = self._detection, self._heard_at, self._now()
+        age = None if heard is None else now - heard
+        looked = None if found is None else now - found.at
+        if self._lost_since_heard:
+            module = presence.NOT_LOOKED
+        elif found is None or found.route == "link" or (heard is not None and heard > found.at):
+            module = presence.NOT_LOOKED if heard is None else presence.ANSWERED
+        elif found.code == "no_route" and on_network:
+            module = "local_network_blocked"  # the console answers ping and this process gets no route (plan 3.2)
+        else:
+            module = presence.NO_ANSWER if found.code in ("unreachable", "no_route", "lost") else found.code
+        if on_network is False and module != presence.NO_ANSWER:
+            module = presence.NOT_LOOKED
+        return module, age, looked
 
     def forget_recent(self) -> None:
         """What the console holds is no longer known (a ``DISARM`` not proven by the STATUS after it): make the remembered STATUS
@@ -403,8 +436,20 @@ class RouteTable:
 
         return install.set_for_number(self._build_dir, status.build) or "not known"
 
-    def describe(self) -> dict[str, Any]:
-        """The ``route`` section of ``n3ds_status``. Never connects (the one exception: a cached ``no_route`` asks ``lan_check``, one ICMP echo cached for 60 s, no TCP); no address, key or code appears in it."""
+    def describe(self, presence: Presence | None = None) -> dict[str, Any]:
+        """The ``route`` section of ``n3ds_status``. ``presence`` is what was just asked: its ping answer replaces ``lan_check``, and
+        with no answer everything here is marked as old. Without it, a cached ``no_route`` asks ``lan_check`` (one ICMP echo cached for
+        60 s). Never connects; no address, key or code appears in it."""
+        data = self._describe(presence)
+        if presence is None:
+            return data
+        data.update(presence.fields())
+        if presence.on_network is False and self._detection is not None:
+            data["last_current"], data["current"] = data["current"], "unknown"
+            data["old"] = "no ping answer now: the rest of this section is from an earlier look, not the console's state now"
+        return data
+
+    def _describe(self, presence: Presence | None) -> dict[str, Any]:
         found = self._detection
         data: dict[str, Any] = {"current": "unknown" if found is None else found.route, "detections": self.refreshes,
                                 "redetect_due": self.redetect_due(), "lost_why": self._lost_why}  # fmt: skip
@@ -413,7 +458,13 @@ class RouteTable:
             self._describe_ftp(data)
             return data
         code, note = found.code, found.note
-        if code == "no_route" and self._lan_host is not None and self._lan_check is not None and self._lan_check(self._lan_host):
+        blocked = False
+        if code == "no_route" and self._lan_host is not None:
+            if presence is not None:
+                blocked = presence.on_network is True
+            elif self._lan_check is not None:
+                blocked = bool(self._lan_check(self._lan_host))
+        if blocked:
             from threeds_mcp.link.detect import FIXES  # noqa: PLC0415
 
             code = "local_network_blocked"
