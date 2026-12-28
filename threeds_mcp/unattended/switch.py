@@ -4,7 +4,7 @@
 Who asks, may they, ``controlcmd.on`` or ``off`` as they are, then keep who switched. The order of the refusals of
 ``on`` and ``off`` exists there and only there. Three small files in the state folder, all 0600:
 ``switch-agents.json`` (the setting) and ``switch-last.json`` (the last switch and the last refused click), both
-replaced whole, and ``switch.lock``.
+replaced whole, and ``switch.lock``. A fourth, ``switch-last.lock``, only keeps two writers of ``switch-last.json`` apart.
 
 A person's ``off`` never waits for that lock and is never refused because of it. So that a running ``on`` hears of it,
 every person's ``off`` also replaces ``switch-off.json``, which ``on`` compares with what it read before it began.
@@ -32,6 +32,8 @@ AGENTS_FILE = "switch-agents.json"
 LAST_FILE = "switch-last.json"
 OFF_FILE = "switch-off.json"
 SWITCH_LOCK = "switch.lock"  # held for the whole of one switch, but never waited for by a person's `off`
+KEEP_LOCK = "switch-last.lock"  # held only while LAST_FILE is read and written again
+KEEP_TAKE_S = 0.5
 PERSON_OFF_TAKE_S = 0.1  # enough to get past another's look at the lock
 MAX_BYTES = 4096
 MAX_KEPT_LINES = 6  # of a refused click
@@ -174,7 +176,24 @@ def keep_refused(on: bool, line: str) -> None:
 def _keep(on: bool, caller: Caller, folder: str, changed: bool, code: int, lines: tuple[str, ...],
           began: float) -> None:  # fmt: skip
     """Keep who switched when the state changed, and a menu's refused click; any switch clears a refusal that is older
-    than its own start at ``began``."""
+    than its own start at ``began``.
+
+    ``KEEP_LOCK`` keeps two writers apart: a person's `off` runs beside an `on`. When it cannot be taken the click is
+    written anyway."""
+    fd = None
+    with contextlib.suppress(OSError):
+        state_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = windowlock.take(state_dir() / KEEP_LOCK, KEEP_TAKE_S)
+    try:
+        _write_last(on, caller, folder, changed, code, lines, began)
+    finally:
+        if fd is not None:
+            windowlock.release(fd)
+
+
+def _write_last(on: bool, caller: Caller, folder: str, changed: bool, code: int, lines: tuple[str, ...],
+                began: float) -> None:  # fmt: skip
+    """Read ``LAST_FILE`` and replace it with what this click adds."""
     before = last_switch()
     newer = before["refused"] if before["refused"] and before["refused"]["at"] > began else None
     value: dict[str, Any] = {"last": before["last"], "refused": newer}
