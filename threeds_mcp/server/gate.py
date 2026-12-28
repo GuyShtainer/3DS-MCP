@@ -499,7 +499,7 @@ class GateSession:
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
                 raise Refused(Reason.GUARD_NOT_BOUND, f"click \"Allow 2 hours\" in the guard app, or press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
-        self._gate._after_new_hello()  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
+        self._gate._after_new_hello(status.unattended)  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
         self.unattended = status.unattended
         if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
             return status
@@ -1186,16 +1186,19 @@ class Gate:
         if self.forget_status is not None:  # the other session may have switched input off: a press reads STATUS before it skips the ARM
             self.forget_status()
 
-    def _after_new_hello(self) -> None:
+    def _after_new_hello(self, unattended: bool) -> None:
         """Run with the status bound, before the call's one-way check. A hello since this gate last looked means the guard took
         this server anew: a keeper came back, so a person may have been at the window (and pressed HOME): what this server saw
-        on the console no longer counts. A guard without a count (a stand-in) counts as 0."""
+        on the console no longer counts. Under a keeper that is also a menu settled as closed while a person watched: the next
+        press asks the console (``_prove_menu``). A guard without a count (a stand-in) counts as 0."""
         count = getattr(self.console.guard, "hello_count", 0)
         if count == self._hello_count:
             return
         self._hello_count = count
         if self.oneway is not None:
             self.oneway.forget()
+        if unattended and self.console.context.menu().state == "closed":
+            self.console.context.defer("a keeper took this server anew: what a person saw of the menu no longer counts")
 
     async def _guarded(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.

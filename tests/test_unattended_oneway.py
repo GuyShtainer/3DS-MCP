@@ -33,7 +33,7 @@ from threeds_mcp.script import Step
 from threeds_mcp.server import gate as gate_module
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher
-from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, ServerIdentity
+from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, MenuProof, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.together import together_spec
@@ -84,6 +84,9 @@ class FakeConsole:
 
     async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome:
         return ArmOutcome("none")
+
+    async def prove_menu_closed(self, session: GateSession) -> MenuProof:
+        return MenuProof("closed")
 
     async def look(self, session: GateSession, wants_picture):
         self.looks += 1

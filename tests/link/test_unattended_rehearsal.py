@@ -149,6 +149,18 @@ async def test_one_press_in_the_listed_app(session):
     assert set(s.pressed()) == {build_packet(["RIGHT"])}
 
 
+async def test_a_menu_settled_before_the_keeper_came_is_asked_again(session, monkeypatch):
+    """A person at the window settled the menu as closed; it was opened by hand since (ARM answers state 3, code -10)."""
+    s = session("--running-title", LISTED)
+    s.wiring.console.context.settle_menu("guard")
+    real_decode = frames.decode_arm_reply
+    monkeypatch.setattr(frames, "decode_arm_reply", lambda body: ((3, -10), *real_decode(body)[1:]))
+    await s.picture()
+    text = await s.text("n3ds_press", buttons=["RIGHT"])
+    assert word(text) == "REFUSED menu_unproven", text
+    assert s.pressed() == []
+
+
 async def test_after_a_release_one_more_press_owes_a_picture(session):
     """Input the link itself switched on: a release switches it off, so the next press arms again and owes a picture."""
     s = session("--running-title", LISTED, hand=False)
