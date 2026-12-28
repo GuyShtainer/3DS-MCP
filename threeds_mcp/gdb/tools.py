@@ -25,6 +25,7 @@ from threeds_mcp.gdb.policy import normalise
 from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
 from threeds_mcp.gdb.proof import G_FRAME_GAP_S, RESUME_PROOF_LIMIT_S, frame_frozen_reason
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.server import presence
 from threeds_mcp.server.deadlines import ToolBudget, read_budget
 from threeds_mcp.server.facade import ClockSample, Console, Manifest
 from threeds_mcp.server.gate import GateSession
@@ -470,7 +471,10 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
     # ---- the catch tools (KIT-PLAN K1-B) ----------------------------------------------------------------------------
     def log_body(live: Any, kind: str, tail: int, since: int) -> tuple[str, list[str]]:
         rows = live.log.lines(kind, tail, since)
-        head = [live.status_line()]
+        line = live.status_line()
+        if live.ended is None:  # the state is what was last heard, not a question asked now
+            line += f"; last heard from the console {presence.age_words(live.heard_age_s())} ago"
+        head = [line]
         summary = live.last_summary
         if summary:
             head.append(f"last stop: {summary.get('kind')} signal {summary.get('signal')} thread {summary.get('thread')} pc {summary.get('pc', 0):#x}")

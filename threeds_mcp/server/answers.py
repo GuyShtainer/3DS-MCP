@@ -58,7 +58,7 @@ class ReaskBook:
         """A refusal text when ``key`` may not be asked now, else None. A refusal sends no prompt."""
         if self._counts.get(key, 0) >= self._cap:
             return (
-                f"asked {self._cap} times with no answer in the guard window: not asking again until the manifest "
+                f"asked {self._cap} times with no answer at the guard: not asking again until the manifest "
                 "changes or the server restarts"
             )
         last = self._last.get(key)

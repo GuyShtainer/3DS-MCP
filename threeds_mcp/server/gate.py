@@ -497,7 +497,7 @@ class GateSession:
                     if why is None and not status.reachable:
                         raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
-                raise Refused(Reason.GUARD_NOT_BOUND, f"click \"Allow\" in the guard app, or press b in the guard window (code {ident.code}); with two or more waiting it lists them")
+                raise Refused(Reason.GUARD_NOT_BOUND, f"click \"Allow 2 hours\" in the guard app, or press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
         self._gate._after_new_hello()  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
         self.unattended = status.unattended

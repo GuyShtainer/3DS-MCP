@@ -109,7 +109,7 @@ def test_a_non_3dsx_input_is_bad_argument_and_the_placeholder_passes():
 
 def test_the_guard_strings_are_exact():
     assert run_plan(NEEDS_F + THREEDSX, "mini", inputs=None).steps[-1].guard_question == \
-        "n3ds_3dsx_run asks you to approve in the guard window if the scan finds a reach beyond an ordinary app"
+        "n3ds_3dsx_run asks you to approve at the guard if the scan finds a reach beyond an ordinary app"
     assert run_plan(NEEDS + RESET, "mini").steps[-1].guard_question == \
         "n3ds_reset_to may ask you to confirm an install (when its profile names a cia)"
 

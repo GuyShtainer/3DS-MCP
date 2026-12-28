@@ -196,7 +196,8 @@ typedef struct CmdCtx {
      * read by cmd_status (mcp_net): both under plat_lock. The rest is the worker's bookkeeping for when to read again. */
     uint64_t sd_free;
     uint32_t sd_read_ms;   /* plat_now_ms() of the last reading */
-    /* The stored free memory (cmd_mem_tick, STATUS), by PLAT_REGION_*; mcp_net only. mem_have: bit i set once read. */
+    /* The stored free memory (cmd_mem_tick, STATUS), by PLAT_REGION_*; written by mcp_net, read by the menu
+     * page too (cmd_mem_shown). mem_have: bit i set once read. */
     uint64_t mem_free[3];
     uint32_t mem_ms[3];
     uint8_t mem_have;

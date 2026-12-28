@@ -174,7 +174,7 @@ async def test_not_bound_names_the_step_and_puts_the_code_in_guard_code_not_the_
     reg, _ = make(tmp_path)
     guard = Scripted(ConfirmResult(False, "not the bound client: answer the bind prompt in the guard window"))
     out = await reg.accept("myapp", Session(guard))
-    assert "bind this server in the guard window first (n3ds_status shows its code)" in out.reason
+    assert "let this server in at the guard first (n3ds_status shows its code)" in out.reason
     assert "ZX81-QQ" not in out.reason and out.guard_code == "ZX81-QQ"
     assert reg.describe()["manifests"][0]["declined"] is False
 

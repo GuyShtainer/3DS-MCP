@@ -25,7 +25,7 @@ from threeds_mcp.install.link_install import MODES, LinkTitles, TitleListing, de
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
-from threeds_mcp.link.detect import CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
+from threeds_mcp.link.detect import CAP_APP_LAUNCH, CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
 from threeds_mcp.link.frames import TITLE_SCAN_MAX, TitleEntry
 from threeds_mcp.screens.consent import guard_error
 from threeds_mcp.server.deadlines import ToolBudget
@@ -46,6 +46,8 @@ ROUTE = "link"  # the install confirm's route (Phase 2 AMENDMENT-1): the link as
 APP_OPEN_TEXT = "an app is open on the console: close it first, then ask again"
 APP_UNREPORTED_TEXT = ("the console does not say whether an app is open: close any app first, look at the screens with n3ds_screenshot, "
                        "then ask again with apps_closed=true (in a recipe: apps_closed = true on the install step)")
+APP_UNREAD = -1  # a build that does report the open app gave no reading: not the same as a build that never reports it
+APP_UNREAD_TEXT = "the console could not read whether an app is open: close any app, wait a few seconds, then ask again"
 ADOPT_STEP = "delete the old copy once at the console"
 INCOMPLETE_NOTE = (f"the list can be incomplete: the console's AM scan stops at {TITLE_SCAN_MAX} SD titles, and this list "
                    "holds that many")
@@ -87,8 +89,11 @@ def delete_budget(_args: Mapping[str, Any]) -> ToolBudget:
 
 
 def app_problem(running_title: int | None, apps_closed: bool) -> str | None:
-    """Why an install must not go on, from STATUS ``running_title`` (0: no app, None: not reported); None: go on. The running
-    title's id is never put in the text (privacy). ``apps_closed`` speaks only for a console that does not report it."""
+    """Why an install must not go on, from STATUS ``running_title`` (0: no app, None: this build never reports it, ``APP_UNREAD``: it
+    does, but has no reading); None: go on. The running title's id is never put in the text (privacy). ``apps_closed`` speaks only
+    for a build that never reports it."""
+    if running_title == APP_UNREAD:
+        return APP_UNREAD_TEXT
     if running_title:
         return APP_OPEN_TEXT
     if running_title is None and not apps_closed:
@@ -97,8 +102,13 @@ def app_problem(running_title: int | None, apps_closed: bool) -> str | None:
 
 
 def _read_running(lk: link.Link) -> link.Settled:
-    """A fresh STATUS; OK carries the running title in ``value`` (None: not reported)."""
-    return lk.read_only(frames.ROLE_CONTROL, lambda client: client.status_info().running_title)
+    """A fresh STATUS; OK carries the running title in ``value`` (None: this build never reports it, ``APP_UNREAD``: no reading)."""
+    def read(client: link.LinkClient) -> int | None:
+        title = client.status_info().running_title
+        reports = client.hello is not None and bool(client.hello.caps >> CAP_APP_LAUNCH & 1)
+        return APP_UNREAD if title is None and reports else title
+
+    return lk.read_only(frames.ROLE_CONTROL, read)
 
 
 def parse_title_id(text: str) -> int | None:

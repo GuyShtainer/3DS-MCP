@@ -559,9 +559,9 @@ def test_guard_questions():
         return run_plan(text, "mini", flags=flags).main_steps[-1].guard_question
 
     assert asked('do = "context"\nname = "test_app"') == ""  # gdb_attach on
-    assert "confirm in the guard window" in asked('do = "context"\nname = "test_app"', flags=flags_of("probe_files", "vrun_titles"))
-    assert "confirm in the guard window" in asked('do = "context"\nname = "home"')
-    assert "guard window" in asked('do = "home"')
+    assert "confirm at the guard" in asked('do = "context"\nname = "test_app"', flags=flags_of("probe_files", "vrun_titles"))
+    assert "confirm at the guard" in asked('do = "context"\nname = "home"')
+    assert "at the guard" in asked('do = "home"')
     assert asked('do = "press"\nbuttons = ["A"]') == ""
     assert asked('do = "ask_human"\nsay = "Is the cable in?"') == "asks you: Is the cable in?"
 
@@ -939,7 +939,7 @@ def test_home_back_asks_what_home_asks():
     got = run_plan(MINI + '[[step]]\ndo = "home_back"\naway_s = 5\n', "mini")
     step = got.main_steps[-1]
     assert dict(step.calls[0].args) == {"app": "testapp", "away_s": 5}
-    assert step.guard_question == "n3ds_home_and_back asks you to confirm in the guard window (the home context)"
+    assert step.guard_question == "n3ds_home_and_back asks you to confirm at the guard (the home context)"
 
 
 def test_the_ranges_the_step_table_copies_are_the_tools_own():

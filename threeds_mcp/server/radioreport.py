@@ -37,7 +37,7 @@ NO_RETURN_WORDS = (
     "open, close it: the link waits for the menu to close. 3. The console may not have rejoined its network. 4. If the MCP page "
     "says low memory, close the open applet and press A."
 )
-CLEAR_LATCH = "clear the latch in the guard window once the console answers"
+CLEAR_LATCH = "clear the latch at the guard once the console answers"
 CUT_BY_REBOOT_WORDS = ("the console restarted during the off time (by hand, or a crash); the radio is on again; what "
                        "was armed is off; the stream stopped")
 NOT_RECEIVED_WORDS = "the console did not act"

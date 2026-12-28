@@ -52,7 +52,6 @@ GIVE_LEASE = 'click "Allow 2 hours" in the guard app, or press g in the guard wi
 
 def allow_client(front: str) -> str:
     """The refusal to a client the guard does not have bound."""
-    app = 'click "Allow" in the guard app'
-    keys = "press b in the guard window and pick this server's code"
-    how = app if front == APP else keys if front == WINDOW else f"{app}, or {keys}"
-    return f"{how} (n3ds_status shows it)"
+    app = 'click "Allow 2 hours" in the guard app'
+    keys = "press b in the guard window and pick this server's code (n3ds_status shows it)"
+    return app if front == APP else keys if front == WINDOW else f"{app}, or {keys}"

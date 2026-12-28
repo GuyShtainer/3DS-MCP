@@ -19,13 +19,13 @@ index ca7dd45..7d282d6 100644
  
  static s32 menuRefCount = 0;
 +
-+// Rosalina-MCP: menus being shown. menuEnter sets menuRefCount back to 0 when it gets no framebuffer cache, and menuShow runs anyway.
++// Rosalina-MCP: menus being shown. menuEnter sets menuRefCount back to 0 when it gets no framebuffer cache; menuShow runs anyway, then menuLeave makes it -1.
 +static volatile u32 menuShownCount = 0;
 +
 +// Rosalina-MCP: true while the menu is shown or holds its framebuffer cache (PLAN section 2.4)
 +bool menuIsOpen(void)
 +{
-+    return menuRefCount != 0 || menuShownCount != 0;
++    return menuRefCount > 0 || menuShownCount != 0;
 +}
 +
  void menuEnter(void)

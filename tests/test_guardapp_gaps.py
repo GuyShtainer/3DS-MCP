@@ -207,7 +207,7 @@ def test_each_guard_is_told_apart_and_gets_its_own_words(live):
     live.engine.front = words.APP
     assert current_front() == words.APP
     refusal = live.engine._refuse("play", 1)  # noqa: SLF001
-    assert 'click "Allow" in the guard app' in refusal and "press b" not in refusal
+    assert 'click "Allow 2 hours" in the guard app' in refusal and "press b" not in refusal
 
 
 def test_no_guard_and_a_keeper_name_both():

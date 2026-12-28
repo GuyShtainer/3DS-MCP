@@ -269,12 +269,12 @@ async def run_echo(
     # ---- preconditions: nothing is sent before they all hold
     reason = latched()
     if reason is not None:
-        return refused("latched", f"the server is latched ({reason}); clear it at the guard window first")
+        return refused("latched", f"the server is latched ({reason}); clear it at the guard first")
     status = await guard.status()
     if not status.reachable:
         return refused("guard_absent", "the guard is not running")
     if not status.bound:
-        return refused("not_bound", "this run is not bound in the guard window")
+        return refused("not_bound", "this run is not let in at the guard")
     arm = input_state()
     if arm is None:
         return refused("input_unreadable", "STATUS byte 110 (who started input) cannot be read")

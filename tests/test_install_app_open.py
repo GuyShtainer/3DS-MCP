@@ -3,6 +3,8 @@ right before the first byte, on the rig of ``test_unattended_installs.py`` (``fa
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from tests.link.test_routing import anyio_backend  # noqa: F401 - fixture
@@ -72,3 +74,18 @@ async def test_after_a_disarm_the_late_refusal_is_failed_and_says_what_was_stopp
     t = make()
     text = await t.install(t.build())
     assert text.startswith("FAILED") and "app_running" in text.splitlines()[0] and "DISARM" in text and sent.calls == [], text
+
+
+def test_a_reading_that_failed_is_not_a_build_that_never_reports() -> None:
+    """As-built review M2: ``apps_closed`` speaks only for a build that never reports the open app."""
+    assert link_tools.app_problem(link_tools.APP_UNREAD, True) == link_tools.APP_UNREAD_TEXT
+    assert link_tools.app_problem(link_tools.APP_UNREAD, False) == link_tools.APP_UNREAD_TEXT
+    assert link_tools.app_problem(None, True) is None and link_tools.app_problem(0, False) is None
+
+
+@pytest.mark.parametrize(("caps", "title", "seen"), [
+    (1 << link_tools.CAP_APP_LAUNCH, None, link_tools.APP_UNREAD), (0, None, None), (1 << link_tools.CAP_APP_LAUNCH, 0, 0),
+    (1 << link_tools.CAP_APP_LAUNCH, RUNNING, RUNNING)])
+def test_the_console_s_launch_bit_tells_an_unread_title_from_an_unreported_one(caps, title, seen) -> None:
+    client = SimpleNamespace(hello=SimpleNamespace(caps=caps), status_info=lambda: SimpleNamespace(running_title=title))
+    assert link_tools._read_running(SimpleNamespace(read_only=lambda _role, read: read(client))) == seen

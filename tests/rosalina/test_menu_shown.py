@@ -11,7 +11,8 @@ PATCH = Path(__file__).resolve().parents[2] / "rosalina-mcp" / "patches" / "P11-
 def test_a_shown_menu_counts_as_open_from_before_its_first_key_to_after_its_last() -> None:
     lines = PATCH.read_text(encoding="utf-8").split("\n")
     added = [line[1:].strip() for line in lines if line.startswith("+") and not line.startswith("+++")]
-    assert "return menuRefCount != 0 || menuShownCount != 0;" in added
+    # after a failed cache menuLeave takes the count to -1 for good: "!= 0" would call the menu open until the next restart
+    assert "return menuRefCount > 0 || menuShownCount != 0;" in added
     up = next(i for i, line in enumerate(lines) if line.startswith("+") and "menuShownCount++;" in line)
     down = next(i for i, line in enumerate(lines) if line.startswith("+") and "menuShownCount--;" in line)
     # up: inside menuShow before the first lock and draw; down: right after the key loop, at the function's end

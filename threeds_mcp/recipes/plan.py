@@ -595,13 +595,13 @@ def _list_path(ctx: _Context, step: Step, path: str) -> str:
 def _guard_question(ctx: _Context, step: Step) -> str:
     """What the step may ask at the guard (PLAN 4.6.2)."""
     if step.do == "context" and (step.params["name"] in ("home", "fbi_main_0") or not ctx.flags("gdb_attach")):
-        return f"n3ds_context {step.params['name']} asks you to confirm in the guard window"
+        return f"n3ds_context {step.params['name']} asks you to confirm at the guard"
     if step.do in ("home", "home_back"):
-        return f"{STEP_TYPES[step.do].tools[0]} asks you to confirm in the guard window (the home context)"
+        return f"{STEP_TYPES[step.do].tools[0]} asks you to confirm at the guard (the home context)"
     if step.do == "ask_human":
         return "asks you: " + step.params["say"]
     if step.do == "threedsx":
-        return "n3ds_3dsx_run asks you to approve in the guard window if the scan finds a reach beyond an ordinary app"
+        return "n3ds_3dsx_run asks you to approve at the guard if the scan finds a reach beyond an ordinary app"
     if step.do == "reset":
         return "n3ds_reset_to may ask you to confirm an install (when its profile names a cia)"
     return ""

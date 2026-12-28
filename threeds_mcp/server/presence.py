@@ -83,7 +83,14 @@ class Presence:
             return f"module answered {last} ago"
         if self.module == NOT_LOOKED:
             return "module not looked at yet" if last is None else f"module not looked at since it answered {last} ago"
-        text = f"module did not answer when looked at{looked}" if self.module == NO_ANSWER else f"module said {self.module}{looked}"
+        if self.module == "no_host":  # nobody was asked, so there is no age either
+            return "module not asked: no console address is set"
+        if self.module == NO_ANSWER:
+            text = f"module did not answer when looked at{looked}"
+        elif self.module == "protocol":
+            text = f"something that is not the module answered{looked}"
+        else:
+            text = f"module said {self.module}{looked}"
         return text if last is None else f"{text} (last answered {last} ago)"
 
 

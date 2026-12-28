@@ -36,7 +36,7 @@ def build_manifest_tools(registry: ManifestRegistry) -> list[ToolSpec]:
             n3ds_manifest_accept,
             Kind.CONSOLE,
             "Ask the user to accept a manifest that is new or whose safety-relevant fields changed. "
-            "The question appears in the guard window; only an explicit yes counts.",
+            "The question appears at the guard; only an explicit yes counts.",
             budget=ACCEPT_BUDGET,
             reasons=frozenset({Reason.NEEDS_HUMAN}),
         )

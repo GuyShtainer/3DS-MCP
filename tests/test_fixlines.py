@@ -292,7 +292,7 @@ def test_unknown_gets_its_own_line_for_the_ask_again_reasons():
     """M1/m4: on UNKNOWN the send may have landed, so no 'ask again'; R and F keep their lines."""
     for reason in (Reason.DEADLINE, Reason.CANCELLED, Reason.INTERNAL, Reason.PLAY_FAILED, Reason.CONTEXT_UNKNOWN):
         text = shown(reason, ResultClass.UNKNOWN)
-        assert "latched" in text and "human" in text and "Guy" not in text and "clears the latch in the guard window" in text, reason
+        assert "latched" in text and "human" in text and "Guy" not in text and "clears the latch at the guard" in text, reason
         assert "ask again" not in text and "try again" not in text, reason
     assert shown(Reason.CONTEXT_UNKNOWN, ResultClass.UNKNOWN).endswith("then call n3ds_context.")
     assert "find out what landed before repeating" in shown(Reason.INTERNAL, ResultClass.UNKNOWN)
@@ -335,7 +335,7 @@ def test_flag_off_does_not_send_the_ai_back_to_the_tool_that_refused():
 
 def test_sound_none_received_unknown_never_says_ask_again():
     text = shown(Reason.SOUND_NONE_RECEIVED, ResultClass.UNKNOWN)
-    assert "ask again" not in text and "latch" in text and "guard window" in text
+    assert "ask again" not in text and "latch" in text and "at the guard" in text
 
 
 @pytest.mark.parametrize("reason", [Reason.ARCHIVE_UNSURE, Reason.RESTORE_PARTIAL])

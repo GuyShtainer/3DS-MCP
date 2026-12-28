@@ -316,3 +316,11 @@ async def test_context_has_an_age_and_is_last_known_for_a_silent_console(isolate
     else:
         assert (data["context"]["name"], data["context"]["last_name"]) == ("unknown", "app:0MCPTEST")
         assert data["context"]["note"].endswith("ago; the console gives no answer now")
+
+
+@pytest.mark.parametrize(("code", "words"), [
+    ("protocol", "something that is not the module answered 3 s ago"), ("no_host", "module not asked: no console address is set"),
+    ("bad_key", "module said bad_key 3 s ago")])
+def test_only_what_the_module_said_is_called_its_words(code, words) -> None:
+    """As-built review m5: with ``protocol`` something else answered, with ``no_host`` nobody was asked."""
+    assert presence.Presence(lannet.Reach(True), code, None, 3.0).words() == f"on the network now, {words}"
