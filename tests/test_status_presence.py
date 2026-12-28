@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,13 +13,14 @@ import pytest
 from tests.test_mc1a_consoles import make_console
 from tests.test_mc1b1_dispatch import dispatcher, spec_of
 from threeds_mcp.config import ConsoleConfig, state_dir, write_console_config
+from threeds_mcp.gdb.catch import CatchSession
 from threeds_mcp.link import lannet
 from threeds_mcp.link.detect import Detection
 from threeds_mcp.server import app, presence
 from threeds_mcp.server.gate import ServerIdentity
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.server.spec import Kind
-from threeds_mcp.server.wiring import build_wiring
+from threeds_mcp.server.wiring import _catch_status, build_wiring
 
 pytestmark = pytest.mark.anyio
 
@@ -277,3 +279,19 @@ def test_not_asked_sends_nothing(monkeypatch, host, platform):
     calls = _fake_run(monkeypatch, 0)
     got = lannet.reach(host, platform=platform)
     assert got.on_network is None and got.why and not calls
+
+
+# ------------------------------------------------------------------------------------------------ a catch session kept
+@pytest.mark.parametrize("state", ["running", "stopped"])
+async def test_catch_line_of_a_silent_console_is_last_known_with_its_age(isolated_env, state):
+    clock = Ticker()
+    session = CatchSession.__new__(CatchSession)
+    session.name, session.kind, session.ended, session.state = "0MCPTEST", "fault", None, state
+    session._clock, session.started, session.heard = clock, clock.t - 3000, clock.t - 2400
+    wiring, _registry = wire(HOST)
+    wiring.seen_extras[:] = [lambda seen: _catch_status(SimpleNamespace(catch_session=session), SimpleNamespace(describe=lambda: None), seen)]
+    now = wiring.status_extras(presence.Presence(lannet.Reach(True)))["catch"]
+    assert "last known" not in now
+    off = wiring.status_extras(presence.Presence(lannet.Reach(False)))["catch"]
+    assert off.startswith(f"catch: 0MCPTEST last known {'running' if state == 'running' else 'STOPPED on fault'} since ")
+    assert off.endswith(", last heard 40 min ago; the console gives no answer now")

@@ -146,6 +146,7 @@ class Wiring:
     routes: RouteTable | None = None  # the route table (PLAN 9.2); ``refresh`` it once at server start
     specs: list[ToolSpec] = field(default_factory=list)
     extras: list[Callable[[], Mapping[str, Any]]] = field(default_factory=list)
+    seen_extras: list[Callable[[presence.Presence | None], Mapping[str, Any]]] = field(default_factory=list)  # sections that depend on the ping
     _gates: list[Any] = field(default_factory=list)
     jobs: TreeJobs = field(default_factory=TreeJobs)  # the folder copies of this server
     # The services behind the specs, for a caller that is not the gate (the Phase 3 sitting script, tools/phase3_rig.py). All None
@@ -322,7 +323,8 @@ class Wiring:
         ``presence`` just found, so the ``route`` section says the same."""
         data: dict[str, Any] = {"link": self.link.describe()}
         route = [] if self.routes is None else [lambda: {"route": self.routes.describe(seen)}]
-        for extra in [*route, *self.extras]:
+        aged = [lambda add=add: add(seen) for add in self.seen_extras]
+        for extra in [*route, *aged, *self.extras]:
             try:
                 data.update(extra())
             except Exception as exc:  # noqa: BLE001 - status must answer even when one section is broken
@@ -331,12 +333,17 @@ class Wiring:
         return data
 
 
-def _catch_status(client: GdbClient, arming: Any) -> dict[str, Any]:
-    """``n3ds_status``'s catch section: the session's line (running since / STOPPED on / ended) and a debugger the link left on."""
+def _catch_status(client: GdbClient, arming: Any, seen: presence.Presence | None = None) -> dict[str, Any]:
+    """``n3ds_status``'s catch section: the session's line (running since / STOPPED on / ended) and a debugger the link left on.
+    A console that gives no answer now (``seen``) makes a live session's line last known, with the age of what was last heard."""
     session = client.catch_session
     data: dict[str, Any] = {}
     if session is not None:
-        data["catch"] = session.status_line()
+        line = session.status_line()
+        if seen is not None and seen.on_network is False and session.ended is None:
+            line = (f"catch: {session.name} last known {line.removeprefix(f'catch: {session.name} ')}, last heard "
+                    f"{presence.age_words(session.heard_age_s())} ago; the console gives no answer now")
+        data["catch"] = line
     note = arming.describe()
     if note is not None:
         data["catch_arming"] = note
@@ -492,7 +499,7 @@ def build_wiring(
     arming = LaunchArming(client, link_hooks)  # R1.11: built once; every launcher and every DISARM goes through it
     wiring.arming, wiring.runner = arming, runner
     wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
-    wiring.extras.append(lambda: _catch_status(client, arming))
+    wiring.seen_extras.append(lambda seen: _catch_status(client, arming, seen))
     if app_close or app_close_note:
         wiring.extras.append(lambda: {"app_close": {"on": app_close, "note": app_close_note}})
     effects = EffectLedger()  # R15: the one ledger of this server; a dead server's open effects are read before any tool is served
