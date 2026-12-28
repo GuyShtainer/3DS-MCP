@@ -19,7 +19,10 @@ from typing import Any, TextIO
 
 import anyio
 import anyio.from_thread
+import anyio.to_thread
 
+from threeds_mcp.guard import current_front
+from threeds_mcp.guardapp import words
 from threeds_mcp.screens.video import heavy_lock
 from threeds_mcp.server.results import Refused, ResultClass, ToolResult
 from threeds_mcp.stress import readers
@@ -79,11 +82,12 @@ def _result_ok(result: ToolResult) -> bool:
 
 
 async def wait_bound(server: Server, out: TextIO, wait_s: float) -> bool:
-    """Hello the guard like a server (S5), then wait up to ``wait_s`` for Guy to bind and grant it there (b, then g)."""
+    """Hello the guard like a server (S5), then wait up to ``wait_s`` for Guy to get time there."""
     if not await server.guard_hello():
-        print("the guard is not reachable: start it first (3ds-mcp guard)", file=out)
+        print("the guard is not reachable: start it first (the guard app, or 3ds-mcp guard)", file=out)
         return False
-    print("bind this runner at the guard (b), then grant the lease (g)", file=out)
+    front = await anyio.to_thread.run_sync(current_front)
+    print(f"at the guard: {words.stress_time(front)}", file=out)
     deadline = time.monotonic() + wait_s
     while not await server.guard_bound():
         if time.monotonic() >= deadline:

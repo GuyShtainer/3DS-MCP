@@ -54,7 +54,7 @@ EXAMPLE = "docs/user/unattended-policy.example.toml"
 NO_WAY = "nothing on this Mac can start the keeper yet: that waits for the network probe. Nothing was started."
 FORBID_LINE = "delete the policy file to forbid it for good"
 QUESTION = "have you done this? y/N "
-LATCH_HINT = "open 3ds-mcp guard and press c"
+LATCH_HINT = "unlock it in the guard app, or open 3ds-mcp guard and press c"
 NOT_ANSWERING = (
     "a keeper process is there but does not answer: it is starting, stopping, or waits for a console or a guard window"
 )
@@ -465,6 +465,19 @@ class _MayNotStop(Exception):
     """The answer a signal would go out on says that it must not; the text is the sentence."""
 
 
+def _want_again(parts: Parts) -> None:
+    """Want the keeper again after an `off` that was refused only after ``unwant``: it plays on and keeps its stop
+    signal. A person's `off` that came meanwhile wins, also one that comes during the start."""
+    if parts.way is None or parts.called_off():
+        return
+    try:
+        parts.way.start()
+        if parts.called_off():
+            parts.way.unwant()
+    except StartError as exc:
+        parts.say(str(exc))
+
+
 def off(parts: Parts) -> int:
     """Stop wanting the keeper and stop the one that answers, also one that answers only during the wait. 0: none runs any
     more; 1: it could not be stopped (the printed sentence says why). At most one SIGTERM, only to the process that
@@ -475,6 +488,7 @@ def off(parts: Parts) -> int:
     if why:
         parts.say(why)
         return 1
+    wanted_before = parts.wanted()
     if parts.way is not None:
         try:
             parts.way.unwant()
@@ -500,6 +514,8 @@ def off(parts: Parts) -> int:
         problem = _wait_for_end(parts, sock, pid, sent)
     except _MayNotStop as held:
         problem = str(held)
+        if wanted_before:
+            _want_again(parts)
     if problem:
         parts.say(problem)
         return 1

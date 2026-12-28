@@ -1,7 +1,7 @@
 """Client for the guard's Unix socket (JSON lines).
 
 ``status()``, ``play(script)`` and ``abort()`` are the whole API. There is no grant:
-only a keypress in the guard window grants a lease. All three fail closed: a missing
+only a click in the guard app or a keypress in the guard window grants a lease. All three fail closed: a missing
 guard gives ``ok=False`` / ``reachable=False``, never an exception.
 """
 

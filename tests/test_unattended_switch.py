@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 
 import pytest
@@ -273,7 +274,7 @@ def test_command_by_menu_from_elsewhere(monkeypatch, capsys, command):
     asks_as(monkeypatch, person_table())
     assert cli.main(["unattended", *command, "--by", "menu"]) == 2
     assert capsys.readouterr().err == "--by menu is for the menu bar icon\n"
-    assert [path.name for path in state_dir().iterdir()] == ["switch-last.json"]  # the click is told, nothing else
+    assert sorted(path.name for path in state_dir().iterdir()) == ["switch-last.json", "switch-last.lock"]
     assert switch.last_switch()["refused"]["lines"] == [NOT_TAKEN]
     assert switch.last_switch()["last"] is None
 
@@ -667,7 +668,7 @@ def test_agent_off_of_a_keeper_that_does_not_answer_is_refused():
     assert way.calls == [] and kills == []
 
 
-@pytest.mark.parametrize(("idle", "calls"), [(2, []), (3, ["unwant"])])
+@pytest.mark.parametrize(("idle", "calls"), [(2, []), (3, ["unwant", "start"])])
 def test_agent_off_is_checked_on_the_answer_it_goes_by(idle, calls):
     """Red when a play that begins after the first look is stopped: at the answer before `unwant` (the third), or at the
     one the signal would go out on (the fourth)."""
@@ -676,7 +677,48 @@ def test_agent_off_is_checked_on_the_answer_it_goes_by(idle, calls):
                  kill=lambda *args: kills.append(args))  # fmt: skip
     result = switch.switch(False, Caller.AGENT, made)
     assert result.code == 1 and result.why == "playing" and result.lines[0].startswith("something is playing")
-    assert way.calls == calls and kills == []
+    assert way.calls == calls and kills == [] and way.is_wanted
+
+
+@pytest.mark.parametrize(("wanted", "person_off"), [(False, False), (True, True)])
+def test_a_refused_agent_off_wants_nothing_that_is_not_wanted(wanted, person_off):
+    """Red when the refusal wants a keeper that nobody wanted, or one that a person switched off meanwhile."""
+    way, kills = FakeWay(wanted=wanted), []
+    looks = iter([keeper_answer()] * 3)
+
+    def ask(sock):
+        answer = next(looks, None)
+        if answer is not None:
+            return answer
+        if person_off:
+            switch._note_off()
+        return keeper_answer(playing_reply([]))
+
+    result = switch.switch(False, Caller.AGENT, parts(way=way, ask=ask, kill=lambda *args: kills.append(args)))
+    assert result.code == 1 and way.calls == ["unwant"] and not way.is_wanted and kills == []
+
+
+def test_two_writers_of_the_last_click_keep_both(monkeypatch):
+    """Red when an `off` and an `on` that write `switch-last.json` at once lose one of the two clicks."""
+    real, first_read, second_done = switch.last_switch, threading.Event(), threading.Event()
+
+    def slow():
+        before = real()
+        if threading.current_thread().name == "first":
+            first_read.set()
+            second_done.wait(0.2)  # without the lock the second one is done by now
+        return before
+
+    monkeypatch.setattr(switch, "last_switch", slow)
+    now = time.time()
+    first = threading.Thread(target=switch._keep, args=(True, Caller.MENU, "", True, 0, (), now), name="first")
+    first.start()
+    assert first_read.wait(2)
+    switch.keep_refused(False, "made up")
+    second_done.set()
+    first.join(2)
+    kept = real()
+    assert kept["last"]["on"] is True and kept["refused"]["lines"] == ["made up"]
 
 
 # ---- no click is lost in silence -------------------------------------------------
@@ -694,7 +736,7 @@ def test_a_click_when_who_asks_cannot_be_seen(monkeypatch, capsys, command):
     line = "could not see who asks; click again"
     assert capsys.readouterr().out == line + "\n"
     assert switch.last_switch()["refused"]["lines"] == [line] and switch.last_switch()["last"] is None
-    assert [path.name for path in state_dir().iterdir()] == ["switch-last.json"]
+    assert sorted(path.name for path in state_dir().iterdir()) == ["switch-last.json", "switch-last.lock"]
 
 
 def test_a_setting_click_that_cannot_be_written_is_kept(monkeypatch, capsys):
