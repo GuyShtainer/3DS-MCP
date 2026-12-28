@@ -936,7 +936,7 @@ def test_off_waits_for_a_keeper_that_does_not_answer_yet():
 
 
 def test_the_command_line_reaches_each_command(monkeypatch, capsys):
-    """Red when a branch of ``main`` calls the wrong command. The loader is replaced; there is no way, so nothing starts."""
+    """Red when a branch of ``main`` calls the wrong command. The loader is replaced, so nothing starts; conftest answers for launchctl."""
     monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
     monkeypatch.setattr(caller, "process_table", lambda: f"{os.getpid()} 1 /made/up/python3\n")  # who asks: a person
     monkeypatch.setattr(keeper, "installed_policy", refuses("absent"))

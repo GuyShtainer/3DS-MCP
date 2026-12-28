@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import shutil
 import socket
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -142,6 +143,15 @@ def fence_violations() -> list[str]:
 def anyio_backend() -> str:
     """The async tests (``@pytest.mark.anyio``) run on asyncio only."""
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _no_launchctl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``unattended off`` and ``status`` reach the keeper's launchd job through the default parts, in any test that runs
+    them. Here ``launchctl`` answers that no job is loaded; no test calls the real one."""
+    from threeds_mcp.unattended import launchd
+
+    monkeypatch.setattr(launchd, "_launchctl", lambda args: subprocess.CompletedProcess(args, 113, b"", b""))
 
 
 @pytest.fixture(autouse=True)

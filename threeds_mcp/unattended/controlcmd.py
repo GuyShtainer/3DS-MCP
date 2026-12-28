@@ -1,7 +1,7 @@
 """The keeper's commands: ``guard --unattended`` under its life lock, and what a person asks of the keeper
 (UNATTENDED-PLAN 3.1, 3.2, 4.3).
 
-What starts the keeper is behind ``StartWay``; there is none yet (``real_way``), so nothing here starts one.
+What starts the keeper is behind ``StartWay``; this Mac's is a launchd job (``launchd``, ``real_way``).
 """
 
 from __future__ import annotations
@@ -92,8 +92,10 @@ class StartWay(Protocol):
 
 
 def real_way() -> StartWay | None:
-    """The way of this Mac; None until the network probe has decided which program starts the keeper."""
-    return None
+    """The way of this Mac: a launchd job. ``Parts`` also takes None: nothing can start the keeper."""
+    from threeds_mcp.unattended.launchd import LaunchdWay  # late: that module takes StartError from here
+
+    return LaunchdWay()
 
 
 @dataclass(frozen=True)
