@@ -27,6 +27,9 @@ THROTTLE_S = 60  # the least time between two starts
 EXIT_TIMEOUT_S = 60  # a stop may wait 40 s for a phone message on its way
 ELSEWHERE = (ENV_STATE_DIR, ENV_CONFIG_DIR, ENV_GUARD_SOCK)  # launchd does not pass a shell's variables on
 PID_LINE = re.compile(rb"^\s*pid = (\d+)\s*$", re.MULTILINE)  # of `print`, whose text is no interface
+STOPPING_LINE = re.compile(rb"^\s*state = SIGTERMed\s*$", re.MULTILINE)  # asked to end, and its process still lives
+STILL_STOPPING = "the keeper is still stopping: run on again in a minute. Nothing was started."
+STAYS_ON = "It stays switched on and starts at the next login; to take that back: 3ds-mcp unattended off"
 OTHER_KEEPER = "a keeper runs that this job did not start"
 PID_NOT_KNOWN = "the job's process is not known"
 
@@ -70,6 +73,7 @@ def _job() -> dict[str, Any]:
         "ProgramArguments": [sys.executable, "-m", "threeds_mcp", "guard", "--unattended"],
         "WorkingDirectory": str(Path(__file__).resolve().parents[2]),  # this checkout
         "RunAtLoad": True,
+        "ProcessType": "Interactive",  # else timers run up to 414 ms late (measured) and a late tick ends a play
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": THROTTLE_S,
         "ExitTimeOut": EXIT_TIMEOUT_S,
@@ -108,26 +112,38 @@ class LaunchdWay:
     def start(self) -> None:
         """Write the job file, then load the job. One that is loaded without a process is loaded anew: ``kickstart`` would
         wait until ``THROTTLE_S`` after the last start (58 s, measured 2026-12-28), a new load starts at once. ``on`` has
-        seen before that no keeper holds the lock. Raises ``StartError``; after a failed ``launchctl`` call the file stays,
-        so the keeper stays wanted."""
+        seen before that no keeper holds the lock. A job that is still stopping is left alone: ``kickstart`` answers 0
+        there and nothing runs afterwards (measured). Raises ``StartError``; after a failed load the file stays, so the
+        keeper stays wanted, and the sentence says so."""
         for name in ELSEWHERE:
             if os.environ.get(name):
                 raise StartError(f"{name} is set in this shell and launchd does not pass it on to the keeper: "
                                  "unset it, then run on again. Nothing was started.")  # fmt: skip
+        shown = _call("print", _target())
+        loaded = shown.returncode == 0
+        if loaded and STOPPING_LINE.search(shown.stdout):
+            raise StartError(STILL_STOPPING)
         try:
             _write_job()
         except OSError as exc:
             raise StartError(f"the job file cannot be written (error {exc.errno}). Nothing was started.") from exc
-        shown = _call("print", _target())
-        if shown.returncode == 0 and PID_LINE.search(shown.stdout):
+        try:
+            self._load(running=loaded and PID_LINE.search(shown.stdout) is not None, loaded=loaded)
+        except StartError as exc:
+            raise StartError(f"{exc}. {STAYS_ON}") from exc
+
+    def _load(self, *, running: bool, loaded: bool) -> None:
+        if running:
             args = ("kickstart", _target())  # never -k: that would stop a keeper that runs
         else:
-            if shown.returncode == 0:
+            if loaded:
                 _call("bootout", _target())  # what it answers does not matter: a job still there fails the next call
             args = ("bootstrap", _domain(), str(job_file()))
         done = _call(*args)
         if done.returncode != 0:
             raise _failed(args[0], done)
+        if not job_file().exists():  # an `off` came during the load and may have found no job to unload
+            _call("bootout", _target())
 
     def unwant(self) -> None:
         """Remove the job file, then unload the job. Raises ``StartError``. A job that is not loaded is no error, and

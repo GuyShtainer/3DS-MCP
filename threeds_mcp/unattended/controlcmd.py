@@ -504,7 +504,7 @@ def off(parts: Parts) -> int:
         if first is not None and first.is_keeper:
             parts.say("the keeper answers but its process number cannot be read; it was not stopped")
             return 1
-        if window and locked:
+        if window and locked and not wanted_before:  # wanted: `unwant` has asked it to end, so wait for that
             parts.say(CLOSE_THEN_OFF)
             return 1
         if not locked:
@@ -513,7 +513,7 @@ def off(parts: Parts) -> int:
             return 0
     try:
         sent = pid is not None and _signal_if_same(parts, sock, pid)
-        problem = _wait_for_end(parts, sock, pid, sent)
+        problem = _wait_for_end(parts, sock, pid, sent or (window and wanted_before))
     except _MayNotStop as held:
         problem = str(held)
         if wanted_before:

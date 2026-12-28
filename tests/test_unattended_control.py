@@ -573,6 +573,14 @@ def test_off_nothing_runs():
     assert said(made) == ["close the guard window, then run off again"]
 
 
+def test_off_a_wanted_keeper_behind_a_window_was_asked_to_end_so_it_is_waited_for():
+    """Red when `off` says it failed although taking the job away ends the keeper."""
+    world = LateWorld(lambda now, question: a_window())
+    world.ends_at = 3
+    assert world.off() == (0, STOPPED)
+    assert world.kills == [] and world.clock.now == 3
+
+
 class LateWorld:
     """``keeper.lock`` is held; ``answers(now, question)`` says what is on the socket. After a SIGTERM the keeper frees the
     lock 3 s later, and its process ends ``lingers`` s after that."""

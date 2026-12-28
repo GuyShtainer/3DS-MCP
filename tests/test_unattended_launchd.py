@@ -104,6 +104,7 @@ def test_job_what_launchd_reads(launchctl, monkeypatch):
         "ProgramArguments": [sys.executable, "-m", "threeds_mcp", "guard", "--unattended"],
         "WorkingDirectory": root,
         "RunAtLoad": True,
+        "ProcessType": "Interactive",
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 60,
         "ExitTimeOut": 60,
@@ -189,11 +190,39 @@ def test_slow_bootout_a_stop_that_takes_long(launchctl):
     assert said(made)[0] == "the keeper has stopped"
 
 
+def test_a_job_that_is_still_stopping_is_not_taken_for_one_that_runs(launchctl, tmp_path):
+    """Red when `on` starts a job that is ending: launchd answers 0 and nothing runs afterwards."""
+    fake = launchctl(loaded=True, print=(0, b"\tstate = SIGTERMed\n\tpid = 1\n", b""))
+    clock = FakeClock()
+    made = parts(way=launchd.LaunchdWay(), clock=clock, root=checkout(tmp_path), ask=lambda sock: None)
+    assert controlcmd.on(made) == 1
+    assert said(made) == ["the keeper is still stopping: run on again in a minute. Nothing was started."]
+    assert fake.verbs() == ["print"] and not job_path().exists() and clock.now == 0
+
+
+def test_an_off_during_the_load_leaves_no_job(launchctl, monkeypatch, tmp_path):
+    """Red when the job stays loaded after both commands said that it is off."""
+    fake = launchctl()
+
+    def off_comes_first(args):
+        if args[0] == "bootstrap":  # the other command's `off`: its file goes, its bootout finds no job yet
+            job_path().unlink()
+        return fake(args)
+
+    monkeypatch.setattr(launchd, "_launchctl", off_comes_first)
+    made = parts(way=launchd.LaunchdWay(), root=checkout(tmp_path), ask=lambda sock: None)
+    assert controlcmd.on(made) == 1
+    assert fake.verbs() == ["print", "bootstrap", "bootout"] and not fake.loaded
+
+
+STAYS_ON = ". It stays switched on and starts at the next login; to take that back: 3ds-mcp unattended off"
+
+
 @pytest.mark.parametrize("answers, sentence", [
     ({"bootstrap": (5, b"", b"Bootstrap failed: 5: made up\n")},
-     "launchctl bootstrap failed (5): Bootstrap failed: 5: made up"),
+     "launchctl bootstrap failed (5): Bootstrap failed: 5: made up" + STAYS_ON),
     ({"print": subprocess.TimeoutExpired("launchctl", 20)}, "launchctl print did not answer in 20 s"),
-    ({"bootstrap": OSError(2, "made up")}, "launchctl bootstrap could not be run (error 2)"),
+    ({"bootstrap": OSError(2, "made up")}, "launchctl bootstrap could not be run (error 2)" + STAYS_ON),
 ])
 def test_refused_by_macos_a_job_that_cannot_be_loaded(launchctl, tmp_path, answers, sentence):
     """Red when the answer of the call is not read: `on` then waits 30 s."""
