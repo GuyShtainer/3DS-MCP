@@ -18,13 +18,14 @@ from tests.fakes.screens import make_screen_rig
 from threeds_mcp.config import console_state_dir, state_dir, using_console
 from threeds_mcp.fence import hook
 from threeds_mcp.fence.proof import HookFence
+from threeds_mcp.screens import Screens
 from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.script import Step
 from threeds_mcp.server import together
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.deadlines import ToolBudget, input_budget
 from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher
-from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS, FenceToken, GateSession, JointCall, ServerIdentity
+from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS, FenceToken, GateSession, JointCall, MenuProof, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -447,3 +448,74 @@ def test_the_step_list_is_frozen_and_a_step_token_is_only_for_it():
     assert (step.tool, step.tool_use_id, step.by_client, token.taken) == ("n3ds_press", "u1", False, 1) and step.joint is joint
     with pytest.raises(ValueError):
         token.for_together_step("n3ds_rm", joint)
+
+
+# ---- the HOME menu proof in a joint call (review MC-FIX, its test gap) --------------------------------------------------------------
+class Proving(Linked):
+    """A slot's own link answering the gate's ARM proof; ``hang`` holds the answer back."""
+
+    def __init__(self, kind: str = "closed") -> None:
+        self.kind, self.asked, self.hang = kind, 0, None
+
+    async def prove_menu_closed(self, session: GateSession) -> MenuProof:
+        self.asked += 1
+        if self.hang is not None:
+            await self.hang.wait()
+        return MenuProof(self.kind, "input was on" if self.kind == "closed" else "the Rosalina menu is open")
+
+
+def deferred(b: Bench, **kinds: str) -> dict[str, Proving]:
+    """Each console gets the real menu tracker, its menu not proven, and its own proving link."""
+    links = {}
+    for cid, c in b.consoles.items():
+        screens = Screens(sleep=anyio.sleep, combo=lambda: ("L", "Y"), menu_initial="deferred")
+        screens.bind(c.rig.console)
+        c.rig.console.context = screens.context
+        links[cid] = c.slot.gate.arm_link = Proving(kinds.get(cid, "closed"))
+    return links
+
+
+def menus(b: Bench) -> list[str]:
+    return [c.rig.console.context.menu().state for c in b.consoles.values()]
+
+
+async def test_each_press_of_a_joint_call_takes_its_own_proof_on_its_own_link():
+    b = bench()
+    links = deferred(b)
+    got = await b.run([plan("n1", press(), press()), plan("n2", press())])
+    assert got.cls is ResultClass.OK and plays(b) == [2, 1], got.text
+    assert [links["n1"].asked, links["n2"].asked] == [2, 1] and menus(b) == ["deferred", "deferred"]
+
+
+async def test_one_consoles_open_menu_stops_only_its_own_presses():
+    b = bench()
+    deferred(b, n2="open_or_busy")
+    got = await b.run([plan("n1", press()), plan("n2", press())])
+    assert got.cls is ResultClass.FAILED and plays(b) == [1, 0], got.text
+    assert got.data["consoles"]["n2"]["results"][0]["reason"] == "menu_unproven", got.text
+
+
+async def test_a_stop_while_the_proofs_are_in_flight_presses_nothing():
+    b = bench()
+    links = deferred(b)
+    for proving in links.values():
+        proving.hang = anyio.Event()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(b.run, [plan("n1", press()), plan("n2", press())])
+        await until(lambda: all(p.asked for p in links.values()))
+        await stop(b)
+        for proving in links.values():
+            proving.hang.set()
+    assert plays(b) == [0, 0]
+
+
+async def test_a_guard_that_misses_the_first_read_refuses_before_any_step():
+    """Red when the lists start without the key count: a stop key in the window could not end them."""
+    b = bench()
+
+    async def silent() -> SimpleNamespace:
+        return SimpleNamespace(reachable=False, person_stops=0)
+
+    b.consoles["n2"].rig.guard.status = silent
+    got = await b.run([plan("n1", press()), plan("n2", press())])
+    assert got.cls is ResultClass.REFUSED and got.reason is Reason.GUARD_UNREACHABLE and b.nothing_sent(), got.text
