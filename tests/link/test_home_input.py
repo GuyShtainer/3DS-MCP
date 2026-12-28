@@ -2,15 +2,16 @@
 answer to an ARM of input. The real gate, the real context tracker (deferred, as at server start), the real ``ArmLink`` and link
 client, over ``fakeconsole --arm``. Loopback addresses and throwaway keys only."""
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
 from tests.fakes.screens import make_screen_rig
 from tests.link.test_m5_1 import NO_ARM_CAPS, ArmRig, lose_reply, sent_frames  # noqa: F401 - fixtures
 from tests.link.test_routing import CAPS_ALL, anyio_backend  # noqa: F401 - fixture
-from tests.test_unattended_policy import FIXTURE, TODAY
-from threeds_mcp.config import state_dir
+from tests.test_unattended_policy import TITLE_ID
+from tests.test_unattended_switches import policy
+from threeds_mcp.config import ConsoleConfig, state_dir, write_console_config
 from threeds_mcp.input.tools import input_specs
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
@@ -18,8 +19,8 @@ from threeds_mcp.screens.templates import TemplateStore
 from threeds_mcp.server.gate import ArmOutcome
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.linkarm import ArmLink
-from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended.oneway import OneWay
+from threeds_mcp.unattended.toolswitch import SwitchBoard
 
 pytestmark = pytest.mark.anyio
 
@@ -154,39 +155,49 @@ async def test_the_menu_combo_stays_refused_and_asks_no_proof(home):
     assert text.startswith("REFUSED menu_combo") and r.arm.arms == [] and r.shown == [], text
 
 
-def keeper(r: Home) -> Home:
-    """Nobody at the guard: the guard says it is a keeper that serves ``n1``. The policy's switches pass, and the one-way rule
-    is the real one with one saved screen (only a touch or an A asks it for that)."""
+def keeper(r: Home, monkeypatch) -> Home:
+    """Nobody at the guard: the guard says it is a keeper that serves ``n1``. The switch table and the one-way rule are the
+    real ones over one loaded policy (every switch on and proven). The card's settings file is given at the client: the fake
+    console's card holds none."""
     guard = r.screen.guard
     guard.mode, guard.lease_s, guard.refused, guard.parks = "unattended", None, {"n1": ""}, {"n1": {"parked": False}}
-    passes = {"check.return_value": None, "check_switch.return_value": None}
-    r.gate.switches = MagicMock(first_setup=AsyncMock(return_value=None), check_combo=AsyncMock(return_value=None), **passes)
-    policy = pol.parse_policy(FIXTURE, today=TODAY, draft=True)
-    r.gate.oneway = OneWay(lambda: policy, TemplateStore(state_dir() / "oneway"))
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+    monkeypatch.setattr(ArmLink, "menu_config", AsyncMock(return_value="rosalina_menu_combo = L+Y\n"))
+    loaded_policy = policy()
+    r.gate.switches = SwitchBoard(lambda: loaded_policy, {"fake-app": TITLE_ID}.get)
+    r.gate.oneway = OneWay(lambda: loaded_policy, TemplateStore(state_dir() / "oneway"))
     return r
 
 
-async def test_with_nobody_at_the_guard_the_consoles_own_proof_lets_one_press_out(home):
-    """Red when a keeper's play asks for no proof."""
-    r = keeper(home("--arm-hand", "1"))
+def word(text: str) -> str:
+    """The class and the reason word of a reply, exactly: "REFUSED menu_unproven"."""
+    return " ".join(text.split()[:2]).rstrip(":")
+
+
+async def test_with_nobody_at_the_guard_the_consoles_own_proof_lets_one_press_out(home, monkeypatch):
+    """Red when a keeper's play asks for no proof, and when the proof is kept for a second play."""
+    r = keeper(home("--arm-hand", "1"), monkeypatch)
     text = await r.text("n3ds_press", buttons=["RIGHT"])
     assert text.startswith("OK"), text
     assert r.shown == [("closed", "arm")] and r.arm.arms == [(1, False)] and r.menu() == "deferred"
-
-
-async def test_with_nobody_at_the_guard_a_proof_speaks_for_one_play_only(home, monkeypatch):
-    """The menu is opened after the first press. Red when the first proof is kept."""
-    r = keeper(home("--arm-hand", "1"))
-    assert (await r.text("n3ds_press", buttons=["RIGHT"])).startswith("OK")
     open_the_menu(monkeypatch)
-    text = await r.text("n3ds_press", buttons=["RIGHT"])
-    assert text.startswith("REFUSED menu_unproven") and len(r.shown) == 1, text
+    again = await r.text("n3ds_press", buttons=["RIGHT"])
+    assert word(again) == "REFUSED menu_unproven" and len(r.shown) == 1, again
 
 
 async def test_with_nobody_at_the_guard_an_open_menu_still_refuses(home, monkeypatch):
-    """Red when a keeper's play goes out without a "closed" answer."""
-    r = keeper(home("--arm-hand", "1"))
+    """Red when an answer that is not "closed" lets a keeper's play out."""
+    r = keeper(home("--arm-hand", "1"), monkeypatch)
     open_the_menu(monkeypatch)
     text = await r.text("n3ds_press", buttons=["RIGHT"])
-    assert text.startswith("REFUSED menu_unproven") and "close the Rosalina menu" in text, text
-    assert r.shown == [] and r.menu() == "deferred" and read_latch(state_dir()) is None
+    assert word(text) == "REFUSED menu_unproven" and "close the Rosalina menu" in text, text
+    assert r.arm.arms == [(1, False)] and r.shown == [] and r.menu() == "deferred" and read_latch(state_dir()) is None
+
+
+async def test_with_nobody_at_the_guard_a_proof_of_unknown_outcome_latches(home, monkeypatch, lose_reply):
+    """Red when an ARM that cannot be proven is taken for a proof, or for a plain refusal."""
+    r = keeper(home("--arm-byte-input", "255"), monkeypatch)
+    lose_reply(frames.T_ARM)
+    text = await r.text("n3ds_press", buttons=["RIGHT"])
+    assert text.startswith("LATCH SET") and "UNKNOWN link_unsettled" in text, text
+    assert r.shown == [] and len(r.screen.guard.latch_calls) == 1, r.screen.guard.latch_calls
