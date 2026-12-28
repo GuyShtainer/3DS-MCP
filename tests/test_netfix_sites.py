@@ -519,3 +519,18 @@ async def test_a_check_after_a_refused_run_end_fails(wired) -> None:
     spec = next(s for s in w.wiring.specs if s.name == TOOL)
     out = await spec.fn(None, action="check", check={"service": "api", "count": {"op": "eq", "value": 0}})
     assert out.cls is ResultClass.FAILED and "run end" in out.text, out.text
+
+
+async def test_the_fixtures_own_unconfirmed_stop_latches_as_network_fix(wired) -> None:
+    w = wired()
+    w.gate._token = anyio.lowlevel.current_token()  # noqa: SLF001
+    seen: list[str] = []
+    real = w.guard.latch
+
+    async def latch(console_id: str, reason: str, *, cls: str = "other") -> bool:
+        seen.append(cls)
+        return await real(console_id, reason, cls=cls)
+
+    w.guard.latch = latch
+    await anyio.to_thread.run_sync(w.wiring.net_unconfirmed, "a handler did not end")
+    assert seen == ["network_fix"]

@@ -44,6 +44,7 @@ _TEMP_SEQ = 0
 
 CATCH_STOPPED = "catch_lost_stopped"  # a lost catch with the app standing still: only a person clears it
 OTHER_CLASS = "other"  # anything not named: the strictest check a machine has
+NET_FIX_CLASS = "network_fix"  # the network fixture on this Mac; no check is built, so a person clears it
 CLASSES = ("input", "link_write", "install", "network_fix", CATCH_STOPPED, "catch_lost", "wireless", "group", OTHER_CLASS)
 
 

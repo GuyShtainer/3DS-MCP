@@ -47,7 +47,7 @@ from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
-from threeds_mcp.server.latchfiles import CATCH_STOPPED, ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch, stricter_class
+from threeds_mcp.server.latchfiles import CATCH_STOPPED, NET_FIX_CLASS, ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch, stricter_class
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import LockHolder, MachineLock
 from threeds_mcp.server.results import (
@@ -85,6 +85,9 @@ SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must
 # stood still. "running" in the session is no proof: a read halts the app too, and a late ``+`` can be another packet's. It costs little: a
 # link lost while the app runs is first put to the proof that the app still moves, and only a proof that fails latches.
 LOST_CATCH = frozenset({Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED})
+# The network fixture's latches: a listener on this Mac may still be up, or its log cannot be read. No automatic check looks at
+# either, so their class has none and a person clears them; as ``other`` a recovery could clear one after checks of the console.
+NET_FIX_LATCH = frozenset({Reason.NET_STOP_UNCONFIRMED, Reason.NET_LOG_UNREADABLE})
 TOOL_CLASSES = {  # the latch class of a tool whose effect mark was out (``Gate._class_for``); a tool that is not here is ``other``
     "n3ds_title_install": "install", "n3ds_title_delete": "install",
     "n3ds_put": "link_write", "n3ds_rm": "link_write", "n3ds_mkdir": "link_write", "n3ds_rename": "link_write", "n3ds_tree_put": "link_write",
@@ -1315,7 +1318,8 @@ class Gate:
             return result
         raised = self._raise_to_worst(session, result)
         if raised.cls is ResultClass.UNKNOWN and not session.latched and session.spec.kind is Kind.CONSOLE:
-            await self._ensure_latched(session, f"{session.spec.name}: {raised.reason.value if raised.reason else 'UNKNOWN'} (a step ended UNKNOWN)", cls=OTHER_CLASS)
+            await self._ensure_latched(session, f"{session.spec.name}: {raised.reason.value if raised.reason else 'UNKNOWN'} (a step ended UNKNOWN)",
+                                       cls=NET_FIX_CLASS if raised.reason in NET_FIX_LATCH else OTHER_CLASS)
             raised = self._finish(self._unknown(session, raised.reason or Reason.INTERNAL, raised.text), session)
         return raised
 
@@ -1637,6 +1641,8 @@ class Gate:
         name = reason.value if isinstance(reason, Reason) else reason
         if name in LOST_CATCH:  # whoever latches it, and whatever class it asked for
             cls = CATCH_STOPPED
+        elif name in NET_FIX_LATCH:
+            cls = NET_FIX_CLASS
         await self._latch_for_job(f"{name}: {text}" if text else name, cls=cls)
 
     async def _latch_for_job(self, reason: str, *, cls: str = OTHER_CLASS) -> None:
@@ -1701,6 +1707,8 @@ class Gate:
         own once its effect mark was out, else ``other``. Unsettled input does not make it ``input``."""
         if reason in LOST_CATCH:
             return CATCH_STOPPED
+        if reason in NET_FIX_LATCH:
+            return NET_FIX_CLASS
         if session.unsettled:
             return OTHER_CLASS
         return self._class_for(session)

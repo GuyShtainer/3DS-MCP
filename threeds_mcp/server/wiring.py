@@ -111,7 +111,7 @@ from threeds_mcp.screens.stimuli import build_stimuli_tools
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
-from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
+from threeds_mcp.server.latchfiles import NET_FIX_CLASS, ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
 from threeds_mcp.install.kit_guard import KIT_TITLE_ID, load_reviewed
@@ -266,7 +266,7 @@ class Wiring:
     def net_unconfirmed(self, detail: str) -> None:
         """Latch for a stop the fixture made by itself that was not confirmed. Runs on the host's helper thread only:
         ``job_latch`` hops onto the event loop, so a call from the loop's own thread would deadlock."""
-        self.job_latch(f"{Reason.NET_STOP_UNCONFIRMED.value}: {detail}")
+        self.job_latch(f"{Reason.NET_STOP_UNCONFIRMED.value}: {detail}", cls=NET_FIX_CLASS)
 
     def net_stop(self, reason: str) -> NetStop | None:
         """The stop of the fixture for a site that is not a tool call (a run's end, a recipe's end, the server's exit), or

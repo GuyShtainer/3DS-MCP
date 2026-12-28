@@ -524,3 +524,45 @@ async def test_stop_async_latches_only_an_unconfirmed_stop(made, stopped):
     assert host.threads != [threading.current_thread().name]
     assert len(h.latches()) == (0 if stopped else 1)
     assert stopped or "net_stop_unconfirmed" in h.latches()[0]
+
+
+# ---------------------------------------------------------------------------- the latch class of the fixture's latches
+# A latch of the fixture is of class ``network_fix``: it has no automatic check, so a keeper's recovery leaves it to a person.
+# As ``other`` the recovery could clear it after checks that never look at the fixture.
+
+def _classes(guard) -> list[str]:
+    seen: list[str] = []
+    real = guard.latch
+
+    async def latch(console_id: str, reason: str, *, cls: str = "other") -> bool:
+        seen.append(cls)
+        return await real(console_id, reason, cls=cls)
+
+    guard.latch = latch
+    return seen
+
+
+async def test_the_tools_unconfirmed_stop_latches_as_network_fix(made):
+    h = made(SlowHost(bound_s=0.05))
+    seen = _classes(h.rig.guard)
+    assert "UNKNOWN net_stop_unconfirmed" in await h.text(TOOL, action="stop")
+    assert seen == ["network_fix"]
+
+
+async def test_a_torn_log_latches_as_network_fix(made):
+    h = made()
+    seen = _classes(h.rig.guard)
+    ports = data(await start(h))["ports"]
+    http(ports["api"], "/ping")
+    await h.text(TOOL, action="stop")
+    with open(netlog.log_path(h.store.current().folder), "ab") as handle:
+        handle.write(b'{"t_ms":1')
+    assert "UNKNOWN net_log_unreadable" in await h.text(TOOL, action="log_summary")
+    assert seen == ["network_fix"]
+
+
+async def test_stop_asyncs_latch_is_of_class_network_fix(made):
+    h = made(SlowHost(stopped=False, bound_s=0.05))
+    seen = _classes(h.rig.guard)
+    await stop_async(h.host, h.gate, "n1", "run end")
+    assert seen == ["network_fix"]
