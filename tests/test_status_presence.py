@@ -295,3 +295,24 @@ async def test_catch_line_of_a_silent_console_is_last_known_with_its_age(isolate
     off = wiring.status_extras(presence.Presence(lannet.Reach(False)))["catch"]
     assert off.startswith(f"catch: 0MCPTEST last known {'running' if state == 'running' else 'STOPPED on fault'} since ")
     assert off.endswith(", last heard 40 min ago; the console gives no answer now")
+
+
+# ------------------------------------------------------------------------------------------------ what was last in front
+async def status_data(registry) -> dict[str, Any]:
+    return json.loads((await registry.build_mcp().call_tool("n3ds_status", {})).content[0].text.partition("\n")[2])
+
+
+@pytest.mark.parametrize("on_network", [True, False])
+async def test_context_has_an_age_and_is_last_known_for_a_silent_console(isolated_env, monkeypatch, on_network):
+    Pings(monkeypatch, n1=on_network)
+    wiring, registry = wire(HOST)
+    data = await status_data(registry)
+    assert data["context"]["age_s"] is None and data["context"]["note"].startswith("not known")
+    wiring.console.context.set("app:0MCPTEST", "g_frame")
+    data = await status_data(registry)
+    assert 0.0 <= data["context"]["age_s"] < 60.0
+    if on_network:
+        assert data["context"]["name"] == "app:0MCPTEST" and "note" not in data["context"]
+    else:
+        assert (data["context"]["name"], data["context"]["last_name"]) == ("unknown", "app:0MCPTEST")
+        assert data["context"]["note"].endswith("ago; the console gives no answer now")

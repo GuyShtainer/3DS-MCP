@@ -18,7 +18,7 @@ from threeds_mcp.config import ConfigError
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity
-from threeds_mcp.server.presence import Presence
+from threeds_mcp.server.presence import Presence, context_fields
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -112,7 +112,7 @@ def build_small_tools(
             "calibration": console.calibration.describe(),
             "run": None if run is None else dataclasses.asdict(run),
             "unknown_pending": console.run.unknown_pending(),
-            "context": dataclasses.asdict(console.context.current()),
+            "context": context_fields(dataclasses.asdict(console.context.current()), console.clock.mono(), None if seen is None else seen.on_network),
             "server": {"pid": identity.pid, "code": identity.code, "tools": tool_names()},
         }
         data["unattended"] = switch.status_fields()

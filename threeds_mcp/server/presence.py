@@ -6,6 +6,7 @@ answer comes from the route table's memory and always carries its age: an answer
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +29,19 @@ def age_words(seconds: float) -> str:
     if seconds < 7200:
         return f"{seconds / 60:.0f} min"
     return f"{seconds / 3600:.0f} h"
+
+
+def context_fields(state: Mapping[str, Any], mono: float, on_network: bool | None) -> dict[str, Any]:
+    """``n3ds_status``'s ``context``: what the server last saw in front, with its age. A console that gives no answer now turns the
+    name into ``last_name``; a state with no stored time (``set_mono`` 0, how ``none``) is not known and has no age."""
+    data = dict(state)
+    if data["set_mono"] == 0.0 and data["how"] == "none":
+        return {**data, "age_s": None, "note": "not known: nothing has been seen since this server started"}
+    data["age_s"] = round(mono - data["set_mono"], 1)
+    if on_network is False:
+        data["last_name"], data["name"] = data["name"], "unknown"
+        data["note"] = f"last known {age_words(data['age_s'])} ago; the console gives no answer now"
+    return data
 
 
 @dataclass(frozen=True)
