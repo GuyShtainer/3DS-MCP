@@ -297,6 +297,9 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         note = ""
         if manifest.install_proof == "build_id":
             note += "; the build id is read at the next launch"
+        if replace_old and entry is not None and not entry.owned:  # the console keeps it unowned (cmd_title.c, INSTALL_END)
+            note += ("; the link did not install the copy this replaced, so the new one does not count as the link's either: the next "
+                     "update needs 'delete any' on the console's MCP page again")
         what = f"install {_tid_text(facts.title_id)}"
         changed: list[bool] = []
         blocked: list[bool] = []

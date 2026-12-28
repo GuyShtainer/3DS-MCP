@@ -190,7 +190,7 @@ async def test_c1c_an_update_of_our_own_copy_replaces_it(make, sent, mode):
     """Red when an owned copy is read as foreign."""
     t = make("--title", OWNED)
     text = await t.install(t.build(), replace=mode)
-    assert text.startswith("OK") and '"replaced": true' in text, text
+    assert text.startswith("OK") and '"replaced": true' in text and "delete any" not in text, text
     assert [name for name, _ in sent.calls] == ["install"] and t.rig.guard.confirms == []
 
 
