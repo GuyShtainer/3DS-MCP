@@ -390,6 +390,39 @@ static void test_status_hold(void)
     expect(status_mem_is(111u, 222u, 333u), "past the hold: read");
 }
 
+/* OPEN-APP L6, the two STREAMFIX fixes. F4: no region is read while a command is queued, taken, running or in its post step,
+ * or while a bulk reply runs. F2: what the page shows is the stored value, got without a read. */
+static void test_mem_quiet_and_shown(void)
+{
+    static const uint8_t busy[4] = { PEND_QUEUED, PEND_TAKEN, PEND_RUNNING, PEND_POST };
+    unsigned long reads;
+    unsigned i;
+    open_ok(1);
+    px.free_bytes[PLAT_REGION_SYSTEM] = 111u;
+    reads = px.region_reads[PLAT_REGION_SYSTEM];
+    expect(cmd_mem_shown(&g_c, PLAT_REGION_SYSTEM) == ~(uint64_t)0 && px.region_reads[PLAT_REGION_SYSTEM] == reads,
+           "shown: unknown before the first read, and no read of its own");
+    cmd_mem_tick(&g_c, px.now_ms);
+    reads = px.region_reads[PLAT_REGION_SYSTEM];
+    px.free_bytes[PLAT_REGION_SYSTEM] = 999u;
+    for (i = 0; i < 4u; i++) {
+        g_c.pend[CMD_PEND_MAX - 1u].state = busy[i];
+        px.now_ms += 2u * CMD_MEM_RENEW_MS;
+        cmd_mem_tick(&g_c, px.now_ms);
+        expect(px.region_reads[PLAT_REGION_SYSTEM] == reads, "quiet: no read while a command is pending");
+    }
+    g_c.pend[CMD_PEND_MAX - 1u].state = PEND_FREE;
+    g_c.link.bulk_running = 1;
+    cmd_mem_tick(&g_c, px.now_ms);
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads, "quiet: no read while a bulk reply runs");
+    expect(cmd_mem_shown(&g_c, PLAT_REGION_SYSTEM) == 111u && px.region_reads[PLAT_REGION_SYSTEM] == reads,
+           "shown: the stored value, however old, without a read");
+    g_c.link.bulk_running = 0;
+    cmd_mem_tick(&g_c, px.now_ms);
+    expect(px.region_reads[PLAT_REGION_SYSTEM] == reads + 1u && cmd_mem_shown(&g_c, PLAT_REGION_SYSTEM) == 999u,
+           "quiet: read once nothing is pending");
+}
+
 static void test_status(void)
 {
     RFrame f[2];
@@ -561,6 +594,7 @@ int main(void)
     test_commands();
     test_status();
     test_status_hold();
+    test_mem_quiet_and_shown();
     test_timing_and_io();
     if (g_failed != 0) {
         printf("test_session: %d FAILED of %lu checks\n", g_failed, g_checks);

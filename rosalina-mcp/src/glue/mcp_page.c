@@ -322,14 +322,9 @@ static uint64_t page_system_free(const CmdCtx *c, PageLink link)
     static uint64_t own;
     static u32 own_ms;
     static bool own_have;
-    uint64_t stored = 0, f = 0;
+    uint64_t f = 0;
     if (link == PG_READY || link == PG_LOW_MEMORY)
-    {
-        plat_lock();
-        stored = (c->mem_have & (1u << PLAT_REGION_SYSTEM)) != 0u ? c->mem_free[PLAT_REGION_SYSTEM] : UINT64_MAX;
-        plat_unlock();
-        return stored;
-    }
+        return cmd_mem_shown(c, PLAT_REGION_SYSTEM);
     u32 now = plat_now_ms();
     if (!own_have || (u32)(now - own_ms) >= CMD_MEM_RENEW_MS)
     {

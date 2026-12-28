@@ -155,6 +155,15 @@ static void mem_renew(CmdCtx *c, unsigned i, uint32_t now)
     }
 }
 
+uint64_t cmd_mem_shown(const CmdCtx *c, unsigned region)
+{
+    uint64_t v;
+    plat_lock();
+    v = (c->mem_have & (1u << region)) != 0u ? c->mem_free[region] : ~(uint64_t)0;
+    plat_unlock();
+    return v;
+}
+
 void cmd_mem_tick(CmdCtx *c, uint32_t now_ms)
 {
     unsigned i;
@@ -200,8 +209,7 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     now = plat_now_ms();
     for (i = 0; i < 3u; i++) {
         mem_renew(s->cmd, i, now);
-        /* mcp_net writes them and this is mcp_net. Not read yet: all ones, which sat32 sends as 0xFFFFFFFF (STREAMFIX F5) */
-        fr[i] = (s->cmd->mem_have & (1u << i)) != 0u ? s->cmd->mem_free[i] : ~(uint64_t)0;
+        fr[i] = cmd_mem_shown(s->cmd, i); /* not read yet: all ones, which sat32 sends as 0xFFFFFFFF (STREAMFIX F5) */
     }
     plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
     job = c->job;

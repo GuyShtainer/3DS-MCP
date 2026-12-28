@@ -286,6 +286,10 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
  * stops a running stream that is under the floor. */
 void cmd_mem_tick(CmdCtx *c, uint32_t now_ms);
 
+/* The stored free memory of region (below 3), or UINT64_MAX before its first read. Reads no region, so any thread may ask at
+ * any time; the status page does while the link is up (STREAMFIX F2). Takes plat_lock. */
+uint64_t cmd_mem_shown(const CmdCtx *c, unsigned region);
+
 /* Answer one authenticated frame (never HELLO, AUTH, PAIR_*, BYE or DATA: the session handles those). Returns 0 to keep
  * the connection, 1 to close it. A failed send is a close. */
 int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
