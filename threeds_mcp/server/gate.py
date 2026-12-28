@@ -597,12 +597,10 @@ class GateSession:
 
     async def _prove_menu(self, names: Sequence[str], origin: Origin, lease_required_s: float | None) -> MenuProof | None:
         """For a ``tool`` input under a deferred menu on the link route: ask for the proof, and on ``closed`` settle the menu.
-        None when nothing is asked. Raises ``Unknown`` (the ARM's outcome is unproven) or ``Refused`` (the ARM itself started
+        None when nothing is asked. A keeper's play asks as a window's does: the proof is the console's own answer. Raises ``Unknown`` (the ARM's outcome is unproven) or ``Refused`` (the ARM itself started
         input, so a health check is owed and nothing is sent in this call)."""
         context, arm_link = self._gate.console.context, self._gate.arm_link
         if origin != "tool" or not names or arm_link is None or context.menu().state != "deferred":
-            return None
-        if await self.is_unattended():  # with nobody at the guard a deferred menu stays refused, as before, until the owner says otherwise
             return None
         proof = await arm_link.prove_menu_closed(self)
         if proof.kind == "unknown":

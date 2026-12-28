@@ -2,18 +2,24 @@
 answer to an ARM of input. The real gate, the real context tracker (deferred, as at server start), the real ``ArmLink`` and link
 client, over ``fakeconsole --arm``. Loopback addresses and throwaway keys only."""
 
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from tests.fakes.screens import make_screen_rig
 from tests.link.test_m5_1 import NO_ARM_CAPS, ArmRig, lose_reply, sent_frames  # noqa: F401 - fixtures
 from tests.link.test_routing import CAPS_ALL, anyio_backend  # noqa: F401 - fixture
+from tests.test_unattended_policy import FIXTURE, TODAY
 from threeds_mcp.config import state_dir
 from threeds_mcp.input.tools import input_specs
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.server.gate import ArmOutcome, GateSession
+from threeds_mcp.screens.templates import TemplateStore
+from threeds_mcp.server.gate import ArmOutcome
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.linkarm import ArmLink
+from threeds_mcp.unattended import policy as pol
+from threeds_mcp.unattended.oneway import OneWay
 
 pytestmark = pytest.mark.anyio
 
@@ -67,6 +73,12 @@ async def test_every_play_asks_for_its_own_proof(home):
     assert r.arm.arms == [(1, False), (1, False)] and len(r.shown) == 2
 
 
+def open_the_menu(monkeypatch) -> None:
+    """From now on the console's answer to ARM is the one of an open Rosalina menu: state 3, code -10."""
+    real_decode = frames.decode_arm_reply
+    monkeypatch.setattr(frames, "decode_arm_reply", lambda body: ((3, -10), *real_decode(body)[1:]))
+
+
 @pytest.mark.parametrize("answer", ["reply", "error"])
 async def test_with_the_menu_open_nothing_is_sent(home, monkeypatch, answer):
     """While the Rosalina menu is open the module answers ARM of input with a normal reply, state 3 and code -10, also when input is
@@ -83,8 +95,7 @@ async def test_with_the_menu_open_nothing_is_sent(home, monkeypatch, answer):
     if answer == "error":
         monkeypatch.setattr(link.LinkClient, "call_s", busy)
     else:
-        real_decode = frames.decode_arm_reply
-        monkeypatch.setattr(frames, "decode_arm_reply", lambda body: ((3, -10), *real_decode(body)[1:]))
+        open_the_menu(monkeypatch)
     text = await r.text("n3ds_press", buttons=["A"])
     assert text.startswith("REFUSED menu_unproven") and "close the Rosalina menu" in text, text
     assert r.shown == [] and r.menu() == "deferred" and read_latch(state_dir()) is None
@@ -143,12 +154,39 @@ async def test_the_menu_combo_stays_refused_and_asks_no_proof(home):
     assert text.startswith("REFUSED menu_combo") and r.arm.arms == [] and r.shown == [], text
 
 
-async def test_with_nobody_at_the_guard_a_deferred_menu_stays_refused_and_asks_no_proof(home, monkeypatch):
-    r = home("--arm-hand", "1")
+def keeper(r: Home) -> Home:
+    """Nobody at the guard: the guard says it is a keeper that serves ``n1``. The policy's switches pass, and the one-way rule
+    is the real one with one saved screen (only a touch or an A asks it for that)."""
+    guard = r.screen.guard
+    guard.mode, guard.lease_s, guard.refused, guard.parks = "unattended", None, {"n1": ""}, {"n1": {"parked": False}}
+    passes = {"check.return_value": None, "check_switch.return_value": None}
+    r.gate.switches = MagicMock(first_setup=AsyncMock(return_value=None), check_combo=AsyncMock(return_value=None), **passes)
+    policy = pol.parse_policy(FIXTURE, today=TODAY, draft=True)
+    r.gate.oneway = OneWay(lambda: policy, TemplateStore(state_dir() / "oneway"))
+    return r
 
-    async def unattended(self) -> bool:  # noqa: ANN001
-        return True
 
-    monkeypatch.setattr(GateSession, "is_unattended", unattended)
+async def test_with_nobody_at_the_guard_the_consoles_own_proof_lets_one_press_out(home):
+    """Red when a keeper's play asks for no proof."""
+    r = keeper(home("--arm-hand", "1"))
     text = await r.text("n3ds_press", buttons=["RIGHT"])
-    assert text.startswith("REFUSED") and r.shown == [] and r.arm.arms == [], text
+    assert text.startswith("OK"), text
+    assert r.shown == [("closed", "arm")] and r.arm.arms == [(1, False)] and r.menu() == "deferred"
+
+
+async def test_with_nobody_at_the_guard_a_proof_speaks_for_one_play_only(home, monkeypatch):
+    """The menu is opened after the first press. Red when the first proof is kept."""
+    r = keeper(home("--arm-hand", "1"))
+    assert (await r.text("n3ds_press", buttons=["RIGHT"])).startswith("OK")
+    open_the_menu(monkeypatch)
+    text = await r.text("n3ds_press", buttons=["RIGHT"])
+    assert text.startswith("REFUSED menu_unproven") and len(r.shown) == 1, text
+
+
+async def test_with_nobody_at_the_guard_an_open_menu_still_refuses(home, monkeypatch):
+    """Red when a keeper's play goes out without a "closed" answer."""
+    r = keeper(home("--arm-hand", "1"))
+    open_the_menu(monkeypatch)
+    text = await r.text("n3ds_press", buttons=["RIGHT"])
+    assert text.startswith("REFUSED menu_unproven") and "close the Rosalina menu" in text, text
+    assert r.shown == [] and r.menu() == "deferred" and read_latch(state_dir()) is None
