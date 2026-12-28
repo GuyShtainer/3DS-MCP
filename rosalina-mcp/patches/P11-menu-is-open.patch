@@ -1,21 +1,3 @@
-diff --git a/sysmodules/rosalina/source/menu.c b/sysmodules/rosalina/source/menu.c
-index ca7dd45..218b947 100644
---- a/sysmodules/rosalina/source/menu.c
-+++ b/sysmodules/rosalina/source/menu.c
-@@ -396,6 +396,13 @@ void menuThreadMain(void)
- }
- 
- static s32 menuRefCount = 0;
-+
-+// Rosalina-MCP: true while the menu holds its framebuffer cache (PLAN section 2.4)
-+bool menuIsOpen(void)
-+{
-+    return menuRefCount != 0;
-+}
-+
- void menuEnter(void)
- {
-     Draw_Lock();
 diff --git a/sysmodules/rosalina/include/menu.h b/sysmodules/rosalina/include/menu.h
 index ad1e3f8..8a64cb1 100644
 --- a/sysmodules/rosalina/include/menu.h
@@ -28,3 +10,38 @@ index ad1e3f8..8a64cb1 100644
  void    menuRequestClose(void);
  void    menuThreadMain(void);
  void    menuShow(Menu *root);
+diff --git a/sysmodules/rosalina/source/menu.c b/sysmodules/rosalina/source/menu.c
+index ca7dd45..7d282d6 100644
+--- a/sysmodules/rosalina/source/menu.c
++++ b/sysmodules/rosalina/source/menu.c
+@@ -396,6 +396,16 @@ void menuThreadMain(void)
+ }
+ 
+ static s32 menuRefCount = 0;
++
++// Rosalina-MCP: menus being shown. menuEnter sets menuRefCount back to 0 when it gets no framebuffer cache, and menuShow runs anyway.
++static volatile u32 menuShownCount = 0;
++
++// Rosalina-MCP: true while the menu is shown or holds its framebuffer cache (PLAN section 2.4)
++bool menuIsOpen(void)
++{
++    return menuRefCount != 0 || menuShownCount != 0;
++}
++
+ void menuEnter(void)
+ {
+     Draw_Lock();
+@@ -525,6 +535,7 @@ void menuShow(Menu *root)
+         selectedItem = menuAdvanceCursor(selectedItem, numItems, 1);
+ 
+     menuCloseRequested = false;
++    menuShownCount++; // Rosalina-MCP: before the first key is read
+ 
+     Draw_Lock();
+     Draw_ClearFramebuffer();
+@@ -610,4 +621,5 @@ void menuShow(Menu *root)
+         Draw_Unlock();
+     }
+     while(!menuShouldExit && !menuCloseRequested);
++    menuShownCount--; // Rosalina-MCP
+ }
