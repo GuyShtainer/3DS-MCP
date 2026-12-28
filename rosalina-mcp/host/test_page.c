@@ -150,6 +150,8 @@ static void page_lines(void)
     line_is(b, n, "Memory:     SYSTEM 72.6 MB free (floor 8.0)", "memory line (rounded down)");
     n = page_line_memory(1000u, 0x800000u, 1, b, sizeof b);
     line_is(b, n, "Memory:     SYSTEM low (floor 8.0)", "memory low");
+    n = page_line_memory(UINT64_MAX, 0x800000u, 0, b, sizeof b);
+    line_is(b, n, "Memory:     SYSTEM not read yet (floor 8.0)", "memory not read yet");
     ini_defaults(&ini);
     n = page_line_allowed(&ini, b, sizeof b);
     line_is(b, n, "Allowed:    files, install, delete own", "allowed: default");

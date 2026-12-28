@@ -356,6 +356,8 @@ size_t page_line_memory(uint64_t free_bytes, uint32_t floor_bytes, int low, char
     w_s(&w, "Memory:     SYSTEM ");
     if (low) {
         w_s(&w, "low");
+    } else if (free_bytes == UINT64_MAX) { /* no reading yet (STREAMFIX F5) */
+        w_s(&w, "not read yet");
     } else {
         w_mb(&w, free_bytes);
         w_s(&w, " MB free");
