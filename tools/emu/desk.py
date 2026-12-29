@@ -17,12 +17,14 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import fcntl
 import io
 import json
 import os
 import queue
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -70,6 +72,19 @@ NO_PICTURE = "no picture from the emulator"
 BYTES_PER_GB = 1024**3
 MEMORY_PER_COPY = int(2.2 * BYTES_PER_GB)
 MEMORY_SPARE = int(2.9 * BYTES_PER_GB)
+MEMORY_WINDOW_S = 60.0  # how far back the memory rule looks
+LOW_FRACTION, LOW_FOR_S = 0.10, 30.0  # end a copy when free memory stays this low for this long,
+SWAP_FRACTION, SWAP_BYTES = 0.15, BYTES_PER_GB  # or this much was swapped out in the window while free memory is this low
+MEMORY_RULE = "memory rule: "  # starts the reason of every copy the rule ends
+
+START_TIMEOUT_S = 600.0  # the whole start: the builds and every copy's own limit
+KEEP_RUNS = 20  # older run folders are deleted at a start
+REFUSED_TOOLS = {"n3ds_emu_vs_hw": "its 'hardware' half would be the emulated console"}
+
+# What the emulated program may reach: the bridge process (and what it starts) takes packets on loopback and no more.
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+BRIDGE_PROFILE = ('(version 1)(allow default)(deny network*)'
+                  '(allow network-bind (local ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))')
 
 
 class DeskError(RuntimeError):
@@ -165,6 +180,46 @@ def swapout_bytes(vm_stat: str) -> int:
     return int(page[1]) * int(swaps[1])
 
 
+@dataclass(frozen=True)
+class Reading:
+    """One look at the Mac's memory."""
+
+    at: float  # seconds, any steady clock
+    free: float  # free fraction
+    swapped: int  # bytes swapped out since the Mac started
+
+
+def memory_why(readings: Sequence[Reading]) -> str:
+    """Why a copy must be ended, given the readings oldest first; empty when none must."""
+    if not readings:
+        return ""
+    last = readings[-1]
+    low_since = None
+    for reading in reversed(readings):
+        if reading.free >= LOW_FRACTION:
+            break
+        low_since = reading.at
+    if low_since is not None and last.at - low_since >= LOW_FOR_S:
+        return f"{MEMORY_RULE}free memory under {LOW_FRACTION * 100:.0f} % for {LOW_FOR_S:.0f} s"
+    first = next(r for r in readings if r.at >= last.at - MEMORY_WINDOW_S)
+    if last.free < SWAP_FRACTION and last.swapped - first.swapped > SWAP_BYTES:
+        return (f"{MEMORY_RULE}over 1 GB swapped out in the last {MEMORY_WINDOW_S:.0f} s "
+                f"with free memory under {SWAP_FRACTION * 100:.0f} %")
+    return ""
+
+
+def confirm_refusal(question: str, known: Sequence[str], reasons: dict[str, str]) -> str:
+    """Why the desk says no to a question; empty when it may say yes.
+
+    ``reasons`` holds, per console of the running desk call, what ``refusal_to_confirm`` found (empty: no call runs).
+    """
+    if question not in known:
+        return "the desk does not answer this question"
+    if not reasons:
+        return "no desk call is running"
+    return next((f"{console_id}: {why}" for console_id, why in sorted(reasons.items()) if why), "")
+
+
 def _command_text(command: Sequence[str]) -> str:
     return subprocess.run(list(command), capture_output=True, text=True, check=True, timeout=30).stdout
 
@@ -250,6 +305,8 @@ class Desk:
         self.in_flight: set[str] = set()
         self.answers: list[dict[str, str]] = []
         self.notes: list[str] = []
+        self.ended: dict[str, str] = {}  # console -> the note that its bridge is gone
+        self.ready_fd: int | None = None
         self.last_call = time.monotonic()
         self.calls = 0
         self.context_needed = True
@@ -351,7 +408,10 @@ class Desk:
                "LAZ_SLOT_DIR": self.data["desk"]["slot_dir"], "LAZ_SLOT_TIMEOUT": str(SLOT_TIMEOUT_S),
                "TMPDIR": str(self.work), "PYTHONDONTWRITEBYTECODE": "1"}  # fmt: skip
         name = f"bridge-{console_id}"
-        child = self.spawn(name, [*bridge, *source, "--shared", str(shared), "--udp-port",
+        fence = [SANDBOX_EXEC, "-p", BRIDGE_PROFILE] if os.path.exists(SANDBOX_EXEC) else []
+        if not fence and self.data["desk"]["memory_rule"]:  # the real bridge runs a program: never unfenced
+            raise DeskError(f"no {SANDBOX_EXEC}: the emulated program's network cannot be closed")
+        child = self.spawn(name, [*fence, *bridge, *source, "--shared", str(shared), "--udp-port",
                                   str(self.data["consoles"][console_id]["ports"]["THREEDS_MCP_IR_PORT"]),
                                   "--title", entry["title"]], env=env, alive_option=True)  # fmt: skip
         try:
@@ -384,22 +444,40 @@ class Desk:
             raise DeskError(f"not enough free memory for {copies_left} emulator(s): {short / BYTES_PER_GB:.1f} GB missing")
 
     async def watch_memory(self) -> None:
-        """End the newest emulator when free memory stays under 10 % for 30 s or swapping out grows by 1 GB."""
-        start = swapout_bytes(_command_text(["/usr/bin/vm_stat"]))
-        low_since: float | None = None
+        """End the newest emulator when ``memory_why`` says so; a reading that fails is no reading."""
+        readings: list[Reading] = []
         while True:
             await asyncio.sleep(5)
-            _free, fraction = free_bytes(_command_text(["/usr/bin/memory_pressure", "-Q"]))
-            swapped = swapout_bytes(_command_text(["/usr/bin/vm_stat"])) - start
-            low_since = (low_since or time.monotonic()) if fraction < 0.10 else None
-            why = ("free memory under 10 % for 30 s" if low_since and time.monotonic() - low_since >= 30 else
-                   "over 1 GB swapped out since the start" if swapped > BYTES_PER_GB else "")
-            bridges = [n for n, c in self.children.items() if n.startswith("bridge-") and c.process.poll() is None]
-            if why and bridges:
-                self.children[bridges[-1]].process.kill()
-                self.notes.append(f"ended {bridges[-1]}: {why}")
-                print(time.strftime("%H:%M:%S"), self.notes[-1], file=sys.stderr, flush=True)  # the run's desk.log
-                low_since, start = None, start + swapped
+            try:
+                _free, fraction = free_bytes(_command_text(["/usr/bin/memory_pressure", "-Q"]))
+                swapped = swapout_bytes(_command_text(["/usr/bin/vm_stat"]))
+            except (DeskError, OSError, subprocess.SubprocessError) as exc:
+                print(time.strftime("%H:%M:%S"), f"no memory reading: {type(exc).__name__}", file=sys.stderr, flush=True)
+                continue
+            now = time.monotonic()
+            readings = [r for r in readings if r.at >= now - MEMORY_WINDOW_S] + [Reading(now, fraction, swapped)]
+            why = memory_why(readings)
+            running = [i for i in self.ids if (c := self.children.get(f"bridge-{i}")) and c.process.poll() is None]
+            if why and running:
+                process = self.children[f"bridge-{running[-1]}"].process
+                process.kill()
+                process.wait(5)
+                self.note_end(running[-1], why)
+                readings = []  # the next copy goes only on new evidence
+
+    def note_end(self, console_id: str, why: str) -> None:
+        """Note that a console's bridge is gone, in ``status``, in its answers and in the run's desk.log."""
+        name = f"bridge-{console_id}"
+        self.ended[console_id] = f"ended {name} (exit code {self.children[name].process.returncode}): {why}"
+        self.notes.append(self.ended[console_id])
+        print(time.strftime("%H:%M:%S"), self.notes[-1], file=sys.stderr, flush=True)
+
+    def note_ended(self) -> None:
+        """Note every bridge that ended though the desk did not end it."""
+        for console_id in self.ids:
+            child = self.children.get(f"bridge-{console_id}")
+            if child and console_id not in self.ended and child.process.poll() is not None:
+                self.note_end(console_id, "nobody asked it to end")
 
     async def watch_beats(self) -> None:
         """Time every console's heartbeat on the desk's own clock."""
@@ -415,13 +493,19 @@ class Desk:
         return None if beat is None else time.monotonic() - beat[1]
 
     # -- the person ----------------------------------------------------------------
-    async def type_keys(self, keys: str) -> None:
-        """Type at the guard as a person does: each question is drawn and left on screen before the key."""
+    async def type_keys(self, keys: str, give_way: bool = False) -> None:
+        """Type at the guard as a person does: each question is drawn and left on screen before the key.
+
+        With ``give_way`` the typing stops when a tool's question is being asked: a key meant for something else
+        must not answer it. (While the typed prompt is open the guard asks none.)
+        """
         from threeds_mcp.guard import format_screen
 
         for key in keys:
             format_screen(self.engine, self.handler)
             await asyncio.sleep(CONFIRM_HOLD_S)
+            if give_way and self.handler.active_confirm() is not None:
+                return
             self.handler.handle(key)
 
     async def keep_lease(self) -> None:
@@ -429,8 +513,8 @@ class Desk:
         while True:
             async with self.person_lock:
                 left = self.engine.lease_remaining()
-                if (left is None or left < LEASE_RENEW_BELOW_S) and self.engine.active_confirm() is None:
-                    await self.type_keys(f"g{LEASE_MINUTES}\r")
+                if left is None or left < LEASE_RENEW_BELOW_S:
+                    await self.type_keys(f"g{LEASE_MINUTES}\r", give_way=True)
             await asyncio.sleep(5)
 
     async def answer_confirms(self) -> None:
@@ -439,16 +523,9 @@ class Desk:
         from threeds_mcp.screens.service import TEST_APP_QUESTION
 
         def why_not(question: str) -> str:
-            if question not in (TEST_APP_QUESTION, CLOSED_QUESTION):
-                return "the desk does not answer this question"
-            if not self.in_flight:
-                return "no desk call is running"
-            for console_id in sorted(self.in_flight):
-                reason = refusal_to_confirm(read_shared(self.work / f"{console_id}.screen"), self.beat_age(console_id),
-                                            int(self.consoles[console_id]["title"], 16))  # fmt: skip
-                if reason:
-                    return f"{console_id}: {reason}"
-            return ""
+            reasons = {i: refusal_to_confirm(read_shared(self.work / f"{i}.screen"), self.beat_age(i),
+                                             int(self.consoles[i]["title"], 16)) for i in self.in_flight}  # fmt: skip
+            return confirm_refusal(question, (TEST_APP_QUESTION, CLOSED_QUESTION), reasons)
 
         while True:
             await asyncio.sleep(0.05)
@@ -482,6 +559,8 @@ class Desk:
             raise DeskError(f"console {console_id!r} is not in this run ({', '.join(self.ids)})")
         if name not in self.tools:
             raise DeskError(f"the server has no tool {name!r}")
+        if name in REFUSED_TOOLS:
+            raise DeskError(f"the desk refuses {name}: {REFUSED_TOOLS[name]}")
         named = consoles_named(arguments)
         if named - set(self.ids) or ("console" in arguments and arguments["console"] != console_id):
             raise DeskError(f"the arguments name another console: {sorted(named)}")
@@ -513,10 +592,16 @@ class Desk:
                        confirms=self.answers)  # fmt: skip
         silent = refusal_to_confirm(read_shared(self.work / f"{console_id}.screen"), self.beat_age(console_id),
                                     int(self.consoles[console_id]["title"], 16))  # fmt: skip
-        if result.is_error and silent.startswith(NO_PICTURE):
+        self.note_ended()
+        if console_id in self.ended:
+            answer["emulator"] = self.ended[console_id]  # whatever the answer says, nothing is behind it now
+        elif result.is_error and silent.startswith(NO_PICTURE):
             answer["emulator"] = silent  # the console has not crashed: nothing is behind it
+        # The record outlives the run's state folder: it names only what stays (the copies in pictures/).
+        gone = re.compile(re.escape(str(self.run.state_dir)) + r"[^\s\"']*")
+        kept = {**answer, "text": [gone.sub("<deleted with the run>", t) for t in texts]}
         with (self.run_dir / "record.jsonl").open("a", encoding="utf-8") as record:
-            record.write(json.dumps({**answer, "arguments": arguments, "at": time.time()}) + "\n")
+            record.write(json.dumps({**kept, "arguments": arguments, "at": time.time()}) + "\n")
         return answer
 
     async def press(self, console_id: str, buttons: list[str]) -> dict[str, Any]:
@@ -529,6 +614,7 @@ class Desk:
         return answer
 
     def status(self) -> dict[str, Any]:
+        self.note_ended()
         table = process_table()
         consoles = {}
         for console_id in self.ids:
@@ -564,8 +650,8 @@ class Desk:
 
     async def snapshot(self, out: Path) -> dict[str, Any]:
         """One picture of the screens window, drawn to a file without showing it."""
+        self.start_feeds()  # first: they need no compiler, the window does
         program = await asyncio.to_thread(self.window_program)
-        self.start_feeds()
         pictures = [self.run.state_dir / "consoles" / i / "live" / f"{s}.jpg" for i in self.ids for s in ("top", "bottom")]
         deadline = time.monotonic() + 15
         while not all(p.is_file() and time.time() - p.stat().st_mtime < 2 for p in pictures):
@@ -607,7 +693,15 @@ class Desk:
             await writer.drain()
             writer.close()
 
-    async def serve(self, ready_fd: int, show: bool) -> None:
+    def tell(self, answer: dict[str, Any]) -> None:
+        """Give the waiting ``start`` its one line, once; after that the number may belong to another file."""
+        fd, self.ready_fd = self.ready_fd, None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.write(fd, (json.dumps(answer) + "\n").encode())
+                os.close(fd)
+
+    async def serve(self, show: bool) -> None:
         """Start everything, say ready, answer until ``stop``, a signal or an hour without use."""
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
@@ -669,16 +763,19 @@ class Desk:
                     if self.data["desk"]["memory_rule"]:
                         tasks.append(asyncio.create_task(self.watch_memory()))
                     if show:
-                        program = await asyncio.to_thread(self.window_program)
                         self.start_feeds()
+                        program = await asyncio.to_thread(self.window_program)
                         self.spawn("window", [str(program), str(self.run.state_dir)])
                     control = await asyncio.start_unix_server(self.client, path=str(self.run.socket_dir / "desk.sock"))
-                    os.write(ready_fd, (json.dumps(reply(True, pid=os.getpid(), run_dir=str(self.run_dir),
-                                                         consoles=self.ids, notes=self.notes)) + "\n").encode())  # fmt: skip
-                    os.close(ready_fd)
+                    self.tell(reply(True, pid=os.getpid(), run_dir=str(self.run_dir), consoles=self.ids, notes=self.notes))
                     while not self.ending.is_set():
                         with contextlib.suppress(TimeoutError):
                             await asyncio.wait_for(self.ending.wait(), 1)
+                        self.note_ended()
+                        for task in tasks:  # none of them ever finishes: one that did has failed
+                            if task.done():
+                                task.result()
+                                raise DeskError(f"a background job of the desk stopped: {task.get_coro().__name__}")
                         window = self.children.get("window")
                         if (time.monotonic() - self.last_call > IDLE_END_S and not self.call_lock.locked()
                                 and (window is None or window.process.poll() is not None)):  # fmt: skip
@@ -730,19 +827,19 @@ def resident(run_dir: Path, root: Path, ready_fd: int, show: bool) -> int:
     except shim.RunFileError as exc:
         os.write(ready_fd, (json.dumps(reply(False, error=str(exc))) + "\n").encode())
         return shim.EXIT_RUN_FILE
+    desk.ready_fd = ready_fd
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             loop.add_signal_handler(number, desk.ending.set)
-        await desk.serve(ready_fd, show)
+        await desk.serve(show)
 
     try:
         asyncio.run(main())
     except BaseException as exc:  # noqa: B036 - whatever ended it, the caller is told and the children end
-        with contextlib.suppress(OSError):
-            error = exc.exceptions[0] if isinstance(exc, BaseExceptionGroup) else exc
-            os.write(ready_fd, (json.dumps(reply(False, error=f"{type(error).__name__}: {error}")) + "\n").encode())
+        error = exc.exceptions[0] if isinstance(exc, BaseExceptionGroup) else exc
+        desk.tell(reply(False, error=f"{type(error).__name__}: {error}"))
         raise
     finally:
         desk.end_children()
@@ -780,12 +877,29 @@ def ask(root: Path, request: dict[str, Any], timeout_s: float = 300.0) -> dict[s
 
 def start(root: Path, consoles: dict[str, dict[str, str]], bridge: str | None, show: bool) -> dict[str, Any]:
     """Make a run folder and its run file, start the resident desk and wait until it is ready."""
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "start.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise DeskError("a desk is already starting here") from None
+        return _start_alone(root, consoles, bridge, show)
+
+
+def prune_runs(root: Path) -> None:
+    """Delete all but the newest run folders (their names start with the time)."""
+    runs = sorted(p for p in root.iterdir() if p.is_dir() and re.match(r"\d{8}-\d{6}-", p.name))
+    for old in runs[: -(KEEP_RUNS - 1)]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _start_alone(root: Path, consoles: dict[str, dict[str, str]], bridge: str | None, show: bool) -> dict[str, Any]:
     current = _current(root)
     if current is not None and to_end([current], process_table()):
         raise DeskError("a desk is already running (desk.py stop)")
     if current is not None:
         stop(root)
-    root.mkdir(parents=True, exist_ok=True)
+    prune_runs(root)
     run_dir = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=root))
     socket_dir = Path(tempfile.mkdtemp(prefix="emu-", dir="/tmp"))
     ports = {}
@@ -824,15 +938,18 @@ def start(root: Path, consoles: dict[str, dict[str, str]], bridge: str | None, s
     write_json(root / "current.json", {"run_dir": str(run_dir), "socket_dir": str(socket_dir), "pid": process.pid,
                                        "started": process_table().get(process.pid, "")})  # fmt: skip
     with os.fdopen(read_end, "r") as ready:
-        line = ready.readline()
-    if line:
+        said = bool(select.select([ready], [], [], START_TIMEOUT_S)[0])
+        line = ready.readline() if said else ""
+    if not said:
+        answer = reply(False, error=f"the desk was not ready within {START_TIMEOUT_S:.0f} s")
+    elif line:
         answer = json.loads(line)
         if answer["ok"]:
             return answer
     else:
         answer = reply(False, error="the desk ended while starting")
     with contextlib.suppress(subprocess.TimeoutExpired):
-        process.wait(15)
+        process.wait(15 if said else 0)
     stop(root)
     return {**answer, "run_dir": str(run_dir), "log": str(run_dir / "desk.log")}
 

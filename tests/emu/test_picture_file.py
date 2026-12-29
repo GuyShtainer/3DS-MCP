@@ -171,6 +171,7 @@ def test_t1_1_picture_lands_upright_in_the_right_colours_on_the_right_screen(rig
         assert picture.rgb == expected, name
 
 
+@pytest.mark.real_time
 def test_t1_2_alternating_pictures_are_never_torn_and_both_are_seen(rig):
     writer, _, port = rig()
     writer.flat(RED)
@@ -211,6 +212,7 @@ def test_t1_2_a_change_in_the_middle_of_a_conversion_shows_nothing_torn(rig):
         assert one_colour(client.shot(BOTH)) == WHITE
 
 
+@pytest.mark.real_time
 def test_t1_7_a_stopped_heartbeat_is_a_lost_console_unless_frozen(rig):
     writer, _, port = rig()
     writer.flat(RED)
@@ -234,6 +236,7 @@ def test_t1_7_a_stopped_heartbeat_is_a_lost_console_unless_frozen(rig):
         assert not refused(port)
 
 
+@pytest.mark.real_time
 def test_t1_7_a_heartbeat_that_never_started_serves_nothing(rig):
     writer, _, port = rig(beating=False)
     writer.flat(RED)

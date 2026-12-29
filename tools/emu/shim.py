@@ -1,5 +1,8 @@
 """Start a part of the product so that it can reach emulated consoles on this Mac and nothing else (EMU-PLAN 4, built 4).
 
+The fence here covers the desk, the server and the screens feed. The emulated program's own sockets are the bridge's
+process: the desk closes them with a sandbox profile (``desk.BRIDGE_PROFILE``).
+
     python tools/emu/shim.py server --run <run file>     # the MCP server on stdio
     python tools/emu/shim.py feed --run <run file> [--console e1]
     python tools/emu/shim.py tether <fd> -- <command>    # run a child that ends when the pipe <fd> closes

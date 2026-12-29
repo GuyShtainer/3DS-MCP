@@ -3,8 +3,6 @@
 import re
 from pathlib import Path
 
-import pytest
-
 from tools.emu import layout
 
 HEADER = Path(__file__).resolve().parents[2] / "rosalina-mcp" / "host" / "screenfile.h"
@@ -17,7 +15,5 @@ def header_values(path: Path) -> dict[str, object]:
 
 
 def test_layout_equals_the_header():
-    if not HEADER.is_file():
-        pytest.skip(f"the C header {HEADER.name} is not in this tree yet (it arrives with the fakeconsole option)")
     ours = {name: value for name, value in vars(layout).items() if name.isupper()}
     assert ours == header_values(HEADER)

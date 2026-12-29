@@ -2,6 +2,7 @@
 
 It takes the bridge's command line, so ``desk.py start --bridge "<python> <this file>"`` runs the desk with no emulator.
 ``--state-word`` (before the desk's own options) makes it report another state, for the refusal test.
+``--try-network`` makes it, and a child of it, try to reach out as an emulated program could, and print what happened.
 """
 
 from __future__ import annotations
@@ -12,7 +13,25 @@ import os
 import select
 import socket
 import struct
+import subprocess
 import sys
+
+
+def reach_out() -> str:
+    """Send one datagram and open one connection to a documentation address; "refused" only for the system's refusal."""
+    results = []
+    for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+        with socket.socket(socket.AF_INET, kind) as out:
+            out.settimeout(1)
+            try:
+                out.connect(("192.0.2.1", 80))  # public-check: allow (a documentation address)
+                out.send(b"x")
+                results.append("sent")
+            except PermissionError:
+                results.append("refused")
+            except OSError as exc:
+                results.append(type(exc).__name__)
+    return " ".join(results)
 
 
 def main() -> int:
@@ -24,7 +43,12 @@ def main() -> int:
     parser.add_argument("--title", required=True)
     parser.add_argument("--alive-fd", type=int, required=True)
     parser.add_argument("--state-word", type=int, default=1)
+    parser.add_argument("--try-network", action="store_true")
     args = parser.parse_args()
+    if args.try_network:
+        child = subprocess.run([sys.executable, "-c", "import standin_bridge as s; print(s.reach_out())"], text=True,
+                               capture_output=True, cwd=os.path.dirname(os.path.abspath(__file__)), check=True)  # fmt: skip
+        print(f"network: {reach_out()}; child: {child.stdout.strip()}", flush=True)
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind(("127.0.0.1", args.udp_port))
     with open(args.shared, "r+b") as handle:
