@@ -138,6 +138,14 @@ def test_the_tool_text_and_the_question_warn_about_games_with_timed_events():
         assert "game with timed events can notice the jump" in text, text
 
 
+@pytest.mark.parametrize("sent", [0, 3_000_000_000_000], ids=["2000", "2095"])
+async def test_a_mac_clock_that_is_plainly_wrong_is_never_sent(make, isolated_env, monkeypatch, sent):
+    seen: list = []
+    monkeypatch.setattr(linktools, "mac_local_ms", lambda: sent)
+    text = await run(make, isolated_env, console_of(seen, reply=reply()))
+    assert text.startswith("REFUSED") and "before 2024 or after 2049" in text and seen == [], text
+
+
 def test_frames():
     op_id = bytes(range(16))
     assert frames.encode_clock_set(op_id, SENT) == op_id + struct.pack("<Q", SENT)

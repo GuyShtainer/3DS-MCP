@@ -67,6 +67,7 @@ CAP_APP_LAUNCH = 1 << 15  # capability bit 15: APP_LAUNCH and APP_CLOSE (PROTOCO
 CAP_APP_FRONT = 1 << 18  # capability bit 18: APP_LAUNCH mode 2 (restart into a title)
 FRONT_WAIT_S = 30.0  # after the restart: how long HOME is given to open the title before it is called not in front
 CLOCK_SLACK_MS = 10_000  # the read back may differ this much from the Mac: transit, the 200 ms settle, STATUS's whole seconds
+CLOCK_SANE_MS = range(8766 * 86_400_000, 18263 * 86_400_000)  # 2024 to 2049: outside it, the Mac's clock is wrong
 CAP_TRIAL_UPDATE = 1 << 16  # capability bit 16: UPDATE_APPLY, UPDATE_COMMIT and STATUS bytes 136 to 153 (AUTO-UPDATE-PLAN 4.10)
 APP_LAUNCH_ASK_EXTRA_S = 10.0  # PROTOCOL.md 11: a started APP_LAUNCH is asked again until wait_ms plus this, then UNKNOWN
 APP_CLOSE_ASK_S = 15.0  # PROTOCOL.md 11: a started APP_CLOSE is asked again for this long, then UNKNOWN
@@ -1568,6 +1569,8 @@ class Link:
         try:
             op_id = self.new_op_id(fresh=True)
             sent = local_ms()
+            if sent not in CLOCK_SANE_MS:
+                return _refused("bad_request", "this Mac's clock reads a year before 2024 or after 2049; CLOCK_SET was not sent")
             body = frames.encode_clock_set(op_id, sent)
         except LinkError as exc:
             return settle_connect_error(exc)
