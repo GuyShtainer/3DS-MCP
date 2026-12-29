@@ -92,7 +92,8 @@ def test_two_dry_runs_at_the_same_moment_run_exactly_one(rig):
     codes = sorted(rc for _, rc in outs)
     assert codes == [0, 2], outs
     refused = [o for o, rc in outs if rc == 2][0]
-    assert "another cut is running" in refused[1], refused
+    # the loser may look between the winner's mkdir and its pid: refused as well, in other words
+    assert "another cut is running" in refused[1] or "a lock without a pid exists" in refused[1], refused
     assert not (rig.tmpdir / "wifi_cut.lock").exists()  # the dry run let go of its lock
     assert rig.calls.read_text().count("-getairportpower") == 1  # only the winner asked the stub
 
