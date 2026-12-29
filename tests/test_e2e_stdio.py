@@ -212,8 +212,12 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
             assert text.startswith("REFUSED probe_hushed"), (tool, text)
         text = await rig.call("n3ds_audio_capture", input="room")  # K14: refused before any ffmpeg start (no yes for this run)
         assert text.startswith("REFUSED room_mic_not_allowed"), text
-        text = await rig.call("n3ds_unattended_switch", on=True)  # no rules file here: nothing starts, nothing latches
-        assert text.startswith("FAILED: the policy file cannot be used (absent)") and data_of(text)["on"] is True, text
+        # Nothing starts, nothing latches. The server process reads this Mac's own rules file (no variable moves it), so the
+        # reason depends on it: no usable rules; or, past them, a worktree or this rig's own guard window. No real keeper can
+        # start: the socket is the rig's, and launchd.ELSEWHERE refuses while the test's folders are set.
+        text = await rig.call("n3ds_unattended_switch", on=True)
+        assert text.startswith(("FAILED: the policy file cannot be used", "FAILED: run it from the main checkout",
+                                "FAILED: close the guard window first")) and data_of(text)["on"] is True, text
         # the SDK sends a print to sys.stdout on to stderr, so a `tee` of the switch's lines shows up there
         assert "the policy file cannot be used" not in rig.errlog.read_text(encoding="utf-8")
         text = await rig.call("n3ds_net_fixture", action="status")  # B5: no fixture was started, so this opens no socket
