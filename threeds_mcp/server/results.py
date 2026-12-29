@@ -225,6 +225,7 @@ class Reason(str, Enum):
     RING_HASH_MISMATCH = "ring_hash_mismatch"  # FAILED: a read's CRC-32 does not match its entries
     # K24: the record as a video. MAC_BUSY is shared with K13 and MULTI-CONSOLE (whichever lands first; the other reuses it).
     MAC_BUSY = "mac_busy"  # REFUSED: another heavy job holds the Mac (heavy.lock); the holder is named
+    BATTERY_LOW = "battery_low"  # REFUSED: a folder copy wants the charger or enough battery; nothing was sent
     DISK_LOW = "disk_low"  # REFUSED: the Mac has too little free space for the video
     VIDEO_TOO_BIG = "video_too_big"  # FAILED: the encode grew past its size bound and was stopped
     RECORD_OPEN = "record_open"  # REFUSED: that record is still being written (no manifest.json yet)

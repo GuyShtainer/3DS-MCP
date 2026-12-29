@@ -96,7 +96,7 @@ async def test_one_file_goes_into_the_folder_named_and_a_new_folder_is_made(tree
 @pytest.mark.parametrize("replace,path,state,card", [
     (None, "/3ds/x", "failed", b"old!!"),  # the default is "no": nothing at all is sent
     ("yes", "/3ds/x", "done", b"new"),
-    ("yes", "/roms", "done", b"old!!"),  # outside the two folders a put only adds: the file is left out and counted
+    ("yes", "/roms", "failed", b"old!!"),  # outside the two folders a put only adds: the file is left out and counted
 ])
 async def test_replace_is_no_by_default_and_acts_only_where_a_replace_is_allowed(tree_rig, jobs, src, replace, path, state, card):
     write(src, a_bin=b"new")
@@ -157,7 +157,8 @@ async def test_t19_the_battery_rule_applies_to_an_ftp_copy_when_the_link_answers
         rig.runner._target = lambda: link.LinkTarget("127.0.0.1", KEY, console.port)
         text = await rig.text("n3ds_tree_put", local=str(src), path="/3ds/x", route="ftp")
         if refusal:
-            assert text.startswith("REFUSED") and refusal in text and fake.verbs == [] and jobs.get(None) is None, text
+            assert text.startswith("REFUSED battery_low") and refusal in text and "link_error" not in text, text
+            assert fake.verbs == [] and jobs.get(None) is None, text
         else:
             assert text.startswith("OK") and NO_BATTERY not in text, text
             assert finished(jobs)["state"] == "done" and fake.files == {"/3ds/x/a.bin": b"a"}

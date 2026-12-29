@@ -41,11 +41,20 @@ async def test_one_file_goes_over_the_link_and_replace_is_no_until_said(rig_for,
     assert on_card(t, "/3ds-mcp/one/one.bin", b"1" * 40)
     source.write_bytes(b"2" * 50)
     refused = await t.text("n3ds_tree_put", local=str(source), path="/3ds-mcp/one")
-    assert refused.startswith("REFUSED") and "exists" in refused and on_card(t, "/3ds-mcp/one/one.bin", b"1" * 40), refused
+    assert refused.startswith("REFUSED bad_argument") and "exists" in refused and on_card(t, "/3ds-mcp/one/one.bin", b"1" * 40), refused
     text = await t.text("n3ds_tree_put", local=str(source), path="/3ds-mcp/one", replace="yes")
     assert text.startswith("OK"), text
     wait_for_job(t.jobs.get(None))
     assert on_card(t, "/3ds-mcp/one/one.bin", b"2" * 50)
+
+
+async def test_a_low_battery_on_the_link_road_is_named_as_such(rig_for, tmp_path, monkeypatch):
+    monkeypatch.setattr(treejob, "tree_problems", lambda status: ["battery_low: 30 % and not charging (needs 50 % or the charger)"])
+    t = rig_for()
+    source = tmp_path / "one.bin"
+    source.write_bytes(b"1")
+    text = await t.text("n3ds_tree_put", local=str(source), path="/3ds-mcp/one")
+    assert text.startswith("REFUSED battery_low") and t.jobs.get(None) is None, text
 
 
 async def test_a_folder_the_link_refuses_for_want_of_a_grant_names_the_ftp_road(rig_for, tmp_path):

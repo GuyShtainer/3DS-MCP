@@ -201,7 +201,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
             if settled.kind is not link.ResultKind.OK:
                 return ok("not read")
             if problems := battery_problems(settled.value):  # type: ignore[arg-type]
-                return render(link._refused("preflight", _shown(problems)), f"tree_put {target}")
+                return render(link._refused("battery_low", _shown(problems)), f"tree_put {target}")
             line = ""
             return ok("battery good")
 
@@ -275,7 +275,8 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
             if result.failure is not None:
                 return result.failure
             if result.problems:
-                return after_disarm(link._refused("preflight", _shown(result.problems)), stopped_bits)
+                code = "battery_low" if all(p.startswith("battery_") for p in result.problems) else "preflight"
+                return after_disarm(link._refused(code, _shown(result.problems)), stopped_bits)
             return link.Settled(link.ResultKind.OK, "ok", "preflight", value=result)
 
         def done(settled: link.Settled) -> ToolResult:
