@@ -88,7 +88,8 @@ class MachineLock:
             os.close(fd)
             return other or LockHolder(0, "unknown", 0.0)
         now = time.time()
-        self._info = {"pid": os.getpid(), "session_dir": os.getcwd(), "since_wall": now, "last_used_wall": now, "in_use": True}
+        self._info = {"pid": os.getpid(), "session_dir": os.getcwd(), "since_wall": now, "last_used_wall": now, "in_use": True,
+                      "seats": 1}  # this server takes seats (``unattended.seats``), so it is not one from before them
         data = json.dumps(self._info).encode("utf-8")
         os.ftruncate(fd, 0)
         os.pwrite(fd, data, 0)
@@ -131,6 +132,10 @@ class MachineLock:
             self._fd = None
             self.generation += 1  # counted even if the unlock raised: the lock is no longer held either way
         return True
+
+    def idle_for(self) -> float:
+        """Seconds since a console tool of this process last used the lock (also after its release)."""
+        return self._clock() - self._last_used
 
     def idle_due(self, busy: bool) -> bool:
         """True when the lock is held, no tool runs and ``LOCK_IDLE_RELEASE_S`` of idleness has passed."""

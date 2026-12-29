@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -69,6 +70,7 @@ WRITE_TOOLS: Mapping[str, tuple[str, ...]] = MappingProxyType({
 
 LUMA_CONFIG = "/luma/config.ini"
 CONFIG_CAP = 64 * 1024
+WALK_MAX = 20000  # files of a local tree looked through for one that lands in a save folder
 KEEP_S = 600.0  # a good answer of the console is used this long (monotonic clock)
 _COMBO_LINE = re.compile(r"^[ \t]*rosalina_menu_combo[ \t]*=(.*)$", re.MULTILINE)
 HAND_STEP = "Rosalina menu, MCP, choose what the Mac may do: files, install, delete own"
@@ -103,8 +105,16 @@ class SwitchBoard:
         self._own_until: dict[str, float] = {}  # console id -> monotonic time the delete setting "own" is believed until
         self._combo_until: dict[str, float] = {}  # the same for an equal menu combo
 
-    def check(self, console_id: str, tool: str, args: Mapping[str, Any]) -> Refusal | None:
-        """Why the policy does not let ``tool`` run with these arguments, or None. Sends nothing to the console."""
+    def policy(self) -> Policy | None:
+        """The installed rules, or None when they cannot be loaded (``check`` says why)."""
+        try:
+            return self._load()
+        except PolicyError:
+            return None
+
+    def check(self, console_id: str, tool: str, args: Mapping[str, Any], *, asked: bool = False) -> Refusal | None:
+        """Why the policy does not let ``tool`` run with these arguments, or None. Sends nothing to the console.
+        ``asked``: the guard app's Ask me stands before this call, so its yes is the person a ``PERSON`` tool needs."""
         try:
             policy = self._load()
         except PolicyError as exc:
@@ -113,7 +123,9 @@ class SwitchBoard:
         if switch == PERSON:
             if tool in FULL_CONTROL_TOOLS and allows(policy, console_id, "full_control"):
                 return self._answered(console_id, tool, args)
-            return Refusal(Reason.NEEDS_HUMAN, f"{tool} needs a person")
+            if not asked:
+                return Refusal(Reason.NEEDS_HUMAN, f"{tool} needs a person")
+            switch = COVERED
         if tool == "n3ds_audio_capture" and args.get("input") == "room":
             switch = "room_mic"
         if switch != COVERED and (refusal := _switch(policy, console_id, switch)) is not None:
@@ -139,6 +151,13 @@ class SwitchBoard:
         except PolicyError as exc:
             return _refused_policy(exc)
         return _switch(policy, console_id, switch)
+
+    def check_save_write(self, console_id: str, tool: str, args: Mapping[str, Any]) -> Refusal | None:
+        """``check``'s save folder rule on its own, for a part of a tool that is run inside another call."""
+        policy = self.policy()
+        if policy is None or not allows(policy, console_id, "full_control"):
+            return None
+        return _check_save_write(policy, tool, args)
 
     def full_control_open(self, console_id: str, app: str, title_id: str) -> bool:
         """True when full control counts for this console and the policy lists ``app`` as ``title_id``. Unreadable: False."""
@@ -208,6 +227,9 @@ def _check_save_write(policy: Policy, tool: str, args: Mapping[str, Any]) -> Ref
     only: a Save pressed inside the game is not a file tool."""
     from threeds_mcp.files import paths  # noqa: PLC0415 - deferred: the files package imports the gate, which imports this
     targets = []
+    closed = [t.save_folder for t in policy.titles.values() if t.save_folder and not t.chats_may_save]
+    if tool == "n3ds_tree_put" and (inside := landing_path(args, closed)) is not None:
+        args = {**args, "path": inside}
     for name in WRITE_TOOLS.get(tool, ()):
         try:
             targets.append(paths.key(paths.canonical(str(args.get(name, "")), allow_trailing_slash=True)))
@@ -221,6 +243,28 @@ def _check_save_write(policy: Policy, tool: str, args: Mapping[str, Any]) -> Ref
         moves = tool in ("n3ds_rm", "n3ds_rename")
         if any(paths.is_under(target, folder) or (moves and paths.is_under(folder, target)) for target in targets):
             return Refusal(Reason.NEEDS_HUMAN, "this is an app's save folder and the policy does not let a chat write there")
+    return None
+
+
+def landing_path(args: Mapping[str, Any], save_folders: Collection[str]) -> str | None:
+    """For a folder copy to a folder ABOVE a save folder: the console path of a file of the local tree that would land
+    inside that save folder, or None. A tree too large to walk counts as landing there. Blocking."""
+    target = str(args.get("path") or "").rstrip("/")
+    below = [folder.rstrip("/") for folder in save_folders if folder.casefold().startswith(target.casefold() + "/")]
+    local = args.get("local")
+    if not target or not below or not isinstance(local, str) or not local:
+        return None
+    seen = 0
+    for folder, _, files in os.walk(local):
+        for name in files:
+            relative = os.path.relpath(os.path.join(folder, name), local).replace(os.sep, "/")
+            landing = f"{target}/{relative}"
+            for save in below:
+                if landing.casefold() == save.casefold() or landing.casefold().startswith(save.casefold() + "/"):
+                    return landing
+            seen += 1
+            if seen > WALK_MAX:
+                return below[0]
     return None
 
 

@@ -240,6 +240,11 @@ class Reason(str, Enum):
     NEVER_KEYS = "never_keys"
     NOT_PROVEN_YET = "not_proven_yet"  # REFUSED: the action is not yet proven safe without a person
     SWITCHED_OFF = "switched_off"  # REFUSED: the policy switches this kind of action off
+    ASKED = "asked"  # REFUSED: a switch is on Ask me; Guy has a card, or said no
+    CHAT_LIMIT = "chat_limit"  # REFUSED: the number of chats Guy allows already use the consoles
+    CHAT_ENDED = "chat_ended"  # REFUSED: Guy ended this chat in the guard app
+    TIME_OVER = "time_over"  # REFUSED: the time Guy set is over, closed, or too short for this call
+    SWITCHES_UNSET = "switches_unset"  # REFUSED: the guard app's switches file is missing or cannot be read
     QUIET_HOURS = "quiet_hours"  # REFUSED: not done during the policy's quiet hours
     # MULTI-CONSOLE 2.3 (K7-3): a recipe tool with no live run to take its console from.
     CONSOLE_REQUIRED = "console_required"  # REFUSED: no recipe run is open (n3ds_recipe_next, n3ds_recipe_end); nothing sent
