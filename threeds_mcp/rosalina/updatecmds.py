@@ -57,6 +57,15 @@ def _locked(console_id: str) -> tuple[MachineLock | None, str | None]:
     return (None, HELD) if holder is not None else (lock, None)
 
 
+def recorded(console_id: str, sha256: str) -> bool:
+    """True when this Mac's ledger already says this very file runs there, with no update open."""
+    try:
+        ledger = LedgerStore(config.console_state_dir(console_id)).read()
+    except LedgerError:
+        return False  # the record run itself says what is wrong with the file
+    return ledger.open is None and ledger.running is not None and ledger.running.sha256 == sha256
+
+
 def run_record_running(
     out: TextIO,
     err: TextIO,

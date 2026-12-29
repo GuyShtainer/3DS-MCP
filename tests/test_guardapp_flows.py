@@ -15,9 +15,18 @@ from typing import Any
 
 import pytest
 
+from tests.link.waitclock import WaitClock
+from tests.rosalina.approve import list_builds
+from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse
+from tests.rosalina.test_update_run import FROZEN, NEW_BUILD, OLD4, OLD_BUILD, OLD_SHA, write_new_build
+from tests.rosalina.update_console import SCALE, Sim
+from threeds_mcp import config
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.guard import GuardServer, make_udp_sender
 from threeds_mcp.guardapp import flows, host, sign
+from threeds_mcp.link import client as link
+from threeds_mcp.rosalina import install
+from threeds_mcp.rosalina.ledger import BuildRow, LedgerStore
 from threeds_mcp.script import Step
 from threeds_mcp.unattended import controlcmd, windowlock
 from threeds_mcp.unattended.switch import Result
@@ -173,7 +182,7 @@ def make(tmp_path, unattended):
     apps: list[App] = []
     consoles: list[Console] = []
 
-    def build(*, installed=(True, False), checked=None, install=None, off=None, senders=None, names=("n1",), **parts):
+    def build(*, installed=(True, False), checked=None, install=None, off=None, senders=None, names=("n1",), acts=None, **parts):
         consoles.extend(Console() for _ in names)
         served = [(name, f"127.0.0.{i + 1}", consoles[i].port, tmp_path / name) for i, name in enumerate(names)]
         steps = flows.FlowParts(
@@ -184,6 +193,7 @@ def make(tmp_path, unattended):
             doctor=lambda: ["doctor: rules ok"],
             installed=lambda: installed,
             draft=lambda: tmp_path / "draft.toml",
+            **(acts or {}),
         )
         app = App(host.HostParts(consoles=lambda: served, sender=senders or make_udp_sender, parent_ok=lambda: True,
                                  wanted=lambda: unattended.wanted, keep_awake=lambda: None, flows=steps, **parts))  # fmt: skip
@@ -387,3 +397,82 @@ def test_one_console_that_fails_is_named_and_the_line_goes_by_itself(make):
     broken.update({"127.0.0.1", "127.0.0.2"})
     app.send({"t": "stop"})
     assert wait_until(lambda: app.state().get("headline") == "Nothing reaches the network.", 8), app.state()
+
+
+# ------------------------------------------------------------------------------------------------------------ T17
+@pytest.fixture
+def built(isolated_env, tmp_path, monkeypatch):
+    """One approved build in ``out/sets``, and scripted consoles that run it or the old one."""
+    monkeypatch.setattr(install, "DEFAULT_BUILD_DIR", tmp_path / "out")
+    build = write_new_build(tmp_path / "out" / "sets" / "auto-pack")
+    list_builds(monkeypatch, tmp_path, build)
+    sims: list[Sim] = []
+
+    def console(*, new: bool):
+        running = bytes.fromhex(build.sha256[:8]) if new else OLD4
+        sim = Sim(running=running, build=NEW_BUILD if new else OLD_BUILD)
+        sims.append(sim)
+        return sim
+
+    yield build, console
+    for sim in sims:
+        sim.stop()
+
+
+def record_app(make, sims: dict) -> App:
+    acts = {"target": lambda cid: sims[cid].target() if cid in sims else None,
+            "link_factory": lambda target: link.Link(target, clock=WaitClock(SCALE), io_timeout=5.0, neutral_step=lambda: 3)}
+    app = make(acts=acts)
+    assert app.shows("more")
+    app.click("more")
+    assert app.shows("record")
+    app.click("record")
+    return app
+
+
+def ledger(cid: str = "n1"):
+    return LedgerStore(config.console_state_dir(cid)).read()
+
+
+def test_t17_the_record_card_writes_the_terminals_row(make, built):
+    build, console = built
+    LedgerStore(config.console_state_dir("n1")).add_running(BuildRow(OLD_BUILD, OLD_SHA, FROZEN, "auto-pack", 1.0))
+    app = record_app(make, {"n1": console(new=True)})
+    assert app.shows("yes", 20), app.card()
+    card = app.card()
+    assert card["title"] == f"This console now runs build {NEW_BUILD}. Record it?"
+    assert any(build.sha256[:8] in line for line in card["list"]) and any("n1" in line for line in card["list"]), card
+    assert ledger().running.build == OLD_BUILD  # the question alone writes nothing
+    before = time.time()
+    app.click("yes")
+    row = wait_until(lambda: ledger().running if ledger().running.build == NEW_BUILD else None, 20)
+    assert row and (row.build, row.sha256, row.frozen_key, row.set) == (NEW_BUILD, build.sha256, FROZEN, "auto-pack") and row.at >= before, row
+
+
+def test_t17_a_console_that_runs_another_build_gets_nothing_written(make, built):
+    _, console = built
+    LedgerStore(config.console_state_dir("n1")).add_running(BuildRow(OLD_BUILD, OLD_SHA, FROZEN, "auto-pack", 1.0))
+    sim = console(new=False)
+    app = record_app(make, {"n1": sim})
+    assert wait_until(lambda: app.card().get("title") == "Nothing to record.", 20), app.card()
+    assert "yes" not in app.ids() and ledger().running.build == OLD_BUILD
+
+
+def test_t17_a_console_that_changed_under_the_card_gets_nothing_written(make, built):
+    _, console = built
+    LedgerStore(config.console_state_dir("n1")).add_running(BuildRow(OLD_BUILD, OLD_SHA, FROZEN, "auto-pack", 1.0))
+    sim = console(new=True)
+    app = record_app(make, {"n1": sim})
+    assert app.shows("yes", 20), app.card()
+    sim.running, sim.build = OLD4, OLD_BUILD
+    app.click("yes")
+    assert wait_until(lambda: app.card().get("title") == "Nothing was recorded.", 20), app.card()
+    assert ledger().running.build == OLD_BUILD
+
+
+def test_an_empty_approved_list_offers_no_record(make, isolated_env, tmp_path, monkeypatch):
+    list_builds(monkeypatch, tmp_path)
+    app = make()
+    assert app.shows("more")
+    app.click("more")
+    assert app.shows("save_page") and "record" not in app.ids()

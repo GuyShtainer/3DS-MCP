@@ -9,10 +9,13 @@ A file that is not exactly that refuses every build.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from threeds_mcp.rosalina import install
 
 APPROVED_FILE = Path(__file__).with_name("approved_builds.json")
 _KEYS = frozenset({"build", "sha256", "set", "frozen_key", "second_console"})
@@ -60,3 +63,17 @@ def load() -> tuple[Approved, ...]:
 def by_sha(sha256: str) -> Approved | None:
     """The row of exactly this SHA-256, or None."""
     return next((row for row in load() if row.sha256 == sha256.lower()), None)
+
+
+def folders(entry: Approved) -> list[tuple[Path, install.Build]]:
+    """The folders under ``rosalina-mcp/out/sets/`` that hold exactly this build, each with what it loads as."""
+    found: list[tuple[Path, install.Build]] = []
+    with contextlib.suppress(OSError):
+        for folder in sorted((install.DEFAULT_BUILD_DIR / "sets").iterdir()):
+            try:
+                build = install.load_build(folder, False, entry.set_name)
+            except (install.InstallError, OSError, ValueError):
+                continue
+            if build.sha256 == entry.sha256 and build.build_number == entry.build:
+                found.append((folder, build))
+    return found

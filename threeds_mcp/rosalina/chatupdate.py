@@ -90,16 +90,7 @@ def find_approved(number: int, digits: str) -> approved.Approved:
 
 def find_build(entry: approved.Approved) -> install.Build:
     """The one folder under ``out/sets/`` that holds exactly the approved file."""
-    sets = install.DEFAULT_BUILD_DIR / "sets"
-    found: list[install.Build] = []
-    with contextlib.suppress(OSError):
-        for folder in sorted(sets.iterdir()):
-            try:
-                build = install.load_build(folder, False, entry.set_name)
-            except (install.InstallError, OSError, ValueError):
-                continue
-            if build.sha256 == entry.sha256 and build.build_number == entry.build:
-                found.append(build)
+    found = [build for _, build in approved.folders(entry)]
     if len(found) != 1:
         how = "no folder" if not found else "more than one folder"
         raise Refused("build_folder", f"{how} under rosalina-mcp/out/sets holds the approved build {entry.build}")
