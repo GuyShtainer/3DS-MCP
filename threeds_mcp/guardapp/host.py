@@ -60,6 +60,7 @@ EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
 NOT_THE_APP = "the guard app's host starts only from the installed guard app"
 GONE_CARD = "NOT COUNTED. That card is gone."
 TOO_EARLY = "NOT COUNTED. Click again when the button is blue."
+PAGE_TOO_EARLY = "NOT COUNTED. Wait a second, then click again."  # a page button does not turn blue
 NO_ANSWER = "NOT COUNTED. The guard did not answer."
 assert CLICK_GRACE_S > PROMPT_GRACE_S  # stricter than the terminal window's wait
 
@@ -193,7 +194,7 @@ class _Writer:
                 return GONE_CARD
             yes, since = self._page[button]
             if yes and (since is None or self._clock() - since < CLICK_GRACE_S):
-                return TOO_EARLY
+                return PAGE_TOO_EARLY
             return ""
 
     def _note_page(self, line: dict[str, Any]) -> None:
@@ -657,6 +658,9 @@ class Host:
                 self._highest = max(self._highest, number)
                 state["card"] = {**state["card"], "id": number}
         state["page"] = self.page.line(self._claim_now.claimed)
+        top = self.page.headline
+        if state.get("tone") != "locked" and page.takes_over(state.get("headline", ""), top):
+            state["headline"], state["tone"] = top[0], top[1]
         if state != self._shown:
             self._shown = state
             self._writer.put(state)

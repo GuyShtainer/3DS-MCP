@@ -133,10 +133,10 @@ final class PageList: NSView {
     }
 
     /// As wide as the picked, biggest form of the label, so no button moves when another one is picked.
-    private func wide(_ button: WirePageButton) -> CGFloat {
+    private func wide(_ button: WirePageButton, pad: CGFloat = 20) -> CGFloat {
         let font = NSFont.systemFont(ofSize: 20, weight: .bold)
         let size = ("\u{25CF} " + button.label as NSString).size(withAttributes: [.font: font])
-        return max(44, ceil(size.width) + 20)
+        return max(44, ceil(size.width) + pad)
     }
 
     private func put(_ button: WirePageButton, frame: NSRect, kept: inout Set<String>) {
@@ -156,6 +156,7 @@ final class PageList: NSView {
             each = Shown(view: view, armedAt: now())
         }
         if each.view.label != label { each.view.label = label }
+        each.view.quiet = !button.picked  // only the picked one is blue
         each.view.muted = button.off
         if each.view.frame != frame {
             each.view.frame = frame
@@ -169,14 +170,33 @@ final class PageList: NSView {
         kept.insert(button.id)
     }
 
-    /// The buttons side by side, their right edge at `right`.
-    private func strip(_ buttons: [WirePageButton], right: CGFloat, y: CGFloat, height: CGFloat,
-                       kept: inout Set<String>) {
-        var x = right - buttons.reduce(0) { $0 + wide($1) } - gap * CGFloat(max(0, buttons.count - 1))
-        for button in buttons {
-            put(button, frame: NSRect(x: x, y: y, width: wide(button), height: height), kept: &kept)
-            x += wide(button) + gap
+    /// The buttons side by side, their right edge at `right`. What does not fit in `room` goes on a further
+    /// line: a button is never narrower than its label. Returns the bottom of the last line.
+    @discardableResult
+    private func strip(_ buttons: [WirePageButton], right: CGFloat, y: CGFloat, height: CGFloat, room: CGFloat,
+                       equal: Bool = false, kept: inout Set<String>) -> CGFloat {
+        var widths = buttons.map { wide($0) }
+        if equal { widths = widths.map { _ in widths.max() ?? 0 } }
+        var rows: [[Int]] = [[]]
+        var used: CGFloat = 0
+        for (index, width) in widths.enumerated() {
+            if !rows[rows.count - 1].isEmpty && used + gap + width > room {
+                rows.append([])
+                used = 0
+            }
+            used += (rows[rows.count - 1].isEmpty ? 0 : gap) + width
+            rows[rows.count - 1].append(index)
         }
+        var top = y
+        for row in rows {
+            var x = right - row.reduce(gap * CGFloat(max(0, row.count - 1))) { $0 + widths[$1] }
+            for index in row {
+                put(buttons[index], frame: NSRect(x: x, y: top, width: widths[index], height: height), kept: &kept)
+                x += widths[index] + gap
+            }
+            top += height + gap
+        }
+        return top - gap
     }
 
     private func draw(_ row: WireRow, at top: CGFloat, width: CGFloat, kept: inout Set<String>) -> CGFloat {
@@ -199,9 +219,10 @@ final class PageList: NSView {
         case "ask":
             let end = block(row.text, x: pad + 8, y: top + 12, width: room - 16, size: 15, weight: .semibold,
                             color: .labelColor, rest: .labelColor)
-            strip(row.buttons, right: right - 8, y: end + 8, height: 40, kept: &kept)
-            boxes.append((NSRect(x: 1, y: top + 3, width: width - 2, height: end + 58 - top - 3), .systemBlue))
-            return end + 64
+            let low = strip(row.buttons, right: right - 8, y: end + 8, height: 40, room: room - 16, equal: true,
+                            kept: &kept)
+            boxes.append((NSRect(x: 1, y: top + 3, width: width - 2, height: low + 10 - top - 3), .systemBlue))
+            return low + 16
         default:
             let big = row.kind == "big"
             let tall: CGFloat = big ? 44 : 34
@@ -211,11 +232,11 @@ final class PageList: NSView {
                             size: big ? 20 : 15, weight: big ? .bold : .regular, color: .labelColor)
             if row.buttons.isEmpty { return end + 6 }
             if under {
-                strip(row.buttons, right: right, y: row.text.isEmpty ? top + 2 : end + 4, height: tall, kept: &kept)
-                return (row.text.isEmpty ? top + 2 : end + 4) + tall + 6
+                return strip(row.buttons, right: right, y: row.text.isEmpty ? top + 2 : end + 4, height: tall,
+                             room: room, kept: &kept) + 6
             }
-            strip(row.buttons, right: right, y: top + 4, height: tall, kept: &kept)
-            return max(end, top + 4 + tall) + 6
+            let low = strip(row.buttons, right: right, y: top + 4, height: tall, room: room, kept: &kept)
+            return max(end, low) + 6
         }
     }
 

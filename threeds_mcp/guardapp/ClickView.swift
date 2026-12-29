@@ -87,6 +87,7 @@ final class ClickView: NSView {
     var readyAt: TimeInterval? { didSet { needsDisplay = true } }
     var progress: Double = 0 { didSet { needsDisplay = true } }  // of the grey button's bar, 0 to 1
     var muted = false { didSet { needsDisplay = true } }  // a click is on its way: nothing more is taken
+    var quiet = false { didSet { needsDisplay = true } }  // the look only: a ready yes-button is drawn as a plain one
     var onPress: (() -> Void)?
     var onRefused: ((Verdict) -> Void)?
     var onTouch: ((NSEvent, Touch) -> Void)?  // the probe prints every event
@@ -181,7 +182,8 @@ final class ClickView: NSView {
         let blue = isYes && readyAt != nil && !muted
         let fill: NSColor
         var ink = NSColor.labelColor
-        switch style {
+        let look = quiet && style == .yes && blue ? .plain : style
+        switch look {
         case .main, .yes:  // one solid button; a second yes is only tinted blue
             fill = !blue ? .systemGray.withAlphaComponent(0.22)
                 : style == .main ? .systemBlue : .systemBlue.withAlphaComponent(0.2)
@@ -201,15 +203,15 @@ final class ClickView: NSView {
             NSRect(x: box.minX, y: box.minY, width: box.width * progress, height: box.height).fill()
             NSGraphicsContext.restoreGraphicsState()
         }
-        if style != .main && style != .yes {
-            (style == .stop ? NSColor.systemRed.withAlphaComponent(0.5) : .separatorColor).setStroke()
+        if look != .main && look != .yes {
+            (look == .stop ? NSColor.systemRed.withAlphaComponent(0.5) : .separatorColor).setStroke()
             shape.stroke()
         }
-        let size: CGFloat = style == .main || style == .stop ? 20 : 16
+        let size: CGFloat = look == .main || look == .stop ? 20 : 16
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         let text = NSAttributedString(string: label, attributes: [
-            .font: NSFont.systemFont(ofSize: size, weight: style == .plain ? .medium : .bold),
+            .font: NSFont.systemFont(ofSize: size, weight: look == .plain ? .medium : .bold),
             .foregroundColor: muted && !isYes ? NSColor.tertiaryLabelColor : ink, .paragraphStyle: paragraph,
         ])
         let height = text.boundingRect(with: NSSize(width: box.width - 16, height: box.height),

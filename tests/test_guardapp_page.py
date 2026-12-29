@@ -148,6 +148,30 @@ def test_what_is_used_up_goes():
     assert new.grants == ({"until": NOW + 1},) and len(new.ended) == page.MAX_ENDED
 
 
+def test_only_the_choice_that_stands_is_marked():
+    plain = full_state()
+    assert picked(plain) >= {"time:end"} and buttons(plain)["time:end"]["label"] == "Until 29 March"
+    four = page.click(plain, "time:4h")
+    marked = full_state(positions=four.positions, quick=four.quick)
+    assert "time:4h" in picked(marked) and "time:end" not in picked(marked)
+    by_day = page.click(plain, "day:-1")
+    assert not any(i.startswith("time:") for i in picked(full_state(positions=by_day.positions, quick=by_day.quick)))
+    hours = full_state(positions=replace(pos.Positions(), state=pos.SET, daily=("08:00", "23:00")))
+    assert not any(i.startswith("time:") for i in picked(hours))
+    assert "Until the end of 29 March, each day 08:00 to 23:00" in words(hours)
+
+
+def test_the_headline_says_the_most_important_first():
+    idle, busy = ("Nothing waits for you.", "calm", False), ("2 chats are working.", "run", False)
+    assert page.takes_over("Ready. Nobody has time on the console.", idle)
+    assert not page.takes_over(page.KEPT_HEADLINE, idle) and page.takes_over(page.KEPT_HEADLINE, busy)
+    assert not page.takes_over("The chat opened at 17:23 has the console until 19:40.", busy)
+    seat = {"chat": "x", "pid": 1, "opened": NOW - HOUR, "since": NOW - HOUR, "consoles": ["n1"], "open": ""}
+    assert page.headline(a_state(asks=[ask()], seats=[seat])) == ("A chat asks you something.", "warn", True)
+    assert page.headline(a_state(seats=[seat]))[0] == "The chat opened at 17:00 uses n3dsxl."
+    assert page.headline(a_state(seats=[{**seat, "consoles": []}])) == ("Nothing waits for you.", "calm", False)
+
+
 # -- through the host -------------------------------------------------------------
 def shown(app) -> dict[str, dict]:
     states = [line for line in app.of("state") if "page" in line]
@@ -169,7 +193,7 @@ def test_less_at_once_more_a_second_after_it_showed(apps):
     assert press(app, "sw:press:ask")["ok"] and pos.load().levels["press"] == "ask"
     assert wait_until(lambda: shown(app)["sw:press:on"]["yes"])
     assert press(app, "sw:press:on") == {"t": "result", "card": page.PAGE_ID, "button": "sw:press:on", "ok": False,
-                                         "text": host.TOO_EARLY}
+                                         "text": host.PAGE_TOO_EARLY}
     assert pos.load().levels["press"] == "ask"
     time.sleep(host.CLICK_GRACE_S + 0.1)
     assert press(app, "sw:press:on")["ok"] and pos.load().levels["press"] == "on"
@@ -211,6 +235,13 @@ def test_a_question_is_answered_once_and_no_removes_its_file(apps):
     on_page(app, f"ask:{nonce}:no")
     assert press(app, f"ask:{nonce}:no")["ok"]
     assert "call7" in pos.load().no and not list(folder.glob("*.json"))
+
+
+def test_the_headline_of_the_window_names_the_question(apps):
+    pos.file_ask("x", NOW, "n1", "n3ds_record", ["room"], "call7", "one recording")
+    app = claimed(apps())
+    on_page(app, "chats:1")
+    assert wait_until(lambda: app.of("state")[-1]["headline"] == "A chat asks you something.")
 
 
 def test_off_during_a_press_ends_in_neutral_without_a_latch(apps, udp_receiver):

@@ -36,6 +36,8 @@ class PageFiles:
         self._note_until = 0.0
         self._known = self._bytes()  # the file as this app last saw or wrote it
         self._changed_at: float | None = None
+        self._quick: tuple[str, float | None] | None = None  # the last time button, so that it stays marked
+        self.headline: tuple[str, str, bool] = ("", "calm", False)  # ``page.headline`` of the last look
 
     # -- reading ------------------------------------------------------------------------
     def _bytes(self) -> bytes | None:
@@ -65,7 +67,7 @@ class PageFiles:
             renew_due=self._flows.renew_due,
             expires=None if days is None else self._flows.parts.today() + timedelta(days=days),
             policy=self._flows.policy if full else None, consoles=consoles, seats=seated, waiting=waiting,
-            asks=pos.asks(), changed_at=self._changed_at)
+            asks=pos.asks(), changed_at=self._changed_at, quick=self._quick)
 
     def line(self, app_holds: bool) -> dict[str, Any]:
         """The ``page`` of a state line."""
@@ -75,7 +77,9 @@ class PageFiles:
             self.tidy()
         if self._line is None or now - self._looked >= LOOK_S:
             self._looked = now
-            self._line = {"id": page.PAGE_ID, "note": "", "rows": page.rows(self._state(app_holds))}
+            state = self._state(app_holds)
+            self.headline = page.headline(state)
+            self._line = {"id": page.PAGE_ID, "note": "", "rows": page.rows(state)}
         note = self._note if now < self._note_until else ""
         return {**self._line, "note": note}
 
@@ -112,6 +116,7 @@ class PageFiles:
             except (OSError, ValueError):
                 return page.Click(False, NOT_SAVED)
             self._changed_at = None
+            self._quick = done.quick or self._quick
         return done
 
     def _save_folders(self) -> tuple[str, ...]:

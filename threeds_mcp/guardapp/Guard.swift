@@ -180,7 +180,8 @@ private final class Desk {
     }
 
     func pageRefused(_ verdict: Verdict) {
-        pageRefusal = (verdict.words, now())
+        // a page button never turns blue, so the card's words would not fit
+        pageRefusal = (verdict == .tooEarly ? "Not counted. Wait a second, then click again." : verdict.words, now())
         changed?()
     }
 

@@ -29,6 +29,9 @@ _LEVEL_WORDS = {pos.OFF: "Off", pos.ASK: "Ask me", pos.ON: "On"}
 _ORDER = {level: rank for rank, level in enumerate(_LEVELS)}
 _HOUR_S = 3600
 _DEFAULT_HOURS = ("08:00", "23:00")
+# headlines that say only that nothing happens here: what the page knows takes their place
+QUIET_HEADLINES = frozenset({"Ready. Nobody has time on the console.", "Nobody has time on the console."})
+KEPT_HEADLINE = "Unattended mode has the console."  # it gives way only to a chat that works
 _PROOF_NOTES = {"restart_open": "Without you: only after its test.",
                 "wifi": "Without you: only after its test, in a later sitting.",
                 "debugger": "Without you: only after its test, in a later sitting."}
@@ -55,6 +58,7 @@ class State:
     waiting: Sequence[Mapping[str, Any]] = ()
     asks: Sequence[Mapping[str, Any]] = ()
     changed_at: float | None = None
+    quick: tuple[str, float | None] | None = None  # the last time button clicked ("day" for a date) and what it wrote
 
     @property
     def stopped(self) -> bool:
@@ -73,6 +77,7 @@ class Click:
     drop: str = ""
     press_off: bool = False
     ended: str = ""
+    quick: tuple[str, float | None] | None = None
 
 
 # ------------------------------------------------------------------------------------------------ small words
@@ -89,7 +94,7 @@ def _clock(stamp: float) -> str:
 
 
 def _day(day: date) -> str:
-    return f"{day.day} {day:%b}"
+    return f"{day.day} {day:%B}"
 
 
 def _midnight(day: date) -> float:
@@ -189,6 +194,18 @@ def _more_hours(state: State, daily: tuple[str, str] | None) -> bool:
     return state.stopped or not _open_minutes(daily) <= _open_minutes(state.positions.daily)
 
 
+def _marked(state: State) -> str:
+    """The time button that is the choice now; "" with daily hours, a date chosen by hand or a time that is over."""
+    until, daily = state.positions.until, state.positions.daily
+    if state.stopped or (daily and daily[0] != daily[1]) or (until is not None and state.now >= until):
+        return ""
+    if until is None:
+        return "end"
+    if state.quick is not None and state.quick[1] == until:
+        return state.quick[0]
+    return "night" if until == _times(state)["night"] else ""
+
+
 def _time_rows(state: State) -> list[Row]:
     positions = state.positions
     current = _end(positions.until)
@@ -196,15 +213,15 @@ def _time_rows(state: State) -> list[Row]:
     closed = pos.time_says(positions, state.now, 0)
     if closed:
         rows.append(_row("alert", closed + " Chats cannot work now."))
-    labels = {"1h": "1 hour", "4h": "4 hours", "night": "Until tonight", "end": "To the end"}
-    tonight = _times(state)["night"]
-    buttons = []
-    for name, until in _times(state).items():
-        picked = not state.stopped and ((name == "end" and positions.until is None)
-                                        or (name == "night" and until is not None and positions.until == tonight))
-        buttons.append(_button(f"time:{name}", labels[name], picked=picked,
-                               yes=state.stopped or _end(until) > current))
-    rows.append(_row("buttons", _until_words(state), buttons))
+    last = "Until the last day" if state.expires is None else f"Until {_day(state.expires)}"
+    labels = {"1h": "1 hour", "4h": "4 hours", "night": "Until tonight", "end": last}
+    marked = _marked(state)
+    buttons = [_button(f"time:{name}", labels[name], picked=name == marked,
+                       yes=state.stopped or _end(until) > current) for name, until in _times(state).items()]
+    words = _until_words(state)
+    if positions.daily and positions.daily[0] != positions.daily[1]:
+        words += f", each day {positions.daily[0]} to {positions.daily[1]}"
+    rows.append(_row("buttons", words, buttons))
     days = []
     for step, label in ((-1, "−"), (1, "+")):
         possible, until = _day_step(state, step)
@@ -371,6 +388,29 @@ def rows(state: State) -> list[Row]:
     return page
 
 
+def headline(state: State) -> tuple[str, str, bool]:
+    """``(words, tone, urgent)`` for the top of the window: a question first, else who works, else that nothing waits.
+    ``urgent`` words stand in place of any headline but a locked one; the others only of the ``QUIET_HEADLINES``."""
+    if state.asks:
+        return "A chat asks you something.", "warn", True
+    if state.stopped:
+        return "Chats are stopped. See below.", "warn", True
+    working = [seat for seat in state.seats
+               if seat.get("consoles") and not seat.get("old") and seat.get("chat") not in state.positions.ended]
+    if len(working) > 1:
+        return f"{len(working)} chats are working.", "run", False
+    if working:
+        where = _and([name_of(c) for c in working[0]["consoles"]])
+        return f"The chat opened at {_clock(working[0].get('opened', working[0]['since']))} uses {where}.", "run", False
+    return "Nothing waits for you.", "calm", False
+
+
+def takes_over(shown: str, top: tuple[str, str, bool]) -> bool:
+    """True when ``top`` (of ``headline``) stands in place of the window's headline ``shown``."""
+    _words, tone, urgent = top
+    return urgent or shown in QUIET_HEADLINES or (shown == KEPT_HEADLINE and tone == "run")
+
+
 # ------------------------------------------------------------------------------------------------ clicks
 def base_positions(positions: pos.Positions) -> pos.Positions:
     """What a change starts from: the file, or the start values when it is missing or damaged."""
@@ -405,10 +445,10 @@ def click(state: State, button: str) -> Click:
         return Click(True, f"{text} {WILL_FINISH}" if press_off else text, new, press_off=press_off)
     if word == "time":
         new = replace(base, until=_times(state)[rest])
-        return Click(True, _until_words(replace(state, positions=new)) + ".", new)
+        return Click(True, _until_words(replace(state, positions=new)) + ".", new, quick=(rest, new.until))
     if word == "day":
         new = replace(base, until=_day_step(state, int(rest))[1])
-        return Click(True, _until_words(replace(state, positions=new)) + ".", new)
+        return Click(True, _until_words(replace(state, positions=new)) + ".", new, quick=("day", new.until))
     if word in ("from", "to", "hours"):
         daily = state.positions.daily
         if word == "hours":
