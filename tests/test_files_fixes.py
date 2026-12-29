@@ -19,7 +19,7 @@ from tests.server_helpers import CALIBRATED, Harness, console_specs
 from tests.test_files_prereview import ForgedReader, manifest_env
 from tests.test_files_service import OWN, Env
 from threeds_mcp import cli
-from threeds_mcp.config import ConsoleConfig, config_dir, read_console_config, state_dir, write_console_config
+from threeds_mcp.config import ConsoleConfig, config_dir, console_state_dir, read_console_config, state_dir, write_console_config
 from threeds_mcp.files import build_file_tools, ftpls, local
 from threeds_mcp.files.meter import Meter, TimedOut
 from threeds_mcp.files.policy import NEVER_WRITE, NEVER_WRITE_NAMES, never_write
@@ -518,3 +518,23 @@ async def test_logs_are_never_written_or_removed(tmp_path, target):
         assert e.stub.files[target] == b"evidence" and e.stub.unlinked == []
     finally:
         e.close()
+
+
+@pytest.mark.parametrize("console_id", ["n2", "o1"])
+def test_put_reads_the_run_folder_of_another_console_and_nothing_else_of_its_state(console_id: str) -> None:
+    state = console_state_dir(console_id)
+    run = state / "runs" / "20261229T094600Z-save-copy"
+    run.mkdir(parents=True)
+    (run / "game.sav").write_bytes(b"a save")
+    assert local.read_local(str(run / "game.sav"), CAP, run_folder=run) == b"a save"
+    other_run = state / "runs" / "older"
+    other_run.mkdir()
+    (other_run / "x.bin").write_bytes(b"x")
+    with pytest.raises(Refused, match="outside the allowed host directories"):
+        local.read_local(str(other_run / "x.bin"), CAP, run_folder=run)
+    private = [state / "latch.json", state / "manifests" / "runs" / "app-b.toml", state_dir() / "consoles" / "runs" / "x.bin"]
+    for path in private:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"private")
+        with pytest.raises(Refused, match="state directory"):
+            local.read_local(str(path), CAP, sources=[str(state_dir())])

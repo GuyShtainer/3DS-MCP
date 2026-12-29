@@ -3,7 +3,8 @@
 A local file is read only from (a) the current run folder or (b) a directory listed in ``put_sources`` in
 ``console.toml``. The path is resolved with ``realpath`` and compared component by component, case- and
 Unicode-normalisation-insensitively (APFS/HFS+ are case-insensitive by default; being stricter costs nothing).
-The old denylist stays as a second layer: secret homes, and this tool's own config/state (except ``runs/``).
+The old denylist stays as a second layer: secret homes, and this tool's own config/state (except ``runs/``, for every
+console: ``<state>/runs`` and ``<state>/consoles/<id>/runs``).
 
 The read itself closes the check-then-read gap: ``lstat`` the resolved path, ``open`` it with ``O_NOFOLLOW``,
 ``fstat`` the open descriptor and require the same device and inode, refuse a file with more than one hard
@@ -20,7 +21,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
-from threeds_mcp.config import ConfigError, config_dir, read_console_config, state_dir
+from threeds_mcp.config import CONSOLES_FOLDER, ConfigError, config_dir, read_console_config, state_dir
 from threeds_mcp.server.results import Reason, Refused
 
 # Directories and files under $HOME a put never reads, even from inside a configured source.
@@ -66,6 +67,11 @@ def _refuse(text: str) -> Refused:
     return Refused(Reason.BAD_ARGUMENT, text)
 
 
+def _in_a_runs_folder(below_state: _Parts) -> bool:
+    """Whether a path (its parts below the state folder) is in a console's run folders: ``runs/`` or ``consoles/<id>/runs/``."""
+    return below_state[:1] == ("runs",) or (below_state[:1] == (CONSOLES_FOLDER,) and below_state[2:3] == ("runs",))
+
+
 def _closed_folder(parts: _Parts) -> str | None:
     """Why ``parts`` is in a secret folder of this Mac or the tool's own private state, or None."""
     home = _parts(Path.home())
@@ -75,7 +81,7 @@ def _closed_folder(parts: _Parts) -> str | None:
     if _under(parts, _parts(config_dir())):
         return "the tool's config directory"
     state = _parts(state_dir())
-    if _under(parts, state) and not _under(parts, state + ("runs",)):
+    if _under(parts, state) and not _in_a_runs_folder(parts[len(state):]):
         return "the tool's state directory (only runs/ is open)"
     return None
 
