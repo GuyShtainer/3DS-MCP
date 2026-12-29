@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from threeds_mcp.files.ftpfence import GRANT_FIX, SAVE_FIX, change_fence
+from threeds_mcp.files.ftpfence import SAVE_FIX, change_fence
+from threeds_mcp.files import policy as ftp_rules
 from threeds_mcp.files.policy import GrantNeed, Policy, grant_need
 from threeds_mcp.files.tools import LinkFiles
 from threeds_mcp.server.facade import Manifest
@@ -45,10 +46,55 @@ def test_t11_a_fenced_path_is_refused_for_a_write(path, word):
     assert text is not None and path in text
 
 
-def test_t11_a_folder_that_only_the_console_can_check_names_no_tool():
-    text = refusal_text(files_with(), "write", "/roms/game.3dsx")
-    assert text is not None and GRANT_FIX in text
-    assert "n3ds_grant_folder" not in text and "Ask the user" not in text
+# ---- T15: the columns "add a new file" and "replace, rename, delete" of FULL-FTP-PLAN 4.1, one path per cell class ------------------------
+CLOSED_PLACES = [
+    "/luma/mcp/key.bin", "/cias/backup/luma/mcp/x.bin", "/3ds/ftpd/ftpd.cfg", "/luma/kit/x.txt", "/3ds-mcp/card-tag.txt",
+    "/luma/x.bin", "/nintendo 3ds/x.bin", "/boot9strap/x.bin", "/cias/boot.firm", "/cias/boot.3dsx", "/boot.firm", "/x.firm",
+    "/3ds/app/save.dat", "/cias/x.sav", "/3ds-mcp/link/x.txt", "/3ds-mcp/probe/x.txt", "/3ds-mcp/kit/x.txt", "/cias/LUMA~1", "/cias/x.mcp-part",
+]
+
+
+@pytest.mark.parametrize("path", CLOSED_PLACES)
+def test_t15_a_closed_place_takes_no_new_file_and_no_change(path):
+    files = files_with(APP)
+    for op in ("write", "replace", "mkdir", "delete"):
+        assert refusal_text(files, op, path) is not None, op
+
+
+def test_t15_a_file_at_the_card_root_stays_closed_and_a_new_top_folder_does_not():
+    """The Mac's never-write list keeps every file at the card root (narrower than the plan's "everything else"); a folder is no file."""
+    assert refusal_text(files_with(), "write", "/root-file.txt") is not None
+    assert change_fence(files_with(), "mkdir", "/newtop") is None
+
+
+@pytest.mark.parametrize("path", ["/3ds/x.bin", "/3ds-mcp/x.txt", "/3DS/deep/x.bin"])
+def test_t15_the_two_main_folders_add_replace_rename_and_delete(path):
+    files = files_with()
+    for op in ("write", "replace", "delete"):
+        assert change_fence(files, op, path) is None, op
+    assert change_fence(files, "rename", path, "/3ds/other.bin") is None
+
+
+@pytest.mark.parametrize("path", ["/cias/x.cia.txt", "/roms/game.3dsx", "/gm9/x.bin", "/gm9/out/x.bin", "/newtop/a/b.bin"])
+def test_t15_anywhere_else_takes_a_new_file_and_nothing_else(path):
+    files = files_with()
+    assert change_fence(files, "write", path) is None and change_fence(files, "mkdir", path) is None
+    inside = "/3ds/in" + path[path.rindex("."):]  # the same ending: the image-rename rule is not what answers here
+    for op, one, other in (("replace", path, None), ("delete", path, None), ("rename", path, inside), ("rename", inside, path)):
+        text = refusal_text(files, op, one, other)  # out of the two folders is not an add
+        assert text is not None, (op, one, other)
+        assert ('route="link"' in text) == (not path.startswith("/gm9/")), (op, text)  # the link never writes /gm9 either
+
+
+def test_t15_with_new_files_anywhere_off_only_the_link_adds_outside(monkeypatch):
+    monkeypatch.setattr(ftp_rules, "FTP_NEW_FILES_ANYWHERE", False)
+    for path in ("/roms/x.bin", "/gm9/x.bin"):
+        assert refusal_text(files_with(), "write", path) is not None
+    assert change_fence(files_with(), "write", "/3ds/x.bin") is None
+
+
+def test_the_links_own_wall_still_keeps_gm9_closed():
+    assert files_with().mac_refusal("write", "/gm9/x.bin", None) is not None
 
 
 def test_the_kit_check_stands_on_its_own_without_the_link_rule(monkeypatch):

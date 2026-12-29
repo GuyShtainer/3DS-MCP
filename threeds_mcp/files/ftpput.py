@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from threeds_mcp.files.ftpconn import Absent, Done, Entry, Fault, FtpConn, Result
+from threeds_mcp.files.policy import ftp_in_main
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 
 FTP_PUT_CAP_BYTES = 4 * 1024 * 1024  # a put over FTP moves at most this much
@@ -204,14 +205,19 @@ class _Put:
 
     # --- the fence ---------------------------------------------------------------------------------------------------
     def fenced(self) -> ToolResult | None:
-        """Every name through the fence before anything is sent: write X and Temp, rename X to Old and Temp to X, delete Old."""
-        checks = (("write", self.x, None), ("write", self.temp, None), ("rename", self.x, self.old), ("rename", self.temp, self.x),
-                  ("delete", self.old, None))
-        for op, one, other in checks:
-            refusal = self.env.fence(op, one, other)
-            if refusal is not None:
-                return dataclasses.replace(refusal, data={**refusal.data, **self._data()})
+        """Every name through the fence before anything is sent: write X and Temp, rename X to Old and Temp to X, delete Old. Outside
+        ``/3ds`` and ``/3ds-mcp`` only the two writes: there a put only adds, and ``step1_look`` asks about a file that is there."""
+        checks = [("write", self.x, None), ("write", self.temp, None)]
+        if ftp_in_main(self.x):
+            checks += [("rename", self.x, self.old), ("rename", self.temp, self.x), ("delete", self.old, None)]
+        for check in checks:
+            if (refusal := self._ask(*check)) is not None:
+                return refusal
         return None
+
+    def _ask(self, op: str, one: str, other: str | None) -> ToolResult | None:
+        refusal = self.env.fence(op, one, other)
+        return None if refusal is None else dataclasses.replace(refusal, data={**refusal.data, **self._data()})
 
     # --- steps -------------------------------------------------------------------------------------------------------
     def step1_look(self) -> ToolResult | None:
@@ -229,6 +235,8 @@ class _Put:
             return self.refuse(Reason.BAD_ARGUMENT, f"an earlier put stopped half way; the old file is at {self.old}; rename it back with `n3ds_rename`")
         self.existed = x is not None
         self.old_size = None if x is None else x.size
+        if self.existed and not ftp_in_main(self.x):
+            return self._ask("replace", self.x, None)
         return None
 
     def step2_store(self) -> ToolResult | None:

@@ -18,7 +18,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from threeds_mcp.files.paths import is_under, key, strip_put_suffix
-from threeds_mcp.files.policy import SAVE_MANAGER_FOLDERS, ftp_copy_refusal, grant_need, in_kit_tree, is_save_name, wall_allows
+from threeds_mcp.files.policy import (
+    SAVE_MANAGER_FOLDERS,
+    ftp_change_refusal,
+    ftp_copy_refusal,
+    ftp_in_main,
+    in_kit_tree,
+    is_save_name,
+    wall_allows,
+)
 from threeds_mcp.files.tools import LinkFiles, image_refusal, scrub_path
 from threeds_mcp.server.results import Reason, ToolResult, refused
 
@@ -72,7 +80,6 @@ def read_fence(files: LinkFiles, kind: str, text: str, *, wide: bool) -> Fenced:
 
 SAVE_FIX = "over FTP this cannot be made safe; use route=\"stock\" with the app closed"
 MANAGER_FIX = "this is the folder of a save manager; its backups of saves cannot be told apart from other files over FTP"
-GRANT_FIX = "this folder's permission can only be checked over the Rosalina link"
 SAVE_MANAGER_ROOTS = tuple(key(f"sdmc:/{p}") for p in SAVE_MANAGER_FOLDERS)  # a delete or rename of these is refused
 
 
@@ -89,31 +96,40 @@ def _is_save(files: LinkFiles, path: str) -> bool:
 
 def change_fence(files: LinkFiles, op: str, path: str, path2: str | None = None) -> ToolResult | None:
     """The change half of 4.1: None, or REFUSED ``path_policy`` with nothing sent. ``op`` is ``write``, ``mkdir``, ``rename`` (``path``
-    is the source, ``path2`` the target) or ``delete``; the paths are already normalised (``files.path``). In this order:
+    is the source, ``path2`` the target), ``delete``, or ``replace`` (a ``write`` onto a file the card already has); the paths are
+    already normalised (``files.path``). In this order:
 
     1. ``LinkFiles.mac_refusal``: never-write zones, the probe tree, evidence logs and the folders that hold them, the image-rename
-       rule (its message only; ``render`` would write ``route="link"``);
+       rule (its message only; ``render`` would write ``route="link"``). A new file or folder may go into ``/gm9``;
     2. the kit's folders, on every path, whatever the op (the link refuses them too; this check does not rely on it);
-    3. ``wall_allows`` with NO grants: FTP cannot read the console's grant list, so a folder only a grant could open says that it can
-       only be checked over the Rosalina link, and names no tool;
-    4. a save manager's own folder (``SAVE_MANAGER_ROOTS``), deleted or renamed, and saves (``_is_save``): no change over FTP (FTP-PLAN 4.6):
-       ``wall_allows`` lets them through, so this is the only guard.
-    """
+    3. the spelling: the forms no road takes (a short-name alias, a part file of a transfer);
+    4. inside ``/3ds`` and ``/3ds-mcp``, ``wall_allows`` with no grants;
+    5. a save manager's own folder (``SAVE_MANAGER_ROOTS``), deleted or renamed, and saves (``_is_save``): no change over FTP (FTP-PLAN 4.6):
+       ``wall_allows`` lets them through, so this is the only guard;
+    6. the places of FULL-FTP-PLAN 4.1 (``policy.ftp_change_refusal``): the closed ones, and outside the two folders only adding.
+
+    Nothing here looks at the card: ``write`` and ``mkdir`` outside the two folders pass as if nothing of that name were there, so the
+    caller looks first and asks ``replace`` when something is (the safe put does; ``mkdir`` refuses a name that is there by itself)."""
+    exists = op == "replace"
+    op = "write" if exists else op
     shown = lambda text: shown_text(files, text, path, path2 or "")  # noqa: E731
-    if (mac := files.mac_refusal(op, path, path2)) is not None:
+    adds = op in ("write", "mkdir") and not ftp_in_main(path)
+    if (mac := files.mac_refusal(op, path, path2, ftp_add=adds)) is not None:
         reason = Reason.BAD_ARGUMENT if mac.code == "bad_argument" else Reason.PATH_POLICY
         return refused(reason, shown(mac.message or f"the policy never allows {op} on {path}"))
-    for one in (path, path2):
-        if one is not None and in_kit_tree(f"sdmc:{one}"):
+    names = [one for one in (path, path2) if one is not None]
+    for one in names:
+        if in_kit_tree(f"sdmc:{one}"):
             return refused(Reason.PATH_POLICY, shown(f"the policy never allows {op} on {one}: it is a folder of the kit app, which generic tools may only stat"))
-    if not wall_allows(op, path, (), path2):
-        for one in (path, path2):
-            if one is not None and grant_need(op, one) is not None:
-                return refused(Reason.PATH_POLICY, shown(f"{one}: {GRANT_FIX}"))
+    spelled = all(wall_allows("read", one) for one in names)
+    if not spelled or (all(map(ftp_in_main, names)) and not wall_allows(op, path, (), path2)):
         return refused(Reason.PATH_POLICY, shown(f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else "")))
     if op in ("delete", "rename") and key(f"sdmc:{path}") in SAVE_MANAGER_ROOTS:
         return refused(Reason.PATH_POLICY, shown(f"{path}: {MANAGER_FIX}"))
-    for one in (path, path2):
-        if one is not None and _is_save(files, one):
+    for one in names:
+        if _is_save(files, one):
             return refused(Reason.PATH_POLICY, shown(f"{one}: {SAVE_FIX}"))
+    for one in names:
+        if (why := ftp_change_refusal(op, one, exists)) is not None:
+            return refused(Reason.PATH_POLICY, shown(why))
     return None

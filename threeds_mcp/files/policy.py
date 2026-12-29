@@ -291,6 +291,17 @@ def ftp_copy_refusal(folder: str, name: str) -> str | None:
     return None
 
 
+def ftp_in_main(path: str) -> bool:
+    """True for ``/3ds``, ``/3ds-mcp`` and everything below them: there FTP replaces, renames and deletes as well as adds."""
+    return _ftp_parts(path)[:1] in (["3ds"], ["3ds-mcp"])
+
+
+def ftp_add_opens(canon: str) -> bool:
+    """True when a new file or folder over FTP may go where the Mac's never-write list otherwise says no: ``/gm9`` (4.1: "everything
+    else, ``/gm9`` included"). Card-root files and the system trees stay closed."""
+    return FTP_NEW_FILES_ANYWHERE and is_under(key(canon), key("sdmc:/gm9"))
+
+
 def ftp_change_refusal(op: str, path: str, exists: bool) -> str | None:
     """May ``op`` (write, mkdir, rename, delete) be done on console path ``path`` over FTP: None, or why not. ``exists``: the card
     already has that name. The manifests' save lists are the caller's to ask; the wall of the link is not repeated here."""
@@ -308,14 +319,15 @@ def ftp_change_refusal(op: str, path: str, exists: bool) -> str | None:
         return f"{path} is a boot file"
     if is_save_name(f"/{joined}") or any(is_under(joined, folder) for folder in SAVE_MANAGER_FOLDERS):
         return f"{path} is a save, or in a save manager's folder"
-    if parts[0] in ("3ds", "3ds-mcp"):
+    if ftp_in_main(path):
         return f"{path} is one of the two main folders" if len(parts) == 1 and op in ("rename", "delete") else None
     if not FTP_NEW_FILES_ANYWHERE:
         return f"{path}: outside /3ds and /3ds-mcp only the link changes anything (route=\"link\")"
     if op not in ("write", "mkdir"):
         return f"{path}: outside /3ds and /3ds-mcp FTP only adds; replace, rename and delete need route=\"link\""
     if exists:
-        return f"{path} exists already; outside /3ds and /3ds-mcp FTP only adds (route=\"link\" replaces)"
+        other = "" if parts[0] == "gm9" else " (route=\"link\" replaces)"  # the link never writes /gm9 either
+        return f"{path} exists already; outside /3ds and /3ds-mcp FTP only adds{other}"
     return None
 
 

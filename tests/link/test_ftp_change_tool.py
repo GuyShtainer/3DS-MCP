@@ -72,7 +72,7 @@ async def test_t11_every_fence_is_wired_before_any_command(rigs):
         r = rigs(card.port)
         for tool, args in (("n3ds_mkdir", {"path": "/luma/mcp/x"}), ("n3ds_rename", {"source": "/3ds/plain", "target": "/3ds-mcp/kit/x"}),
                            ("n3ds_rm", {"path": "/3ds-mcp/probe/x"}), ("n3ds_rm", {"path": "/3ds/other/x.sav", "recursive": True}),
-                           ("n3ds_mkdir", {"path": "/roms/new"}), ("n3ds_rename", {"source": "/3ds/plain", "target": "/boot.3dsx"})):
+                           ("n3ds_mkdir", {"path": "/boot9strap/new"}), ("n3ds_rename", {"source": "/3ds/plain", "target": "/boot.3dsx"})):
             text = await r.h.text(tool, **args)
             assert text.startswith("REFUSED path_policy"), (tool, args, text)
         assert card.path_commands() == []  # auto looks for ftpd first: a connection is made, no command names a path

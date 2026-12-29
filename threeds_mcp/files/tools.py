@@ -309,12 +309,13 @@ class LinkFiles:
             return None  # the one extra file (KIT-PLAN K2): Rosalina's error log, exactly this name, never the folder or /luma/errdisp2.txt
         return link._refused("path_policy", f"the link reads only the policy read list, the folders list_scope in console.toml opens, and /luma/dumps; {path} is outside it")
 
-    def mac_refusal(self, op: str, path: str, path2: str | None, *, kit_own: bool = False) -> link.Settled | None:
+    def mac_refusal(self, op: str, path: str, path2: str | None, *, kit_own: bool = False, ftp_add: bool = False) -> link.Settled | None:
         """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree, the kit's folders and the protected evidence logs
         (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule.
 
         The kit's inbox and state folders (``in_kit_tree``) are STAT-only for every generic caller (FTP-F2a step 0). ``kit_own`` is for the
-        kit client's own put seam alone: it skips the two kit rules, and its caller has already matched the exact plugin or mod name."""
+        kit client's own put seam alone: it skips the two kit rules, and its caller has already matched the exact plugin or mod name.
+        ``ftp_add``: a new file or folder over FTP, which may also go where ``policy.ftp_add_opens`` says."""
         if op == "rename" and path2 is not None and is_image_path(f"sdmc:{path}") and not is_image_path(f"sdmc:{path2}"):
             # KF1: an image renamed to a plain name would dodge every image rule of the readers (the names, not the bytes, are checked)
             return link._refused("path_policy", f"the policy never allows renaming a game image or package ({path}) to a name that is not one; {IMAGE_FIX}")
@@ -328,7 +329,8 @@ class LinkFiles:
                 continue
             canon = f"sdmc:{one}"
             probe = f"{canon}/x" if op == "mkdir" else canon
-            if never_write(probe) or in_probe_tree(canon) or is_card_tag(canon) or self.policy.is_protected_log(canon):
+            closed = never_write(probe) and not (ftp_add and ftp_rules.ftp_add_opens(canon))
+            if closed or in_probe_tree(canon) or is_card_tag(canon) or self.policy.is_protected_log(canon):
                 return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
             if not kit_own and (in_kit_tree(canon) or (op in ("rename", "delete", "write") and holds_kit_tree(canon))):
                 return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of the kit app, which generic tools may only stat")
@@ -1230,15 +1232,15 @@ def build_file_tools(
         cannot finish inside the budget is UNKNOWN and latches; the back-up path is in every Unknown text.
         Link route: at most 1 MiB, below /3ds-mcp, /3ds or a granted folder (never the probe tree or the evidence logs); the
         console checks the SHA-256 before it replaces the target.
-        FTP route (ftpd open on the console; no debugger needed): at most 4 MiB. The bytes go to a temporary name beside the target
+        FTP route (ftpd open on the console; no debugger needed): at most 4 MiB. Outside /3ds and /3ds-mcp it only ADDS a file (a
+        name that is there is REFUSED). The bytes go to a temporary name beside the target
         (`<name>.mcp-ftp-<six hex>`), are read back and compared (length and SHA-256), and only then replace the old file: the old file is
         renamed to `<name>.mcp-ftp-old`, the new one renamed into place, checked, and the old copy deleted. OK only when every step
         answered. A cut ends FAILED with the state named, or UNKNOWN (latched) when it cannot be found out. A leftover `.mcp-ftp-old`
         beside a target means an earlier put stopped half way: the next put is REFUSED until you look (it holds the old file; rename it
         back with `n3ds_rename` or delete it with `n3ds_rm`). Over FTP these are REFUSED: a save (a path with a segment `saves` or
         `extdata`, a name ending `.sav`, `.srm`, `.dsv` or `.sav.<anything>`, or a manifest's save; use `route="stock"` with the app
-        closed) and a folder that only a grant opens (a grant can only be checked over the link). With two consoles configured no change
-        goes over FTP. A cut can leave a temporary copy `<name>.mcp-ftp-<six hex>`: find these with `n3ds_ls` and delete them with
+        closed). With two consoles configured a change over FTP needs the link's answer or the card tag (`3ds-mcp ftp-tag`). A cut can leave a temporary copy `<name>.mcp-ftp-<six hex>`: find these with `n3ds_ls` and delete them with
         `n3ds_rm`. With ftpd open, auto uses FTP and not the stock road. ftpd has no password by default: the first reply says so."""
         try:
             requested = check_requested(route)
