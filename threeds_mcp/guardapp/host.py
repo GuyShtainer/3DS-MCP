@@ -11,7 +11,6 @@ They are called from the main loop only.
 
 from __future__ import annotations
 
-import atexit
 import ctypes
 import errno
 import json
@@ -19,7 +18,6 @@ import os
 import pwd
 import queue
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -37,22 +35,14 @@ from threeds_mcp.config import (
     guard_socket_path,
     ir_port,
     resolve_host,
-    state_dir,
 )
-from threeds_mcp.guard import (
-    PROMPT_GRACE_S,
-    TAKEOVER_S,
-    GuardEngine,
-    GuardServer,
-    is_neutral,
-    listener_mode,
-    make_udp_sender,
-    pid_is_alive,
-)
-from threeds_mcp.guardapp import waitcmd, words
+from threeds_mcp.guard import PROMPT_GRACE_S, GuardEngine, listener_mode, make_udp_sender, pid_is_alive
+from threeds_mcp.guardapp import waitcmd
+from threeds_mcp.guardapp.claim import RETRY_SEND_S, Claim
+from threeds_mcp.guardapp.flows import FULL_OFF, FlowParts, Flows
 from threeds_mcp.server.answers import REASK_GAP_S
 from threeds_mcp.unattended import controlcmd, windowlock
-from threeds_mcp.unattended.keeper import KeeperTicker, sleep_seconds
+from threeds_mcp.unattended.keeper import sleep_seconds
 
 APP_ID = "org.threeds-mcp.guard"
 APP_NAME = "3ds-mcp guard.app"
@@ -60,7 +50,6 @@ APP_EXE = "3ds-mcp-guard"
 QUESTION_S = 120.0  # a question with no time of its own (section 2)
 CLICK_GRACE_S = 1.0  # a yes-button of a card younger than this is refused (section 3)
 ALIVE_LIMIT_S = 5.0  # without a sign of life from the app for this long it counts as hung
-SLEPT_S = 1.0  # the sleep clock ahead of the tick clock by this much: the machine slept
 LOOK_S = 2.0  # how often an unclaimed host looks again
 LOOP_S = 0.02
 WRITER_END_S = 1.0
@@ -155,35 +144,8 @@ class HostParts:
     wall: Callable[[], float] = field(default_factory=lambda: time.time)
     keep_awake: Callable[[], Any] = field(default_factory=lambda: _keep_awake)
     question_s: float = QUESTION_S
-
-
-class _Sender:
-    """A console's sender that remembers whether the last packet it was given was neutral and did leave."""
-
-    def __init__(self, send: Callable[[bytes], None]) -> None:
-        self._send = send
-        self.neutral_left = False
-
-    def __call__(self, packet: bytes) -> None:
-        self.neutral_left = False
-        self._send(packet)
-        self.neutral_left = is_neutral(packet)
-
-
-class HostTicker(KeeperTicker):
-    """The keeper's ticker (a sleep during a play aborts and latches), which also ends the time after any sleep."""
-
-    def __init__(self, engine: GuardEngine, clock: Callable[[], float], sleep_clock: Callable[[], float]) -> None:
-        super().__init__(engine, clock, sleep_clock)
-        self._seen = self._read()
-
-    def step(self, now: float) -> bool:
-        before = self._seen[0]
-        asleep_before = self._seen[1]
-        self._seen = self._read()
-        if (self._seen[1] - asleep_before) - (self._seen[2] - before) > SLEPT_S:
-            self.engine.end_lease()
-        return super().step(now)
+    retry_s: float = RETRY_SEND_S
+    flows: FlowParts = field(default_factory=FlowParts)
 
 
 # --- the pipes -------------------------------------------------------------------
@@ -320,41 +282,24 @@ class Host:
     def __init__(self, parts: HostParts, in_fd: int, out_fd: int, stop: threading.Event) -> None:
         self.parts = parts
         self.stop = stop
-        served = parts.consoles()
-        if len({entry[1].strip().rstrip(".").casefold() for entry in served}) != len(served):
-            raise ConfigError("two consoles resolve to one host (console_host_duplicate)")
-        self._udps: list[socket.socket] = []
-        self._senders: list[_Sender] = []
-        engine: GuardEngine | None = None
-        for ident, address, port, folder in served:
-            send, udp = parts.sender(address, port)
-            self._udps.append(udp)
-            sender = _Sender(send)
-            self._senders.append(sender)
-            if engine is None:
-                engine = GuardEngine(sender, parts.clock, parts.wall, host=address, console_id=ident, state=folder)
-            else:
-                engine.add_console(ident, sender, address, folder or state_dir())
-        assert engine is not None
-        engine.front = words.APP
-        self.engine = engine
-        self.cards = parts.cards(engine)
         self.sock_path = Path(guard_socket_path())
-        self.server: GuardServer | None = None
-        self._lock_fd: int | None = None
-        self._ticker: HostTicker | None = None
-        self._tick_thread: threading.Thread | None = None
-        self._tick_stop = threading.Event()
+        self._claim_now = Claim(parts, self.sock_path)
+        self._offset = 0  # of this claim's card numbers: a number is never used twice
+        self._highest = 0
+        self.flows = Flows(parts.flows, clock=parts.clock, wanted=parts.wanted, claimed=lambda: self._claim_now.claimed,
+                           claim=self._take, let_go=self._let_go,
+                           keeper_answers=lambda: listener_mode(self.sock_path) == "unattended")  # fmt: skip
+        self.cards.home = self.flows.home
         self._parent = parts.getppid()
         self._writer = _Writer(out_fd, parts.clock)
-        self._reader = _Reader(in_fd, parts.clock, getattr(self.cards, "hurry", None))
+        self._reader = _Reader(in_fd, parts.clock, self._hurry)
         self._hung = False
         self._shown: dict[str, Any] | None = None
         self._next_look = 0.0
         self._host_card = HOST_CARD_BASE
-        self._blocked = ""  # "keeper" or "terminal" while nothing is claimed
+        self._host_shows: tuple = ()
+        self._blocked = ""  # "keeper" or "terminal" while another has the console
         self._awake: Any = None
-        self._asked: dict[int, Any] = {}  # questions seen waiting, by identity
         self._ran_out: list[tuple[int, str, float]] = []  # (pid, question, wall), oldest first as the cards show them
         self.state_path = waitcmd.state_file()
         old = waitcmd.read_state(self.state_path) or {}
@@ -364,6 +309,19 @@ class Host:
         self._state_dirty = True
 
     # -- claiming ----------------------------------------------------------------
+    @property
+    def engine(self) -> GuardEngine:
+        return self._claim_now.engine
+
+    @property
+    def cards(self) -> Any:
+        return self._claim_now.cards
+
+    def _hurry(self) -> None:
+        hurry = getattr(self.cards, "hurry", None)
+        if hurry is not None:
+            hurry()
+
     def _obstacle(self) -> str:
         """Why the console may not be claimed now: "terminal" (another guard listens), "keeper" (it runs or is wanted), or ""."""
         mode = listener_mode(self.sock_path)
@@ -373,70 +331,73 @@ class Host:
             return "keeper"
         return ""
 
-    def _claim(self, *, take_over: bool) -> bool:
-        """Take the socket and the window lock in ``run_guard``'s order, then neutral and the ticks. False: nothing is held."""
-        server = GuardServer(self.engine, self.sock_path, question_s=self.parts.question_s)
-        lock = windowlock.lock_path(self.sock_path)
-        try:
-            if take_over:
-                answered = listener_mode(self.sock_path) is not None
-                self._lock_fd = windowlock.take(lock)  # the keeper steps aside and removes its socket file
-                deadline = time.monotonic() + TAKEOVER_S
-                while (self.sock_path.exists() and time.monotonic() < deadline
-                       and (answered or windowlock.held(controlcmd.keeper_lock(self.sock_path)))):  # fmt: skip
-                    time.sleep(0.05)
-                server.start()
-                for member in self.engine.all_engines():
-                    member.load_latch()  # a latch the keeper wrote while these engines were made
-            else:
-                server.start()  # claim the socket FIRST: a second guard must disturb nothing
-                try:
-                    self._lock_fd = windowlock.take(lock)
-                except OSError as exc:
-                    print(f"host: the window lock cannot be taken (error {exc.errno}); going on", file=sys.stderr)
-        except (RuntimeError, OSError) as exc:
-            print(f"host: the console was not claimed ({type(exc).__name__})", file=sys.stderr)
-            self._release_lock()
+    def _take(self, take_over: bool = False) -> bool:
+        """Claim with this claim's engines; an app's act may push a keeper aside, never a terminal window."""
+        if take_over and listener_mode(self.sock_path) not in (None, "unattended"):
             return False
-        self.server = server
+        if not self._claim_now.take(take_over=take_over):
+            return False
         self._blocked = ""
-        atexit.register(self.engine.shutdown_neutral)
-        self.engine.neutral_burst()  # neutral on start
-        self._ticker = HostTicker(self.engine, self.parts.clock, self.parts.sleep_clock)
-        self._tick_thread = threading.Thread(target=self._ticker.run, args=(self._tick_stop,), name="host-ticks")
-        self._tick_thread.start()
         return True
 
-    def _release_lock(self) -> None:
-        if self._lock_fd is not None:
-            windowlock.release(self._lock_fd)
-            self._lock_fd = None
+    def _let_go(self) -> None:
+        """Close the claim as at quit, keep the process, and make the next claim's parts. No claim by itself for a moment."""
+        if not self._claim_now.claimed:
+            return
+        self.engine.answer_all_confirms("stopped")  # nobody is left to answer a waiting question
+        self._claim_now.release()
+        self._claim_now = Claim(self.parts, self.sock_path)
+        self.cards.home = self.flows.home
+        self._offset = self._highest
+        self._ran_out = []
+        self._blocked = ""
+        self._next_look = self.parts.clock() + LOOK_S
 
     def _look(self) -> None:
         """While nothing is claimed: every ``LOOK_S`` claim the console if nothing is in the way."""
         now = self.parts.clock()
-        if now < self._next_look:
+        if now < self._next_look or self.flows.hold:
             return
         self._next_look = now + LOOK_S
         blocked = self._obstacle()
-        if not blocked and self._claim(take_over=False):
+        if not blocked and self._take():
             return
-        blocked = blocked or "terminal"
-        if blocked != self._blocked:
-            self._blocked = blocked
-            self._host_card += 1
+        self._blocked = blocked or "terminal"
+
+    def _kept_from(self) -> bool:
+        """True when the keeper has the console; just after a let go nobody has looked yet, so look now."""
+        self._blocked = self._blocked or self._obstacle()
+        return self._blocked == "keeper"
 
     def _blocked_state(self) -> dict[str, Any]:
-        card, note = None, "Close it. This app goes on by itself."
-        headline = "An old guard window is open in a terminal."
-        if self._blocked == "keeper":
-            headline, note = "Unattended mode has the console.", ""
-            card = {"id": self._host_card, "kind": "keeper", "title": headline,
+        """The state while the app holds nothing: the pinned card of its own acts, else who has the console."""
+        sheet, card, more = self.flows.sheet, None, 0
+        if sheet is not None:
+            headline, tone, note = sheet.headline, sheet.tone, ""
+            shows = ("sheet", sheet.serial)
+            card = {"kind": "home", "title": sheet.title, "body": sheet.body, "list": list(sheet.lines),
+                    "buttons": [button.as_json() for button in sheet.buttons]}  # fmt: skip
+        elif self._kept_from():
+            headline, tone, note = "Unattended mode has the console.", "warn", ""
+            buttons = [{"id": "take_over", "label": "Take over", "yes": True, "place": "main"}]
+            if self.flows.full_on():
+                buttons.append(FULL_OFF.as_json())
+            buttons.append({"id": "quit", "label": "Quit", "yes": False, "place": "second"})
+            shows = ("keeper", tuple(button["id"] for button in buttons))
+            card = {"kind": "keeper", "title": headline,
                     "body": "Take over to use it here. Unattended mode goes on when you quit this app.", "list": [],
-                    "left_s": None, "ring": False,
-                    "buttons": [{"id": "take_over", "label": "Take over", "yes": True, "place": "main"},
-                                {"id": "quit", "label": "Quit", "yes": False, "place": "second"}]}  # fmt: skip
-        return {"t": "state", "headline": headline, "tone": "warn", "note": note, "more": 0, "card": card}
+                    "buttons": buttons}  # fmt: skip
+        elif not self._blocked:
+            headline, tone, note, shows = "Taking the console.", "calm", "", ()
+        else:
+            headline, tone, note = "An old guard window is open in a terminal.", "warn", "Close it. This app goes on by itself."
+            shows = ()
+        if shows != self._host_shows:
+            self._host_shows = shows
+            self._host_card += 1
+        if card is not None:
+            card = {"id": self._host_card, "left_s": None, "ring": False, **card}
+        return {"t": "state", "headline": headline, "tone": tone, "note": note, "more": more, "card": card}
 
     # -- the app's talk ----------------------------------------------------------
     def _result(self, card: int, button: str, ok: bool, text: str) -> None:
@@ -445,7 +406,11 @@ class Host:
     def _handle(self, message: dict[str, Any]) -> None:
         kind = message["t"]
         if kind == "quit":
-            self.stop.set()
+            if self.flows.password_open:  # the app stays: the child that shows the window is ours
+                self._writer.put({"t": "stay"})
+                self._result(0, "quit", False, "Close the password window first.")
+            else:
+                self.stop.set()
         elif kind == "stop":
             self._stop_pressed()
         else:
@@ -457,28 +422,37 @@ class Host:
         refusal = self._writer.judge(card, button)
         if refusal:
             self._result(card, button, False, refusal)
-        elif self._blocked:
+        elif not self._claim_now.claimed:
             self._blocked_click(card, button)
         else:
             asker = self.engine.latest_unbound()  # before the click: it may bind
-            ok, text, pid = _outcome(self.cards.click(card, button))
+            ok, text, pid = _outcome(self.cards.click(card - self._offset, button))
             if ok:
                 self._mark(button, pid, asker.pid if asker else None)
             self._result(card, button, ok, text)
 
     def _blocked_click(self, card: int, button: str) -> None:
-        if card != self._host_card or self._blocked != "keeper":
+        sheet = self.flows.sheet
+        if card != self._host_card:
+            self._result(card, button, False, GONE_CARD)
+        elif sheet is not None and button in (each.id for each in sheet.buttons):
+            self._result(card, button, *self.flows.act(button))
+        elif sheet is not None or self._blocked != "keeper":
             self._result(card, button, False, GONE_CARD)
         elif button == "quit":
             self._result(card, button, True, "Unattended mode keeps the console.")
             self.stop.set()
-        elif listener_mode(self.sock_path) not in (None, "unattended") or not self._claim(take_over=True):
+        elif button == FULL_OFF.id:
+            self._result(card, button, *self.flows.act(button))
+        elif button != "take_over":
+            self._result(card, button, False, GONE_CARD)
+        elif not self._take(True):
             self._result(card, button, False, "NOT taken. Unattended mode did not let go. Try again.")
         else:
             self._result(card, button, True, "DONE. This app has the console.")
 
     def _stop_pressed(self) -> None:
-        if self._blocked:
+        if not self._claim_now.claimed:
             if listener_mode(self.sock_path) is not None:  # an abort is always safe to ask for
                 ok = guardclient.abort(self.sock_path).get("ok") is True
             else:
@@ -486,6 +460,8 @@ class Host:
                 self.engine.neutral_burst()
                 ok = before == sum(each.send_errors for each in self.engine.all_engines())
             self._result(0, "stop", ok, "STOPPED. Neutral was sent." if ok else "Neutral could NOT be sent. Look at the console.")
+            if self.flows.switching or self._blocked == "keeper":
+                self.flows.stopped()  # the answer above is out first; the console is taken on the next turn
             return
         try:
             ok, text, _ = _outcome(self.cards.stop())
@@ -526,16 +502,16 @@ class Host:
     def _watch_questions(self) -> None:
         """Note each question that ran out, and drop the "again" mark once its chat has asked."""
         for request in self.engine.waiting_confirms():
-            if id(request) not in self._asked:
-                self._asked[id(request)] = request
+            if id(request) not in self._claim_now.asked:
+                self._claim_now.asked[id(request)] = request
                 pid = request.client.pid
                 self._ran_out = [old for old in self._ran_out if old[:2] != (pid, request.question)]
                 if self._state["again"] and self._state["again"]["pid"] == pid:
                     self._state["again"] = None
                     self._state_dirty = True
-        for key, request in list(self._asked.items()):
+        for key, request in list(self._claim_now.asked.items()):
             if request.done:
-                del self._asked[key]
+                del self._claim_now.asked[key]
                 if request.reason == "timeout":
                     self._ran_out.append((request.client.pid, request.question, self.parts.wall()))
 
@@ -583,20 +559,27 @@ class Host:
         return self._reader.gone.is_set() or self.parts.getppid() != self._parent
 
     def _step(self) -> None:
+        claimed = self._claim_now.claimed
         silent = self.parts.clock() - self._reader.alive_at > ALIVE_LIMIT_S
-        if silent and not self._hung and not self._blocked:
+        if silent and not self._hung and claimed:
             self._end_input("the guard app does not answer")
         self._hung = silent
-        if self._blocked:
+        if not claimed:
             self._look()
         while not self._reader.inbox.empty() and not self.stop.is_set():
             self._handle(self._reader.inbox.get())
-        if self._blocked:
+        self.flows.tick()
+        if not self._claim_now.claimed:
             state = self._blocked_state()
         else:
             self.cards.tick()
+            self._claim_now.retry_failed_sends()
             self._watch_questions()
             state = {**self.cards.snapshot(), "t": "state"}
+            if state.get("card"):
+                number = state["card"]["id"] + self._offset
+                self._highest = max(self._highest, number)
+                state["card"] = {**state["card"], "id": number}
         if state != self._shown:
             self._shown = state
             self._writer.put(state)
@@ -608,45 +591,31 @@ class Host:
         try:
             self._look()
             while not self.stop.is_set() and not self._app_gone():
-                if self._ticker is not None and (self._ticker.error is not None or self._tick_stop.is_set()):
-                    print(f"host: the tick thread failed ({type(self._ticker.error).__name__})", file=sys.stderr)
+                ticker = self._claim_now.ticker
+                if ticker is not None and (ticker.error is not None or self._claim_now.tick_stop.is_set()):
+                    print(f"host: the tick thread failed ({type(ticker.error).__name__})", file=sys.stderr)
                     return EXIT_FAILED
-                if self.server is not None and not self.server.listening():
+                if self._claim_now.server is not None and not self._claim_now.server.listening():
                     print("host: the socket thread ended", file=sys.stderr)
                     return EXIT_FAILED
                 self._step()
                 time.sleep(LOOP_S)  # not stop.wait(): a stop signal's handler sets ``stop`` in this thread
-            if self._app_gone() and not self._blocked:
+            if self._app_gone() and self._claim_now.claimed:
                 self._end_input("the guard app is gone")
             return EXIT_OK
         finally:
             self.close()
 
     def close(self) -> None:
-        """Neutral as the last packet, then the socket, then the lock; the goodbye line last of all."""
-        claimed = self.server is not None
-        neutral_sent = True  # nothing was claimed: nothing of ours can be held
+        """End the password window, let the console go (neutral last, lock last), then the goodbye line."""
+        neutral_sent = True
         try:
-            if claimed:
-                self._tick_stop.set()
-                if self._tick_thread is not None and self._tick_thread.is_alive():
-                    self._tick_thread.join(1)
-                try:
-                    self.engine.end_lease()
-                    self.engine.shutdown_neutral()  # the last packets the host ever sends are neutral
-                    neutral_sent = all(sender.neutral_left for sender in self._senders)
-                finally:
-                    server, self.server = self.server, None
-                    assert server is not None
-                    server.close()
-                    atexit.unregister(self.engine.shutdown_neutral)
+            self.flows.close()
+            neutral_sent = self._claim_now.release()
         except Exception:
             neutral_sent = False
             raise
         finally:
-            self._release_lock()  # only now: the keeper claims the socket as soon as it is free
-            for udp in self._udps:
-                udp.close()
             self._end_awake()
             self._state.update(gone=True, time=None)
             self._next_n()
