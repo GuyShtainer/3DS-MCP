@@ -412,8 +412,11 @@ def test_a_start_has_a_time_limit_and_one_desk_starts_at_a_time(tmp_path: Path, 
     consoles = desk.load_consoles(None, ["e1"])
     with (root / "start.lock").open("w") as other:
         fcntl.flock(other, fcntl.LOCK_EX)
-        with pytest.raises(desk.DeskError, match="already starting"):
-            desk.start(root, consoles, STANDIN, show=False)
+        try:
+            with pytest.raises(desk.DeskError, match="already starting"):
+                desk.start(root, consoles, STANDIN, show=False)
+        finally:
+            desk.stop(root)  # a broken lock leaves a desk running
     monkeypatch.setattr(desk, "START_TIMEOUT_S", 5.0)
     silent = f"{sys.executable} -c 'import time; time.sleep(60)'"
     began = time.monotonic()
