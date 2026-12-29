@@ -6,7 +6,8 @@ and a branch holds it. ``vet`` then (R10.2) checks the binary's SHA-256 equals t
 carries the recorded build id, and scans that ELF. ``scan_elf`` lists a fixed set of hits: service names (NUL-terminated
 strings in the data sections), ``svc`` instructions of four kernel calls (ARM and Thumb encodings in executable sections),
 and NAND archive ids as literal words. ``scan_cia_services`` lists the same service names from a ``.cia``'s exheader.
-``approve`` asks the human at the guard window: any hit needs a yes, which the agent can never give.
+``approve`` asks the human at the guard window: any hit needs a yes, which the agent can never give. The one exception is the secure-value list (R10.2a: its
+header words, and ``.symtab`` names of the ``SecureValue`` calls and of ``FSUSER_ControlSecureSave``), which no yes opens.
 
 The scan is a heuristic of names and instructions. A clean scan is not a proof of safety; its job is to make the reach of
 the code visible to Guy. Known limits, kept visible: a name built at run time, an ``svc`` reached through a table, or a NAND id
@@ -25,6 +26,7 @@ import json
 import re
 import struct
 import subprocess
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,8 +65,15 @@ SECURE_VALUE_HEADERS: Final[dict[int, str]] = {
     0x08750180: "SetSaveDataSecureValue",  # computed from Azahar, to verify (fs_user.cpp:1612-1617: u64 handle, slot, u64 value, bool flush)
     0x087600C0: "GetSaveDataSecureValue",  # computed from Azahar, to verify (fs_user.cpp:1655-1658: u64 handle, slot)
 }
-SECURE_VALUE_SYMBOLS: Final[tuple[str, ...]] = ("SecureValue", "SecureSave")  # any ``.symtab`` name holding one of these
+# ``.symtab`` names. A name holding one of these is a hit. It is HARD (``secure_value``) when it holds ``SecureValue`` or is the call
+# ``FSUSER_ControlSecureSave`` as a compiler or wrapper spells it; any other ``SecureSave`` name (a program's own function, mcp-357) is
+# ``secure_save_name``, a hit that needs the yes. The header words above stay hard whatever the names are.
+SECURE_VALUE_SYMBOLS: Final[tuple[str, ...]] = ("SecureValue", "SecureSave")
+_SECURE_SAVE_CALL: Final = re.compile(  # each repeated part starts differently from the others: no runaway backtracking on a made-up name
+    r"(?:_|wrap_|real_)*FSUSER_ControlSecureSave(?:_(?:veneer|from_arm|from_thumb|wrapper|wrap|real|orig|hook|impl))*(?:\..*)?", re.DOTALL)
 SECURE_VALUE_KIND: Final = "secure_value"
+SECURE_SAVE_NAME_KIND: Final = "secure_save_name"
+QUESTION_CHARS: Final = 1000  # what the guard keeps of a question (``guard.MAX_QUESTION``); it cuts the rest off
 REASON_SECURE_VALUE: Final = "c10_secure_value"
 REASON_SCAN_HIT: Final = "c10_scan_hit"
 
@@ -96,7 +105,7 @@ class BuildRecord:
 
 @dataclass(frozen=True)
 class Hit:
-    """One thing the scan found: ``kind`` is ``service``, ``svc``, ``nand`` or ``secure_value`` (R10.2a); ``where`` is the first place; ``count`` how many."""
+    """One thing the scan found: ``kind`` is ``service``, ``svc``, ``nand``, ``secure_value`` (R10.2a) or ``secure_save_name``; ``where`` is the first place; ``count`` how many."""
 
     kind: str
     name: str
@@ -213,8 +222,12 @@ def _bounded(elf: bytes, sec: _Section) -> bytes:
 
 
 def _raw_symtab_names(elf: bytes, shoff: int, shnum: int) -> list[str]:
-    """The secure-value words found in the raw bytes of each ``.symtab``'s linked string table (N6; also covers NOTYPE labels)."""
-    found: list[str] = []
+    """The names holding a secure-value word, read from the raw bytes of each ``.symtab``'s linked string table (N6; NOTYPE labels too).
+
+    Every string of the table that holds one, and every name a symbol starts inside such a string (a linker lets a short name
+    share the end of a longer one)."""
+    found: set[str] = set()
+    parts = [part.encode() for part in SECURE_VALUE_SYMBOLS]
     for index in range(shnum):
         entry = elf[shoff + index * 40 : shoff + index * 40 + 40]
         if len(entry) < 40 or struct.unpack_from("<I", entry, 4)[0] != SHT_SYMTAB:
@@ -227,10 +240,29 @@ def _raw_symtab_names(elf: bytes, shoff: int, shnum: int) -> list[str]:
         if struct.unpack_from("<I", strtab, 4)[0] != SHT_STRTAB or offset > len(elf) or size > len(elf) - offset:
             continue
         body = elf[offset : offset + size]
-        for part in SECURE_VALUE_SYMBOLS:
-            if part.encode() in body:
-                found.append(part)
-    return found
+        sym_off, sym_size = struct.unpack_from("<II", entry, 16)
+        starts: list[int] = []
+        if sym_off <= len(elf) and sym_size <= len(elf) - sym_off:
+            starts = sorted({struct.unpack_from("<I", elf, at)[0] for at in range(sym_off, sym_off + sym_size - 15, 16)})
+        at = 0
+        for string in body.split(b"\0"):
+            if any(part in string for part in parts):
+                end = at + len(string)
+                for start in [at, *starts[bisect_left(starts, at) : bisect_left(starts, end)]]:
+                    name = body[start:end]
+                    if any(part in name for part in parts):
+                        found.add(name.decode("latin-1"))
+            at += len(string) + 1
+    return sorted(found)
+
+
+def _name_kind(name: str, *, strict: bool) -> str | None:
+    """The kind of hit a symbol name gives, or None. ``strict`` makes every such name hard (the kit app's scan)."""
+    if not any(part in name for part in SECURE_VALUE_SYMBOLS):
+        return None
+    if strict or "SecureValue" in name or _SECURE_SAVE_CALL.fullmatch(name):
+        return SECURE_VALUE_KIND
+    return SECURE_SAVE_NAME_KIND
 
 
 def _mapping_symbols(elf: bytes, shoff: int, shnum: int) -> dict[int, list[tuple[int, str]]]:
@@ -271,11 +303,12 @@ def _arm_or_data(marks: list[tuple[int, str]], address: int) -> bool:
     return kind in ("a", "d")
 
 
-def scan_elf(elf: bytes, *, skip_thumb_in_arm_data: bool = False) -> list[Hit]:
+def scan_elf(elf: bytes, *, skip_thumb_in_arm_data: bool = False, strict_names: bool = False) -> list[Hit]:
     """List the fixed hits of an ELF32 ARM image (R10.2). Raises :class:`ElfError` for a file that is not one.
 
     ``skip_thumb_in_arm_data`` (default False: strict) drops a Thumb ``svc`` match that lies inside an ``$a`` or ``$d`` mapping-symbol
-    range. Only :func:`scan_kit_elf` sets it; ``vet`` and every other caller keep every Thumb match."""
+    range. Only :func:`scan_kit_elf` sets it; ``vet`` and every other caller keep every Thumb match. ``strict_names`` (the same
+    caller only) keeps every ``SecureSave`` symbol name a hard hit."""
     if len(elf) > MAX_ELF_BYTES:
         raise ElfError("ELF is too large to scan")
     shoff, shnum, shstrndx = _read_header(elf)
@@ -329,18 +362,19 @@ def scan_elf(elf: bytes, *, skip_thumb_in_arm_data: bool = False) -> list[Hit]:
                 if at % 4 == 0:
                     add(SECURE_VALUE_KIND, f"{label} ({word_id:#010x})", sec, at)
                 at = body.find(needle, at + 1)
+    names: list[str] = []
     try:  # R10.2a: ``.symtab`` names (a stripped ELF has none and falls back to the header words above)
         syms = parse_elf(elf)
-        for name in sorted(set(syms.symbols) | set(syms.ambiguous)):
-            if any(part in name for part in SECURE_VALUE_SYMBOLS):
-                found.setdefault((SECURE_VALUE_KIND, name), ["symtab", 1])
+        names = sorted(set(syms.symbols) | set(syms.ambiguous))
     except ElfError:  # the parse failed (a long or non-ASCII name, too many symbols): the raw search below covers it
         pass
-    for part in _raw_symtab_names(elf, shoff, shnum):  # N6b: on both paths (the parsed read keeps only OBJECT and FUNC, not NOTYPE labels)
-        if not any(kind == SECURE_VALUE_KIND and part in name for kind, name in found):
-            found[(SECURE_VALUE_KIND, part)] = ["symtab", 1]
+    for name in [*names, *_raw_symtab_names(elf, shoff, shnum)]:  # N6b: both (the parsed read keeps only OBJECT and FUNC, not NOTYPE labels)
+        kind = _name_kind(name, strict=strict_names)
+        if kind is not None:
+            found.setdefault((kind, "".join(c if " " <= c <= "~" else "?" for c in name)), ["symtab", 1])
     hits = [Hit(kind, name, str(info[0]), int(info[1])) for (kind, name), info in found.items()]
-    return sorted(hits, key=lambda h: h.kind != SECURE_VALUE_KIND)  # the hard hits first (stable for the rest)
+    order = {SECURE_VALUE_KIND: 0, SECURE_SAVE_NAME_KIND: 1}
+    return sorted(hits, key=lambda h: order.get(h.kind, 2))  # the hard hits first, then the names to be read (stable for the rest)
 
 
 def refusal(hits: Sequence[Hit]) -> str | None:
@@ -353,8 +387,9 @@ def refusal(hits: Sequence[Hit]) -> str | None:
 def scan_kit_elf(elf: bytes) -> list[Hit]:
     """R10.2a on the kit app's ELF (R5.1): the same scan; the caller refuses on ``refusal(hits) == "c10_secure_value"`` before it reviews a hash.
 
-    The only caller that applies the Thumb mapping-symbol filter (see the module's known limits)."""
-    return scan_elf(elf, skip_thumb_in_arm_data=True)
+    The only caller that applies the Thumb mapping-symbol filter (see the module's known limits). Every ``SecureSave`` name is
+    hard here: the kit app is our own code and has no reason to carry one."""
+    return scan_elf(elf, skip_thumb_in_arm_data=True, strict_names=True)
 
 
 def scan_cia_services(cia: bytes) -> list[Hit]:
@@ -410,6 +445,9 @@ async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, 
                   log: ApprovalLog | None = None) -> bool:
     """No hits: True without a question. Hits: ask the human at the guard window (``guard.confirm``); True only on an explicit yes.
 
+    Every ``secure_save_name`` hit is in the question by its full name. When the question is then too long to be shown whole,
+    none is asked and the answer is no.
+
     No guard, an unreachable guard, a no and no answer are all False. The yes or no goes to the private grant log (never a
     tracked file); a log line that cannot be written makes a yes a no (the record of what Guy allowed must exist)."""
     if not hits:
@@ -421,8 +459,17 @@ async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, 
             except OSError:
                 pass
         return False
-    question = (f"{binary} reaches beyond an ordinary app. The scan found: {describe(hits)}.\n"
+    named = sum(h.kind == SECURE_SAVE_NAME_KIND for h in hits)
+    ordered = sorted(hits, key=lambda h: h.kind != SECURE_SAVE_NAME_KIND)  # a scan of two files joins their lists
+    question = (f"{binary} reaches beyond an ordinary app. The scan found: {describe(ordered, max(12, named))}.\n"
                 f"({SCAN_NOTE}.)\nSend it to the console anyway? y/N")
+    if named and len(question) > QUESTION_CHARS:
+        if log is not None:
+            try:
+                log.append("c10_scan", binary, f"{len(hits)} hits", "no: the names do not fit in the question")
+            except OSError:
+                pass
+        return False
     answer_yes, why = False, "no guard"
     if guard is not None:
         try:
@@ -439,5 +486,5 @@ async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, 
     return answer_yes
 
 
-__all__ = ["C10_ON_TITLE_INSTALL", "REASON_SCAN_HIT", "REASON_SECURE_VALUE", "SECURE_VALUE_HEADERS", "SECURE_VALUE_SYMBOLS", "BuildRecord", "Hit", "Untracked", "Vetted", "approve", "check_elf_build_id", "check_tracked", "describe", "elf_build_id",
+__all__ = ["C10_ON_TITLE_INSTALL", "QUESTION_CHARS", "REASON_SCAN_HIT", "REASON_SECURE_VALUE", "SECURE_SAVE_NAME_KIND", "SECURE_VALUE_HEADERS", "SECURE_VALUE_SYMBOLS", "BuildRecord", "Hit", "Untracked", "Vetted", "approve", "check_elf_build_id", "check_tracked", "describe", "elf_build_id",
            "load_record", "record_elf", "refusal", "scan_cia_services", "scan_elf", "scan_kit_elf", "vet"]
