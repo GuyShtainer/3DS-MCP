@@ -143,7 +143,9 @@ class Flows:
         wanted, (loads, full) = self._files()
         first = (GIVE_BACK,) if wanted else (SWITCH_ON,) if loads else ()
         buttons = (*first, CHECK, *((FULL_OFF,) if full else ()))
-        return Sheet(0, "Unattended mode", buttons=buttons, running=(GIVE_BACK, MORE) if wanted else (), act=self.act,
+        body = ("Installed: rules with full control." if full else "Installed: rules, without full control." if loads
+                else "Installed: no rules that load.")  # fmt: skip
+        return Sheet(0, "Unattended mode", body=body, buttons=buttons, running=(GIVE_BACK, MORE) if wanted else (), act=self.act,
                      pinned=False)  # fmt: skip
 
     def tick(self) -> None:

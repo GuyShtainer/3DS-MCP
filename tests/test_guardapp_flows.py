@@ -263,6 +263,7 @@ def test_quit_is_refused_while_the_password_window_is_open(make):
 def test_switch_on_give_back_and_a_second_claim(make, unattended):
     app = make()
     assert app.shows("switch_on")
+    assert app.card()["body"] == "Installed: rules, without full control."  # said at every start
     first_engine, old_card = app.host.engine, app.card()["id"]
     assert app.click("switch_on")["ok"]
     assert app.shows("take_over"), app.state()
