@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
+from threeds_mcp.screens.tools import JOINT_STEP_QUALITY, jpeg_start
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS, FenceToken, GateSession, JointCall
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, refused, unknown
@@ -45,6 +46,7 @@ _WORST = (ResultClass.UNKNOWN, ResultClass.FAILED, ResultClass.REFUSED, ResultCl
 class _Step:
     spec: ToolSpec
     args: Mapping[str, Any]
+    fast_jpeg: bool = False  # a screenshot with no format named: JPEG from a lower quality
 
 
 @dataclass
@@ -123,7 +125,10 @@ def _step(slot: ConsoleSlot, number: int, step: object) -> _Step:
         spec.budget_for(checked)
     except ValueError as exc:
         raise _BadPlan(f"{where}: {exc}") from exc
-    return _Step(spec, checked)
+    fast = name == "n3ds_screenshot" and "format" not in args and "format" in checked
+    if fast:
+        checked["format"] = "jpeg"
+    return _Step(spec, checked, fast)
 
 
 def _limited(name: str, given: Mapping[str, Any], checked: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +150,7 @@ async def _run_lane(dispatcher: Dispatcher, lane: _Lane, token: FenceToken, join
     """One console's steps in order, stopping at the first that is not OK. A fault here never reaches the other consoles."""
     for step in lane.steps:
         lane.token = token.for_together_step(step.spec.name, joint)
+        quality = jpeg_start.set(JOINT_STEP_QUALITY if step.fast_jpeg else None)
         try:
             result = await dispatcher._run_on(lane.slot, step.spec, step.args, tool_use_id, lane.token)  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001 - as the all-consoles forms: that console latches, the others go on
@@ -152,6 +158,8 @@ async def _run_lane(dispatcher: Dispatcher, lane: _Lane, token: FenceToken, join
             text = f"{step.spec.name} on {lane.slot.console_id} raised {type(exc).__name__}"
             await dispatcher._latch(lane.slot, text)  # noqa: SLF001
             result = unknown(Reason.INTERNAL, text, latch=text)
+        finally:
+            jpeg_start.reset(quality)
         _close_span(lane)
         lane.results.append(result)
         if result.cls is not ResultClass.OK:
@@ -224,8 +232,20 @@ def _record(step: _Step, result: ToolResult) -> dict[str, Any]:
             "reason": None if result.reason is None else result.reason.value, "text": result.text, "data": data}  # fmt: skip
 
 
-def _console_report(lane: _Lane, started: float) -> tuple[str, dict[str, Any]]:
-    """The console's line and its data."""
+def _shown_step(result: ToolResult, record: dict[str, Any]) -> dict[str, Any]:
+    """How a step reads in the reply: an OK one is its line and what data says something; any other is its whole record."""
+    if result.cls is not ResultClass.OK or result.latch is not None:
+        return record
+    data = record["data"]
+    if result.shown is not None and "cut" not in data:
+        data = dict(result.shown(data))
+    words = " ".join(record["text"].split())
+    line = {"step": f"{record['tool']} OK" + (f": {words}" if words else "")}
+    return {**line, "data": data} if data else line
+
+
+def _console_report(lane: _Lane, started: float) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """The console's line, its data, and its steps as the reply shows them."""
     ok_steps = sum(1 for r in lane.results if r.cls is ResultClass.OK)
     bad = lane.bad
     first = round(lane.spans[0][0] - started, 2) if lane.spans else None
@@ -242,16 +262,17 @@ def _console_report(lane: _Lane, started: float) -> tuple[str, dict[str, Any]]:
         first_bad = at + 1
     data = {"steps_done": ok_steps, "steps": len(lane.steps), "start_s": first, "end_s": last, "first_bad_step": first_bad,
             "results": [_record(step, result) for step, result in zip(lane.steps, lane.results, strict=False)]}  # fmt: skip
-    return line, data
+    shown = [_shown_step(result, record) for result, record in zip(lane.results, data["results"], strict=True)]
+    return line, data, shown
 
 
 def _reply(lanes: Sequence[_Lane], started: float, ended: float) -> ToolResult:
     from threeds_mcp.screens.tools import ImageResult  # noqa: PLC0415 - deferred, as in gate.py (import cycle)
 
-    lines, consoles = [], {}
+    lines, consoles, steps_shown = [], {}, {}
     images: list[tuple[str, bytes]] = []
     for lane in lanes:
-        line, consoles[lane.slot.console_id] = _console_report(lane, started)
+        line, consoles[lane.slot.console_id], steps_shown[lane.slot.console_id] = _console_report(lane, started)
         lines.append(line)
         for number, result in enumerate(lane.results, 1):
             images += [(f"{lane.slot.console_id} step {number} {name}", png) for name, png in getattr(result, "images", ())]
@@ -267,14 +288,19 @@ def _reply(lanes: Sequence[_Lane], started: float, ended: float) -> ToolResult:
         cls = ResultClass.FAILED  # REFUSED means nothing was sent; a step of this call ran
         lines.append("some steps ran: do not send the whole plan again; each console's line says how far it got")
     data = {"total_s": round(total, 2), "one_by_one_s": round(one_by_one, 2), "overlap_s": round(overlap, 2), "consoles": consoles}
-    return ImageResult(cls, worst.reason, "\n".join(lines), data, latch, tuple(images))
+
+    def shown(whole: Mapping[str, Any]) -> dict[str, Any]:
+        short = {cid: {**console, "results": steps_shown[cid]} for cid, console in whole["consoles"].items()}
+        return {**whole, "consoles": short}
+
+    return ImageResult(cls, worst.reason, "\n".join(lines), data, latch, tuple(images), shown=shown)
 
 
 # ---- the registry entry --------------------------------------------------------------------------------------------------------------
 async def _stub(session: GateSession, plans: list[dict[str, Any]]) -> ToolResult:
     """Run short step lists on several consoles side by side, in one call. `plans` is a list of {console, steps}: 1 to 6 consoles, each
     named once and enabled, and 1 to 8 steps each; a step is {tool, args}, with the same args as the single call (no `console` in
-    them). Each console runs its own steps in order. The tools a step may use: n3ds_screenshot (the link route only), n3ds_ls,
+    them). Each console runs its own steps in order. The tools a step may use: n3ds_screenshot (the link route only; a JPEG unless `format` is named), n3ds_ls,
     n3ds_exists, n3ds_hash, n3ds_get, n3ds_put, n3ds_title_list, n3ds_press and n3ds_wait_for_change (`timeout` at most 10 s, 10 when
     none is given; it reads a running stream of that screen only). Anything else stays a single call. Everything is checked before anything is sent. Every step passes its own
     console's lock, latch, lease, grants and link proof like a single call. A step that is not OK ends that console's list only;

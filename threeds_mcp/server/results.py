@@ -14,6 +14,7 @@ Add a reason by adding a member to ``Reason``; never send free text where a code
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -315,6 +316,8 @@ class ToolResult:
     text: str = ""
     data: dict[str, Any] = field(default_factory=dict)
     latch: str | None = None
+    #: What ``render`` shows of ``data``, when the reply is to be shorter than what the server keeps. ``data`` stays whole.
+    shown: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = field(default=None, kw_only=True, compare=False)
 
     @property
     def is_error(self) -> bool:
@@ -328,8 +331,9 @@ class ToolResult:
             head += f": {self.text}"
         if self.latch is not None:
             head = f"LATCH SET ({self.latch}). {head}"
-        if self.data:
-            return head + "\n" + json.dumps(self.data, indent=2, default=str)
+        data = self.data if self.shown is None else self.shown(self.data)
+        if data:
+            return head + "\n" + json.dumps(data, indent=2, default=str)
         return head
 
 

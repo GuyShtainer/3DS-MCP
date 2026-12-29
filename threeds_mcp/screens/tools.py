@@ -15,7 +15,8 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -66,6 +67,8 @@ if TYPE_CHECKING:
 IMAGE_MODES = ("none", "region", "screen")
 CAP_RAW_SHOT = 1  # PROTOCOL.md section 7 capability bit (not imported from link.detect: that module reaches screens.image)
 JPEG_QUALITY = 3  # the JPEG shot starts at the best quality and steps down on TOO_BIG
+JOINT_STEP_QUALITY = 1  # a screenshot step of n3ds_together that names no format: JPEG, from this quality
+jpeg_start: ContextVar[int | None] = ContextVar("jpeg_start", default=None)  # set by the joint call around such a step
 RIGHT_EYE_MAY_EXIST = "the top screen was in 3D; this shot has the left eye only; ask again with right_eye=true for both eyes"
 RIGHT_EYE_TOOL_TEXT = (
     "Pass right_eye=true when you need the stereo pair: the projects on this console draw in stereo 3D, and the right eye "
@@ -79,6 +82,16 @@ class ImageResult(ToolResult):
     """A ``ToolResult`` that also carries PNGs for inline MCP image blocks: ``images`` is ``(name, png)`` pairs."""
 
     images: tuple[tuple[str, bytes], ...] = ()
+
+
+#: Screenshot data left out of the reply while it says nothing (None, false or empty). Every other key is always shown.
+QUIET_SHOT_KEYS = frozenset({"right_eye_may_exist", "split_gap_ms", "left_on_sd", "inline_size"})
+
+
+def _shown_shot(data: Mapping[str, Any]) -> dict[str, Any]:
+    """A screenshot's data without the quiet keys that say nothing (a 0 is a value and stays)."""
+    return {key: value for key, value in data.items()
+            if key not in QUIET_SHOT_KEYS or not (value is None or value is False or value in ("", [], {}, ()))}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -203,6 +216,7 @@ def build_screen_specs(
 
         jpeg_notes: list[str] = []
         jpeg_done: list[int] = []  # the quality that succeeded (empty: the shot was raw)
+        start = jpeg_start.get()  # not None: JPEG is this call's own choice, so a console without it gets the raw shot
 
         def run() -> link_client.ShotResult:
             end = time.monotonic() + link_client.SHOT_DEADLINE_S  # one deadline for the whole retry chain
@@ -212,7 +226,7 @@ def build_screen_specs(
 
             with link_client.LinkClient(target.host, target.port, target.key) as link:
                 if jpeg:
-                    quality = JPEG_QUALITY
+                    quality = JPEG_QUALITY if start is None else start
                     while True:  # TOO_BIG: one quality lower, down to 0; LOW_MEMORY, BUSY (or still too big): the raw shot
                         try:
                             got = link.shot(wanted, fmt=1, quality=quality, deadline_s=left())
@@ -228,6 +242,12 @@ def build_screen_specs(
                                 break
                             if exc.name == "BUSY":
                                 jpeg_notes.append(f"JPEG busy (detail {exc.detail}); raw shot instead")
+                                break
+                            if exc.name == "IO" and exc.detail == 0:  # no picture within 2 s: the encoder gets no time while a game loads
+                                jpeg_notes.append("JPEG not ready in time (IO); raw shot instead")
+                                break
+                            if exc.name == "UNSUPPORTED" and start is not None:
+                                jpeg_notes.append("this console has no JPEG shot; raw shot instead")
                                 break
                             raise
                 if lossless:  # format "lossless": exact pixels in fewer bytes, or a plain refusal when the console has no bit
@@ -371,7 +391,7 @@ def build_screen_specs(
             text += "; weak route: the stock screenshot route loses most shots on this console"
         if dropped:
             text += f"; inline copy dropped at scale {scale} ({'; '.join(dropped)}), the full PNG is on disk"
-        return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, copies[name]) for name in inline))
+        return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, copies[name]) for name in inline), shown=_shown_shot)
 
     async def n3ds_template_save(
         session: GateSession, name: str, region: list[int], screen: Literal["top", "bottom"] = "top"

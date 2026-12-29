@@ -11,6 +11,7 @@ that the stream ends under are FAILED too (``n3ds_record`` keeps what it wrote, 
 from __future__ import annotations
 
 import datetime as dt
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +21,7 @@ import anyio
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames, jpegdec, streamview
 from threeds_mcp.link.streamhub import StreamHub
+from threeds_mcp.screens import lookclock
 from threeds_mcp.screens.image import ImageError, Pixels, downscale, encode_png
 from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.screens.video import build_video_tools
@@ -70,6 +72,27 @@ def build_stream_specs(
     """The five live-screen specs. ``record_root`` is the folder that recordings and sheets go under (the server passes the run
     folder, else a ``records`` folder of the state dir); ``link_factory`` builds the ``Link`` of the SHOT fallback."""
     factory = link_factory or link.Link
+
+    def _proven(session: GateSession, current: Any, names: tuple[str, ...]) -> str | None:
+        """Wait (at most about a second after the last press) for a picture of the running stream that says something about that
+        press, and say which of the four words it is. None with the proof off or no press noted."""
+        if not lookclock.PROOF_ON:
+            return None
+        context = session.console.context
+        clock = lookclock.look_clock(context)
+        if clock.press is None:
+            return None
+        if clock.mark != lookclock.inputs_seen(context):
+            return lookclock.UNPROVEN
+        give_up = time.monotonic() + lookclock.LIMIT_S + 0.5  # real time: the wait ends even if a clock stands still
+        while True:
+            records, newest, first_seq, quiet = current.pictures()
+            word = lookclock.judge(clock, records, newest, first_seq, names, session.console.clock.mono(), quiet)
+            if word is not None:
+                return word
+            if current.state != "running" or time.monotonic() >= give_up:
+                return lookclock.UNPROVEN
+            current.wait_for_record(records[-1].seq if records else -1, 0.02)
 
     def _arg_refusal(text: str) -> ToolResult:
         return refused(Reason.BAD_ARGUMENT, text)
@@ -162,8 +185,9 @@ def build_stream_specs(
             if settled.kind is not link.ResultKind.OK:
                 _note_loss(settled)
                 return _result(settled, "screen (no stream, SHOT)")
-            source, age, extra = "shot", 0.0, {}
+            source, age, extra, word = "shot", 0.0, {}, None
         else:
+            word = await anyio.to_thread.run_sync(_proven, session, current, names)
             settled = await anyio.to_thread.run_sync(lambda: current.screen(names))
             if settled.kind is not link.ResultKind.OK:
                 _note_loss(settled)
@@ -176,6 +200,8 @@ def build_stream_specs(
         except ImageError as exc:
             return _arg_refusal(f"scale {scale}: {exc}")
         text = f"{'+'.join(copies)} from the {source}, {age:.2f} s old"
+        if word is not None:
+            text, extra = f"{text}; {word}", {**extra, "since_press": word}
         data = {"source": source, "age_s": round(age, 2), "inline": list(copies), "inline_scale": scale, "route": "link", **extra}
         return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, png) for name, (png, _size) in copies.items()))
 

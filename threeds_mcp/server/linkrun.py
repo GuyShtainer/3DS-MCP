@@ -8,6 +8,7 @@ UNKNOWN. UNKNOWN is never weakened; the gate latches it.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import threading
 import time
@@ -87,6 +88,43 @@ def render(settled: link.Settled, what: str, **data: Any) -> ToolResult:
     return settled_result(settled, what, route="link", **data)
 
 
+KEPT_S = 3.0  # a connection kept between two questions of one play lives this long at most, counted from its connect
+KEPT_STATUS_S = 2.0  # the silence a STATUS may keep on a reused connection (a fresh one has the link's usual 10 s)
+
+
+@dataclasses.dataclass
+class _Kept:
+    link: link.Link
+    owner: object  # the session whose play it is
+    end: float  # monotonic
+    timer: threading.Timer
+
+
+@contextlib.contextmanager
+def quick_status(lk: link.Link, reused: bool) -> Iterator[None]:
+    """On a reused connection the STATUS inside this block may be silent for ``KEPT_STATUS_S`` only: a connection that died
+    while it waited is found fast. A reply to a state-changing command has its own silence time and is not touched."""
+    if not reused:
+        yield
+        return
+    client = lk.client(frames.ROLE_CONTROL)
+    usual, client._io_timeout = client._io_timeout, KEPT_STATUS_S
+    try:
+        yield
+    finally:
+        client._io_timeout = usual
+
+
+def _close(lk: link.Link) -> None:
+    """Leave a link as ``with`` would (a stand-in link may have no ``close``)."""
+    lk.__exit__(None, None, None)
+
+
+def _died_waiting(settled: link.Settled) -> bool:
+    """A loss that proves no command went out: the connect or the STATUS before it failed, or a read was lost."""
+    return settled.kind is link.ResultKind.FAILED and settled.code in ("link_lost", "unreachable") and settled.proof in ("nothing_sent", "read_only")
+
+
 class LinkRunner:
     """Runs one call on the link for a console tool. ``grants`` is read at every connect when the fork reports grants."""
 
@@ -97,6 +135,51 @@ class LinkRunner:
         self._target = link_target or link.default_link_target
         self._factory = link_factory or default_link_factory
         self._status_observers: list[Callable[[Any], None]] = []  # a catch session's boot-count watch (KIT-PLAN S5, N8)
+        self._kept: _Kept | None = None  # the connection one play carries from one question to the next
+        self._kept_lock = threading.Lock()
+        self._drops = 0  # counts ``drop_kept``: a connection taken before a drop is never kept after it
+        routes.add_lost_hook(self.drop_kept)  # a lost link, a reboot, or the machine lock was away
+
+    def drop_kept(self) -> None:
+        """Close the kept connection (safe when there is none). Every other link call of this console runs this first: the
+        console gives a role to its newest sign-in, so two connections would push each other off."""
+        with self._kept_lock:
+            self._drops += 1
+            kept, self._kept = self._kept, None
+        if kept is not None:
+            kept.timer.cancel()
+            _close(kept.link)
+
+    def _take(self, owner: object) -> tuple[link.Link | None, float, int]:
+        """The kept connection when it is ``owner``'s and young enough: ``(link or None, its end, the drop count now)``. Any
+        other one is closed."""
+        with self._kept_lock:
+            kept = self._kept
+            if kept is not None and kept.owner is owner and time.monotonic() < kept.end:
+                self._kept = None
+                kept.timer.cancel()
+                return kept.link, kept.end, self._drops
+        self.drop_kept()
+        return None, 0.0, self._drops
+
+    def _keep(self, lk: link.Link, owner: object, end: float, drops: int) -> bool:
+        """Keep ``lk`` for ``owner``'s next question. False (the caller closes it) when its time is over or a drop came meanwhile."""
+        left = end - time.monotonic()
+        with self._kept_lock:
+            if left <= 0 or drops != self._drops or self._kept is not None:
+                return False
+            timer = threading.Timer(left, self._expire, args=(lk,))
+            timer.daemon = True
+            self._kept = _Kept(lk, owner, end, timer)
+            timer.start()
+        return True
+
+    def _expire(self, lk: link.Link) -> None:
+        with self._kept_lock:
+            if self._kept is None or self._kept.link is not lk:
+                return
+            self._kept = None
+        _close(lk)
 
     @property
     def arm_carried(self) -> bool:
@@ -122,6 +205,7 @@ class LinkRunner:
 
     def open_link(self) -> link.Link | None:
         """A new ``Link`` for a job that outlives one tool call (a folder copy), or None when no key is stored. The caller closes it."""
+        self.drop_kept()
         target = self._target()
         return None if target is None else self._observe(self._factory(target))
 
@@ -133,7 +217,9 @@ class LinkRunner:
     async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
                   margin_s: float = SETTLE_MARGIN_S, effect: str | None = None, own_budget_s: float | None = None, notices: bool = True, wrote: lastwrite.Wrote | None = None,
-                  look: Callable[[link.Link, float], None] | None = None) -> ToolResult:
+                  look: Callable[[link.Link, float], None] | None = None, grants: bool = True,
+                  play: bool = False, keep: Callable[[link.Settled], bool] | None = None,
+                  reused: Callable[[bool], None] | None = None) -> ToolResult:
         """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``.
         ``effect`` (a text) marks the call as state-changing: the gate's effect-pending mark is set in the worker thread once the
         grant list is read (before ``call`` and its wall) and cleared on the async side once the thread has returned, so a gate cut
@@ -144,7 +230,12 @@ class LinkRunner:
         ``own_budget_s`` gives the call its own time instead of the gate's time left minus ``margin_s`` (the arming step of the gate,
         which the caller has made room for in the gate's deadline). The first result after a loss carries the arm notice, and a
         call that ends short of OK with the console low on memory says so and how to fix it (PLAN 4.4, S3); ``notices=False`` for a
-        step whose result is thrown away (it must not use the notice up)."""
+        step whose result is thrown away (it must not use the notice up).
+        ``grants=False`` asks no grant list: a STATUS or an ARM opens no folder. ``play`` marks a question of one play of input:
+        it may go on the connection ``session``'s last question kept, and ``reused`` is told which it was, before ``call``.
+        ``keep`` says of an OK answer whether to leave the connection open for the next question (``KEPT_S`` at most). Every
+        call without ``play`` closes a kept connection first. A kept connection found dead before any command went out is
+        replaced once and ``call`` runs again; a command that went out is never sent twice."""
         if decision is None:
             decision = await self.decide(tool, link_only=True)
         if decision.refusal is not None or decision.route != "link":
@@ -164,13 +255,26 @@ class LinkRunner:
         last_status: list[Any] = []
 
         def work() -> link.Settled:
-            with self._observe(self._factory(target)) as lk:
-                left = max(budget_s - (time.monotonic() - t0), 0.0)  # the thread start and the factory are spent: one end for the limit (M6 re-check 3 N2)
-                lk.set_limit(lk.clock.now() + left)  # every wait of this call, the connect and the grant list included, ends with its budget
-                if has_grants:
+            lk, end, drops = self._take(session) if play else (None, 0.0, 0)
+            old = lk is not None
+            if not play:
+                self.drop_kept()
+            kept = False
+
+            def left_s() -> float:
+                return max(budget_s - (time.monotonic() - t0), 0.0)
+
+            def fresh() -> tuple[link.Link, float, int]:
+                return self._observe(self._factory(target)).__enter__(), time.monotonic() + KEPT_S, self._drops
+
+            if lk is None:
+                lk, end, drops = fresh()
+            try:
+                lk.set_limit(lk.clock.now() + left_s())  # every wait of this call, the connect and the grant list included, ends with its budget (M6 re-check 3 N2)
+                if has_grants and grants:
                     self.grants.refresh(lk)  # read-only: nothing changes on the console, so no mark yet (M6b re-check 2 S2)
                 if look is not None:
-                    look(lk, max(budget_s - (time.monotonic() - t0), 0.0))
+                    look(lk, left_s())
                 note = wrote
                 if note is None and effect:  # a caller that says nothing about its write: no check may read the write before it
                     note = lambda: lastwrite.note_both_unknown(lastwrite.here(), effect)  # noqa: E731
@@ -181,10 +285,24 @@ class LinkRunner:
                         raise _NoNote from error
                 if effect:
                     session.mark_effect_pending(effect)  # a plain attribute write: from here a frame may go out
-                settled = call(lk, max(budget_s - (time.monotonic() - t0), 0.0))
+                if reused is not None:
+                    reused(old)
+                settled = call(lk, left_s())
+                if old and _died_waiting(settled):  # nothing that changes the console went out: once more, on a new one
+                    _close(lk)
+                    lk, end, drops = fresh()
+                    lk.set_limit(lk.clock.now() + left_s())
+                    if reused is not None:
+                        reused(False)
+                    settled = call(lk, left_s())
                 self.routes.note_status(lk.last_status)
                 last_status.append(lk.last_status)
+                if keep is not None and settled.kind is link.ResultKind.OK and keep(settled):
+                    kept = self._keep(lk, session, end, drops)
                 return settled
+            finally:
+                if not kept:
+                    _close(lk)
 
         try:
             settled = await anyio.to_thread.run_sync(work)  # an exception here leaves a set mark in place: the gate ends it UNKNOWN
@@ -208,4 +326,4 @@ class LinkRunner:
         return dataclasses.replace(result, text=f"{result.text}. {text}" if result.text else text, data={**result.data, "notice": text})
 
 
-__all__ = ["GrantView", "LinkFactory", "LinkRunner", "default_link_factory", "render"]
+__all__ = ["GrantView", "LinkFactory", "LinkRunner", "default_link_factory", "quick_status", "render"]

@@ -204,6 +204,7 @@ class StreamSession:
         self._stale_s = stale_s
         self._cond = threading.Condition()
         self._ring: deque[StreamRecord] = deque(maxlen=ring_frames)
+        self._first_real: int | None = None
         self._latest_real: StreamRecord | None = None
         self._latest_by: dict[str, StreamRecord] = {}  # the newest real record that holds each screen (rung 6 sends one screen)
         self._last_same_at = 0.0
@@ -249,6 +250,14 @@ class StreamSession:
         with self._cond:
             return list(self._ring)
 
+    def pictures(self) -> tuple[list[StreamRecord], dict[str, StreamRecord], int | None, float]:
+        """For the look clock: the ring, the newest real record of each screen, the seq of this stream's first real record and
+        the clock seconds since the newest real one arrived (infinite when none came)."""
+        with self._cond:
+            newest = self._latest_real
+            quiet = float("inf") if newest is None else self._clock.now() - newest.arrived
+            return list(self._ring), dict(self._latest_by), self._first_real, quiet
+
     def wait_for_record(self, after_seq: int, timeout_s: float) -> StreamRecord | None:
         """The first record in the ring with a seq above ``after_seq``, waiting up to ``timeout_s`` real seconds; None when
         none came (or the stream ended with none newer)."""
@@ -289,7 +298,7 @@ class StreamSession:
             return _failed("link_lost", "stream_start", str(exc))
         with self._cond:
             self._ring.clear()
-            self._latest_real = self._stopped = None
+            self._latest_real = self._stopped = self._first_real = None
             self._latest_by = {}
             self._last_same_at = 0.0
             self.counts = {"real": 0, "same": 0}
@@ -366,6 +375,8 @@ class StreamSession:
     def _take(self, record: StreamRecord) -> None:
         self._ring.append(record)
         if record.kind == "real":
+            if self._first_real is None:
+                self._first_real = record.seq
             self._latest_real = record
             for name in record.screens:
                 self._latest_by[name] = record
