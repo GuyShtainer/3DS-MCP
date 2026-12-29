@@ -319,9 +319,17 @@ class Preflight:
     free: int = 0
 
 
+def names_of(rels: Sequence[str]) -> str:
+    """The count and the first ten names."""
+    return f"{len(rels)} files: " + ", ".join(rels[:10]) + (", ..." if len(rels) > 10 else "")
+
+
 def preflight(plan: TreePlan, sd_folder: str, ops: TreeOps, wall: Wall, grants: Sequence[str], replace: str = "yes") -> Preflight:
     """Steps 1 of PLAN 6.6 that need the console: the target folder's wall (a refusal names the folder to ask about), every name
-    through the wall, STATUS, ``FS_STAT`` of every file (what is already there), and ``FS_FREE``. Read-only."""
+    through the wall, STATUS, ``FS_STAT`` of every file (what is already there), and ``FS_FREE``. Read-only.
+
+    ``replace`` is the word of ``TreeJob``: with ``"no"`` a file that is there with another size refuses the whole plan; with
+    ``"skip"`` a file that is there counts nothing."""
     result = Preflight()
     result.refusal = wall("mkdir", sd_folder, grants)
     if result.refusal is not None:
@@ -339,8 +347,14 @@ def preflight(plan: TreePlan, sd_folder: str, ops: TreeOps, wall: Wall, grants: 
         result.failure = status
         return result
     result.problems += tree_problems(status.value)  # type: ignore[arg-type]
+    other: list[str] = []
     for item in plan.files:
         found = ops.stat(f"{sd_folder}/{item.rel}")
+        if found.kind is ResultKind.OK and not found.value.is_dir and replace != "yes" and (  # type: ignore[union-attr]
+                replace == "skip" or found.value.size != item.size):  # type: ignore[union-attr]
+            if replace == "no":
+                other.append(item.rel)
+            continue
         if found.kind is ResultKind.OK and not found.value.is_dir and found.value.size == item.size:  # type: ignore[union-attr]
             continue  # the job hashes it; counted as already there
         if found.kind is ResultKind.OK and found.value.is_dir:  # type: ignore[union-attr]
@@ -350,6 +364,9 @@ def preflight(plan: TreePlan, sd_folder: str, ops: TreeOps, wall: Wall, grants: 
         else:
             result.failure = found
             return result
+    if other:
+        result.problems.append(f"exists: the card has other content under these names, nothing was written ({names_of(other)}); "
+                               'say replace="yes" or replace="skip"')
     free = ops.free()
     if free.kind is not ResultKind.OK:
         result.failure = free
@@ -370,8 +387,14 @@ class TreeJob:
                  clock: Any = SYSTEM_CLOCK, on_unknown: Callable[[str], None] | None = None, report_dir: Path | None = None,
                  pause_s: float = PAUSE_S, poll_s: float = POLL_S, latched: Callable[[], str | None] | None = None,
                  on_end: Callable[[], None] | None = None, replace: str = "yes") -> None:
+        """``replace``, for a file that is already on the card with other content: ``"yes"`` writes over it; ``"no"`` ends the
+        job before anything is written; ``"skip"`` leaves every file that is there alone, whatever it holds."""
+        if replace not in ("no", "skip", "yes"):
+            raise ValueError(f"replace is no, skip or yes, not {replace!r}")
         self.job_id, self.plan, self.sd_folder, self.ops = job_id, plan, sd_folder, ops
-        self.replace = replace  # accepted and not yet used: the job replaces as before (FULL-FTP lane A, B3)
+        self.replace = replace
+        self._there: set[str] = set()  # "no" and "skip": settled before anything was written, neither sent nor proven again
+        self.left = self.left_other = 0  # "skip": files left alone, and how many of them have another size
         self.wall, self.grants, self.clock, self.on_unknown = wall, list(grants), clock, on_unknown
         self.report_dir, self.pause_s, self.poll_s = report_dir, pause_s, poll_s
         self.on_end = on_end  # called once when the job thread ends, whatever happened (the bulk lock is given back there)
@@ -446,8 +469,8 @@ class TreeJob:
         with self._lock:
             self.state, self.started, self.phase = "running", self.clock.now(), "folders"
         try:
-            if self._folders() and self._files() and self._proof():
-                self._end("done", "", f"{len(self.plan.files)} files copied and proven by read-back")
+            if (self.replace == "yes" or self._look()) and self._folders() and self._files() and self._proof():
+                self._end("done", "", self._done_message())
         except Exception as exc:  # noqa: BLE001 - a job thread must end with a state, never silently
             LOG.exception("folder copy %s ended with an error", self.job_id)  # a failed latch must reach the log (M6c re-check 2 R2-N4)
             text = f"unexpected {type(exc).__name__}: {exc}"
@@ -465,6 +488,64 @@ class TreeJob:
                     self.on_end()
                 except Exception:  # noqa: BLE001 - the job is over; a failed hand-back must not hide its state
                     LOG.exception("folder copy %s: the end hook failed", self.job_id)
+
+    def _done_message(self) -> str:
+        copied = len(self.plan.files) - len(self._there)
+        text = f"{copied} files copied and proven by read-back"
+        if self.left:
+            text = f"{self.left} files already on the card were left as they are ({self.left_other} of another size); {text}"
+        elif self._there:
+            text = f"{len(self._there)} files were already on the card with the same content; {text}"
+        return text
+
+    def _look(self) -> bool:
+        """``"no"`` and ``"skip"``: what is already on the card, asked before the first folder or file is made. With ``"no"``
+        an equal size is hashed here, and one difference ends the job."""
+        with self._lock:
+            self.phase = "check"
+        other: list[str] = []
+        for item in self.plan.files:
+            dest = f"{self.sd_folder}/{item.rel}"
+            self._set(current=item.rel)
+            found = self._retry(lambda p=dest: self.ops.stat(p))  # type: ignore[misc]
+            if found is None:
+                return False
+            if found.kind is not ResultKind.OK:
+                if found.kind is ResultKind.FAILED and found.code == "not_found":
+                    continue
+                return self._fail_from(found, dest)
+            if found.value.is_dir:  # type: ignore[union-attr]
+                return self._end("failed", "is_dir", f"{dest} is a folder on the card")
+            if self.replace == "skip":
+                self._keep(item, "left", other_size=found.value.size != item.size)  # type: ignore[union-attr]
+                continue
+            if found.value.size == item.size:  # type: ignore[union-attr]
+                digest = self._retry(lambda p=dest: self.ops.hash(p))  # type: ignore[misc]
+                if digest is None:
+                    return False
+                if digest.kind is not ResultKind.OK:
+                    return self._fail_from(digest, dest)
+                if digest.value == (item.sha256, item.size):  # type: ignore[comparison-overlap]
+                    self.lines[item.rel].update(sd_size=item.size, sd_sha256=item.sha256, match=True)
+                    self._keep(item, "skipped")
+                    continue
+            other.append(item.rel)
+        if other:
+            return self._end("failed", "exists", f"the card has other content under these names, nothing was written "
+                             f'({names_of(other)}); say replace="yes" or replace="skip"')
+        return True
+
+    def _keep(self, item: TreeFile, status: str, *, other_size: bool = False) -> None:
+        """``item`` is on the card and is not sent."""
+        with self._lock:
+            self._there.add(item.rel)
+            self.files_done += 1
+            self.skipped += 1
+            self.bytes_done += item.size
+            self.lines[item.rel]["status"] = status
+            if status == "left":
+                self.left += 1
+                self.left_other += other_size
 
     def _ancestors(self) -> list[str]:
         parts = self.sd_folder.strip("/").split("/")
@@ -501,6 +582,8 @@ class TreeJob:
         return True
 
     def _file(self, item: TreeFile) -> bool:
+        if item.rel in self._there:
+            return True
         dest = f"{self.sd_folder}/{item.rel}"
         self._set(current=item.rel, cur_bytes=0)
         attempts = 0
@@ -513,6 +596,11 @@ class TreeJob:
             if found.kind is ResultKind.OK:
                 if found.value.is_dir:  # type: ignore[union-attr]
                     return self._end("failed", "is_dir", f"{dest} is a folder on the card")
+                if self.replace == "skip":  # it appeared after the look
+                    self._keep(item, "left", other_size=found.value.size != item.size)  # type: ignore[union-attr]
+                    return True
+                if self.replace == "no" and found.value.size != item.size:  # type: ignore[union-attr]
+                    return self._end("failed", "exists", f"{dest} appeared on the card with another size; it was not touched")
                 if found.value.size == item.size:  # type: ignore[union-attr]
                     digest = self._retry(lambda: self.ops.hash(dest))
                     if digest is None:
@@ -526,6 +614,8 @@ class TreeJob:
                             self.bytes_done += item.size
                             self.lines[item.rel]["status"] = "skipped"
                         return True
+                    if self.replace == "no":
+                        return self._end("failed", "exists", f"{dest} appeared on the card with other content; it was not touched")
             elif not (found.kind is ResultKind.FAILED and found.code == "not_found"):
                 return self._fail_from(found, dest)
             if (refusal := self.wall("write", dest, self.grants)) is not None:
@@ -569,6 +659,8 @@ class TreeJob:
         with self._lock:
             self.phase, self.cur_bytes = "proof", 0
         for item in self.plan.files:
+            if item.rel in self._there:
+                continue
             self._set(current=item.rel)
             dest = f"{self.sd_folder}/{item.rel}"
             line = self.lines[item.rel]
