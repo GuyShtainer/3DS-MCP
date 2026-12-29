@@ -92,13 +92,36 @@ case "$mode" in
     ;;
 esac
 
+# grep_text GREP-ARGS -> what "grep -an GREP-ARGS $T/text" prints, in the same order. The text is cut at line ends into
+# pieces that are searched side by side (one grep over the whole tree took up to 12 s, and there are many). $T/text is
+# complete before the first call. A piece that cannot be cut or searched fails the check: it never counts as "no hit".
+JOBS=8
+grep_text() {
+  local n i pids='' rc bad=0
+  if [ ! -d "$T/pieces" ]; then
+    mkdir "$T/pieces" || { echo "cannot make the pieces" >>"$T/greperr"; return 0; }
+    n=$(wc -l <"$T/text"); PIECE=$(( n / JOBS + 1 ))
+    if [ -s "$T/text" ]; then split -l "$PIECE" -a 2 "$T/text" "$T/pieces/p." || echo "cannot cut the text" >>"$T/greperr"; fi
+    echo "$PIECE" >"$T/piece_lines"
+  fi
+  PIECE=$(cat "$T/piece_lines"); i=0
+  for f in "$T"/pieces/p.*; do
+    [ -f "$f" ] || continue
+    { grep -an "$@" "$f" >"$T/raw.$i" 2>/dev/null; rc=$?; [ "$rc" -le 1 ] || exit 1
+      awk -v off=$(( i * PIECE )) '{ c = index($0, ":"); print (substr($0, 1, c - 1) + off) substr($0, c) }' "$T/raw.$i" >"$T/hit.$i"; } &
+    pids="$pids $!"; i=$(( i + 1 ))
+  done
+  for n in $pids; do wait "$n" || bad=1; done
+  [ "$bad" -eq 0 ] || echo "a search failed" >>"$T/greperr"
+  n=0; while [ "$n" -lt "$i" ]; do cat "$T/hit.$n"; n=$(( n + 1 )); done
+}
 # scan FLAGS PATTERN SCOPE-ERE RESPECT [SKIP-ERE [SKIP-PATHS-FILE]] -> prints loc of each hit
 # RESPECT 1: the marker and the "content" lines excuse; 2: only the "content" lines (section 8); 0: nothing.
 # SKIP-ERE / SKIP-PATHS-FILE (exact paths, one per line) drop hits in those files (section 8's own folders).
 scan() {
   local flags=$1 pat=$2 scope=$3 respect=$4 skip=${5:-} skipf=${6:-}
   [ -n "$skipf" ] || skipf=/dev/null
-  grep -an $flags -e "$pat" "$T/text" 2>/dev/null | cut -d: -f1 >"$T/nums"
+  grep_text $flags -e "$pat" | cut -d: -f1 >"$T/nums"
   scan_nums "$scope" "$respect" "$skip" "$skipf"
 }
 # scan_nums SCOPE RESPECT SKIP SKIPF: the line numbers in $T/nums -> loc of each that the scope and the excuses keep
@@ -124,7 +147,7 @@ scan_nums() {
 # character, upper-cased, a leading 0x dropped when STRIP0X is 1) is not a line of KNOWN-FILE. Hits are never printed, only their loc.
 scan_tok() {
   local pat=$1 scope=$2 respect=$3 known=$4 strip=$5
-  grep -anoiE -e "$pat" "$T/text" 2>/dev/null | sed -E 's/^([0-9]+):([^0-9A-Fa-f]|[Ii][Dd])?/\1:/' | tr 'a-z' 'A-Z' \
+  grep_text -oiE -e "$pat" | sed -E 's/^([0-9]+):([^0-9A-Fa-f]|[Ii][Dd])?/\1:/' | tr 'a-z' 'A-Z' \
     | awk -F: -v kf="$known" -v strip="$strip" 'BEGIN { while ((getline l < kf) > 0) k[l] = 1 }
         { t = substr($0, length($1) + 2); if (strip && t ~ /^0X/) t = substr(t, 3); if (!(t in k)) print $1 }' | sort -un >"$T/nums"
   scan_nums "$scope" "$respect"
@@ -168,6 +191,7 @@ if [ "$mode" = message ]; then
   awk '{ printf "(message)\tmessage:%d\t0\n", NR }' "$T/text" >"$T/meta"
   git show :tools/own_title_ids.txt 2>/dev/null | sed -n 's/^[[:space:]]*\([0-9A-Fa-f]\{16\}\)\([^0-9A-Fa-f].*\)\{0,1\}$/\1/p' | tr 'a-f' 'A-F' >"$T/own"
   ip_token_checks
+  [ -s "$T/greperr" ] && report "a search of the text did not finish ($(head -n 1 "$T/greperr"))"
   [ "$fail" -eq 0 ] && echo "public_check: OK (message)"
   exit "$fail"
 fi
@@ -592,5 +616,6 @@ if [ "$mode" = tree ] && [ -f threeds_mcp/calibration.py ] && [ -f README.md ]; 
   fi
 fi
 
+[ -s "$T/greperr" ] && report "a search of the text did not finish ($(head -n 1 "$T/greperr"))"
 [ "$fail" -eq 0 ] && echo "public_check: OK ($mode)"
 exit "$fail"

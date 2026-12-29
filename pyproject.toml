@@ -23,6 +23,7 @@ include = ["threeds_mcp*"]
 threeds_mcp = ["menubar/*.swift"]
 "threeds_mcp.screenswindow" = ["*.swift"]
 "threeds_mcp.guardapp" = ["*.swift"]
+"threeds_mcp.rosalina" = ["NOTICE.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
