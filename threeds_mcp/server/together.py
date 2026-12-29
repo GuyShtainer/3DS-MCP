@@ -224,8 +224,20 @@ def _record(step: _Step, result: ToolResult) -> dict[str, Any]:
             "reason": None if result.reason is None else result.reason.value, "text": result.text, "data": data}  # fmt: skip
 
 
-def _console_report(lane: _Lane, started: float) -> tuple[str, dict[str, Any]]:
-    """The console's line and its data."""
+def _shown_step(result: ToolResult, record: dict[str, Any]) -> dict[str, Any]:
+    """How a step reads in the reply: an OK one is its line and what data says something; any other is its whole record."""
+    if result.cls is not ResultClass.OK or result.latch is not None:
+        return record
+    data = record["data"]
+    if result.shown is not None and "cut" not in data:
+        data = dict(result.shown(data))
+    words = " ".join(record["text"].split())
+    line = {"step": f"{record['tool']} OK" + (f": {words}" if words else "")}
+    return {**line, "data": data} if data else line
+
+
+def _console_report(lane: _Lane, started: float) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """The console's line, its data, and its steps as the reply shows them."""
     ok_steps = sum(1 for r in lane.results if r.cls is ResultClass.OK)
     bad = lane.bad
     first = round(lane.spans[0][0] - started, 2) if lane.spans else None
@@ -242,16 +254,17 @@ def _console_report(lane: _Lane, started: float) -> tuple[str, dict[str, Any]]:
         first_bad = at + 1
     data = {"steps_done": ok_steps, "steps": len(lane.steps), "start_s": first, "end_s": last, "first_bad_step": first_bad,
             "results": [_record(step, result) for step, result in zip(lane.steps, lane.results, strict=False)]}  # fmt: skip
-    return line, data
+    shown = [_shown_step(result, record) for result, record in zip(lane.results, data["results"], strict=True)]
+    return line, data, shown
 
 
 def _reply(lanes: Sequence[_Lane], started: float, ended: float) -> ToolResult:
     from threeds_mcp.screens.tools import ImageResult  # noqa: PLC0415 - deferred, as in gate.py (import cycle)
 
-    lines, consoles = [], {}
+    lines, consoles, steps_shown = [], {}, {}
     images: list[tuple[str, bytes]] = []
     for lane in lanes:
-        line, consoles[lane.slot.console_id] = _console_report(lane, started)
+        line, consoles[lane.slot.console_id], steps_shown[lane.slot.console_id] = _console_report(lane, started)
         lines.append(line)
         for number, result in enumerate(lane.results, 1):
             images += [(f"{lane.slot.console_id} step {number} {name}", png) for name, png in getattr(result, "images", ())]
@@ -267,7 +280,12 @@ def _reply(lanes: Sequence[_Lane], started: float, ended: float) -> ToolResult:
         cls = ResultClass.FAILED  # REFUSED means nothing was sent; a step of this call ran
         lines.append("some steps ran: do not send the whole plan again; each console's line says how far it got")
     data = {"total_s": round(total, 2), "one_by_one_s": round(one_by_one, 2), "overlap_s": round(overlap, 2), "consoles": consoles}
-    return ImageResult(cls, worst.reason, "\n".join(lines), data, latch, tuple(images))
+
+    def shown(whole: Mapping[str, Any]) -> dict[str, Any]:
+        short = {cid: {**console, "results": steps_shown[cid]} for cid, console in whole["consoles"].items()}
+        return {**whole, "consoles": short}
+
+    return ImageResult(cls, worst.reason, "\n".join(lines), data, latch, tuple(images), shown=shown)
 
 
 # ---- the registry entry --------------------------------------------------------------------------------------------------------------

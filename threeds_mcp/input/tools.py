@@ -196,7 +196,7 @@ def input_specs(combo_source: ComboSource = configured_combo) -> list[ToolSpec]:
         outcome = await session.play(script)
         if not outcome.ok:
             return failed(Reason.PLAY_FAILED, outcome.error)
-        return ok(text, total_ms=sum(step.ms for step in script), steps=len(script))
+        return ok(text)
 
     async def n3ds_press(session: GateSession, buttons: list[str], hold_ms: int | None = None) -> ToolResult:
         """Press one or more buttons together, then release. hold_ms defaults to the calibrated hold and may not exceed it. Never the menu combo."""

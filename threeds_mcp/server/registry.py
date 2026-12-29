@@ -34,6 +34,16 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 LOG = logging.getLogger("threeds_mcp.server")
 SERVER_NAME = "3ds-mcp"
 REPLY_BUDGET_BYTES = 1_048_576  # text + base64 images of one reply
+#: What the server tells a client at the start: how to be fast. Under 1,500 characters.
+INSTRUCTIONS = (
+    "These tools drive real consoles over Wi-Fi; each call costs a turn, so do more per call.\n"
+    "1. Before anything else start the live view on each console with n3ds_stream_start, with both screens "
+    '(screens="both").\n'
+    '2. Look with n3ds_screen, which="both", full size (scale 1): a smaller copy does not count as a look.\n'
+    "3. For two or more consoles use one n3ds_together call, and put several steps in each console's list. "
+    "A joint step that looks is n3ds_screenshot.\n"
+    "4. A file step pushes the live view aside, so the look right after it may be a slower single picture."
+)
 
 
 def to_call_tool_result(result: ToolResult) -> CallToolResult:
@@ -276,7 +286,7 @@ class Registry:
 
     def build_mcp(self) -> MCPServer:
         """Build the SDK server with the active tools."""
-        server = MCPServer(SERVER_NAME, version=__version__, log_level="WARNING")
+        server = MCPServer(SERVER_NAME, version=__version__, instructions=INSTRUCTIONS, log_level="WARNING")
         for spec in self.active():
             server.add_tool(
                 self._callable(spec),

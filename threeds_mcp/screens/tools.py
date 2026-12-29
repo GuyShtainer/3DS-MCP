@@ -15,7 +15,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -79,6 +79,17 @@ class ImageResult(ToolResult):
     """A ``ToolResult`` that also carries PNGs for inline MCP image blocks: ``images`` is ``(name, png)`` pairs."""
 
     images: tuple[tuple[str, bytes], ...] = ()
+
+
+#: Screenshot data left out of the reply while it says nothing (None, false or empty). Every other key is always shown.
+QUIET_SHOT_KEYS = frozenset({"slider_up", "right_eye_sent", "right_eye_may_exist", "split_gap_ms", "held_at_take",
+                             "jpeg_quality", "left_on_sd", "inline_size"})  # fmt: skip
+
+
+def _shown_shot(data: Mapping[str, Any]) -> dict[str, Any]:
+    """A screenshot's data without the quiet keys that say nothing (a 0 is a value and stays)."""
+    return {key: value for key, value in data.items()
+            if key not in QUIET_SHOT_KEYS or not (value is None or value is False or value in ("", [], {}, ()))}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -371,7 +382,7 @@ def build_screen_specs(
             text += "; weak route: the stock screenshot route loses most shots on this console"
         if dropped:
             text += f"; inline copy dropped at scale {scale} ({'; '.join(dropped)}), the full PNG is on disk"
-        return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, copies[name]) for name in inline))
+        return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, copies[name]) for name in inline), shown=_shown_shot)
 
     async def n3ds_template_save(
         session: GateSession, name: str, region: list[int], screen: Literal["top", "bottom"] = "top"
