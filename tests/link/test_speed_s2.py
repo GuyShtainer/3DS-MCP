@@ -99,11 +99,11 @@ async def test_the_live_screen_says_the_word_only_when_the_proof_is_on(rig, monk
     clock.note_anchor(-(10**15), now - 3.0, 0.0, 7)  # every picture is after the press
     assert lookclock.PROOF_ON is False and "since_press" not in await r.text("n3ds_screen")
     monkeypatch.setattr(lookclock, "PROOF_ON", True)
-    assert f'"since_press":"{CHANGED}"' in await r.text("n3ds_screen")
+    assert f'"since_press": "{CHANGED}"' in await r.text("n3ds_screen")
     clock.drop_anchor()
     clock.note_anchor(10**15, now - 3.0, 0.0, 7)  # every picture is before the press
-    assert f'"since_press":"{UNPROVEN}"' in await r.text("n3ds_screen")
+    assert f'"since_press": "{UNPROVEN}"' in await r.text("n3ds_screen")
     clock.note_press([now - 2.0], -1)  # input went out since, by a way that notes no times
     clock.drop_anchor()
     clock.note_anchor(-(10**15), now - 3.0, 0.0, 7)
-    assert f'"since_press":"{UNPROVEN}"' in await r.text("n3ds_screen")
+    assert f'"since_press": "{UNPROVEN}"' in await r.text("n3ds_screen")

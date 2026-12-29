@@ -333,7 +333,7 @@ class ToolResult:
             head = f"LATCH SET ({self.latch}). {head}"
         data = self.data if self.shown is None else self.shown(self.data)
         if data:
-            return head + "\n" + json.dumps(data, separators=(",", ":"), default=str)
+            return head + "\n" + json.dumps(data, indent=2, default=str)
         return head
 
 

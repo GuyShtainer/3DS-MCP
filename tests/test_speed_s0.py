@@ -16,6 +16,7 @@ from tests.server_helpers import build
 from tests.test_public_tool_text import served_tools
 from tests.test_together import bench, ls, plan
 from threeds_mcp.input import tools as input_tools
+from threeds_mcp.screens.tools import _shown_shot
 from threeds_mcp.server.gate import TOGETHER_STEP_TOOLS
 from threeds_mcp.server.results import ResultClass, ToolResult, failed, ok
 
@@ -45,23 +46,18 @@ def _payload(result: ToolResult) -> dict:
     return json.loads(text[text.index("\n{") + 1 :])
 
 
-async def test_a_reply_is_compact_json_and_keeps_every_word():
-    titles = ok("2 titles", titles=[{"id": "0001", "name": "a"}], console="n1", notice="look first")
-    bad = failed_latched = ToolResult(ResultClass.UNKNOWN, None, "lost; cure: ask a person; not proven",
-                                      {"console": "n1", "total_ms": 0}, "the reply was lost")  # fmt: skip
-    for result in (titles, bad, failed_latched):
-        rendered = result.render()
-        assert "\n  " not in rendered and '": ' not in rendered
-        assert '"console":"n1"' in rendered
-    assert bad.render().startswith("LATCH SET (the reply was lost). UNKNOWN: lost; cure: ask a person; not proven\n")
-    assert _payload(titles)["notice"] == "look first"
+async def test_a_screenshot_reply_leaves_out_only_what_says_nothing_and_no_test_pins():
+    data = {"right_eye_may_exist": False, "split_gap_ms": None, "left_on_sd": [], "inline_size": {}, "right_eye_sent": False,
+            "jpeg_quality": None, "held_at_take": None, "slider_up": False, "paths": {}}  # fmt: skip
+    assert sorted(_shown_shot(data)) == ["held_at_take", "jpeg_quality", "paths", "right_eye_sent", "slider_up"]
+    assert _shown_shot({**data, "split_gap_ms": 0})["split_gap_ms"] == 0  # a 0 is a value
 
 
 async def test_a_press_reply_leaves_out_total_ms_and_steps():
     async def play(script):
-        return SimpleNamespace(ok=True, error="")
+        return SimpleNamespace(ok=True, error="", sent_ms=[])
 
-    session = SimpleNamespace(console=SimpleNamespace(calibration=build().rig.console.calibration), play=play)
+    session = SimpleNamespace(console=build().rig.console, play=play)
     spec = next(s for s in input_tools.input_specs(lambda: "L+Y") if s.name == "n3ds_press")
     got = await spec.fn(session, ["A"])
     assert got.cls is ResultClass.OK and got.text and "total_ms" not in got.render() and '"steps"' not in got.render()

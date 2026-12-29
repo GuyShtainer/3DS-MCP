@@ -115,6 +115,11 @@ def quick_status(lk: link.Link, reused: bool) -> Iterator[None]:
         client._io_timeout = usual
 
 
+def _close(lk: link.Link) -> None:
+    """Leave a link as ``with`` would (a stand-in link may have no ``close``)."""
+    lk.__exit__(None, None, None)
+
+
 def _died_waiting(settled: link.Settled) -> bool:
     """A loss that proves no command went out: the connect or the STATUS before it failed, or a read was lost."""
     return settled.kind is link.ResultKind.FAILED and settled.code in ("link_lost", "unreachable") and settled.proof in ("nothing_sent", "read_only")
@@ -143,7 +148,7 @@ class LinkRunner:
             kept, self._kept = self._kept, None
         if kept is not None:
             kept.timer.cancel()
-            kept.link.close()
+            _close(kept.link)
 
     def _take(self, owner: object) -> tuple[link.Link | None, float, int]:
         """The kept connection when it is ``owner``'s and young enough: ``(link or None, its end, the drop count now)``. Any
@@ -174,7 +179,7 @@ class LinkRunner:
             if self._kept is None or self._kept.link is not lk:
                 return
             self._kept = None
-        lk.close()
+        _close(lk)
 
     @property
     def arm_carried(self) -> bool:
@@ -260,7 +265,7 @@ class LinkRunner:
                 return max(budget_s - (time.monotonic() - t0), 0.0)
 
             def fresh() -> tuple[link.Link, float, int]:
-                return self._observe(self._factory(target)), time.monotonic() + KEPT_S, self._drops
+                return self._observe(self._factory(target)).__enter__(), time.monotonic() + KEPT_S, self._drops
 
             if lk is None:
                 lk, end, drops = fresh()
@@ -284,7 +289,7 @@ class LinkRunner:
                     reused(old)
                 settled = call(lk, left_s())
                 if old and _died_waiting(settled):  # nothing that changes the console went out: once more, on a new one
-                    lk.close()
+                    _close(lk)
                     lk, end, drops = fresh()
                     lk.set_limit(lk.clock.now() + left_s())
                     if reused is not None:
@@ -297,7 +302,7 @@ class LinkRunner:
                 return settled
             finally:
                 if not kept:
-                    lk.close()
+                    _close(lk)
 
         try:
             settled = await anyio.to_thread.run_sync(work)  # an exception here leaves a set mark in place: the gate ends it UNKNOWN

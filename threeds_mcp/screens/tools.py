@@ -85,8 +85,7 @@ class ImageResult(ToolResult):
 
 
 #: Screenshot data left out of the reply while it says nothing (None, false or empty). Every other key is always shown.
-QUIET_SHOT_KEYS = frozenset({"slider_up", "right_eye_sent", "right_eye_may_exist", "split_gap_ms", "held_at_take",
-                             "jpeg_quality", "left_on_sd", "inline_size"})  # fmt: skip
+QUIET_SHOT_KEYS = frozenset({"right_eye_may_exist", "split_gap_ms", "left_on_sd", "inline_size"})
 
 
 def _shown_shot(data: Mapping[str, Any]) -> dict[str, Any]:
