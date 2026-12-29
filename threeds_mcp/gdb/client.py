@@ -1214,6 +1214,35 @@ class GdbClient:
             stream, entry = await self._connect_next_app(started.pid, timeout, name)
             return await self._handover(stream, entry, name, before, timeout, mode="next_app", close_app=close_app)
 
+    async def launch_app_unwatched(
+        self, app: str, *, title: int, frame: Callable[[], Awaitable[AppStart]], running: Callable[[], Awaitable[int | None]],
+    ) -> int:
+        """``launch_app`` without the debugger, for an uncaught open under full control: no process list and no packet to the
+        GDB stub. ``running`` reads the running title over the link. The proof is the settled APP_LAUNCH reply, then a reading
+        that names ``title``; without both the result is UNKNOWN. Returns the module's pid (0: unknown)."""
+        self._require_link_launch()
+        manifest = self.resolve_target(app)
+        name = manifest.process_name
+        async with self._lock:
+            self._event("process_changing", manifest.name)
+            await self._drop()
+            if await running() == title:
+                raise Refused(Reason.BAD_ARGUMENT, f"{name} is already running")
+            try:
+                started = await frame()
+            except Failed:
+                if await running() == title:
+                    raise Unknown(Reason.INTERNAL, f"APP_LAUNCH reported a failure but {name} is running: the outcome is not known") from None
+                raise
+            self._owned.add(normalise(name))
+            self._close_ordered.discard(normalise(name))
+            deadline = anyio.current_time() + LAUNCH_APPEAR_FACTOR * self._rsp_timeout
+            while await running() != title:
+                if anyio.current_time() >= deadline:
+                    raise Unknown(Reason.INTERNAL, f"APP_LAUNCH was answered OK and {name} was not read as the running title")
+                await anyio.sleep(LAUNCH_POLL_S)
+            return started.pid
+
     async def _unknown_if_listed(self, name: str) -> None:
         try:
             _, after = await self._list()

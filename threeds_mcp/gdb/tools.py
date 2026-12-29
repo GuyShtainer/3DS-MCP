@@ -98,6 +98,9 @@ class LinkHooks:
     #: LF-CLOSE (LAUNCH-FIX-PLAN 4.4, 5): the text of the refusal of every close ("" = closes are sent, as a fake hook or a touch route would).
     #: When set, ``n3ds_kill`` sends nothing: it confirms by a fresh process list that the human closed the app from HOME.
     close_refusal: str = ""
+    #: ``keep_copy(session, title)``: under full control, today's copy of the app's save folder is there, or ``Refused``. The
+    #: look before a press asks it (a launch takes it inside ``launch_app``).
+    keep_copy: Callable[[GateSession, int], Awaitable[None]] | None = None
     #: CLOSE-SWITCH part B: ``hand_close(session, title_id_hex)`` sends APP_CLOSE (and one HOME press when the app is in front) and returns when the
     #: order was accepted; only a direct ``n3ds_kill`` uses it, and only when ``app_close = true`` in console.toml (None otherwise). No automatic caller
     #: (recipes, the explorer, group steps, the kit undo, catch end, reboot, reset) names it: they keep ``close_app`` and its refusal.
@@ -395,6 +398,18 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
         return await _mapped(run(), session, client, target)
 
+    def launch_needs_no_debugger(session: GateSession, args: Mapping[str, Any]) -> bool:
+        """True for an uncaught open, on the link route, of an app that the rules of a keeper with full control list. A live
+        catch session means the debugger is in use: the ordinary path then."""
+        if args.get("catch", CATCH_DEFAULT) or client.catch_session is not None:
+            return False
+        app = args.get("app", TEST_APP_NAME)
+        try:
+            manifest = client.resolve_target(app)
+        except Refused:
+            return False  # the ordinary path words the refusal
+        return arming.link_route(manifest) and session.full_control_open(app, manifest.title_id)
+
     async def n3ds_launch(session: GateSession, app: str = TEST_APP_NAME, catch: bool = CATCH_DEFAULT) -> ToolResult:
         """Start an app by its manifest: the 3DS-MCP test app by default, or any app with an accepted manifest that the console
         lists as installed by the link (n3ds_title_install). The link starts the debugger when it is off.
@@ -408,6 +423,9 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if catch and radio_off is not None and radio_off():  # R1.8: wireless off cannot be caught
                 raise Refused(Reason.CATCH_WIRELESS_OFF, "crash catch off: wireless off; launch without catch, or wait for the radio")
             manifest = await check_launchable(client, arming, link_hooks, session, app)
+            if session.gdb_skipped:  # full control: no debugger at all (``launch_needs_no_debugger``)
+                pid = await arming.launch_unwatched(session, manifest)
+                return ok(f"{manifest.process_name} running (read as the running title; no debugger)", **({"pid": pid} if pid else {}))
             proc = await arming.launch(session, manifest, catch=catch)
             note = client.catch_note
             where = " (caught)" if catch and not note and client.catch_session is not None else ""
@@ -626,7 +644,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         ToolSpec("n3ds_read", n3ds_read, Kind.CONSOLE, n3ds_read.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach", reasons=CATCH_READ_REASONS),
         ToolSpec("n3ds_clock_refresh", n3ds_clock_refresh, Kind.CONSOLE, n3ds_clock_refresh.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach"),
         ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", kill_budget, needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill"), reasons=reasons(Reason.CATCH_LIVE, Reason.CLOSE_FROM_HOME)),
-        ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag="link_launch_app",
+        ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, gdb_skip=launch_needs_no_debugger, requires_flag="link_launch_app",
                  reasons=reasons(Reason.CATCH_STOPPED, Reason.CATCH_UNREADY, Reason.CATCH_WIRELESS_OFF, *LOST)),
         ToolSpec("n3ds_peek", n3ds_peek, Kind.CONSOLE, n3ds_peek.__doc__ or "", peek_budget, needs_gdb=True, requires_flag="gdb_attach", precheck=peek_precheck, reasons=CATCH_READ_REASONS),
         ToolSpec("n3ds_catch_log", n3ds_catch_log, Kind.CONSOLE, n3ds_catch_log.__doc__ or "", op_budget(1), needs_gdb=True, reasons=reasons(Reason.NOT_CAUGHT, *LOST)),

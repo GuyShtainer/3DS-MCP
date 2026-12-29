@@ -105,9 +105,7 @@ def _stored() -> dict[str, dict[str, Any]]:
 
 
 def rows() -> dict[str, Any]:
-    """The passed tests as ``{row id: ProofRow(date, build)}``, the form the signed rules hold."""
-    from threeds_mcp.unattended.policy import ProofRow  # late: a server imports this module only for its note
-
+    """The passed tests as ``{row id: {"date": date, "build": int}}``, what ``sign.full`` writes into the signed rules."""
     found = {}
     for row, entry in _stored().items():
         build = entry.get("build")
@@ -116,7 +114,7 @@ def rows() -> dict[str, Any]:
         except (TypeError, ValueError):
             continue
         if type(build) is int and build > 0:
-            found[row] = ProofRow(passed, build)
+            found[row] = {"date": passed, "build": build}
     return found
 
 
@@ -521,7 +519,7 @@ class Proofs:
             else:
                 buttons = tuple(Button(f"test_{kind}", label, True) for kind, label in LABELS.items())
             passed = rows()
-            lines = tuple(f"Passed {passed[row].passed_on:%d %b}: {LABELS[kind].removeprefix('Test: ')}"
+            lines = tuple(f"Passed {passed[row]['date']:%d %b}: {LABELS[kind].removeprefix('Test: ')}"
                           for kind, row in ROWS.items() if row in passed)  # fmt: skip
             return {"title": "Tests on purpose", "body": self.text, "lines": lines, "buttons": buttons}
 

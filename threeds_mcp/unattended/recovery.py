@@ -23,7 +23,7 @@ from threeds_mcp.unattended import maint
 from threeds_mcp.unattended.freeze import read_note
 from threeds_mcp.unattended.jobs import Job
 from threeds_mcp.unattended.park import ParkRecord, clear_park, read_park, unpark_due, write_park
-from threeds_mcp.unattended.policy import Policy, PolicyError, covers
+from threeds_mcp.unattended.policy import Policy, PolicyError, allows, covers
 from threeds_mcp.unattended.recover import RESTARTING
 from threeds_mcp.unattended.restartbound import last_counted
 
@@ -97,7 +97,7 @@ class Recovery:
 
     def serves(self, ident: str) -> bool:
         """True when a latch of ``ident`` is this module's to decide: there is a way to start a job, and the installed policy
-        loads, says ``recover``, covers the console and allows at least one clear a day."""
+        loads, says ``recover``, covers the console, gives full control of it and allows at least one clear a day."""
         return self._policy(ident) is not None
 
     def _policy(self, ident: str) -> Policy | None:
@@ -108,7 +108,8 @@ class Recovery:
         try:
             policy = parts.load()
             served = (policy.latch.mode == "recover" and policy.latch.max_recoveries_per_day > 0
-                      and covers(policy, ident, parts.consoles()))  # fmt: skip
+                      and covers(policy, ident, parts.consoles())
+                      and allows(policy, ident, "full_control"))  # only the consoles the proofs were made for  # fmt: skip
         except PolicyError:
             return None
         except Exception as exc:  # noqa: BLE001 - a file mid-change: as without a recovery, and look again

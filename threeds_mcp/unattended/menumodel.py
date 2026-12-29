@@ -163,7 +163,7 @@ def _rules_row(facts: Facts) -> list[Row]:
 
 def _last_text(last: Mapping[str, Any]) -> str:
     folder = clean_text(last.get("folder"))
-    by = {"menu": "from this menu", "terminal": "in a terminal",
+    by = {"app": "from the guard app", "menu": "from this menu", "terminal": "in a terminal",
           "agent": f"by an agent in {folder}" if folder else "by an agent"}.get(last["by"], "by an unknown caller")  # fmt: skip
     try:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last["at"]))

@@ -83,6 +83,12 @@ class Recovers(Told):
         self.started: list[SimpleNamespace] = []
         self.children: list[FakeChild] = []
         self.events: list = []
+        self.full_control()
+
+    def full_control(self, *consoles):
+        """Recovery serves only a console that full control counts for."""
+        proofs = replace(self.world.policy.proofs, consoles=consoles or tuple(f"{kind}{n}" for kind in "no" for n in range(1, 7)))
+        self.world.policy = replace(self.world.policy, full_control=True, proofs=proofs)
 
     # -- the fake job ----------------------------------------------------------------
     def serials(self, ident):
@@ -976,3 +982,14 @@ def test_r16_failed_tries_of_the_old_console_do_not_count_for_the_new_one(told):
     _other_host(told, "192.0.2.77")
     told.attempt(wait=600)
     assert told.state().fails == 1 and told.park("n1") is None
+
+
+@pytest.mark.parametrize(("full", "consoles"), [(False, ("n1",)), (True, ("n2",))])
+def test_a_console_without_full_control_is_left_to_a_person(tmp_path, capsys, monkeypatch, full, consoles):
+    box = Recovers(tmp_path, capsys, monkeypatch)
+    box.build()
+    box.full_control(*consoles)
+    box.world.policy = replace(box.world.policy, full_control=full)
+    assert not box.keeper.recovery.serves("n1")
+    box.full_control("n1")
+    assert box.keeper.recovery.serves("n1")

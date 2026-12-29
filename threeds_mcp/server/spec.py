@@ -41,6 +41,9 @@ class ToolSpec:
     description: str = ""
     budget: ToolBudget | Callable[[Mapping[str, Any]], ToolBudget] = LOCAL_BUDGET
     needs_gdb: bool = False
+    # ``gdb_skip(session, args)``: True when this one call of a ``needs_gdb`` tool uses no debugger, so check 7 is not asked;
+    # the gate marks ``session.gdb_skipped`` and the body takes its no-debugger path. It reads local state only.
+    gdb_skip: Callable[[Any, Mapping[str, Any]], bool] | None = None
     requires_flag: str | tuple[str, ...] | None = None
     inert_ok: bool = False
     read_only: bool | None = None  # None: CONSOLE and SAFETY are never read-only; LOCAL is

@@ -116,6 +116,8 @@ class OneWay:
         self._store = store
         self._clock = clock
         self._recent_title = recent_title  # the running title of a fresh STATUS already read, for a script that takes no look
+        # today's copy of a listed app's save folder, or ``Refused``; the wiring sets it (None: no link route, no copy to take)
+        self.keep_copy: Callable[[GateSession, int], Awaitable[None]] | None = None
         self.forget()
 
     def forget(self) -> None:
@@ -240,13 +242,30 @@ class OneWay:
         if hit is not None:
             raise Refused(Reason.NEVER_KEYS, f"{hit[0]}: holds {hit[1]}, which the policy says is never sent; refused")
 
-    async def _wall_unlisted(self, steps: Sequence[Step], look: LookFn) -> None:
-        """For a script with no touch and no A: it needs no picture, only the running title, and only when it holds more than HOME."""
+    def _refuse_front(self, title: int | None, listed: frozenset[str]) -> None:
+        """``_refuse_unlisted``, leaving the note the guard app's front test waits for."""
+        try:
+            _refuse_unlisted(title, listed)
+        except Refused:
+            from threeds_mcp.guardapp import proofs  # noqa: PLC0415 - late: the app's module, needed only at a refusal
+
+            proofs.note_refused(self._store.directory.parent)
+            raise
+
+    async def _copy_for(self, session: GateSession, title: int | None) -> None:
+        """Before more than HOME goes to a listed app (in front, or possibly so): the day's copy of its save folder."""
+        if self.keep_copy is not None and title and not _unlisted(title, self._listed_now()):
+            await self.keep_copy(session, title)
+
+    async def _wall_unlisted(self, steps: Sequence[Step], look: LookFn) -> int | None:
+        """For a script with no touch and no A: it needs no picture, only the running title, and only when it holds more than HOME.
+        Returns the title read (None: not read)."""
         if not any(_more_than_home(step) for step in steps):
-            return
+            return None
         seen = await look(lambda _title: False)
         if seen is not None and seen.title:  # the HOME menu and an unknown title need no list, so no policy is read for them
-            _refuse_unlisted(seen.title, self._listed_now())
+            self._refuse_front(seen.title, self._listed_now())
+        return None if seen is None else seen.title
 
     async def before_play(self, session: GateSession, steps: Sequence[Step], look: LookFn) -> str:
         """Let the script play and return where it starts (``app``, ``home``, ``other`` or ``unknown``), or raise ``Refused``
@@ -256,7 +275,8 @@ class OneWay:
         if not protected:
             place = self._place_without_look()
             await self._wall_never_keys(steps, look)
-            await self._wall_unlisted(steps, look)
+            title = await self._wall_unlisted(steps, look)
+            await self._copy_for(session, title)
             if home:
                 self._saw_home()  # after the word: it says where the script started
             return place
@@ -274,7 +294,8 @@ class OneWay:
         title = None if seen is None else seen.title
         front = self._read(title, listed)
         place = self._place(title)
-        _refuse_unlisted(title, listed)
+        self._refuse_front(title, listed)
+        await self._copy_for(session, title)
         if front:
             self._shown = None
             return place

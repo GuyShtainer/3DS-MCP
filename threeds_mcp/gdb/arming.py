@@ -143,6 +143,18 @@ class LaunchArming:
             )  # fmt: skip
         return await self._armed_call(session, manifest.name, lambda: self._client.launch(app, catch=catch))
 
+    async def launch_unwatched(self, session: GateSession, manifest: Manifest) -> int:
+        """An uncaught open on the link route that touches no debugger (``GdbClient.launch_app_unwatched``)."""
+        hooks = self._hooks
+        assert hooks is not None and hooks.launch_app is not None  # noqa: S101 - the caller checked link_route
+        title, launch_app = manifest.title_id.upper(), hooks.launch_app
+
+        async def frame() -> AppStart:
+            return await launch_app(session, title, False)
+
+        app = TEST_APP_NAME if manifest.process_name == TEST_APP_NAME else manifest.name
+        return await self._client.launch_app_unwatched(app, title=int(title, 16), frame=frame, running=session.running_title)
+
     def close_hook(self, session: GateSession, manifest: Manifest) -> Callable[[], Awaitable[None]]:
         """The close hook of ``manifest`` as a no-argument coroutine (the catch session and ``GdbClient.kill_app`` call it). With the real
         hooks it raises REFUSED close_from_home and sends nothing (LF-CLOSE); a hook that does close returns when the app is proven gone;

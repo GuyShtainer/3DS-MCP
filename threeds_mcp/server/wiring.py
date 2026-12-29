@@ -511,6 +511,7 @@ def build_wiring(
 
     app_close, app_close_note = read_app_close()  # CLOSE-SWITCH part B: once, at start; off unless console.toml says app_close = true
     link_hooks = build_link_hooks(runner, app_close=app_close)
+    wiring.oneway.keep_copy = link_hooks.keep_copy  # full control: an app opened from HOME gets the day's copy at its first press
     arming = LaunchArming(client, link_hooks)  # R1.11: built once; every launcher and every DISARM goes through it
     wiring.arming, wiring.runner = arming, runner
     wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")

@@ -174,7 +174,7 @@ def test_kill_row_needs_the_reading_and_the_yes(rig: Rig) -> None:
     assert rig.proofs.phase == "asking" and proofs.rows() == {}
     assert rig.proofs.click("proof_yes")[0]
     row = proofs.rows()["STOP-KILL"]
-    assert (row.passed_on, row.build) == (TODAY, 42)
+    assert row == {"date": TODAY, "build": 42}
 
 
 @pytest.mark.parametrize("end", ["no", "silence", "cancel"])

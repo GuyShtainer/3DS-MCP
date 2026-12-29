@@ -16,6 +16,7 @@ import subprocess
 import tomllib
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -62,11 +63,12 @@ def rules(tmp_path, monkeypatch) -> Path:
     """The folder of the rules, moved into the test's own; this user stands for root."""
     folder = tmp_path / "Root Folder" / "3ds-mcp"
     monkeypatch.setattr(pol, "POLICY_PATH", folder / "unattended.toml")
+    monkeypatch.setattr(pol, "OFF_PATH", folder / pol.OFF_PATH.name)
     monkeypatch.setattr(sign, "OFF_OWNER", os.getuid())
     monkeypatch.setattr(sign, "OFF_FLAG", getattr(stat, "UF_APPEND", 0))
     yield folder
-    if (folder / sign.OFF_NAME).exists():
-        os.chflags(folder / sign.OFF_NAME, 0)
+    if pol.OFF_PATH.exists():
+        os.chflags(folder / pol.OFF_PATH.name, 0)
 
 
 def as_this_user(script: str) -> str:
@@ -111,8 +113,8 @@ def test_a1_the_root_text_installs_the_checked_bytes_and_nothing_else(tmp_path, 
     assert done.text == sign.INSTALLED
     target = rules / "unattended.toml"
     assert target.read_bytes() == checked.data and stat.S_IMODE(target.stat().st_mode) == 0o644
-    assert sorted(path.name for path in rules.iterdir()) == sorted([sign.OFF_NAME, "unattended.toml"])
-    assert (rules / sign.OFF_NAME).stat().st_size == 0 and sign.flag_holds(rules / sign.OFF_NAME)
+    assert sorted(path.name for path in rules.iterdir()) == sorted([pol.OFF_PATH.name, "unattended.toml"])
+    assert (pol.OFF_PATH).stat().st_size == 0 and sign.flag_holds(pol.OFF_PATH)
 
     again = sign.install(good, run=real_osascript(seen), fs=Fs(), today=TODAY)  # over an off file with its flag
     assert again.ok and target.read_bytes() == good.data
@@ -224,7 +226,7 @@ def test_a3_closing_ends_the_child_and_starts_no_other():
 def test_off_adds_a_line_with_no_password_and_nothing_empties_it(rules, good):
     """Red when off needs the window while the flag holds, or a plain opening can empty the file."""
     assert sign.install(good, run=real_osascript([]), fs=Fs(), today=TODAY).ok
-    path = rules / sign.OFF_NAME
+    path = pol.OFF_PATH
     done = sign.off(run=lambda argv: pytest.fail("asked for the password"))
     assert (done.ok, done.code) == (True, "off") and path.read_bytes() == b"off\n"
     with pytest.raises(PermissionError):
@@ -238,7 +240,7 @@ def test_off_adds_a_line_with_no_password_and_nothing_empties_it(rules, good):
 def test_a_flag_that_lets_the_file_be_emptied_does_not_hold(rules, monkeypatch):
     """Red when the probe trusts the flag without trying a plain opening."""
     rules.mkdir(parents=True)
-    path = rules / sign.OFF_NAME
+    path = pol.OFF_PATH
     path.write_bytes(b"")
     os.chflags(path, stat.UF_NODUMP)  # a flag that stops nothing stands for one that does not hold
     monkeypatch.setattr(sign, "OFF_FLAG", stat.UF_NODUMP)
@@ -249,7 +251,7 @@ def test_a_flag_that_lets_the_file_be_emptied_does_not_hold(rules, monkeypatch):
 def test_off_asks_for_the_password_when_the_flag_does_not_hold(rules, good):
     """Red when a file that can be emptied is taken as one-way."""
     rules.mkdir(parents=True)
-    path = rules / sign.OFF_NAME
+    path = pol.OFF_PATH
     path.write_bytes(b"")  # no flag
     assert not sign.flag_holds(path)
     seen: list[list[str]] = []
@@ -296,3 +298,29 @@ def test_full_refuses_more_than_90_days_and_a_draft_that_was_not_accepted(good):
     """Red when either gives bytes."""
     assert not sign.full(good, ROWS, 91, today=TODAY).ok
     assert not sign.full(sign.Checked(False, ("no",)), ROWS, 30, today=TODAY).ok
+
+
+# ----------------------------------------------------------------------------------------------- one off file (ruling 8)
+class LoaderFs(Fs):
+    """The loader's view of the root step's files: this user's append-only flag stands for root's."""
+
+    def lstat(self, path):
+        if path != pol.OFF_PATH:
+            return super().lstat(path)
+        info = os.lstat(path)
+        return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_size=info.st_size,
+                               st_flags=stat.SF_APPEND if info.st_flags & sign.OFF_FLAG else 0)
+
+
+@needs_mac
+def test_on_and_off_through_the_root_step_are_what_the_loader_reads(rules, good):
+    """Red when the root step and the loader name different off files."""
+    checked = sign.full(good, ROWS, 90, today=TODAY)
+    assert sign.install(checked, run=real_osascript([]), fs=LoaderFs(), today=TODAY).code == "installed"
+    assert pol.load_installed(today=TODAY, fs=LoaderFs()).full_control
+    assert sign.off().code == "off"
+    with pytest.raises(pol.PolicyError) as caught:
+        pol.load_installed(today=TODAY, fs=LoaderFs())
+    assert caught.value.code == "full_control_off"
+    assert sign.install(checked, run=real_osascript([]), fs=LoaderFs(), today=TODAY).code == "installed"
+    assert pol.load_installed(today=TODAY, fs=LoaderFs()).full_control

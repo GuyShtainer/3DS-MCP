@@ -140,6 +140,15 @@ class SwitchBoard:
             return _refused_policy(exc)
         return _switch(policy, console_id, switch)
 
+    def full_control_open(self, console_id: str, app: str, title_id: str) -> bool:
+        """True when full control counts for this console and the policy lists ``app`` as ``title_id``. Unreadable: False."""
+        try:
+            policy = self._load()
+        except PolicyError:
+            return False
+        title = policy.titles.get(app)
+        return title is not None and title_id.upper() in title.title_ids and allows(policy, console_id, "full_control")
+
     def _check_app(self, policy: Policy, tool: str, args: Mapping[str, Any]) -> Refusal | None:
         if tool not in APP_TOOLS:
             return None

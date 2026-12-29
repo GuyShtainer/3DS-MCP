@@ -155,6 +155,7 @@ def test_the_built_server_reads_the_title_id_from_the_accepted_app_file(isolated
     monkeypatch.setattr(ManifestRegistry, "get", lambda self, name: accepted.get(name))
     read = wiring.switches._title_id_of  # noqa: SLF001 - the seam itself: a policy file would have to be installed
     assert read("fake-app") == OTHER_ID and read("no-such-app") is None
+    assert wiring.oneway.keep_copy is not None  # red when an app opened from HOME gets no copy (full control)
 
 
 async def test_a_second_console_keeps_both_grant_logs_of_its_own(isolated_env, monkeypatch):

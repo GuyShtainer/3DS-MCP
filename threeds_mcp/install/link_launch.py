@@ -134,6 +134,9 @@ def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHook
             return AppStart(caught=True, pid=0)  # the caller matches the BASE+3 stop pid against osdata, else UNKNOWN
         return AppStart(caught=bool(getattr(value, "caught", False)), pid=_gdb_pid(int(getattr(value, "pid", 0))))
 
+    async def keep_copy(session: GateSession, title_id: int) -> None:
+        await copy_before_open(session, f"{title_id:016X}", one)
+
     async def close_app(session: GateSession, title_id_hex: str) -> None:
         """LF-CLOSE: no close is sent behind HOME's back, no HOME is pressed; the human closes the app from HOME."""
         raise Refused(Reason.CLOSE_FROM_HOME, CLOSE_FROM_HOME_TEXT)
@@ -181,7 +184,7 @@ def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHook
         raise_for(got, "APP_CLOSE")
 
     return LinkHooks(owned=owned, arm=arm, disarm=disarm, launch_app=launch_app, close_app=close_app, close_refusal=CLOSE_FROM_HOME_TEXT,
-                     hand_close=hand_close if app_close else None)
+                     keep_copy=keep_copy, hand_close=hand_close if app_close else None)
 
 
 __all__ = ["build_link_hooks"]

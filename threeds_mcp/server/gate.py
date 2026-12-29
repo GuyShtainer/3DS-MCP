@@ -311,6 +311,7 @@ class GateSession:
         self.settled_reason = ""
         self.abort_acked = False  # the guard acknowledged the abort of this call's last play (set only by ``_stop_input``)
         self._gdb_checked = False
+        self.gdb_skipped = False  # this call's tool needs no debugger this time (``ToolSpec.gdb_skip``): check 7 was not asked
         self.input_arm_checked = False  # the link's input ARM step ran once in this call
         self.arm_byte: str | None = None  # "unreadable": STATUS byte 110 could not be read on a console with ARM; the play went the old way (N4)
         self.debugger_arm_sent = False  # check 7's ARM of the debugger was answered OK in this call: a later refusal is FAILED (S1)
@@ -479,6 +480,18 @@ class GateSession:
         if not self._gdb_checked:
             await self._gate.check_gdb(self)
             self._gdb_checked = True
+
+    def full_control_open(self, app: str, title_id: str) -> bool:
+        """True when the keeper's rules give full control of this console and list the app ``app`` with ``title_id``."""
+        board = self._gate.switches
+        return bool(self.unattended) and board is not None and board.full_control_open(self._gate.console_id, app, title_id)
+
+    async def running_title(self) -> int | None:
+        """The running title from one STATUS over the link (0: none); None when it cannot be read. No picture, no debugger."""
+        if self._gate.arm_link is None:
+            return None
+        seen = await self._gate.arm_link.look(self, lambda _title: False)
+        return None if seen is None else seen.title
 
     def debugger_was_released(self) -> None:
         """The link stopped the debugger in this call: the next :meth:`require_gdb` asks the gate again."""
@@ -1371,7 +1384,10 @@ class Gate:
                     if session.unattended:
                         await self._check_first_setup(session)
                     if spec.needs_gdb:
-                        await self.check_gdb(session)
+                        if spec.gdb_skip is not None and spec.gdb_skip(session, args):
+                            session.gdb_skipped = True
+                        else:
+                            await self.check_gdb(session)
                 session.call.body_started = True
                 result = await body(session)
         except Refused as exc:

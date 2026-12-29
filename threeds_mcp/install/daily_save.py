@@ -2,12 +2,14 @@
 
 With nobody at the console a chat may break a save. So the first open in a day of a listed app with a named save folder
 copies that folder to ``rosalina-mcp/out/save-copies/<console>/<app>/<day>/`` (git-ignored, the last ``KEEP_DAYS`` days),
-and the app is not opened when the copy fails. It asks nothing and is no tool. Only the link's launch route calls it.
+and the app is then neither opened nor pressed into. It asks nothing and is no tool. The link's launch route and the look
+before a press call it (``LinkHooks.keep_copy``).
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import shutil
 from collections.abc import Awaitable, Callable
@@ -25,6 +27,8 @@ from threeds_mcp.unattended import policy as pol
 if TYPE_CHECKING:
     from threeds_mcp.server.gate import GateSession
 
+LOG = logging.getLogger(__name__)
+
 KEEP_DAYS = 7
 COPY_LIMIT_S = 120.0
 MAX_FILE_BYTES = 4 * 1024 * 1024  # one link read, as the file tools'
@@ -32,6 +36,7 @@ MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_ENTRIES = 500
 MAX_DEPTH = 4
 OUT_ROOT = Path(__file__).resolve().parents[2] / "rosalina-mcp" / "out" / "save-copies"
+NONE_SUFFIX = ".none"  # an empty file beside the day folders: that day there was no save folder to copy
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9 ._-]{0,63}")
 _NOT_OPENED = "there is no copy of this app's save folder today, so it is not opened"
@@ -46,6 +51,16 @@ def _installed_policy() -> pol.Policy:
 
 def _refuse(why: str) -> Refused:
     return Refused(Reason.POLICY_REFUSED, f"{_NOT_OPENED}: {why}")
+
+
+def _never_made(lk: link.Link, folder: str, budget_s: float) -> bool:
+    """True when the folder above ``folder`` lists whole and ``folder``'s name is not in it: the app never ran. Anything
+    less clear is False, and the copy then decides."""
+    parent, _, name = folder.rpartition("/")
+    got = FsOps(lk).list(parent or "/", budget_s, max_entries=MAX_ENTRIES + 1)
+    if got.kind is not link.ResultKind.OK or len(got.value) > MAX_ENTRIES:  # type: ignore[arg-type]
+        return False
+    return all(entry.name.casefold() != name.casefold() for entry in got.value)  # type: ignore[attr-defined]  # FAT: no case
 
 
 def _walk(lk: link.Link, folder: str, into: Path, budget_s: float) -> tuple[link.Settled, str]:
@@ -85,9 +100,14 @@ def _walk(lk: link.Link, folder: str, into: Path, budget_s: float) -> tuple[link
 async def _copy_folder(session: GateSession, one: LinkCall, folder: str, day_folder: Path) -> None:
     part = day_folder.with_name(day_folder.name + ".part")
     why: list[str] = []
+    absent: list[bool] = []
 
     def call(lk: link.Link, budget_s: float) -> link.Settled:
         try:
+            if _never_made(lk, folder, budget_s):
+                absent.append(True)
+                why.append("")
+                return FsOps(lk).free()  # a settled answer for the runner
             got, problem = _walk(lk, folder, part, budget_s)
         except OSError as exc:
             got, problem = FsOps(lk).free(), f"the Mac could not write it ({type(exc).__name__})"
@@ -104,6 +124,10 @@ async def _copy_folder(session: GateSession, one: LinkCall, folder: str, day_fol
             raise _refuse("the link cannot read files now")
         if why != [""]:
             raise _refuse(why[0] if why else "it did not run")
+        if absent:
+            LOG.info("nothing to copy: the save folder was never made")
+            day_folder.with_name(day_folder.name + NONE_SUFFIX).touch(mode=0o600)  # not asked again today
+            return
         part.rename(day_folder)
     except OSError as exc:
         raise _refuse(f"the Mac could not write it ({type(exc).__name__})") from exc
@@ -116,12 +140,15 @@ def _prune(app_folder: Path) -> None:
     days = sorted(p for p in app_folder.iterdir() if p.is_dir() and _DAY.fullmatch(p.name))
     for old in days[:-KEEP_DAYS]:
         shutil.rmtree(old, ignore_errors=True)  # a copy that stays costs space only
+    for marker in sorted(app_folder.glob("*" + NONE_SUFFIX))[:-KEEP_DAYS]:
+        marker.unlink(missing_ok=True)
 
 
 async def copy_before_open(session: GateSession, title_id_hex: str, one: LinkCall, *,
                            load: Callable[[], pol.Policy] = _installed_policy, out_root: Path | None = None,
                            today: Callable[[], date] = date.today) -> None:  # fmt: skip
-    """Before an unattended open under full control: today's copy of the app's save folder is there, or ``Refused``."""
+    """Before an unattended open or press under full control: today's copy of the app's save folder is there (or was found
+    never made), or ``Refused``."""
     if session is None or not await session.is_unattended():
         return  # a person is at the console and the window
     try:
@@ -141,7 +168,7 @@ async def copy_before_open(session: GateSession, title_id_hex: str, one: LinkCal
         label = name if _PLAIN_NAME.fullmatch(name) else hashlib.sha256(name.encode()).hexdigest()[:12]
         app_folder = (out_root or OUT_ROOT) / console / label
         day_folder = app_folder / today().isoformat()
-        if not day_folder.is_dir():
+        if not day_folder.is_dir() and not day_folder.with_name(day_folder.name + NONE_SUFFIX).exists():
             await _copy_folder(session, one, title.save_folder.rstrip("/"), day_folder)
             _prune(app_folder)
 
