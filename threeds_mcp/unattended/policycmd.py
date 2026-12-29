@@ -14,6 +14,7 @@ import re
 import secrets
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import TextIO
@@ -149,6 +150,51 @@ def _other_console_lines(policy: pol.Policy) -> list[str]:
     return lines
 
 
+@dataclass(frozen=True)
+class Review:
+    """What ``review`` found. When ``ok``: ``data`` is the draft with the router lines filled, ``digest`` its SHA-256,
+    ``policy`` what it says and ``accepted`` the listed apps that have an accepted manifest."""
+
+    ok: bool
+    lines: tuple[str, ...]
+    data: bytes = b""
+    digest: str = ""
+    policy: pol.Policy | None = None
+    accepted: tuple[str, ...] = ()
+
+
+def read_draft(path: Path) -> str:
+    """The text of the draft at ``path``; raises ``PolicyError`` when it cannot be read."""
+    try:
+        return read_regular(path, MAX_DRAFT_BYTES).decode("utf-8")
+    except (OSError, CiaError, UnicodeDecodeError) as exc:
+        reason = getattr(exc, "text", None) or type(exc).__name__
+        raise pol.PolicyError("unreadable", f"the draft cannot be read ({reason})") from None
+
+
+def review(text: str, *, today: date, reader: Callable[[str], str] = pol.read_gateway_mac,
+           registry: ManifestRegistry | None = None, git: Callable | None = None) -> Review:
+    """Judge the draft ``text`` and fill in the router; nothing is written."""
+    try:
+        pol.check_draft(text, today=today)
+        filled = _record_router(text, reader)
+        policy = pol.parse_policy(filled, today=today)
+    except pol.PolicyError as exc:
+        return Review(False, (f"refused ({exc.code}): {exc}",))
+
+    lines = [*pol.describe(policy), f"Ends: {policy.expires} ({pol.days_left(policy, today)} days left)"]
+    if not policy.notify_command:
+        lines.append(_NO_COMMAND)
+    if registry is None:
+        registry = ManifestRegistry(config.state_dir(), recipes_dir=default_recipes_dir())
+    for name, title in policy.titles.items():
+        lines += _app_lines(name, title, registry, git)
+    lines += _other_console_lines(policy)
+    accepted = tuple(name for name in policy.titles if registry.get(name) is not None)
+    data = filled.encode("utf-8")
+    return Review(True, tuple(lines), data, hashlib.sha256(data).hexdigest(), policy, accepted)
+
+
 def check(path: Path, *, today: date, out: TextIO, reader: Callable[[str], str] = pol.read_gateway_mac,
           registry: ManifestRegistry | None = None, git: Callable | None = None) -> int:
     """Judge the draft at ``path``; 0 and a checked copy, or 1 and nothing written."""
@@ -157,40 +203,24 @@ def check(path: Path, *, today: date, out: TextIO, reader: Callable[[str], str] 
         print("refused: the state folder's path holds a ' or a line break, so no install line can quote it", file=out)
         return 1
     try:
-        text = read_regular(path, MAX_DRAFT_BYTES).decode("utf-8")
-    except (OSError, CiaError, UnicodeDecodeError) as exc:
-        print(f"refused: the draft cannot be read ({getattr(exc, 'text', None) or type(exc).__name__})", file=out)
-        return 1
-    try:
-        pol.check_draft(text, today=today)
-        filled = _record_router(text, reader)
-        policy = pol.parse_policy(filled, today=today)
+        text = read_draft(path)
     except pol.PolicyError as exc:
-        print(f"refused ({exc.code}): {exc}", file=out)
+        print(f"refused: {exc}", file=out)
+        return 1
+    found = review(text, today=today, reader=reader, registry=registry, git=git)
+    for line in found.lines:
+        print(line, file=out)
+    if not found.ok:
         return 1
 
-    for line in pol.describe(policy):
-        print(line, file=out)
-    print(f"Ends: {policy.expires} ({pol.days_left(policy, today)} days left)", file=out)
-    if not policy.notify_command:
-        print(_NO_COMMAND, file=out)
-    if registry is None:
-        registry = ManifestRegistry(config.state_dir(), recipes_dir=default_recipes_dir())
-    for name, title in policy.titles.items():
-        for line in _app_lines(name, title, registry, git):
-            print(line, file=out)
-    for line in _other_console_lines(policy):
-        print(line, file=out)
-
-    data = filled.encode("utf-8")
-    digest = hashlib.sha256(data).hexdigest()
     try:
-        copy = _write_copy(state, data)
+        copy = _write_copy(state, found.data)
     except OSError as exc:
         print(f"refused: the checked copy cannot be written ({type(exc).__name__})", file=out)
         return 1
-    print(f"\nChecked copy: {copy}\nSHA-256: {digest}\nNothing is installed yet. Type these two lines in a terminal:", file=out)
-    for line in install_lines(copy, digest):
+    print(f"\nChecked copy: {copy}\nSHA-256: {found.digest}\nNothing is installed yet. Type these two lines in a terminal:",
+          file=out)
+    for line in install_lines(copy, found.digest):
         print(line, file=out)
     return 0
 
@@ -246,4 +276,5 @@ def doctor(*, today: date, out: TextIO, fs: object = pol.REAL_FS) -> int:
     return exit_code(results)
 
 
-__all__ = ["COPY_NAME", "INSTALL_SCRIPT", "MAX_DRAFT_BYTES", "check", "doctor", "install_lines"]
+__all__ = ["COPY_NAME", "INSTALL_SCRIPT", "MAX_DRAFT_BYTES", "Review", "check", "doctor", "install_lines", "read_draft",
+           "review"]
