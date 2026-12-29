@@ -183,6 +183,17 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture(autouse=True)
+def _gates_of_this_test_only():
+    """``gate._GATES`` is one chat's gates: one left by an earlier test would answer for this one until it is collected."""
+    import sys  # noqa: PLC0415 - only this fixture asks
+
+    yield
+    module = sys.modules.get("threeds_mcp.server.gate")  # never imported for its own sake
+    if module is not None:
+        module._GATES.clear()  # noqa: SLF001
+
+
+@pytest.fixture(autouse=True)
 def _no_launchctl(monkeypatch: pytest.MonkeyPatch) -> None:
     """``unattended off`` and ``status`` reach the keeper's launchd job through the default parts, in any test that runs
     them. Here ``launchctl`` answers that no job is loaded; no test calls the real one."""
