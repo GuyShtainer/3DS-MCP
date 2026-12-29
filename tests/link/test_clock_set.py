@@ -10,7 +10,8 @@ from tests.link.scripted import Conn, status_payload
 from tests.link.test_routing import CAPS_ALL, anyio_backend, det, make, rig_for  # noqa: F401 - fixtures
 from threeds_mcp.link import frames
 from threeds_mcp.link.detect import CAP_CLOCK_SET
-from threeds_mcp.server import linktools
+from threeds_mcp.server import askwords, linktools
+from threeds_mcp.server.routing import RouteTable
 
 pytestmark = pytest.mark.anyio
 
@@ -128,6 +129,13 @@ async def test_the_stored_clock_samples_are_dropped_when_the_clock_may_have_move
     monkeypatch.setattr(FakeClock, "forget", lambda self: calls.append(True))
     await run(make, isolated_env, console_of([], reply=reply(), err=err))
     assert len(calls) == forgets
+
+
+def test_the_tool_text_and_the_question_warn_about_games_with_timed_events():
+    """Red when whoever says yes to a set, the chat or the person, is not told a game can notice the jump."""
+    doc = " ".join(next(spec for spec in linktools.build_link_tools(RouteTable(det, lambda: 0.0)) if spec.name == "n3ds_clock_set").description.split())
+    for text in (doc, askwords.WANTS["clock_set"]):
+        assert "game with timed events can notice the jump" in text, text
 
 
 def test_frames():

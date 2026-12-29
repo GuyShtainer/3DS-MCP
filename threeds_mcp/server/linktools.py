@@ -399,9 +399,13 @@ def build_link_tools(
 
     async def n3ds_clock_set(session: GateSession) -> ToolResult:
         """Set the console's date and time to this Mac's local time, in the Mac's own time zone (link only). It does what the
-        Rosalina menu's NTP item does: the time HOME shows changes, the hardware clock does not. Refused while any app runs
-        (games keep time and may punish a jump), so close the game first. Reports the old time, the time sent and the time
-        read back. Afterwards call n3ds_clock_refresh again before anything that used the old clock. No restart is sent."""
+        Rosalina menu's NTP item does: the time HOME shows changes, the hardware clock does not. Refused while any app runs,
+        so close the game first. Closing it is not the end of it: a game with timed events can notice the jump at its next
+        start and hold back or skip those events, so ask the owner first if such a game is on this console. A change under
+        10 s cannot be proven: OK means the time read back is within 10 s of the Mac's. Only the time HOME shows is read
+        back; the system time is taken on the console's word. A failed set may still have changed the clock: the result says
+        what it reads now. The Mac's stored clock samples are dropped after a set: call n3ds_clock_refresh three times, with
+        the test app open, before anything that needs the console clock. No restart is sent."""
         def call(lk: link.Link, b: float) -> link.Settled:
             settled = lk.clock_set(mac_local_ms, b)
             if settled.proof != "nothing_sent" and settled.code not in _CLOCK_UNTOUCHED:
