@@ -334,3 +334,25 @@ async def test_describe_has_no_ftp_entry_when_the_look_found_nothing(rigs):
     r = rigs(free_port())
     await r.text("n3ds_ls", path="sdmc:/d")
     assert "ftp" not in r.table.describe()
+
+
+# ---- FULL-FTP-PLAN 4.1: with route="ftp" the whole card but the closed places is read -----------------------------------------------
+CLOSED_FTP = ["sdmc:/luma/mcp/key.bin", "sdmc:/backup/luma/mcp/key.bin", "sdmc:/3ds/ftpd/ftpd.cfg", "sdmc:/3ds-mcp/card-tag.txt",
+              "sdmc:/luma/kit/journal.txt", "sdmc:/luma/mcp~1/key.bin"]
+WIDE = {"/backup/luma/mcp/key.bin": b"k", "/3ds/ftpd/ftpd.cfg": b"c", "/3ds-mcp/card-tag.txt": b"t", "/cias/a.txt": b"a"}
+
+
+@pytest.mark.parametrize("tool", ["n3ds_ls", "n3ds_get", "n3ds_hash", "n3ds_exists"])
+@pytest.mark.parametrize("path", CLOSED_FTP)
+async def test_t15_route_ftp_keeps_the_closed_places_closed(rigs, tool, path):
+    with ModelFtpd({**FILES, **WIDE}) as fake:
+        text = await rigs(fake.port).text(tool, path=path, route="ftp")
+        assert text.startswith("REFUSED"), text
+        assert fake.path_commands() == [] and "RETR" not in fake.verbs
+
+
+async def test_t15_route_ftp_reads_outside_the_read_list_and_auto_does_not(rigs):
+    with ModelFtpd({**FILES, **WIDE}) as fake:
+        rig = rigs(fake.port)
+        assert (await rig.text("n3ds_get", path="sdmc:/cias/a.txt", route="ftp")).startswith("OK")
+        assert (await rig.text("n3ds_get", path="sdmc:/cias/a.txt")).startswith("REFUSED path_policy")

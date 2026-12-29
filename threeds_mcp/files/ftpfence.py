@@ -2,9 +2,9 @@
 helper (FTP-F2a).
 
 ftpd has no fences of its own, so every check runs on the Mac, on the normalised path, before any FTP command that names a path.
-No policy rule is copied here: the checks that exist are called, in this order: ``image_refusal``, ``LinkFiles.path``, the new
-``/luma/mcp`` rule (it holds the pairing key, the settings and the grant list), then ``LinkFiles.read_refusal`` (the policy's read
-list, the key folder, the ``..`` and short-name forms). Only the message of its ``Settled`` is used, never ``render``: that would
+No policy rule is written here: the checks are called, in this order: ``image_refusal``, ``LinkFiles.path``, the closed places
+(``ftp_copy_refusal``: the pairing key, ftpd's settings, the card tag), then, for a call that did not name ``route="ftp"``,
+``LinkFiles.read_refusal`` (the policy's read list, the key folder, the ``..`` and short-name forms). Only the message of its ``Settled`` is used, never ``render``: that would
 write ``route="link"`` into an FTP answer.
 
 The text helper puts every path and name that reaches the user through the same mask as the link's listings: title ids are always
@@ -18,12 +18,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from threeds_mcp.files.paths import is_under, key, strip_put_suffix
-from threeds_mcp.files.policy import grant_need, in_kit_tree, is_save_name, wall_allows
+from threeds_mcp.files.policy import SAVE_MANAGER_FOLDERS, ftp_copy_refusal, grant_need, in_kit_tree, is_save_name, wall_allows
 from threeds_mcp.files.tools import LinkFiles, image_refusal, scrub_path
 from threeds_mcp.server.results import Reason, ToolResult, refused
 
-MCP_FOLDER = "/luma/mcp"
-MCP_FIX = "the folder holds the link key, the settings and the grant list; no tool reads or changes it over FTP"
+CLOSED_FIX = "no tool lists, copies or changes it over FTP"
 
 
 @dataclass(frozen=True)
@@ -48,21 +47,25 @@ def shown_text(files: LinkFiles, text: str, *paths: str) -> str:
     return text
 
 
-def in_mcp_folder(path: str) -> bool:
-    """True when ``path`` is ``/luma/mcp`` or below it (case-insensitive, as the card is)."""
-    return is_under(key(f"sdmc:{path}"), key(f"sdmc:{MCP_FOLDER}"))
+def copy_refusal(path: str) -> str | None:
+    """``ftp_copy_refusal`` for a whole console path."""
+    folder, _, name = path.rpartition("/")
+    return ftp_copy_refusal(folder or "/", name)
 
 
-def read_fence(files: LinkFiles, kind: str, text: str) -> Fenced:
+def read_fence(files: LinkFiles, kind: str, text: str, *, wide: bool) -> Fenced:
     """The read half of 4.1: every check, in order, before a command that names a path. ``kind`` is ``stat``, ``read`` or ``list``;
-    ``text`` is the path as the caller was given it. A refusal is REFUSED ``path_policy`` and says nothing ftpd said."""
+    ``text`` is the path as the caller was given it. ``wide``: the caller named ``route="ftp"``, so the whole card but the closed
+    places is read; without it the policy's read list holds as well. A refusal is REFUSED ``path_policy`` and says nothing ftpd said."""
     if (image := image_refusal(text)) is not None:
         return Fenced("", image)
     path = files.path(text)
-    if in_mcp_folder(path):
-        return Fenced("", refused(Reason.PATH_POLICY, f"{shown_path(files, path)}: {MCP_FIX}"))
-    settled = files.read_refusal(kind, path)
-    if settled is not None:
+    if (why := copy_refusal(path)) is not None:
+        return Fenced("", refused(Reason.PATH_POLICY, f"{shown_path(files, path)}: {why}; {CLOSED_FIX}"))
+    if wide:
+        if not wall_allows("read", path):  # the forms no road takes: a short-name alias, a part file of a transfer
+            return Fenced("", refused(Reason.PATH_POLICY, f"{shown_path(files, path)}: this spelling of a path is not read"))
+    elif (settled := files.read_refusal(kind, path)) is not None:
         return Fenced("", refused(Reason.PATH_POLICY, shown_text(files, settled.message or "the policy does not allow this read", path)))
     return Fenced(path)
 
@@ -70,7 +73,7 @@ def read_fence(files: LinkFiles, kind: str, text: str) -> Fenced:
 SAVE_FIX = "over FTP this cannot be made safe; use route=\"stock\" with the app closed"
 MANAGER_FIX = "this is the folder of a save manager; its backups of saves cannot be told apart from other files over FTP"
 GRANT_FIX = "this folder's permission can only be checked over the Rosalina link"
-SAVE_MANAGER_ROOTS = tuple(key(f"sdmc:{p}") for p in ("/3ds/Checkpoint", "/3ds/JKSM", "/3ds/JKSV"))  # a delete or rename of these is refused
+SAVE_MANAGER_ROOTS = tuple(key(f"sdmc:/{p}") for p in SAVE_MANAGER_FOLDERS)  # a delete or rename of these is refused
 
 
 def _is_save(files: LinkFiles, path: str) -> bool:

@@ -22,10 +22,12 @@ from threeds_mcp.files.paths import (
     PathError,
     basename,
     canonical,
+    is_game_path,
     is_image_path,
     is_under,
     key,
     parent,
+    strip_put_suffix,
 )
 from threeds_mcp.server.facade import Manifest
 
@@ -182,6 +184,11 @@ def in_key_folder(canon: str) -> bool:
     return is_under(key(canon), key(KEY_FOLDER))
 
 
+def is_card_tag(canon: str) -> bool:
+    """True for the card tag file (FULL-FTP-PLAN 4.6): no tool reads, stats or copies it, on any road."""
+    return key(canon) == key(f"sdmc:/3ds-mcp/{CARD_TAG_NAME}")
+
+
 def in_kit_tree(canon: str) -> bool:
     """True for the kit's inbox, its state folder and everything below either (case-insensitive). The generic tools may only STAT
     there: the kit client alone writes ``req-<n>.txt`` and reads ``res-<n>.txt``, the journal and a copy's own files (K10-0 B1, N8)."""
@@ -233,6 +240,83 @@ def never_write(canon: str) -> bool:
         return True
     relative = path_key[len(SCHEME):]
     return "/" not in relative or relative.rsplit("/", 1)[-1] in NEVER_WRITE_NAMES
+
+
+# ---- what the FTP road may copy and change (FULL-FTP-PLAN 4.1) ----
+# The user's answers of 2026-12-29, one constant each. Changing one changes nothing else.
+FTP_NEW_FILES_ANYWHERE = True  # new files anywhere over FTP, without the yes on the console: "Yes, new files only"
+FTP_GAMES_TO_MAC = True  # the user's game files to the Mac: "yes, to where ever best or what the user wants"
+FTP_GM9_OUT = True  # /gm9/out listed and copied: "Always allowed"
+
+CARD_TAG_NAME = "card-tag.txt"  # the card tag in /3ds-mcp (4.6): no tool writes, copies or shows it
+SAVE_MANAGER_FOLDERS = ("3ds/checkpoint", "3ds/jksm", "3ds/jksv")  # folded; their backups cannot be told from other files
+GM9_OUT = ("gm9", "out")
+# Closed at any depth (a card backup holds them too): each tuple is a run of folded names.
+_FTP_CLOSED_RUNS = (("luma", "mcp"), ("ftpd", "ftpd.cfg"), ("3ds-mcp", CARD_TAG_NAME))
+_FTP_NEVER_CHANGE_TREES = (("luma",), ("nintendo 3ds",), ("boot9strap",), ("3ds-mcp", "link"), ("3ds-mcp", "probe"), ("3ds-mcp", "kit"))
+
+
+def _ftp_parts(path: str) -> list[str]:
+    """The folded names of a console path ("/3ds/x"); the extra names of an FTP put are looked through."""
+    return [strip_put_suffix(part).casefold() for part in path.split("/") if part]
+
+
+def _ftp_closed(parts: list[str]) -> str | None:
+    """Why ``parts`` is neither listed, copied nor changed over FTP, or None."""
+    for run in _FTP_CLOSED_RUNS:
+        if any(tuple(parts[i:i + len(run)]) == run for i in range(len(parts))):
+            return f"{'/'.join(run)} is a secret of the console or of this server"
+    if parts[:2] == ["luma", "kit"]:
+        return "luma/kit is the kit app's own state"
+    if any(part in (".", "..") for part in parts):
+        return "a name of dots is not followed"
+    return None
+
+
+def under_gm9_out(path: str) -> bool:
+    """True for ``/gm9/out`` and everything below it: it can hold secrets of one console, so no content of it reaches a reply."""
+    return tuple(_ftp_parts(path)[:2]) == GM9_OUT
+
+
+def ftp_copy_refusal(folder: str, name: str) -> str | None:
+    """May ``name`` in ``folder`` be listed or copied over FTP: None, or why not. ``folder`` is a console path ("/3ds") and
+    ``name`` the entry as ftpd listed it (any letters; empty asks about ``folder`` itself)."""
+    parts = _ftp_parts(f"{folder}/{name}")
+    if (closed := _ftp_closed(parts)) is not None:
+        return closed
+    if not FTP_GM9_OUT and tuple(parts[:2]) == GM9_OUT:
+        return "/gm9/out is not opened over FTP"
+    if not FTP_GAMES_TO_MAC and is_game_path(f"sdmc:/{'/'.join(parts)}"):
+        return "game files are not copied to the Mac"
+    return None
+
+
+def ftp_change_refusal(op: str, path: str, exists: bool) -> str | None:
+    """May ``op`` (write, mkdir, rename, delete) be done on console path ``path`` over FTP: None, or why not. ``exists``: the card
+    already has that name. The manifests' save lists are the caller's to ask; the wall of the link is not repeated here."""
+    try:
+        canonical(f"{SCHEME}{path.lstrip('/')}")  # a change takes only the strict spelling: no alias, no other letters
+    except PathError as exc:
+        return str(exc)
+    parts = _ftp_parts(path)
+    if (closed := _ftp_closed(parts)) is not None:
+        return closed
+    joined, last = "/".join(parts), parts[-1]
+    if any(tuple(parts[:len(tree)]) == tree for tree in _FTP_NEVER_CHANGE_TREES):
+        return f"{path} is in a system or evidence folder that FTP never changes"
+    if last in NEVER_WRITE_NAMES or (len(parts) == 1 and (last.startswith("boot.") or last.endswith(".firm"))):
+        return f"{path} is a boot file"
+    if is_save_name(f"/{joined}") or any(is_under(joined, folder) for folder in SAVE_MANAGER_FOLDERS):
+        return f"{path} is a save, or in a save manager's folder"
+    if parts[0] in ("3ds", "3ds-mcp"):
+        return f"{path} is one of the two main folders" if len(parts) == 1 and op in ("rename", "delete") else None
+    if not FTP_NEW_FILES_ANYWHERE:
+        return f"{path}: outside /3ds and /3ds-mcp only the link changes anything (route=\"link\")"
+    if op not in ("write", "mkdir"):
+        return f"{path}: outside /3ds and /3ds-mcp FTP only adds; replace, rename and delete need route=\"link\""
+    if exists:
+        return f"{path} exists already; outside /3ds and /3ds-mcp FTP only adds (route=\"link\" replaces)"
+    return None
 
 
 def valid_stem(stem: str) -> bool:
@@ -330,7 +414,7 @@ class Policy:
 
     def can_read(self, canon: str) -> bool:
         """True when ``get`` may read ``canon``. A game image or install file is never readable (read time check)."""
-        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon) or in_key_folder(canon):
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon) or in_key_folder(canon) or is_card_tag(canon):
             return False  # the probe tree is closed to get (a failed open there would leak a Rosalina archive handle)
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or self.is_own_shot(canon)
@@ -339,7 +423,7 @@ class Policy:
         """True when ``exists`` may stat ``canon``: readable paths, any name in the screenshot directory (the macro
         looks for names it has not created yet), and a manifest's ``transient`` paths (existence only: see
         ``can_size``). A reply reveals existence only. Never a game image or install file."""
-        if is_image_path(canon) or in_key_folder(canon):
+        if is_image_path(canon) or in_key_folder(canon) or is_card_tag(canon):
             return False
         path_key = key(canon)
         if in_probe_tree(canon) or in_kit_tree(canon):

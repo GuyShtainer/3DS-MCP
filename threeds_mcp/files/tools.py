@@ -216,13 +216,13 @@ def save_get(console: Console, path: str, data: bytes, **extra: Any) -> tuple[st
     return digest, saved
 
 
-def ftp_whole_file(files: LinkFiles, conn: Any, text: str, what: str, limit: int) -> tuple[str, bytes] | ToolResult:
+def ftp_whole_file(files: LinkFiles, conn: Any, text: str, what: str, limit: int, *, wide: bool) -> tuple[str, bytes] | ToolResult:
     """The read of a whole file over FTP, shared by get and hash: the fences (``read``), a stat (a missing name and a folder are
     FAILED ``bad_argument``), the size limit (REFUSED with the size, before any ``RETR``), then ``read_all``. Returns ``(shown path,
     bytes)`` or the result that ends the call. Runs in the FTP worker thread."""
     from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
 
-    fenced = read_fence(files, "read", text)
+    fenced = read_fence(files, "read", text, wide=wide)
     if fenced.refusal is not None:
         return with_route(fenced.refusal)
     shown = shown_path(files, fenced.path)
@@ -497,7 +497,7 @@ def build_link_file_tools(
         """The FTP road of ``hash``: the whole file is read, checked against ftpd's size and hashed here; nothing is saved."""
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            read = ftp_whole_file(link_files, conn, path, "hash", FTP_HASH_CAP_BYTES)
+            read = ftp_whole_file(link_files, conn, path, "hash", FTP_HASH_CAP_BYTES, wide=requested == "ftp")
             if isinstance(read, ToolResult):
                 return read
             shown, data = read
@@ -982,7 +982,7 @@ def build_file_tools(
         from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            fenced = read_fence(link_files, "stat", path)  # type: ignore[arg-type]
+            fenced = read_fence(link_files, "stat", path, wide=requested == "ftp")  # type: ignore[arg-type]
             if fenced.refusal is not None:
                 return with_route(fenced.refusal)
             shown = shown_path(link_files, fenced.path)  # type: ignore[arg-type]
@@ -1001,7 +1001,7 @@ def build_file_tools(
         from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            fenced = read_fence(link_files, "list", path)  # type: ignore[arg-type]
+            fenced = read_fence(link_files, "list", path, wide=requested == "ftp")  # type: ignore[arg-type]
             if fenced.refusal is not None:
                 return with_route(fenced.refusal)
             shown = shown_path(link_files, fenced.path)  # type: ignore[arg-type]
@@ -1029,7 +1029,7 @@ def build_file_tools(
         """The FTP road of a whole-file ``get``: bytes are saved and recorded only after the length matched."""
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            read = ftp_whole_file(link_files, conn, path, "get", FTP_GET_CAP_BYTES)  # type: ignore[arg-type]
+            read = ftp_whole_file(link_files, conn, path, "get", FTP_GET_CAP_BYTES, wide=requested == "ftp")  # type: ignore[arg-type]
             if isinstance(read, ToolResult):
                 return read
             shown, data = read
