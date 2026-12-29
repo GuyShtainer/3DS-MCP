@@ -18,7 +18,8 @@ private let ringEvery: TimeInterval = 15
 private let ringAtMost: TimeInterval = 120
 private let maxLineBytes = 1 << 20
 private let yesIDs: Set<String> = ["allow_120", "allow_30", "give_120", "let_ask", "yes", "again", "unlock",
-                                   "take_over", "restart"]  // wait for blue whatever the line says
+                                   "take_over", "restart", "sign", "switch_on", "try_again", "give_back",
+                                   "go_on"]  // wait for blue whatever the line says
 private let width: CGFloat = 640
 
 // MARK: the lines of the host
@@ -92,6 +93,7 @@ private final class Desk {
     var send: (([String: Any]) -> Void)?
     var changed: (() -> Void)?
     var waits: ((WireCard) -> Void)?  // a card that rings
+    var stays: (() -> Void)?  // the host refused to quit
 
     var face: Face {
         var face = said
@@ -132,6 +134,8 @@ private final class Desk {
         case "result":
             guard let result = try? decoder.decode(WireResult.self, from: line) else { return nil }
             answered(result)
+        case "stay":
+            stays?()
         case "bye":
             return (try? decoder.decode(WireBye.self, from: line))?.neutral_sent ?? false
         default:
@@ -539,11 +543,16 @@ private struct Config: Decodable {
     let python: String
     let root: String
 
+    /// The installed app runs only the program it was built for; the tests' build reads the file it is given.
     static func read(_ file: URL) -> Config? {
+#if GUARD_TEST
         guard let data = try? Data(contentsOf: file),
               let config = try? JSONDecoder().decode(Config.self, from: data), config.v == 1
         else { return nil }
         return config
+#else
+        return Config(v: 1, python: bakedPython, root: bakedRoot)
+#endif
     }
 
     /// `<python> -m threeds_mcp <arguments>`, a direct child, with the few variables a child may have.
@@ -680,6 +689,7 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var wasSeen = false
     private var activity: NSObjectProtocol?
     private var timers: [Timer] = []
+    private var ends: [Timer] = []  // the hard limits of a quit
 #if GUARD_TEST
     var steps: [String] = []  // "press:<id>", "early:<id>", "hand:<id>" (by hand, once blue), "blue:<id>" (wait for it), "moved:<id>" (by hand, as soon as a note or "more" shows), "answered", "stop" or "quit", each done when it can be
 #endif
@@ -695,6 +705,7 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         desk.send = { [weak self] message in self?.host?.send(message) }
         desk.changed = { [weak self] in self?.draw() }
         desk.waits = { [weak self] card in self?.ring(card) }
+        desk.stays = { [weak self] in self?.stay() }
         board.clicked = { [weak self] card, button in self?.clicked(card, button) }
         board.refused = { [weak self] verdict in self?.desk.refused(verdict) }
         board.entered = { [weak self] in self?.quiet() }
@@ -889,16 +900,35 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if quitting { return .terminateLater }
         quitting = true
         running.send(["t": "quit"])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak running] in
-            MainActor.assumeIsolated { running?.close() }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak running] in
-            MainActor.assumeIsolated { running?.kill() }
-        }
+        after(5) { [weak running] in running?.close() }
+        after(8) { [weak running] in running?.kill() }
+        after(10) { [weak self] in self?.leave() }  // the last limit: the app ends
         return .terminateLater
     }
 
+    /// Once, in the common run loop modes: the wait for a quit runs a loop of its own.
+    private func after(_ seconds: TimeInterval, _ work: @escaping @MainActor @Sendable () -> Void) {
+        let timer = Timer(timeInterval: seconds, repeats: false) { _ in MainActor.assumeIsolated { work() } }
+        RunLoop.main.add(timer, forMode: .common)
+        ends.append(timer)
+    }
+
+    private func stopEnds() {
+        ends.forEach { $0.invalidate() }
+        ends = []
+    }
+
+    /// The host keeps running (its password window is open): the quit is taken back.
+    private func stay() {
+        guard quitting else { return }
+        stopEnds()
+        quitting = false
+        NSApp.reply(toApplicationShouldTerminate: false)
+    }
+
     private func leave() {
+        guard quitting else { return }
+        stopEnds()
         quitting = false
         host = nil
         NSApp.reply(toApplicationShouldTerminate: true)
@@ -1142,7 +1172,12 @@ private enum Main {
         // the build ends a running copy with SIGTERM: as Quit, so the host ends first
         signal(SIGTERM, SIG_IGN)
         let terminated = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        terminated.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+        // from the run loop, not from this block of the main queue: the quit waits in a loop of its own, and the host's
+        // lines come by that queue
+        terminated.setEventHandler {
+            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
         terminated.resume()
         then(delegate)
         delegate.start()

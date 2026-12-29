@@ -4,12 +4,18 @@ folder, and opens it in the background (GUARD-APP-PLAN 5). The building is the m
 
 ``build`` rebuilds only when a Swift file changed, because each build is a new identity to macOS, and then ends a running
 copy first. ``open`` ends nothing: a running guard may hold time on the console.
+
+The Python path and the program's folder are compiled into the app (a Swift file written for this one build), so that
+nothing that can write the state folder chooses the program the app runs beside the password window.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from threeds_mcp.config import state_dir
@@ -52,6 +58,27 @@ def source_files() -> tuple[Path, ...]:
     return tuple(Path(__file__).with_name(name) for name in SOURCES)
 
 
+BAKED_NAME = "Baked.swift"
+
+
+def baked_source(python: str, root: str) -> str:
+    """The Swift lines that hold the two paths. Raises ``BuildError`` for a path with a control character."""
+    if not (python + root).isprintable():
+        raise apps.BuildError("the Python path or the program's folder holds a character that cannot be built in")
+    quoted = [json.dumps(value, ensure_ascii=False) for value in (python, root)]  # \" and \\ read alike in Swift
+    return f"let bakedPython = {quoted[0]}\nlet bakedRoot = {quoted[1]}\n"
+
+
+def baked_spec(baked: Path) -> apps.AppSpec:
+    """``SPEC`` with the built-in paths' file first; a change of either path is a change of the sources."""
+
+    def sha() -> str | None:
+        swift = source_sha()
+        return None if swift is None else hashlib.sha256(swift.encode() + baked.read_bytes()).hexdigest()
+
+    return replace(SPEC, sources=lambda: (baked, *source_files()), source_sha=sha)
+
+
 def source_sha() -> str | None:
     """The sha256 over the Swift sources, in hex; None when one is missing."""
     digest = hashlib.sha256()
@@ -90,7 +117,11 @@ def main(command: str, parts: apps.Parts | None = None) -> int:
         return 1
     try:
         if command == "build":
-            parts.say(BUILT if apps.install(parts, SPEC, "building the guard app") else UP_TO_DATE)
+            with tempfile.TemporaryDirectory(prefix="3ds-mcp-baked.") as folder:
+                baked = Path(folder) / BAKED_NAME
+                baked.write_text(baked_source(parts.python, str(parts.root)), encoding="utf-8")
+                built = apps.install(parts, baked_spec(baked), "building the guard app")
+            parts.say(BUILT if built else UP_TO_DATE)
         elif not app_exe().is_file():
             parts.say(NOT_BUILT)
             return 1
