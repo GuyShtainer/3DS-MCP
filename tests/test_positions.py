@@ -108,7 +108,8 @@ def test_the_keeper_ceiling_follows_the_rules():
     assert [off[k] for k in ("press", "look", "room", "install", "read", "change")] == ["off"] * 6
     assert [off[k] for k in ("wifi", "debugger")] == ["ask"] * 2
     full = with_titles(dataclasses.replace(policy(), full_control=True), chats_may_save=True, install_uncommitted=True)
-    assert [tops(full)[k] for k in ("restart", "saves", "uncommitted")] == ["on"] * 3
+    assert [tops(full)[k] for k in ("restart", "saves", "uncommitted", "update")] == ["on"] * 4
+    assert tops(full, "n2")["update"] == "off"  # a console full control does not count for
     # a console without the proofs: the proven switches fall, saves does not
     assert [tops(full, "n2")[k] for k in ("restart", "wifi", "debugger", "restart_open", "saves")] == [
         "off", "ask", "ask", "ask", "on"]

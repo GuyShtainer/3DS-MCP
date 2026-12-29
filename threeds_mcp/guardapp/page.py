@@ -109,8 +109,6 @@ def _and(words: Sequence[str]) -> str:
 
 def _level(positions: pos.Positions, key: str) -> str:
     """Where Guy's click stands; a key the file does not name counts as at most Ask me."""
-    if key == "update":
-        return pos.OFF
     click = positions.levels.get(key)
     return click if click is not None else min(pos.SWITCHES[key].start, pos.ASK, key=_ORDER.__getitem__)
 
@@ -327,13 +325,15 @@ def _switch_rows(state: State, key: str) -> list[Row]:
     level = _level(state.positions, key)
     buttons = []
     for choice in _LEVELS:
-        buttons.append(_button(f"sw:{key}:{choice}", _LEVEL_WORDS[choice], off=key == "update" and choice != pos.OFF,
+        buttons.append(_button(f"sw:{key}:{choice}", _LEVEL_WORDS[choice], off=key == "update" and choice != pos.OFF and not state.full,
                                picked=not state.stopped and choice == level,
                                yes=state.stopped or _ORDER[choice] > _ORDER[level]))
     note, more = "", []
     if key == "press":
         note = "When On, a chat can also press Save in a game."
-    if state.full and state.policy is not None and level != pos.OFF and key != "update":
+    if key == "update":
+        note = "A chat cannot do this yet: the tool still refuses." if state.full else "Only with full control."
+    elif state.full and state.policy is not None and level != pos.OFF:
         top = _top(state, key)
         if key in _PROOF_NOTES and top != pos.ON:
             note = _PROOF_NOTES[key]

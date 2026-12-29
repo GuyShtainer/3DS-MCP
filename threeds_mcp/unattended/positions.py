@@ -74,7 +74,7 @@ SWITCHES: Mapping[str, Switch] = MappingProxyType({
     "wifi": Switch("Switch the console's Wi-Fi off for a while", "Console", ASK, True),
     "debugger": Switch("Look inside a running app (memory)", "Expert", ASK, True),
     "kit": Switch("Test helpers and mods", "Expert", ASK, True),
-    "update": Switch("Update Rosalina-MCP: only you, by hand", "Expert", OFF, True),
+    "update": Switch("Update Rosalina-MCP", "Expert", OFF, True),
 })
 
 
@@ -340,7 +340,8 @@ def save(positions: Positions) -> None:
 # ------------------------------------------------------------------------------------------------ ceiling and level
 # The rules' tool switch behind each switch whose "no" means Off.
 _RULE_TOOL = MappingProxyType({"press": "input", "look": "screens", "room": "room_mic", "install": "install_own",
-                               "read": "files_own", "change": "files_own", "restart": "full_control"})
+                               "read": "files_own", "change": "files_own", "restart": "full_control",
+                               "update": "full_control"})
 # A switch that stays at Ask me until the rules have it with its proof rows.
 _PROVEN = MappingProxyType({"restart_open": "reboot_open_app", "wifi": "wireless_off", "debugger": "debugger_own"})
 _NOT_BY_RULES = "the signed rules do not allow it"
@@ -353,8 +354,8 @@ def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> 
     allows; None is Off. An unknown ``key`` is a ``KeyError``.
     """
     SWITCHES[key]  # noqa: B018 - an unknown key fails here
-    if key == "update":
-        return OFF, "only you can update, by hand"
+    if key == "update" and not unattended:
+        return OFF, "a chat can update only under full control"
     if not unattended:
         return ON, ""
     if policy is None:

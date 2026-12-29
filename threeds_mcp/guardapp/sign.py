@@ -35,7 +35,9 @@ from threeds_mcp.unattended import policycmd
 OSASCRIPT = "/usr/bin/osascript"
 OFF_OWNER = 0  # the uid and the flag the off file must have (tests: their own uid and the user's flag)
 OFF_FLAG = stat.SF_APPEND
-PROOF_CONSOLES = ("n1", "n2")  # GUI-SITTING-PLAN 1.1: the three tests are made on n1 and count for n2
+# GUI-SITTING-PLAN 1.1: the three tests are made on n1 and count for n2. o1 is here by the owner's word (2026-12-29: "just have
+# full control on it"), with no test made on it: it runs another module build, which the daily message and the doctor say.
+PROOF_CONSOLES = ("n1", "n2", "o1")
 FULL_RECOVERIES = 6
 _HIDDEN = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")

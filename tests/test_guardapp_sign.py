@@ -333,7 +333,7 @@ def test_full_writes_the_lines_of_full_control_and_keeps_every_other_field(good,
     before, after = tomllib.loads(good.data.decode()), tomllib.loads(out.data.decode())
     assert after.pop("full_control") is True and after.pop("expires") == TODAY + timedelta(days=90)
     assert after.pop("latch") == {"mode": "recover", "max_recoveries_per_day": 6, "reboot_open_app": False}
-    assert after.pop("proofs") == {"consoles": ["n1", "n2"], "rows": ROWS}
+    assert after.pop("proofs") == {"consoles": ["n1", "n2", "o1"], "rows": ROWS}
     kept = ("expires", "latch", "proofs", "tools", "titles")  # tools and titles are widened: the test below
     assert after.pop("tools").keys() == before["tools"].keys() and after.pop("titles").keys() == before["titles"].keys()
     assert after == {key: value for key, value in before.items() if key not in kept}

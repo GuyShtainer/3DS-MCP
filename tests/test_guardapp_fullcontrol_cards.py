@@ -98,6 +98,12 @@ def test_full_on_is_offered_only_when_it_can_be_done(installed, rows, offered):
     assert made.offer_on is offered and "full_on" not in ids(made)  # it stands on the switches page
 
 
+def test_full_on_is_offered_again_after_an_off():
+    """Red when an Off, which leaves the rules refused, also takes the way back on away."""
+    made, _, _ = make(installed=(False, False), only_off=lambda: True)
+    assert made.offer_on
+
+
 @pytest.mark.parametrize(("days", "offered"), [(14, True), (0, True), (-3, True), (15, False)])
 def test_renew_stands_from_14_days_before_the_end(days, offered):
     """Red when Renew comes late, stays away after the end, or stands all the time."""

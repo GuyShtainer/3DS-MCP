@@ -76,6 +76,15 @@ def _installed_rules() -> tuple[bool, bool]:
     return loads, full
 
 
+def _only_off() -> bool:
+    """The installed rules are refused for one reason: full control was switched off."""
+    try:
+        pol.load_installed(today=date.today())
+    except pol.PolicyError as error:
+        return error.code == "full_control_off"
+    return False
+
+
 def _raw_rules() -> dict[str, Any]:
     """The installed file as written, also when it is refused; empty when it cannot be read."""
     try:
@@ -119,6 +128,7 @@ class FlowParts:
     off: Callable[..., sign.Outcome] = field(default_factory=lambda: sign.off)
     doctor: Callable[[], list[str]] = field(default_factory=lambda: _doctor_lines)
     installed: Callable[[], tuple[bool, bool]] = field(default_factory=lambda: _installed_rules)
+    only_off: Callable[[], bool] = _only_off
     draft: Callable[[], Path] = field(default_factory=lambda: draft_path)
     window: Callable[[], sign.PasswordWindow] = field(default_factory=lambda: sign.PasswordWindow)
     days_left: Callable[[], int | None] = field(default_factory=lambda: _days_left)
@@ -192,10 +202,12 @@ class Flows:
         if self._seen is None or now - self._seen[0] >= LOOK_AGAIN_S:
             self._seen = (now, self._wanted(), self.parts.installed())
             loads, full = self._seen[2]
-            rows = self.parts.rows() if loads and not full else {}
+            # After an Off the rules do not load, but On signs the whole file again: it may be offered then too.
+            can = not full and (loads or self.parts.only_off())
+            rows = self.parts.rows() if can else {}
             left = self._left = self.parts.days_left() if full else None
             self._policy = self.parts.policy() if full else None
-            self._offer = (FULL_ON,) if loads and not full and all(row in rows for row in NEEDED_ROWS) else ()
+            self._offer = (FULL_ON,) if can and all(row in rows for row in NEEDED_ROWS) else ()
             self._due = (RENEW,) if left is not None and left <= RENEW_DAYS else ()
         return self._seen[1], self._seen[2]
 
@@ -205,7 +217,7 @@ class Flows:
     # -- what the switches page shows --------------------------------------------------
     @property
     def offer_on(self) -> bool:
-        """"Turn it on" may be offered: the rules load, the three tests passed, full control is not on."""
+        """"Turn it on" may be offered: the rules load or were only switched off, the tests passed, full control is not on."""
         self._files()
         return bool(self._offer)
 
