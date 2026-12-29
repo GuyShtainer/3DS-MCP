@@ -195,7 +195,14 @@ also counts against PASS until a person runs `python -m threeds_mcp unknowns --c
 
 ## License
 
-GPLv3 — see [LICENSE](LICENSE).
+Free for everyone. Use it for anything you like, change it any way you like, and share it, changed or not. The licence is
+the GPLv3 (see [LICENSE](LICENSE)); its main rule is that whoever hands out a copy, changed or not, hands out its source
+under the same licence.
+
+**Credit is welcome.** If 3DS-MCP helped you build or test something, a line like this in your README or credits would make me
+happy. It is a wish, not a condition:
+
+> Developed with the help of [3DS-MCP](https://github.com/GuyShtainer/3DS-MCP) by Guy Shtainer.
 
 Not affiliated with or endorsed by Nintendo, the Luma3DS team, or the authors of FBI or ftpd. Nintendo 3DS is a
 trademark of Nintendo.
