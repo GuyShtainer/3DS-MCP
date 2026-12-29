@@ -251,7 +251,11 @@ def _toml(table: Mapping[str, object], above: tuple[str, ...] = ()) -> list[str]
 def full(checked: Checked, rows: Mapping[str, Mapping[str, object]], days: int, *, today: date | None = None,
          consoles: tuple[str, ...] = PROOF_CONSOLES) -> Checked:
     """``checked`` with the lines of full control, which only the app writes. ``rows`` is ``{row id: {"date": day,
-    "build": number}}`` of the tests that passed; a restart with an app open only when the row SN-B9 is among them."""
+    "build": number}}`` of the tests that passed; a restart with an app open only when the row SN-B9 is among them.
+
+    The rules are written as wide as the guard app's switches can be moved (TOGGLES-PLAN 2): every tool switch on (one that
+    needs test rows only with them), uncommitted builds allowed for every app, save writes for one with a save folder. What a
+    chat may really do is then set by the switches."""
     today = today or date.today()
     if not checked.ok:
         return _refused("the draft was not accepted", checked.lines)
@@ -262,6 +266,9 @@ def full(checked: Checked, rows: Mapping[str, Mapping[str, object]], days: int, 
         "full_control": True,
         **draft,
         "expires": today + timedelta(days=days),
+        "tools": {key: all(row in rows for row in pol.REQUIRED_ROWS.get(key, ())) for key in draft["tools"]},
+        "titles": {name: {**title, "install_uncommitted": True, **({"chats_may_save": True} if title["save_folder"] else {})}
+                   for name, title in draft["titles"].items()},
         "latch": {"mode": "recover", "max_recoveries_per_day": FULL_RECOVERIES, "reboot_open_app": "SN-B9" in rows},
         "proofs": {"consoles": list(consoles),
                    "rows": {name: {"date": row["date"], "build": row["build"]} for name, row in rows.items()}},
