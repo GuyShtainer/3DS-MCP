@@ -125,7 +125,7 @@ def is_image_path(canon: str) -> bool:
 
 # What a name from the card may hold: no ANSI sequence and no unprintable character (a zero-width space, a bell, an escape).
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
-TITLE_NAME = re.compile(r"[0-9A-Fa-f]{16}(\.[^/]*)?")  # a title id as a folder or file name, with or without an extension
+TITLE_NAME = re.compile(r"(?:[0-9A-Fa-f]{16}){1,2}(\.[^/]*)?")  # a title id as a folder or file name, with or without an extension
 TITLE_MASK = "[a title id]"
 
 

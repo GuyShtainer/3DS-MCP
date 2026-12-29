@@ -284,6 +284,7 @@ class GateSession:
     worst_child: ResultClass | None = None  # the worst class a step ended with (UNKNOWN > FAILED > REFUSED > OK)
     worst_reason: Reason | None = None  # ... and its reason
     unattended: bool | None = None  # what the last ``recheck`` of this session read from the guard; None: not asked yet
+    guard_waived: bool = False  # the last ``recheck`` found no guard or no lease and let a guard-free read go on
 
     def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget, call: CallInfo | None = None) -> None:
         self._gate = gate

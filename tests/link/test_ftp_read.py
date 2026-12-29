@@ -356,3 +356,34 @@ async def test_t15_route_ftp_reads_outside_the_read_list_and_auto_does_not(rigs)
         rig = rigs(fake.port)
         assert (await rig.text("n3ds_get", path="sdmc:/cias/a.txt", route="ftp")).startswith("OK")
         assert (await rig.text("n3ds_get", path="sdmc:/cias/a.txt")).startswith("REFUSED path_policy")
+
+
+# ---- FULL-FTP-PLAN 4.1: what a reply holds ------------------------------------------------------------------------------------------
+LONG_ID = "0123456789abcdef0123456789abcdef"
+
+
+async def test_t15_ls_masks_a_32_digit_name_and_names_the_tree_call_when_cut(rigs):
+    files = {f"/cias/f{i:03}": b"x" for i in range(501)}
+    with ModelFtpd({**files, f"/3ds/{LONG_ID}.bin": b"x"}) as fake:
+        rig = rigs(fake.port)
+        text = await rig.text("n3ds_ls", path="sdmc:/3ds", route="ftp")
+        assert LONG_ID not in text and MASK in text, text
+        assert "n3ds_tree_get" in await rig.text("n3ds_ls", path="sdmc:/cias", route="ftp")
+
+
+async def test_t15_no_preview_outside_the_read_list_or_from_gm9_out(rigs):
+    with ModelFtpd({"/cias/a.txt": b"plain-words", "/gm9/out/a.txt": b"secret-words", "/luma/readme.txt": b"hello"}) as fake:
+        rig = rigs(fake.port, read_paths=("sdmc:/luma", "sdmc:/gm9"))
+        newly = await rig.text("n3ds_get", path="sdmc:/cias/a.txt", route="ftp")
+        gm9 = await rig.text("n3ds_get", path="sdmc:/gm9/out/a.txt", route="ftp")
+        listed = await rig.text("n3ds_get", path="sdmc:/luma/readme.txt", route="ftp")
+        assert newly.startswith("OK") and "plain-words" not in newly and "preview" not in newly, newly
+        assert gm9.startswith("OK") and "secret-words" not in gm9 and "preview" not in gm9, gm9
+        assert '"preview": "hello"' in listed, listed
+
+
+async def test_t15_get_names_the_tree_call_for_a_game_and_for_a_big_file(rigs):
+    with ModelFtpd({"/3ds/big.bin": bytes(FTP_GET_CAP_BYTES + 1)}) as fake:
+        rig = rigs(fake.port)
+        assert "n3ds_tree_get" in await rig.text("n3ds_get", path="sdmc:/roms/game.nds", route="ftp")
+        assert "n3ds_tree_get" in await rig.text("n3ds_get", path="sdmc:/3ds/big.bin", route="ftp")

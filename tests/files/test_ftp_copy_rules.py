@@ -41,6 +41,7 @@ def test_t15_games_off_refuses_games_and_still_copies_apps_and_archives(monkeypa
 def test_t15_gm9_off_refuses_that_folder_only(monkeypatch):
     monkeypatch.setattr(policy, "FTP_GM9_OUT", False)
     assert ftp_copy_refusal("/gm9", "out") and ftp_copy_refusal("/GM9/Out/sub", "a.bin")
+    assert policy.under_gm9_out("/GM9/Out/a.txt") and not policy.under_gm9_out("/gm9/outside")
     assert ftp_copy_refusal("/gm9", "scripts") is None and ftp_copy_refusal("/backup/gm9/out", "a.bin") is None
 
 
