@@ -179,7 +179,9 @@ final class QuietPanel: NSPanel {
         board.layoutSubtreeIfNeeded()
         guard let rep = board.bitmapImageRepForCachingDisplay(in: board.bounds) else { exit(1) }
         board.cacheDisplay(in: board.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]),
+        // the bitmap has the colours of the Mac's display; the file is sRGB on every Mac
+        guard let plain = rep.converting(to: .sRGB, renderingIntent: .default),
+              let png = plain.representation(using: .png, properties: [:]),
               (try? png.write(to: URL(fileURLWithPath: path))) != nil else { exit(1) }
         for column in board.columns { print(column.label.stringValue) }
         fflush(stdout)

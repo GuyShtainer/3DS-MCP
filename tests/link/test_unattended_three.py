@@ -171,7 +171,7 @@ def three(fake, isolated_env, tmp_path, monkeypatch):
     """``three(running={id: title}, hand=..., before=...)``. ``before`` runs after the consoles' files exist, before the server."""
     started: list[tuple] = []
 
-    def make(running: dict[str, str] | None = None, *, hand: bool = True, before=None) -> Three:
+    def make(running: dict[str, str] | None = None, *, hand: bool = True, before=None, stream: bool = False) -> Three:
         t = Three()
         world = World(tmp_path)
         served = replace(policy(), consoles=IDS, projects=(str(world.project),), network=world.policy.network)
@@ -185,7 +185,7 @@ def three(fake, isolated_env, tmp_path, monkeypatch):
         monkeypatch.setattr(config, "loopback_port", port)
         monkeypatch.setattr(wiring, "loopback_port", port)
         for ident in IDS:
-            options = ["--arm", *(["--arm-hand", "1"] if hand else [])]
+            options = ["--arm", *(["--arm-hand", "1"] if hand else []), *(["--stream"] if stream else [])]
             if running and ident in running:
                 options += ["--running-title", running[ident]]
             t.fakes[ident] = fake(*options, key_hex=KEYS[ident])
@@ -319,6 +319,49 @@ async def test_a_press_runs_while_another_console_is_mid_press(three):
     got = {i: t.rx[i].drain(0.3, settle=0.05) for i in IDS}
     # ``first_press`` took the packets up to n1's first RIGHT, so the first hold is put back
     assert {i: holds(([RIGHT] if i == "n1" else []) + got[i], RIGHT) for i in IDS} == {"n1": 10, "n2": 1, "o1": 1}
+
+
+async def test_three_live_pictures_go_on_while_all_three_are_played(three):
+    """Red when a look or a press ends a live picture, or a stream on one console is refused because another runs. A listed app
+    was opened on each, as in a test of an app; at HOME an A is refused while the lower screen moves."""
+    t = three(dict.fromkeys(IDS, LISTED), before=_save_one_way_screens, stream=True)
+    live = {i: console_state_dir(i) / "live" / "top.jpg" for i in IDS}
+    for ident in IDS:
+        text = await t.text("n3ds_stream_start", ident, screens="both", quality="med", max_fps=6)
+        assert text.startswith("OK"), text
+    assert await anyio.to_thread.run_sync(wait_until, lambda: all(p.exists() for p in live.values()))
+    for slot in t.slots.slots.values():
+        slot.gate.oneway.note_launch()  # as after opening the app from the Mac: the next title read proves it in front
+    missing: list[str] = []
+    done = threading.Event()
+
+    def watch() -> None:
+        while not done.wait(0.02):
+            missing.extend(i for i, p in live.items() if not p.exists())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(anyio.to_thread.run_sync, watch)
+
+        async def play(ident: str) -> None:
+            for _ in range(3):
+                text = await t.text("n3ds_screen", ident, which="both")
+                assert text.startswith("OK") and "from the stream" in text, text
+                text = await t.text("n3ds_press", ident, buttons=["A"])
+                assert text.startswith("OK"), text
+
+        try:
+            async with anyio.create_task_group() as players:
+                for ident in IDS:
+                    players.start_soon(play, ident)
+        finally:
+            done.set()
+    assert missing == []  # no picture went away, not even for a moment
+    was = {i: p.read_bytes() for i, p in live.items()}
+    assert await anyio.to_thread.run_sync(wait_until, lambda: all(p.read_bytes() != was[i] for i, p in live.items()))
+    got = {i: t.rx[i].drain(0.3, settle=0.05) for i in IDS}
+    assert {i: holds(got[i], A) for i in IDS} == dict.fromkeys(IDS, 3)
+    for ident in IDS:
+        await t.text("n3ds_stream_stop", ident)
 
 
 # ---- 5: one console goes away during a press --------------------------------------

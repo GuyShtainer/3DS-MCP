@@ -83,7 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
     screens = sub.add_parser("screens", help="open the window that shows the consoles' screens while a stream runs (macOS)")
     screens.add_argument("action", nargs="?", choices=("start", "stop", "feed"), default="start",
                          help="stop closes it; feed is the process that keeps the window live (start runs it)")
-    screens.add_argument("--console", metavar="ID", help="whose stream to keep on (default n1)")
+    screens.add_argument("--console", metavar="ID", help="keep only this console's stream on (default: every enabled console)")
     _add_guardapp(sub)
     unpark = sub.add_parser("unpark", help="after you have done a parked console's hand step: remove its park "
                                            "(a terminal only, y/N; never a latch)")
@@ -439,7 +439,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "screens":
         from threeds_mcp import screenswindow  # late: keeps the hook fast
 
-        return screenswindow.main(args.action, console_id=args.console or ONE_CONSOLE_ID)
+        return screenswindow.main(args.action, console_id=args.console)
     if args.command == "guardapp":
         return _guardapp(args.guardapp_cmd)
     if args.command == "unpark":

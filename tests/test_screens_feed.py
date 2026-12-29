@@ -199,6 +199,14 @@ def test_start_runs_one_feed_for_the_chosen_console_and_stop_ends_it(isolated_en
     assert screenswindow.main("stop", again.parts) == 0 and [pid for pid, _ in again.killed] == [41, 44]
 
 
+def test_start_without_a_name_feeds_every_enabled_console_once(isolated_env, monkeypatch):
+    """Red when only the first console gets a feed, or one that has a feed gets a second."""
+    monkeypatch.setattr(consoles, "audit", lambda: consoles.Audit(("n1", "n2", "o1"), ()))
+    fake = FakeParts(f"  41 {screenswindow.app_exe()}\n  44 /x/python -m threeds_mcp screens feed --console n2\n")
+    assert screenswindow.main("start", fake.parts) == 0
+    assert [argv[-1] for argv, _ in fake.started] == ["n1", "o1"]
+
+
 def test_no_feed_for_a_console_that_is_not_enabled(isolated_env, monkeypatch):
     monkeypatch.setattr(consoles, "audit", lambda: consoles.Audit(("n1",), ()))
     fake = FakeParts()
