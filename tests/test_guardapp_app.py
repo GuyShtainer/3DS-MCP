@@ -459,3 +459,13 @@ def test_a_click_on_the_switches_page_goes_to_the_host_and_more_waits(testing, t
     assert stand_in.written("said") == [{"t": "click", "card": 2_000_000_000, "button": "sw:press:ask"},
                                         {"t": "click", "card": 2_000_000_000, "button": "sw:press:on"},
                                         {"t": "quit"}]  # fmt: skip
+
+
+def test_a_page_click_with_no_answer_in_two_seconds_is_not_counted(testing, tmp_path):
+    """Red when a click on the switches page shows no word while the guard hangs (m21)."""
+    rows = [{"kind": "big", "text": "Full control is ON", "buttons": [
+        {"id": "full_off", "label": "Turn it off", "yes": False, "picked": False, "off": False}]}]  # fmt: skip
+    line = {**state(None), "page": {"id": 2_000_000_000, "note": "", "rows": rows}}
+    stand_in = StandIn(tmp_path, [line], "listen")
+    said = faces(run(testing, "--run", str(stand_in.config), "5", "page:full_off"))
+    assert "NOT COUNTED. The guard did not answer." in [face["page_note"] for face in said]

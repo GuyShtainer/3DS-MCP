@@ -14,6 +14,7 @@ private let waitForBlue: TimeInterval = 1
 private let answerLimit: TimeInterval = 2  // for the host's report of a click
 private let takeOverLimit: TimeInterval = 6  // the host waits up to 3 s for unattended mode to let go
 private let resultShown: TimeInterval = 3
+private let silentWords = "NOT COUNTED. The guard did not answer."
 private let ringEvery: TimeInterval = 15
 private let ringAtMost: TimeInterval = 120
 private let maxLineBytes = 1 << 20
@@ -93,6 +94,7 @@ private final class Desk {
     private var over = Over.none
     private var refusal = ""
     private var pageRefusal: (words: String, since: TimeInterval) = ("", 0)
+    private var pageSent: [TimeInterval] = []  // the page's clicks that the host has not answered, oldest first
     private var askIDs: Set<String> = []
     var asks: (() -> Void)?  // a question that was not there before
     private var lostCards = 0  // the app's own cards have numbers below 0
@@ -125,6 +127,7 @@ private final class Desk {
         over = .none
         refusal = ""
         pageRefusal = ("", 0)
+        pageSent = []
         askIDs = []
         changed?()
     }
@@ -159,7 +162,11 @@ private final class Desk {
     }
 
     private func answered(_ result: WireResult) {
-        if result.card == pageID { return }  // the page shows its own note
+        if result.card == pageID {  // the page shows its own note
+            if !pageSent.isEmpty { pageSent.removeFirst() }
+            if pageRefusal.words == silentWords { pageRefusal = ("", 0) }  // a late answer says what happened
+            return
+        }
         if case let .sending(_, id, button, _) = over, result.card != id || result.button != button { return }
         over = .result(result.text, ok: result.ok, since: now())
         changed?()
@@ -175,6 +182,7 @@ private final class Desk {
     /// A click on the switches page: no "Sending..." card; the host's note says what came of it.
     func pageClick(_ button: String) {
         pageRefusal = ("", 0)
+        pageSent.append(now())
         send?(["t": "click", "card": pageID, "button": button])
         changed?()
     }
@@ -204,6 +212,7 @@ private final class Desk {
         said = Face(headline: "The guard stopped.", tone: neutral == false ? "locked" : "warn", card: card)
         over = .none
         refusal = ""
+        pageSent = []
         changed?()
         if neutral != nil { waits?(card) }
     }
@@ -213,9 +222,14 @@ private final class Desk {
             pageRefusal = ("", 0)
             changed?()
         }
+        if let first = pageSent.first, now() - first >= answerLimit {
+            pageSent = []
+            pageRefusal = (silentWords, now())
+            changed?()
+        }
         switch over {
         case let .sending(_, _, button, since) where now() - since >= (button == "take_over" ? takeOverLimit : answerLimit):
-            over = .result("NOT COUNTED. The guard did not answer.", ok: false, since: now())
+            over = .result(silentWords, ok: false, since: now())
             changed?()
         case let .result(_, _, since) where now() - since >= resultShown:
             over = .none
@@ -1049,6 +1063,7 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "headline": face.headline, "tone": face.tone, "note": face.note, "card": card?.id ?? NSNull(),
             "body": card?.body ?? "", "buttons": (card?.buttons ?? []).map(\.label), "result": face.result?.text ?? "",
             "sending": face.sending?.button ?? "", "refusal": face.refusal, "rows": board.rows,
+            "page_note": face.page?.note ?? "",
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: all, options: [.sortedKeys]) else { return }
         let text = String(decoding: data, as: UTF8.self)
