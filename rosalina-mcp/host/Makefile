@@ -246,7 +246,7 @@ $(BUILD)/test_app_glue_close: CFLAGS += -DMCP_APP_CLOSE
 $(BUILD)/test_app_glue_close: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
 $(BUILD)/fakeconsole_close: CFLAGS += -DMCP_APP_CLOSE -DMCP_JPEG_FORCE32
-$(BUILD)/fakeconsole_close: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
+$(BUILD)/fakeconsole_close: fakeconsole.c screenfile.h $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # LF-2B: the console glue mcp_app.c compiled on the host against a model of the debugger contexts and PM (glue_stub/)
 # AU3a: the frozen card side of the trial (src/glue/mcp_trial.c) over a model of libctru FS
@@ -270,12 +270,12 @@ $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # AU2a: the fake console stays without MCP_AUTO_UPDATE: it is today's release, and the Mac decoder reads STATUS of 120 or 136 bytes (frames.py), test_shot.py expects 136
 $(BUILD)/fakeconsole: CFLAGS += -UMCP_AUTO_UPDATE
-$(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
+$(BUILD)/fakeconsole: fakeconsole.c screenfile.h $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE_NOAU) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # AU2b: the second fake console, the one that runs trials: the same source with the switch on, the build number a variable (fake_build.h),
 # and no MCP_LAUNCH, as the console's auto set has none (no cmd_app.c, HELLO without capability bit 15, STATUS bytes 94 to 101 all 0xFF)
 $(BUILD)/fakeconsole_au: CFLAGS += -DMCP_AUTO_UPDATE -DMCP_BUILD_NUMBER=g_fake_build -include fake_build.h -DMCP_FROZEN_KEY_A=0x11223344u -DMCP_FROZEN_KEY_B=0x55667788u -UMCP_LAUNCH
-$(BUILD)/fakeconsole_au: fakeconsole.c fake_build.h $(M1S1_DEPS) | $(BUILD)
+$(BUILD)/fakeconsole_au: fakeconsole.c fake_build.h screenfile.h $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE_NOAPP) plat_posix.c plat_mem.c $(M1S1_LIBS)
 
 # M8a. The vendored sources are compiled inside jpeg.c (it includes jpegenc.inl), so they are dependencies too.
