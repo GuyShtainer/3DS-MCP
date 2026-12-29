@@ -81,6 +81,11 @@ FIND_MIN_LEFT_S = 1.0  # no LIST is sent with less than this left
 FIND_MAX_PATTERN = 128
 
 
+def by_ftp(args: Mapping[str, Any]) -> bool:
+    """``ToolSpec.guard_free`` of the four reads: only a call that names ``route="ftp"`` needs no guard."""
+    return args.get("route") == "ftp"
+
+
 def image_refusal(path: str) -> ToolResult | None:
     """KP0: REFUSED ``path_policy`` for a game image or package name, checked before any route, connect or grant read (the
     check needs nothing from the console). ``read_refusal`` keeps the same rule as the backstop inside the link call."""
@@ -829,7 +834,8 @@ def build_link_file_tools(
                "n3ds_crash_list": LINK_BUDGET, "n3ds_find": FIND_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
     kit_reasons = {"n3ds_crash_get": frozenset({Reason.CRASH_UNDECODABLE, Reason.ELF_MISMATCH, Reason.ELF_TOO_BIG}),
                    "n3ds_errf_check": frozenset({Reason.NEEDS_HUMAN})}
-    return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()))
+    return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()),
+                     guard_free=by_ftp if fn is n3ds_hash else None)
             for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_find, n3ds_crash_get, n3ds_errf_check)]
 
 
@@ -1347,11 +1353,11 @@ def build_file_tools(
         return missed.finish(result) if missed is not None else result
 
     return [
-        ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET),
-        ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget()),
+        ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET, guard_free=by_ftp),
+        ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget(), guard_free=by_ftp),
         ToolSpec("n3ds_put", n3ds_put, Kind.CONSOLE, n3ds_put.__doc__ or "", transfer_budget()),
         ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "", transfer_budget()),  # one entry over FTP needs 8 s and a finding out of 10.5 s
-        ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET),
+        ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET, guard_free=by_ftp),
     ]
 
 
