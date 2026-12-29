@@ -57,6 +57,7 @@ NOT_ON = "Unattended mode was NOT switched on."
 STOPPED = "Stopped. Nobody can press."
 SENT_RESTART = "A restart that was already sent cannot be called back."
 STAYS_ACCEPTED = "A manifest accepted under full control stays accepted."
+MAY_FINISH = "A play, folder copy or stream that runs now may still finish."
 NEEDS_TESTS = "Full control needs the three tests first."
 REPEAT_TESTS = "Repeat the three tests."
 
@@ -566,7 +567,7 @@ class Flows:
                 self._seen = None
                 if not self._claimed():
                     self._claim(True)
-                body = STAYS_ACCEPTED if outcome.ok else "Full control is STILL in the rules."
+                body = f"{STAYS_ACCEPTED} {MAY_FINISH}" if outcome.ok else "Full control is STILL in the rules."
                 self._pin(outcome.text, body=body, lines=tuple(failed), buttons=(CLOSE,), tone="calm" if outcome.ok else "warn")
 
             return show

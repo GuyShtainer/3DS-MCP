@@ -143,10 +143,10 @@ def test_full_control_is_not_offered_to_sign_without_proof(good, rows, build, ti
 
 
 def test_off_says_what_stays(good):
-    """Red when the Off card says nothing about an accepted manifest (ruling 7)."""
+    """Red when the Off card says nothing about an accepted manifest (ruling 7), or that what runs may finish (m7)."""
     made, _, _ = make(installed=(True, True))
     run(made, "full_off")
-    assert made.sheet.body == flows.STAYS_ACCEPTED
+    assert made.sheet.body == (f"{flows.STAYS_ACCEPTED} A play, folder copy or stream that runs now may still finish.")
 
 
 def test_m5_m6_off_stops_the_keeper_first_and_withdraws_the_click_that_waits(good):
