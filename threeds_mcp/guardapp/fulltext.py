@@ -12,8 +12,9 @@ from datetime import date
 from threeds_mcp.guardapp import pages, sign
 from threeds_mcp.unattended import policy as pol
 
-NOT_SAVING = "Off: chats cannot change the save files. They can still press Save inside the game. A copy from each day is kept."
-NOT_SAVING_NO_COPY = "Off: chats cannot change the save files. They can still press Save inside the game."
+COPIES = "the save is copied to this Mac. The last 7 are kept, and the oldest good one."
+NOT_SAVING = f"Off: chats cannot change the save files. They can still press Save inside the game. Before a chat first opens a game on a day, {COPIES}"
+NOT_SAVING_SOME = "Off: chats cannot change the save folders the guard knows. They can still press Save inside a game."
 TEST_NAMES = {"STOP-FRONT": "an app is in front", "STOP-KILL": "the keeper was stopped on purpose",
               "STOP-WIFI": "Wi-Fi off for 20 seconds", "SN-B9": "restart with testapp open"}  # fmt: skip
 TEST_APP = "testapp"
@@ -36,20 +37,20 @@ def _given_up(policy: pol.Policy) -> list[str]:
     else:
         lines.append("A console that locks while an app is open waits for you.")
     for name in games:
-        copy = " A copy from today is on the Mac." if policy.titles[name].save_folder else ""
+        copy = f" Before a chat first opens {name} on a day, {COPIES}" if policy.titles[name].save_folder else ""
         lines.append(f"The chats can press Save inside {name}. Your save there can be overwritten.{copy}")
     lines.append("This goes on when you are away or asleep, until you turn it off or the date passes.")
     return lines
 
 
 def _saves(policy: pol.Policy) -> list[str]:
-    lines = [f"No daily copy of the {name} save." for name, title in policy.titles.items()
+    lines = [f"The guard does not know where {name} keeps its save, so it makes no copy of it." for name, title in policy.titles.items()
              if name != TEST_APP and not title.save_folder]  # fmt: skip
     saving = [name for name, title in policy.titles.items() if title.chats_may_save]
     if saving:
         lines.append(f"On: a chat may write the save files of {_and(saving)}.")
     else:
-        lines.append(NOT_SAVING_NO_COPY if lines else NOT_SAVING)
+        lines.append(NOT_SAVING_SOME if lines else NOT_SAVING)
     return lines
 
 
@@ -65,9 +66,10 @@ def on_lines(checked: sign.Checked, full: sign.Checked, *, today: date) -> tuple
     """``checked`` is the judged draft, ``full`` what ``sign.full`` made of it; ``full`` must be ok."""
     policy = pol.parse_policy(full.data.decode("utf-8"), today=today)
     said = _may_do(checked, policy, today)
-    never = sorted({combo for title in policy.titles.values() for combo in title.never_keys})
+    never = [f"Never sent while {name} is in front: {', '.join(sorted(title.never_keys))}."
+             for name, title in policy.titles.items() if title.never_keys]  # fmt: skip
     consoles = ", ".join(f"{pages.name_of(ident)} ({ident})" for ident in policy.proofs.consoles)
     tests = [f"Test passed {row.passed_on:%d %b}: {TEST_NAMES.get(name, name)}." for name, row in sorted(policy.proofs.rows.items())]
     return (*said, SWITCHES_DECIDE, *_given_up(policy), *_saves(policy), f"Consoles: {consoles}. Any other console keeps the plain rules.",
             f"Runs until the end of {policy.expires:%d %b %Y}.", f"Apps: {_and(list(policy.titles))}.",
-            f"Never sent: {', '.join(never) or 'nothing'}.", *tests, "", *full.lines)  # fmt: skip
+            *(never or ["Never sent: nothing."]), *tests, "", *full.lines)  # fmt: skip

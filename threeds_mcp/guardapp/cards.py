@@ -261,8 +261,7 @@ class Cards:
                 headline, tone = "Nothing reaches the network.", "locked"
                 note = "macOS may be blocking this app: System Settings, Privacy & Security, Local Network."
             elif down := [ident for ident, (_, _, failed) in self._sends.items() if failed]:
-                fine = [ident for ident in self._sends if ident not in down]
-                note = f"{', '.join(down)} does not answer. {', '.join(fine)} is fine."
+                note = f"Sending to {', '.join(down)} fails."  # of the others only the sending is known: nothing is said
             elif self._clock() < self._lost_until and view.tone != "locked" and view.kind != "question":
                 headline, tone, note = LOST_HEADLINE, "warn", LOST_NOTE
             card = self._draw(view)

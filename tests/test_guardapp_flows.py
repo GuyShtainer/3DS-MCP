@@ -380,10 +380,10 @@ def test_one_console_that_fails_is_named_and_the_line_goes_by_itself(make):
         return maybe, udp
 
     app = make(names=("n1", "n2"), senders=senders, retry_s=0.3, installed=(False, False))
-    assert wait_until(lambda: app.state().get("note") == "n2 does not answer. n1 is fine.", 8), app.state()
+    assert wait_until(lambda: app.state().get("note") == "Sending to n2 fails.", 8), app.state()
     assert app.state()["headline"] != "Nothing reaches the network."
     broken.clear()
-    assert wait_until(lambda: "does not answer" not in app.state().get("note", ""), 8), app.state()
+    assert wait_until(lambda: "fails" not in app.state().get("note", ""), 8), app.state()
     broken.update({"127.0.0.1", "127.0.0.2"})
     app.send({"t": "stop"})
     assert wait_until(lambda: app.state().get("headline") == "Nothing reaches the network.", 8), app.state()
