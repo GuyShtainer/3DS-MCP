@@ -14,6 +14,7 @@ the allow/deny rules are re-applied to that name too, which catches a directory 
 from __future__ import annotations
 
 import os
+import subprocess
 import stat as stat_module
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
@@ -65,8 +66,8 @@ def _refuse(text: str) -> Refused:
     return Refused(Reason.BAD_ARGUMENT, text)
 
 
-def _denied(parts: _Parts) -> str | None:
-    """Why ``parts`` is a secret or the tool's own private state, or None."""
+def _closed_folder(parts: _Parts) -> str | None:
+    """Why ``parts`` is in a secret folder of this Mac or the tool's own private state, or None."""
     home = _parts(Path.home())
     for relative in SECRET_HOMES:
         if _under(parts, home + tuple(_fold(piece) for piece in relative.split("/"))):
@@ -75,7 +76,14 @@ def _denied(parts: _Parts) -> str | None:
         return "the tool's config directory"
     state = _parts(state_dir())
     if _under(parts, state) and not _under(parts, state + ("runs",)):
-        return "the tool's state directory (only runs/ may be read)"
+        return "the tool's state directory (only runs/ is open)"
+    return None
+
+
+def _denied(parts: _Parts) -> str | None:
+    """Why ``parts`` is a secret or the tool's own private state, or None."""
+    if (folder := _closed_folder(parts)) is not None:
+        return folder
     if parts and parts[-1] in SECRET_NAMES:
         return f"a file named {parts[-1]!r}"
     return None
@@ -246,3 +254,65 @@ def open_tree_file(root_real: str, path: str) -> tuple[int, os.stat_result]:
         os.close(fd)
         raise
     return fd, opened
+
+
+# ---- the targets of a download (FULL-FTP-PLAN 4.8) ----
+GIT_ARGS_CAP = 500  # paths per ``git check-ignore`` call
+GIT_TIMEOUT_S = 30.0
+
+
+def check_download_folder(folder: Path) -> str | None:
+    """Why nothing may be downloaded into ``folder``, or None: it is, with links resolved, a secret folder of this Mac, the tool's
+    own private state, or inside a ``.git`` folder."""
+    parts = _parts(folder)
+    if (why := _closed_folder(parts)) is not None:
+        return f"nothing is downloaded into {why}"
+    if ".git" in parts:
+        return "nothing is downloaded into a .git folder"
+    return None
+
+
+def _ignored(repo: Path, paths: Sequence[str]) -> bool | str:
+    """True when git ignores every one of ``paths`` (relative to ``repo``), False when not, or the words of why git could not say.
+    The paths go as arguments and the answer is counted: one line comes back for each ignored path, whatever its letters."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}  # no GIT_DIR of a caller redirects it
+    for start in range(0, len(paths), GIT_ARGS_CAP):
+        batch = [f"./{path}" for path in paths[start:start + GIT_ARGS_CAP]]  # "./": a leading ":" is no pathspec magic
+        try:
+            done = subprocess.run(["git", "-C", str(repo), "check-ignore", "--", *batch], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=GIT_TIMEOUT_S, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return "git could not be run"
+        if done.returncode not in (0, 1):  # 1: none of them is ignored
+            return "git could not say what the repository ignores"
+        if len(done.stdout.splitlines()) != len(batch):
+            return False
+    return True
+
+
+def check_download_targets(targets: Sequence[Path], *, root: Path, suggest: Path) -> str | None:
+    """Why these files may not be written, or None; asked before the first byte of a download. ``root`` is the folder the call
+    chose. Each target, with links resolved, stays under it, outside this Mac's secret folders and ``.git``, and is a new name.
+    In a git repository every one of them must be ignored, so a card's files are never committed by accident. ``suggest`` is a
+    folder the refusal names."""
+    if (why := check_download_folder(root)) is not None:
+        return why
+    base = _parts(root)
+    in_repo: dict[Path, list[str]] = {}
+    for target in targets:
+        real = Path(os.path.realpath(target.parent)) / target.name
+        if not _under(_parts(real), base):
+            return f"{target.name!r} would be written outside the chosen folder"
+        if (why := check_download_folder(real)) is not None:
+            return why
+        if os.path.lexists(real):
+            return f"{real} exists already; a download only makes new files. {suggest} would do"
+        repo = next((folder for folder in real.parents if (folder / ".git").exists()), None)
+        if repo is not None:
+            in_repo.setdefault(repo, []).append(real.relative_to(repo).as_posix())
+    for repo, paths in in_repo.items():
+        answer = _ignored(repo, paths)
+        if answer is not True:
+            why = answer if isinstance(answer, str) else "git does not ignore every file there"
+            return f"{root} is inside a git repository and {why}. {suggest} would do"
+    return None

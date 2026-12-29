@@ -46,7 +46,7 @@ def body(text: str) -> dict:
 class Rig:
     """The file tools through the gate: the stock road (fake debugger, no process list: debugger off), the FTP road, no link."""
 
-    def __init__(self, ftp_port: int, *, scope: str = "all", read_paths: tuple[str, ...] = ("sdmc:/luma",), detection=None, console=None, extra: tuple | list = ()) -> None:
+    def __init__(self, ftp_port: int, *, scope: str = "all", read_paths: tuple[str, ...] = ("sdmc:/luma",), detection=None, console=None, extra=()) -> None:
         where = state_dir()
         self.stub = FakeVFileStub({LOG: b"build-id: X\n"})
         self.rig = make_rig(loaded(where, CALIBRATED))
@@ -61,7 +61,7 @@ class Rig:
         self.look = FtpLook(time.monotonic)
         self.ftp = FtpRunner("127.0.0.1", ftp_port, self.look, self.table, login=None, holds_key=lambda: False, consoles=lambda: 1)
         specs = [*build_file_tools(self.rig.console, sd, link_files=self.link_files, ftp=self.ftp),
-                 *build_link_file_tools(self.link_files, self.rig.console, ftp=self.ftp), *extra]
+                 *build_link_file_tools(self.link_files, self.rig.console, ftp=self.ftp), *(extra(self) if callable(extra) else extra)]
         registry, gate = assemble(self.rig.console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=specs, directory=where)
         self.h = Harness(self.rig, registry, gate, registry.build_mcp())
 

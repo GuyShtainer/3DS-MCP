@@ -34,7 +34,7 @@ TOOL_SWITCH: Mapping[str, str] = _table({
     "screens": "screenshot screen stream_start wait_for wait_for_change watch template_save ir_health record emu_vs_hw "
                "errf_check",
     "sound": "audio_capture",  # ``input="room"`` needs ``room_mic`` instead
-    "files_own": "exists ls get put rm mkdir rename hash find tree_put grants grant_folder grant_revoke crash_list "
+    "files_own": "exists ls get put rm mkdir rename hash find tree_put tree_get grants grant_folder grant_revoke crash_list "
                  "crash_get save_copy probe_record probe_record_get probe_ring",  # these three write and delete on the card
     "install_own": "title_install title_delete title_list manifest_accept",
     "wireless_off": "wireless_off",
