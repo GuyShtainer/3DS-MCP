@@ -40,6 +40,7 @@ from threeds_mcp.appprobe.transport_files import FilesTransport, ProbeFailed, Re
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
 from threeds_mcp.calibration import Calibration, load_console_calibration
 from threeds_mcp.config import (
+    DISARM_FAILED_FILE,
     console_state_dir,
     ENV_FTP_PORT,
     ENV_GDB_PORT,
@@ -305,6 +306,9 @@ class Wiring:
             problem, stopped = release_link_armed_bits(lk, budget_s, arm_carried=runner.arm_carried)
             proven = problem is None
         finally:
+            if not proven:  # the lock is emptied all the same: this keeps the switch-off owed (housekeeping.py)
+                with contextlib.suppress(OSError):
+                    (console_state_dir(self.console_id) / DISARM_FAILED_FILE).touch(mode=0o600)
             if proven:
                 runner.routes.note_status(lk.last_status)  # else a play soon after still reads "input is on" and sends no ARM
             else:
