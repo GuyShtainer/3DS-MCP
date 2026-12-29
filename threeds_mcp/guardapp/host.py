@@ -37,11 +37,12 @@ from threeds_mcp.config import (
     resolve_host,
 )
 from threeds_mcp.guard import PROMPT_GRACE_S, GuardEngine, listener_mode, make_udp_sender, pid_is_alive
-from threeds_mcp.guardapp import waitcmd
+from threeds_mcp.guardapp import page, waitcmd
 from threeds_mcp.guardapp.claim import RETRY_SEND_S, Claim
 from threeds_mcp.guardapp.flows import FULL_OFF, TESTS, FlowParts, Flows
+from threeds_mcp.guardapp.pagefiles import PageFiles
 from threeds_mcp.server.answers import REASK_GAP_S
-from threeds_mcp.unattended import controlcmd, windowlock
+from threeds_mcp.unattended import controlcmd, seats, windowlock
 from threeds_mcp.unattended.keeper import sleep_seconds
 
 APP_ID = "org.threeds-mcp.guard"
@@ -165,6 +166,7 @@ class _Writer:
         self._yes: frozenset[str] = frozenset()
         self._buttons: frozenset[str] = frozenset()
         self._sent_at: float | None = None
+        self._page: dict[str, tuple[bool, float | None]] = {}  # the page's buttons: (yes, when it went out as one)
         self._thread = threading.Thread(target=self._run, name="host-writer", daemon=True)
         self._thread.start()
 
@@ -183,6 +185,33 @@ class _Writer:
             if button in self._yes and (self._sent_at is None or self._clock() - self._sent_at < CLICK_GRACE_S):
                 return TOO_EARLY
             return ""
+
+    def judge_page(self, button: str) -> str:
+        """As ``judge``, for a button of the switches page: each yes-button has its own second."""
+        with self._ready:
+            if button not in self._page:
+                return GONE_CARD
+            yes, since = self._page[button]
+            if yes and (since is None or self._clock() - since < CLICK_GRACE_S):
+                return TOO_EARLY
+            return ""
+
+    def _note_page(self, line: dict[str, Any]) -> None:
+        rows = (line.get("page") or {}).get("rows") or []
+        buttons = [button for row in rows for button in row.get("buttons") or [] if not button.get("off")]
+        with self._ready:
+            before = self._page
+            self._page = {}
+            for button in buttons:
+                was_yes, since = before.get(button["id"], (False, None))
+                yes = bool(button.get("yes"))
+                self._page[button["id"]] = (yes, since if yes and was_yes else None)
+
+    def _page_went_out(self) -> None:
+        with self._ready:
+            now = self._clock()
+            self._page = {ident: (yes, now if yes and since is None else since)
+                          for ident, (yes, since) in self._page.items()}
 
     def _note_card(self, line: dict[str, Any]) -> bool:
         """Take over the card of a state line that is about to go out; True when it is a new one."""
@@ -206,6 +235,8 @@ class _Writer:
                     return
                 line = self._lines.pop(0)
             new = line["t"] == "state" and self._note_card(line)
+            if line["t"] == "state":
+                self._note_page(line)
             data = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8", "replace")
             try:
                 while data:
@@ -215,6 +246,8 @@ class _Writer:
             if new:
                 with self._ready:
                     self._sent_at = self._clock()
+            if line["t"] == "state":
+                self._page_went_out()
 
     def close(self) -> None:
         """Send what waits, for at most ``WRITER_END_S``."""
@@ -290,6 +323,9 @@ class Host:
                            claim=self._take, let_go=self._let_go,
                            keeper_answers=lambda: listener_mode(self.sock_path) == "unattended")  # fmt: skip
         self.cards.home = self.flows.home
+        self.page = PageFiles(self.flows, lambda: [engine.console_id for engine in self.engine.all_engines()],
+                              clock=parts.clock, wall=parts.wall)
+        self.flows.full_installed = self.page.full_is_on
         self._parent = parts.getppid()
         self._writer = _Writer(out_fd, parts.clock)
         self._reader = _Reader(in_fd, parts.clock, self._hurry)
@@ -407,6 +443,8 @@ class Host:
 
     def _handle(self, message: dict[str, Any]) -> None:
         kind = message["t"]
+        if kind != "quit":
+            self.page.seen()
         if kind == "quit":
             if self.flows.password_open:  # the app stays: the child that shows the window is ours
                 self._writer.put({"t": "stay"})
@@ -420,7 +458,38 @@ class Host:
             if isinstance(card, int) and not isinstance(card, bool) and isinstance(button, str):
                 self._click(card, button)
 
+    def _page_click(self, button: str) -> None:
+        refusal = self._writer.judge_page(button)
+        if refusal:
+            ok, text = False, refusal
+        elif button in page.HAND_OVER:
+            ok, text = self.flows.act(button)
+            if button == FULL_OFF.id and ok:
+                self._abort_play("full control off")
+        else:
+            done = self.page.click(button, self._claim_now.claimed)
+            ok, text = done.ok, done.text
+            if done.press_off:
+                self._abort_play("switched off")
+            elif done.ended and self._holds_time(done.ended):
+                self._abort_play("chat ended")
+        self.page.say(text)
+        self._result(page.PAGE_ID, button, ok, text)
+
+    def _abort_play(self, reason: str) -> None:
+        """Off, End and the big Off act at once: a press that runs ends with neutral; an idle console gets nothing."""
+        if self._claim_now.claimed:
+            self.engine.abort_if_playing(reason)
+
+    def _holds_time(self, chat: str) -> bool:
+        """True when the time that runs now is the ended ``chat``'s."""
+        bound = self.engine.bound_client() if self._claim_now.claimed else None
+        return bound is not None and any(seat["chat"] == chat and seat.get("pid") == bound.pid for seat in seats.seats())
+
     def _click(self, card: int, button: str) -> None:
+        if card == page.PAGE_ID:
+            self._page_click(button)
+            return
         refusal = self._writer.judge(card, button)
         if refusal:
             self._result(card, button, False, refusal)
@@ -587,6 +656,7 @@ class Host:
                 number = state["card"]["id"] + self._offset
                 self._highest = max(self._highest, number)
                 state["card"] = {**state["card"], "id": number}
+        state["page"] = self.page.line(self._claim_now.claimed)
         if state != self._shown:
             self._shown = state
             self._writer.put(state)
@@ -596,6 +666,7 @@ class Host:
     def run(self) -> int:
         """Serve the app until it quits, goes, or a stop signal; return an exit code."""
         try:
+            self.page.seen()
             self._look()
             while not self.stop.is_set() and not self._app_gone():
                 ticker = self._claim_now.ticker

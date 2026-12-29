@@ -93,20 +93,22 @@ def run(made, button: str) -> None:
 def test_full_on_is_offered_only_when_it_can_be_done(installed, rows, offered):
     """Red when the button stands without loading rules or the three tests, or when full control is on already."""
     made, _, _ = make(installed=installed, rows=rows)
-    assert ("full_on" in ids(made)) is offered
+    assert made.offer_on is offered and "full_on" not in ids(made)  # it stands on the switches page
 
 
 @pytest.mark.parametrize(("days", "offered"), [(14, True), (0, True), (-3, True), (15, False)])
 def test_renew_stands_from_14_days_before_the_end(days, offered):
     """Red when Renew comes late, stays away after the end, or stands all the time."""
     made, _, _ = make(installed=(days >= 0, True), days=days)
-    assert ("renew" in ids(made)) is offered
+    assert made.renew_due is offered and "renew" not in ids(made)  # it stands on the switches page
 
 
 @needs_mac
 def test_turning_full_control_on_shows_what_is_given_up_then_installs_and_switches_on(good):
     """Red when the card leaves a sentence out, the password comes before the card, or the switch-on does not follow."""
     made, calls, _ = make(checked=good)
+    told: list[bool] = []
+    made.full_installed = lambda: told.append(True)  # the switches page sets the time again
     run(made, "full_on")
     card = made.sheet
     text = "\n".join(card.lines)
@@ -119,7 +121,7 @@ def test_turning_full_control_on_shows_what_is_given_up_then_installs_and_switch
     assert "Full control: yes" in text and "Runs until the end of 2027-04-15" in text and "Proof rows: 0" not in text  # not the draft's
     run(made, "sign")
     assert until(lambda: (made.tick(), ("switch", True) in calls)[1])
-    assert calls[0][0] == "install" and b"full_control = true" in calls[0][1].data
+    assert calls[0][0] == "install" and b"full_control = true" in calls[0][1].data and told == [True]
 
 
 @pytest.mark.parametrize(("rows", "build", "title"), [

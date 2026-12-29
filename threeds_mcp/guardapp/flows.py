@@ -94,6 +94,14 @@ def _doctor_lines() -> list[str]:
     return out.getvalue().splitlines()
 
 
+def _installed_policy() -> pol.Policy | None:
+    """The installed rules as the keeper loads them; None when they do not load."""
+    try:
+        return pol.load_installed(today=date.today())
+    except pol.PolicyError:
+        return None
+
+
 def draft_path() -> Path:
     """The draft the sitting's chat writes, in the project folder this program runs from."""
     return Path(__file__).parents[2] / "rosalina-mcp" / "out" / "unattended" / "draft.toml"
@@ -119,6 +127,7 @@ class FlowParts:
     today: Callable[[], date] = field(default_factory=lambda: date.today)
     ask: Callable[[], Any] = field(default_factory=lambda: lambda: controlcmd.ask(Path(guard_socket_path())))
     save_page: Callable[..., pages.Outcome] = field(default_factory=lambda: pages.save)
+    policy: Callable[[], pol.Policy | None] = field(default_factory=lambda: _installed_policy)
 
 
 class Flows:
@@ -150,6 +159,9 @@ class Flows:
         self._ticked = 0.0
         self._ticking = False
         self._page = ""  # the console whose page was saved last
+        self._left: int | None = None  # days until full control ends
+        self._policy: pol.Policy | None = None  # the installed rules, while full control is on
+        self.full_installed: Callable[[], None] = lambda: None  # told when the big On or a Renew was installed
 
     # -- what the host asks ----------------------------------------------------------
     @property
@@ -180,7 +192,8 @@ class Flows:
             self._seen = (now, self._wanted(), self.parts.installed())
             loads, full = self._seen[2]
             rows = self.parts.rows() if loads and not full else {}
-            left = self.parts.days_left() if full else None
+            left = self._left = self.parts.days_left() if full else None
+            self._policy = self.parts.policy() if full else None
             self._offer = (FULL_ON,) if loads and not full and all(row in rows for row in NEEDED_ROWS) else ()
             self._due = (RENEW,) if left is not None and left <= RENEW_DAYS else ()
         return self._seen[1], self._seen[2]
@@ -188,13 +201,36 @@ class Flows:
     def full_on(self) -> bool:
         return self._files()[1][1]
 
+    # -- what the switches page shows --------------------------------------------------
+    @property
+    def offer_on(self) -> bool:
+        """"Turn it on" may be offered: the rules load, the three tests passed, full control is not on."""
+        self._files()
+        return bool(self._offer)
+
+    @property
+    def renew_due(self) -> bool:
+        self._files()
+        return bool(self._due)
+
+    @property
+    def days(self) -> int | None:
+        """Days until full control ends; None when it is not on or the rules do not say."""
+        self._files()
+        return self._left
+
+    @property
+    def policy(self) -> pol.Policy | None:
+        self._files()
+        return self._policy
+
     def home(self) -> Sheet:
         """The card of the app's own acts: the pinned one, else the small one for a quiet time."""
         if self.sheet is not None:
             return self.sheet
         wanted, (loads, full) = self._files()
         first = (GIVE_BACK,) if wanted else (SWITCH_ON,) if loads else ()
-        buttons = (*first, *self._due, CHECK, *self._offer, *((FULL_OFF,) if full else ()), MORE)
+        buttons = (*first, CHECK, MORE)  # full control's On, Renew and Off stand on the switches page
         body = ("Installed: rules with full control." if full else "Installed: rules, without full control." if loads
                 else "Installed: no rules that load.")  # fmt: skip
         return Sheet(0, "Unattended mode", body=body, buttons=buttons, running=(GIVE_BACK, MORE) if wanted else (), act=self.act,
@@ -427,6 +463,8 @@ class Flows:
             def show() -> None:
                 self._checked, self._seen = None, None
                 loads, full = self.parts.installed()
+                if full and outcome.ok:
+                    self.full_installed()
                 if full and outcome.ok and outcome.text == sign.INSTALLED and not self._wanted():
                     self._switch_on()  # full control: the plan's third step follows by itself
                     return
