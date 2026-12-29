@@ -39,8 +39,8 @@ from pathlib import Path
 from typing import IO, Any
 
 from threeds_mcp.files.ftpconn import ABORTED_426, LOCAL, NO_SPACE, STOPPED, Absent, Done, Fault, FtpConn, Result
-from threeds_mcp.files.ftpput import LOOK_GAP_S, Found, PutEnv, _look_all, _Put
-from threeds_mcp.files.ftprecord import DoneList, drop_done, put_recorder, read_done, write_done, write_report
+from threeds_mcp.files.ftpput import LOOK_GAP_S, NO_RECORD, TEMP_MARK, Found, PutEnv, _look_all, _Put
+from threeds_mcp.files.ftprecord import DoneList, RecordError, drop_done, put_recorder, read_done, write_done, write_report
 from threeds_mcp.files.local import Refused, open_tree_file
 from threeds_mcp.files.treejob import LATCH_POLL_S, PAUSE_S, TERMINAL, TreeFile, TreePlan, names_of
 from threeds_mcp.link.client import SYSTEM_CLOCK
@@ -957,6 +957,8 @@ class _JobPut(_Put):
     def step2_store(self) -> ToolResult | None:
         if self.job._halt():
             return self.fail(Reason.FTP_ERROR, f"{self.x} was not touched; the job was stopped")
+        if not self.job._keep_temp(self.temp):
+            return self.fail(Reason.FTP_ERROR, f"{self.x} was not touched; {NO_RECORD}")
         return super().step2_store()
 
     def step3b_time(self) -> ToolResult | None:
@@ -1049,6 +1051,7 @@ class FtpPutJob(_FtpJob):
         self._done: dict[str, dict[str, Any]] = {}
         self._ours = self._other_words = False
         self._temp = ""  # the temporary name of the file being sent
+        self._temps: list[str] = []  # temporary names that may be on the card, this run's and an earlier one's
         self._why_refused = ""
         self._litter: list[tuple[str, float]] = []  # temporary files of a dropped STOR, with the time of the drop
         self._leftovers: list[str] = []  # names on the card that are left for a human
@@ -1119,6 +1122,8 @@ class FtpPutJob(_FtpJob):
             return False
         done = read_done(self.records, self.console_id)
         if done is not None:
+            self._temps = [name for name in done.temps if isinstance(name, str) and TEMP_MARK in name]
+            self._litter += [(name, self.clock.now()) for name in self._temps]  # a server that ended mid-file left no other trace
             if done.words == self._words_now():
                 self._ours, self._done = True, {rel: line for rel, line in done.files.items() if isinstance(line, dict)}
             else:
@@ -1305,8 +1310,22 @@ class FtpPutJob(_FtpJob):
         seen = self._conn.stat(send.card) if self._conn is not None and self._conn.alive else None
         self._done[send.item.rel] = {"sha256": send.item.sha256, "size": send.item.size, "tag": self._tag,
                                      "modify": seen.value.modify if isinstance(seen, Done) else None}
-        write_done(self.records, self.console_id, DoneList(self._words_now(), self._done))
+        if put.temp in self._temps:
+            self._temps.remove(put.temp)
+        self._write_list()
+        return True
+
+    def _write_list(self) -> None:
+        write_done(self.records, self.console_id, DoneList(self._words_now(), self._done, list(self._temps)))
         self._ours = True
+
+    def _keep_temp(self, temp: str) -> bool:
+        """``temp`` is in the done list before the file is made; False when it cannot be written."""
+        self._temps.append(temp)
+        try:
+            self._write_list()
+        except RecordError:
+            return False
         return True
 
     def _remove_copy(self, send: _Send, temp: str | None) -> None:

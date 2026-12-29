@@ -43,10 +43,12 @@ class OpenStep:
 
 @dataclass(frozen=True)
 class DoneList:
-    """A job's ``words`` (the arguments that make it the same job again) and its finished ``files``, keyed by path."""
+    """A job's ``words`` (the arguments that make it the same job again) and its finished ``files``, keyed by path. ``temps``
+    are temporary names an upload made on the card and has not yet renamed, written before each file is made."""
 
     words: dict[str, str]
     files: dict[str, dict[str, Any]] = field(default_factory=dict)
+    temps: list[str] = field(default_factory=list)
 
 
 def _record(directory: Path, prefix: str, console_id: str) -> Path:
@@ -104,7 +106,7 @@ def read_done(directory: Path, console_id: str) -> DoneList | None:
     """The done list of ``console_id``, or None when there is none or it cannot be read (then nothing counts as done)."""
     try:
         data = json.loads(_record(directory, DONE_PREFIX, console_id).read_text(encoding="utf-8"))
-        return DoneList(dict(data["words"]), dict(data["files"]))
+        return DoneList(dict(data["words"]), dict(data["files"]), list(data.get("temps", [])))
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
 

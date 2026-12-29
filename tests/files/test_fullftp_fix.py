@@ -123,3 +123,20 @@ def test_minor_the_latch_text_carries_no_title_id(tmp_path):
         job = put(fake, tmp_path, plan_of(tmp_path, {"a.bin": blob(1)}), replace="yes", sd=folder, on_unknown=said.append)
 
     assert job.state == "unknown" and said and "/3ds/<id>/a.bin" in said[0] and "0004000000AABBCC" not in said[0], said
+
+
+# ---- minor 6 --------------------------------------------------------------------------------------------------------------
+def test_minor6_a_temporary_name_is_on_disk_before_its_file_and_a_later_run_removes_it(tmp_path, stand_ins):
+    plan, seen = plan_of(tmp_path, {"a.bin": blob(1)}), []
+    records, old = tmp_path / "records", f"{SD}/gone.bin.mcp-ftp-aaaaaa"
+    ftprecord.write_done(records, "n1", ftprecord.DoneList({}, {}, [old]))
+    with ModelFtpd({old: b"half"}, {"/3ds", SD}) as fake:
+
+        def look(verb, arg):
+            if verb == "STOR":
+                seen.append(arg in ftprecord.read_done(records, "n1").temps)
+
+        fake.on_command = look
+        job = put(fake, tmp_path, plan)
+    assert job.state == "done" and seen == [True], job.message
+    assert fake.files == {A: blob(1)}, sorted(fake.files)
