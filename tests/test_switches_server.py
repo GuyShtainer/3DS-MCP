@@ -7,6 +7,7 @@ Rows 1 and 2 (the table, the levels) are in ``test_positions.py``. The gate here
 from __future__ import annotations
 
 import dataclasses
+import os
 import subprocess
 import sys
 import time
@@ -556,3 +557,39 @@ def test_a_question_says_which_side_a_path_is_and_what_changes_the_act():
     assert "Started with: “--debug”" in askwords.says("n3ds_3dsx_run", {"local_file": "/x/a.3dsx", "args": ["--debug"]})
     said = askwords.says("n3ds_kit_locale", {"title": "t", "region": "JPN", "language": "JP"})
     assert "Region: “JPN”" in said and "Language: “JP”" in said
+
+
+@pytest.mark.parametrize("shape", ["home", "relative", "tree_of_one_file", "folder"])
+async def test_a_yes_holds_the_content_however_the_path_is_written(shape, tmp_path, monkeypatch):
+    """Red when a changed file passes on the yes of the file before."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "d").mkdir()
+    sent = tmp_path / "d" / "a.bin"
+    sent.write_bytes(b"one")
+    tool = "n3ds_put" if shape in ("home", "relative") else "n3ds_tree_put"
+    local = {"home": "~/d/a.bin", "relative": "d/a.bin", "tree_of_one_file": str(sent), "folder": "~/d"}[shape]
+
+    async def body(session: GateSession, local: str, path: str) -> ToolResult:
+        return ok("ran")
+
+    put(change=pos.ASK)
+    b = extended({tool: (body, Kind.CONSOLE)}, guard=FakeGuard())
+    arguments = {"local": local, "path": "sdmc:/a.bin"}
+    assert (await b.text(tool, **arguments)).startswith("REFUSED asked")
+    yes()
+    stamp = sent.stat()
+    sent.write_bytes(b"two")
+    os.utime(sent, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))  # same size, same time of change
+    assert (await b.text(tool, **arguments)).startswith("REFUSED asked")
+
+
+async def test_nothing_is_asked_about_a_source_that_cannot_be_read(tmp_path):
+    """Red when an unreadable source gets a constant name, so that one yes passes any content."""
+    async def n3ds_put(session: GateSession, local: str, path: str) -> ToolResult:
+        return ok("ran")
+
+    put(change=pos.ASK)
+    b = extended({"n3ds_put": (n3ds_put, Kind.CONSOLE)}, guard=FakeGuard())
+    reply = await b.text("n3ds_put", local=str(tmp_path / "none"), path="sdmc:/a.bin")
+    assert reply.startswith("REFUSED bad_argument") and pos.asks() == [], reply
