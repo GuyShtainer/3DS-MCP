@@ -26,6 +26,7 @@ import anyio.to_thread
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.config import current_console_id, state_dir
 from threeds_mcp.files import errfcheck
+from threeds_mcp.files import policy as ftp_rules
 from threeds_mcp.files.crashdecode import candidate_frames, report_data, summary
 from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
@@ -37,7 +38,7 @@ from threeds_mcp.files.local import BULK_HINT, default_put_sources, read_local
 from threeds_mcp.files.paths import (  # noqa: F401 - TITLE_NAME stays importable from here
     TITLE_MASK, TITLE_NAME, basename, is_image_path, is_under, key, title_mask,
 )
-from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, grant_need, in_kit_tree, in_probe_tree, never_write, wall_allows
+from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, grant_need, in_kit_tree, in_probe_tree, never_write, under_gm9_out, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
@@ -73,11 +74,17 @@ LINK_PUT_CAP_BYTES = 1024 * 1024  # one link put, until the H2 rows measure the 
 DUMPS_DIR = "sdmc:/luma/dumps"  # the link route also reads Luma's crash dumps (main loop's ruling on the M6b read scope)
 CRASH_DIRS = ("/luma/dumps/arm11", "/luma/dumps/arm9")
 IMAGE_FIX = "a game image or package never leaves the console"
+TREE_HINT = "n3ds_tree_get copies it to the Mac over FTP"  # what a call that cannot give the whole thing says
 _CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
 FIND_BUDGET = ToolBudget.of(60.0)
 FIND_WALK_S = FIND_BUDGET.deadline_s - FILE_MARGIN_S  # 54 s of walking
 FIND_MIN_LEFT_S = 1.0  # no LIST is sent with less than this left
 FIND_MAX_PATTERN = 128
+
+
+def by_ftp(args: Mapping[str, Any]) -> bool:
+    """``ToolSpec.guard_free`` of the four reads: only a call that names ``route="ftp"`` needs no guard."""
+    return args.get("route") == "ftp"
 
 
 def image_refusal(path: str) -> ToolResult | None:
@@ -88,7 +95,11 @@ def image_refusal(path: str) -> ToolResult | None:
     return None
 
 
-def _preview(data: bytes) -> dict[str, str]:
+def _preview(data: bytes, path: str, *, allowed: bool = True) -> dict[str, str]:
+    """The first characters of the bytes read from ``path``, or nothing: a preview needs ``allowed``, and nothing of ``/gm9/out``
+    ever reaches a reply."""
+    if not allowed or under_gm9_out(console_folder(path)):
+        return {}
     try:
         return {"preview": data[: PREVIEW_CHARS * 4].decode("utf-8")[:PREVIEW_CHARS]}
     except UnicodeDecodeError:
@@ -217,19 +228,19 @@ def save_get(console: Console, path: str, data: bytes, **extra: Any) -> tuple[st
     return digest, saved
 
 
-def ftp_whole_file(files: LinkFiles, conn: Any, text: str, what: str, limit: int) -> tuple[str, bytes] | ToolResult:
+def ftp_whole_file(files: LinkFiles, conn: Any, text: str, what: str, limit: int, *, wide: bool) -> tuple[str, bytes] | ToolResult:
     """The read of a whole file over FTP, shared by get and hash: the fences (``read``), a stat (a missing name and a folder are
     FAILED ``bad_argument``), the size limit (REFUSED with the size, before any ``RETR``), then ``read_all``. Returns ``(shown path,
     bytes)`` or the result that ends the call. Runs in the FTP worker thread."""
     from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
 
-    fenced = read_fence(files, "read", text)
+    fenced = read_fence(files, "read", text, wide=wide)
     if fenced.refusal is not None:
         return with_route(fenced.refusal)
     shown = shown_path(files, fenced.path)
 
     def too_big(size: int) -> ToolResult:
-        return with_route(refused(Reason.BAD_ARGUMENT, f"{shown} is {size} bytes, over the {limit} byte limit of a {what} over FTP"), size=size, cap_bytes=limit)
+        return with_route(refused(Reason.BAD_ARGUMENT, f"{shown} is {size} bytes, over the {limit} byte limit of a {what} over FTP" + (f"; {TREE_HINT}" if what == "get" else "")), size=size, cap_bytes=limit)
 
     found = conn.stat(fenced.path)
     if isinstance(found, Fault):
@@ -499,7 +510,7 @@ def build_link_file_tools(
         """The FTP road of ``hash``: the whole file is read, checked against ftpd's size and hashed here; nothing is saved."""
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            read = ftp_whole_file(link_files, conn, path, "hash", FTP_HASH_CAP_BYTES)
+            read = ftp_whole_file(link_files, conn, path, "hash", FTP_HASH_CAP_BYTES, wide=requested == "ftp")
             if isinstance(read, ToolResult):
                 return read
             shown, data = read
@@ -679,7 +690,7 @@ def build_link_file_tools(
                 saved = str(folder / "files" / f"crash-{dir}-{name}")
                 Path(saved).write_bytes(data)
             got.update(data=data, saved=saved)
-            return ok(f"read {len(data)} bytes from {target}", path=target, size=len(data), saved_to=saved or None, route="link", **_preview(data))
+            return ok(f"read {len(data)} bytes from {target}", path=target, size=len(data), saved_to=saved or None, route="link", **_preview(data, target))
 
         result = await runner.run(session, "n3ds_crash_get", f"crash get {name}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
         if not decode or result.is_error or "data" not in got:
@@ -826,7 +837,8 @@ def build_link_file_tools(
                "n3ds_crash_list": LINK_BUDGET, "n3ds_find": FIND_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
     kit_reasons = {"n3ds_crash_get": frozenset({Reason.CRASH_UNDECODABLE, Reason.ELF_MISMATCH, Reason.ELF_TOO_BIG}),
                    "n3ds_errf_check": frozenset({Reason.NEEDS_HUMAN})}
-    return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()))
+    return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()),
+                     guard_free=by_ftp if fn is n3ds_hash else None)
             for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_find, n3ds_crash_get, n3ds_errf_check)]
 
 
@@ -910,7 +922,7 @@ def build_file_tools(
             console.run.record({"event": "get", "path": path, "offset": offset, "size": len(data), "file_size": size, "route": "link"})
             return ok(f"read bytes {offset}..{offset + len(data)} ({len(data)} bytes) of {size} from {path}, SHA-256 of the bytes read {sha256} "
                       "(each read verified against the console's SHA-256)", offset=offset, length=len(data), file_size=size, sha256=sha256,
-                      route="link", cap_bytes=LINK_CAP_BYTES, **_preview(data))
+                      route="link", cap_bytes=LINK_CAP_BYTES, **_preview(data, target))
 
         return await _link_run(session, "n3ds_get", f"get {path} {offset}+{length}", call, decision, done)
 
@@ -919,11 +931,12 @@ def build_file_tools(
 
         def done(settled: link.Settled) -> ToolResult:
             if settled.kind is not link.ResultKind.OK:
-                return render(settled, f"get {path}")
+                missed = render(settled, f"get {path}")
+                return dataclasses.replace(missed, text=f"{missed.text}; {TREE_HINT}") if settled.code == "too_big" else missed
             data: bytes = settled.value  # type: ignore[assignment]
             digest, saved = save_get(console, path, data, route="link")
             return ok(f"read {len(data)} bytes from {path} (whole file, verified against the console's SHA-256)", size=len(data), sha1=digest,
-                      saved_to=saved or None, cap_bytes=LINK_CAP_BYTES, route="link", **_preview(data))
+                      saved_to=saved or None, cap_bytes=LINK_CAP_BYTES, route="link", **_preview(data, target))
 
         return await _link_run(session, "n3ds_get", f"get {path}", _read_call(lambda o, t, b: o.get(t, LINK_CAP_BYTES, b), target, "read"), decision, done)
 
@@ -1003,7 +1016,7 @@ def build_file_tools(
         from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            fenced = read_fence(link_files, "stat", path)  # type: ignore[arg-type]
+            fenced = read_fence(link_files, "stat", path, wide=requested == "ftp")  # type: ignore[arg-type]
             if fenced.refusal is not None:
                 return with_route(fenced.refusal)
             shown = shown_path(link_files, fenced.path)  # type: ignore[arg-type]
@@ -1022,7 +1035,7 @@ def build_file_tools(
         from threeds_mcp.files.ftpfence import read_fence, shown_path  # noqa: PLC0415 - ftpfence imports this module
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            fenced = read_fence(link_files, "list", path)  # type: ignore[arg-type]
+            fenced = read_fence(link_files, "list", path, wide=requested == "ftp")  # type: ignore[arg-type]
             if fenced.refusal is not None:
                 return with_route(fenced.refusal)
             shown = shown_path(link_files, fenced.path)  # type: ignore[arg-type]
@@ -1038,7 +1051,7 @@ def build_file_tools(
                 elif (clean := sanitise_name(before["name"])) is not None:
                     rows.append({**after, "name": clean})
             truncated = got.value.truncated
-            note = f" (truncated: more entries exist than the {len(raw)} shown)" if truncated else ""
+            note = f" (truncated: more entries exist than the {len(raw)} shown; {TREE_HINT})" if truncated else ""
             unread = got.value.unread
             if unread:
                 note += f" ({unread} lines of ftpd's listing could not be read and are not shown)"
@@ -1050,14 +1063,16 @@ def build_file_tools(
         """The FTP road of a whole-file ``get``: bytes are saved and recorded only after the length matched."""
 
         def work(conn: Any, marks: Any) -> ToolResult:
-            read = ftp_whole_file(link_files, conn, path, "get", FTP_GET_CAP_BYTES)  # type: ignore[arg-type]
+            read = ftp_whole_file(link_files, conn, path, "get", FTP_GET_CAP_BYTES, wide=requested == "ftp")  # type: ignore[arg-type]
             if isinstance(read, ToolResult):
                 return read
             shown, data = read
             digest, saved = save_get(console, path, data, route="ftp")
+            target = link_files.path(path)  # type: ignore[union-attr]
+            plain = not session.guard_waived and link_files.read_refusal("read", target) is None  # type: ignore[union-attr]
             return ok(f"read {len(data)} bytes from {shown} (whole file; the length matched ftpd's size, the SHA-256 is this Mac's own)",
                       size=len(data), sha1=digest, sha256=hashlib.sha256(data).hexdigest(), verified="length", saved_to=saved or None,
-                      cap_bytes=FTP_GET_CAP_BYTES, **_preview(data))
+                      cap_bytes=FTP_GET_CAP_BYTES, **_preview(data, target, allowed=plain))
 
         return await ftp.run(session, "get", work, forced=requested == "ftp")  # type: ignore[union-attr]
 
@@ -1113,7 +1128,9 @@ def build_file_tools(
             return refused(Reason.BAD_ARGUMENT, "give offset and length together, or neither")
         ranged = offset is not None
         if (barred := image_refusal(path)) is not None:  # KP0: before the route, so no link is made for an image name
-            return barred
+            if not ftp_rules.FTP_GAMES_TO_MAC:
+                return barred
+            return refused(Reason.PATH_POLICY, f"{IMAGE_FIX} through this call; {TREE_HINT}")
         if ranged and (not isinstance(offset, int) or not isinstance(length, int) or isinstance(offset, bool) or isinstance(length, bool)
                        or offset < 0 or not 1 <= length <= LINK_CAP_BYTES):
             return refused(Reason.BAD_ARGUMENT, f"offset must be 0 or more and length 1 to {LINK_CAP_BYTES} (one read)")
@@ -1150,7 +1167,7 @@ def build_file_tools(
             + (" (one byte is missing: the file ends in #, $, * or }, which Luma cannot return)" if tail == "one_byte_missing"
                else " (possibly one byte short: a final #, $, * or } cannot be read)"),
             size=len(data), sha1=digest, saved_to=saved or None, tail=tail, possibly_one_byte_short=True,
-            cap_bytes=files.cap_bytes, route="stock", **_preview(data),
+            cap_bytes=files.cap_bytes, route="stock", **_preview(data, path),
         )  # fmt: skip
         return missed.finish(result) if missed is not None else result
 
@@ -1361,11 +1378,11 @@ def build_file_tools(
         return missed.finish(result) if missed is not None else result
 
     return [
-        ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET),
-        ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget()),
+        ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET, guard_free=by_ftp),
+        ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget(), guard_free=by_ftp),
         ToolSpec("n3ds_put", n3ds_put, Kind.CONSOLE, n3ds_put.__doc__ or "", transfer_budget()),
         ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "", transfer_budget()),  # one entry over FTP needs 8 s and a finding out of 10.5 s
-        ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET),
+        ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET, guard_free=by_ftp),
     ]
 
 

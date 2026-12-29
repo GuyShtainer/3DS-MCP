@@ -191,6 +191,10 @@ class FtpRunner:
         assert result is not None
         return FtpOutcome(self._first_notice(self._shown(result, standing.read_note if not change else "")))
 
+    def open_job(self) -> Result[FtpConn]:
+        """The connection of a background copy: no total limit, only silence is a fault. Blocking; no look is recorded."""
+        return FtpConn.open(self.host, self.port, total_s=None, login=self._login, console_id=self._console_id, clock=self._clock)
+
     def reopen(self, total_s: float) -> Result[FtpConn]:
         """One more connection to the same ftpd with its own deadline of ``total_s`` seconds, for a put's finding out (FTP-PLAN 4.4).
         Blocking: the work thread calls it; it neither looks at the route table nor records anything in ``FtpLook``."""

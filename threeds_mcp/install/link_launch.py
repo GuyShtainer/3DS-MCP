@@ -19,6 +19,8 @@ The clock lever (a boosted-job launch refusal) is NOT here: H1a-12 did not keep 
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import anyio
 
 from threeds_mcp.gdb.client import AppStart
@@ -35,6 +37,7 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.lastwrite import NOT_A_WRITE
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
 from threeds_mcp.server.results import CLOSE_FROM_HOME_TEXT, MODULE_CLOSE_OFF_TEXT, Failed, Reason, Refused, Unknown, ok
+from threeds_mcp.unattended import policy as pol
 
 DEBUGGER_BIT = 2
 APP_WAIT_MS = 15000  # the frame's wait (1000..30000): the host deadline is this plus 10 s (plan 4.3)
@@ -57,8 +60,10 @@ def _gdb_pid(kernel_pid: int) -> int:
 _KEPT_REFUSALS = {"perm_off": Reason.FLAG_OFF, "not_owned": Reason.NOT_OWNED}  # the console refused before it changed anything
 
 
-def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHooks:
-    """The hooks of the link route. ``app_close`` (``app_close = true`` in console.toml, read once by the wiring) adds ``hand_close``; off, the field is None."""
+def build_link_hooks(runner: LinkRunner, *, app_close: bool = False, load: Callable[[], pol.Policy] | None = None) -> LinkHooks:
+    """The hooks of the link route. ``app_close`` (``app_close = true`` in console.toml, read once by the wiring) adds ``hand_close``; off, the field is None. ``load``: the rules the
+    day's save copy is judged by (None: the installed ones)."""
+    rules = {} if load is None else {"load": load}
     async def one(session: GateSession, tool: str, bit: int, call, effect: str | None) -> link.Settled | None:  # noqa: ANN001
         """One link call, or None when the link route is not there for it (a stock console, no capability)."""
         decision = await runner.decide(tool, bit=bit, link_only=True)
@@ -122,7 +127,7 @@ def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHook
 
     async def launch_app(session: GateSession, title_id_hex: str, catch: bool) -> AppStart:
         title = int(title_id_hex, 16)
-        await copy_before_open(session, title_id_hex, one)  # full control: today's copy of the save folder, or no open
+        await copy_before_open(session, title_id_hex, one, **rules)  # full control: today's copy of the save folder, or no open
         got = raise_for(
             await one(session, "n3ds_launch", CAP_APP_LAUNCH,
                       lambda lk, b: lk.app_launch(title, catch=catch, mode=APP_MODE_NS, wait_ms=APP_WAIT_MS, ns_flags=APP_NS_FLAGS, budget_s=b),
@@ -135,7 +140,7 @@ def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHook
         return AppStart(caught=bool(getattr(value, "caught", False)), pid=_gdb_pid(int(getattr(value, "pid", 0))))
 
     async def keep_copy(session: GateSession, title_id: int) -> None:
-        await copy_before_open(session, f"{title_id:016X}", one)
+        await copy_before_open(session, f"{title_id:016X}", one, **rules)
 
     async def close_app(session: GateSession, title_id_hex: str) -> None:
         """LF-CLOSE: no close is sent behind HOME's back, no HOME is pressed; the human closes the app from HOME."""

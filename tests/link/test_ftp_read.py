@@ -46,7 +46,7 @@ def body(text: str) -> dict:
 class Rig:
     """The file tools through the gate: the stock road (fake debugger, no process list: debugger off), the FTP road, no link."""
 
-    def __init__(self, ftp_port: int, *, scope: str = "all", read_paths: tuple[str, ...] = ("sdmc:/luma",), detection=None, console=None) -> None:
+    def __init__(self, ftp_port: int, *, scope: str = "all", read_paths: tuple[str, ...] = ("sdmc:/luma",), detection=None, console=None, extra=()) -> None:
         where = state_dir()
         self.stub = FakeVFileStub({LOG: b"build-id: X\n"})
         self.rig = make_rig(loaded(where, CALIBRATED))
@@ -61,7 +61,7 @@ class Rig:
         self.look = FtpLook(time.monotonic)
         self.ftp = FtpRunner("127.0.0.1", ftp_port, self.look, self.table, login=None, holds_key=lambda: False, consoles=lambda: 1)
         specs = [*build_file_tools(self.rig.console, sd, link_files=self.link_files, ftp=self.ftp),
-                 *build_link_file_tools(self.link_files, self.rig.console, ftp=self.ftp)]
+                 *build_link_file_tools(self.link_files, self.rig.console, ftp=self.ftp), *(extra(self) if callable(extra) else extra)]
         registry, gate = assemble(self.rig.console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=specs, directory=where)
         self.h = Harness(self.rig, registry, gate, registry.build_mcp())
 
@@ -334,3 +334,56 @@ async def test_describe_has_no_ftp_entry_when_the_look_found_nothing(rigs):
     r = rigs(free_port())
     await r.text("n3ds_ls", path="sdmc:/d")
     assert "ftp" not in r.table.describe()
+
+
+# ---- FULL-FTP-PLAN 4.1: with route="ftp" the whole card but the closed places is read -----------------------------------------------
+CLOSED_FTP = ["sdmc:/luma/mcp/key.bin", "sdmc:/backup/luma/mcp/key.bin", "sdmc:/3ds/ftpd/ftpd.cfg", "sdmc:/3ds-mcp/card-tag.txt",
+              "sdmc:/luma/kit/journal.txt", "sdmc:/luma/mcp~1/key.bin"]
+WIDE = {"/backup/luma/mcp/key.bin": b"k", "/3ds/ftpd/ftpd.cfg": b"c", "/3ds-mcp/card-tag.txt": b"t", "/cias/a.txt": b"a"}
+
+
+@pytest.mark.parametrize("tool", ["n3ds_ls", "n3ds_get", "n3ds_hash", "n3ds_exists"])
+@pytest.mark.parametrize("path", CLOSED_FTP)
+async def test_t15_route_ftp_keeps_the_closed_places_closed(rigs, tool, path):
+    with ModelFtpd({**FILES, **WIDE}) as fake:
+        text = await rigs(fake.port).text(tool, path=path, route="ftp")
+        assert text.startswith("REFUSED"), text
+        assert fake.path_commands() == [] and "RETR" not in fake.verbs
+
+
+async def test_t15_route_ftp_reads_outside_the_read_list_and_auto_does_not(rigs):
+    with ModelFtpd({**FILES, **WIDE}) as fake:
+        rig = rigs(fake.port)
+        assert (await rig.text("n3ds_get", path="sdmc:/cias/a.txt", route="ftp")).startswith("OK")
+        assert (await rig.text("n3ds_get", path="sdmc:/cias/a.txt")).startswith("REFUSED path_policy")
+
+
+# ---- FULL-FTP-PLAN 4.1: what a reply holds ------------------------------------------------------------------------------------------
+LONG_ID = "0123456789abcdef0123456789abcdef"
+
+
+async def test_t15_ls_masks_a_32_digit_name_and_names_the_tree_call_when_cut(rigs):
+    files = {f"/cias/f{i:03}": b"x" for i in range(501)}
+    with ModelFtpd({**files, f"/3ds/{LONG_ID}.bin": b"x"}) as fake:
+        rig = rigs(fake.port)
+        text = await rig.text("n3ds_ls", path="sdmc:/3ds", route="ftp")
+        assert LONG_ID not in text and MASK in text, text
+        assert "n3ds_tree_get" in await rig.text("n3ds_ls", path="sdmc:/cias", route="ftp")
+
+
+async def test_t15_no_preview_outside_the_read_list_or_from_gm9_out(rigs):
+    with ModelFtpd({"/cias/a.txt": b"plain-words", "/gm9/out/a.txt": b"secret-words", "/luma/readme.txt": b"hello"}) as fake:
+        rig = rigs(fake.port, read_paths=("sdmc:/luma", "sdmc:/gm9"))
+        newly = await rig.text("n3ds_get", path="sdmc:/cias/a.txt", route="ftp")
+        gm9 = await rig.text("n3ds_get", path="sdmc:/gm9/out/a.txt", route="ftp")
+        listed = await rig.text("n3ds_get", path="sdmc:/luma/readme.txt", route="ftp")
+        assert newly.startswith("OK") and "plain-words" not in newly and "preview" not in newly, newly
+        assert gm9.startswith("OK") and "secret-words" not in gm9 and "preview" not in gm9, gm9
+        assert '"preview": "hello"' in listed, listed
+
+
+async def test_t15_get_names_the_tree_call_for_a_game_and_for_a_big_file(rigs):
+    with ModelFtpd({"/3ds/big.bin": bytes(FTP_GET_CAP_BYTES + 1)}) as fake:
+        rig = rigs(fake.port)
+        assert "n3ds_tree_get" in await rig.text("n3ds_get", path="sdmc:/roms/game.nds", route="ftp")
+        assert "n3ds_tree_get" in await rig.text("n3ds_get", path="sdmc:/3ds/big.bin", route="ftp")

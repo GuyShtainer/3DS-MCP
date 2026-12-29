@@ -92,10 +92,12 @@ def basename(canon: str) -> str:
 
 
 # A game image or install file is never read, checked or listed, whatever manifest list covers its directory.
-IMAGE_EXTENSIONS = (
-    ".nds", ".gba", ".gb", ".gbc", ".3ds", ".cci", ".cia", ".3dsx", ".app", ".cxi", ".elf", ".dsi", ".srl",
-    ".sfc", ".smc", ".z64", ".n64", ".v64", ".nes", ".sms", ".gg", ".rom", ".zip", ".7z", ".rar", ".nsp", ".xci",
+GAME_EXTENSIONS = (
+    ".nds", ".gba", ".gb", ".gbc", ".3ds", ".cci", ".cia", ".app", ".cxi", ".dsi", ".srl",
+    ".sfc", ".smc", ".z64", ".n64", ".v64", ".nes", ".sms", ".gg", ".rom", ".nsp", ".xci",
 )  # fmt: skip
+APP_ARCHIVE_EXTENSIONS = (".3dsx", ".elf", ".zip", ".7z", ".rar")  # apps and archives: not games (FULL-FTP-PLAN 4.1)
+IMAGE_EXTENSIONS = GAME_EXTENSIONS + APP_ARCHIVE_EXTENSIONS  # every road but a download treats them alike
 
 
 # The extra names of a put over FTP (FTP-PLAN 4.3): the temporary ``X.mcp-ftp-<6 hex digits>`` and ``X.mcp-ftp-old``.
@@ -123,8 +125,13 @@ def is_image_path(canon: str) -> bool:
 
 # What a name from the card may hold: no ANSI sequence and no unprintable character (a zero-width space, a bell, an escape).
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
-TITLE_NAME = re.compile(r"[0-9A-Fa-f]{16}(\.[^/]*)?")  # a title id as a folder or file name, with or without an extension
+TITLE_NAME = re.compile(r"(?:[0-9A-Fa-f]{16}){1,2}(\.[^/]*)?")  # a title id as a folder or file name, with or without an extension
 TITLE_MASK = "[a title id]"
+
+
+def is_game_path(canon: str) -> bool:
+    """True when the path names a game image or package: :func:`is_image_path` without the apps and archives."""
+    return strip_put_suffix(canon).casefold().endswith(GAME_EXTENSIONS)
 
 
 def strip_unprintable(text: str) -> str:

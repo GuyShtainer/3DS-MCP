@@ -31,7 +31,7 @@ LINK_TOOLS = {"n3ds_reboot", "n3ds_app_front", "n3ds_module_update", "n3ds_prefl
 # the four recipe tools are called end to end over stdio in tests/test_recipe_tools_stdio.py (they need a recipe file and a manifest)
 RECIPE_TOOLS = {"n3ds_recipe_check", "n3ds_recipe_start", "n3ds_recipe_next", "n3ds_recipe_end"}
 EXPLORE_TOOLS = {"n3ds_explore", "n3ds_explore_emu"}  # in group all; end to end in tests/test_explore_e2e.py (it needs the fake app)
-LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound", "n3ds_sheet"}  # not gated: no transcript line
+LOCAL_TOOLS = {"n3ds_job_status", "n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound", "n3ds_sheet"}  # not gated: no transcript line
 # n3ds_group is a CONSOLE tool (one fence record, groupslots.py), but this test only calls it with no group open: it refuses before the hook record
 # is consumed, so it writes no line here. What a real group action records is checked in tests/test_mc3_slots.py (one fence record, step lines).
 # n3ds_together likewise: one plan with no console is refused before the hook record; tests/test_together_stdio.py runs it for real
@@ -134,6 +134,15 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and '"route": "ftp"' in text and '"replaced": false' in text, text
         text = await rig.call("n3ds_hash", path="sdmc:/3ds-mcp/e2e-ftp.txt", route="ftp")  # FTP-F4: the put's bytes, hashed from the card over FTP
         assert text.startswith("OK") and '"route": "ftp"' in text and hashlib.sha256(b"hello from the e2e test\n").hexdigest() in text, text
+        got = Path(local).parent / "e2e-got"
+        text = await rig.call("n3ds_tree_get", path="sdmc:/3ds-mcp/e2e-ftp.txt", local=str(got))  # a copy job over FTP, waited out: it holds the bulk turn
+        assert text.startswith("OK") and '"route": "ftp"' in text, text
+        for _ in range(100):
+            status = await rig.call("n3ds_job_status", job_id=data_of(text)["job_id"])
+            if '"state": "done"' in status:
+                break
+            await anyio.sleep(0.05)
+        assert (got / "e2e-ftp.txt").read_bytes() == b"hello from the e2e test\n", status
         text = await rig.call("n3ds_mkdir", path="sdmc:/3ds-mcp/e2e-dir", route="ftp")
         assert text.startswith("OK") and '"route": "ftp"' in text and "/3ds-mcp/e2e-dir" in rig.ftpd.dirs, text
         text = await rig.call("n3ds_rename", source="sdmc:/3ds-mcp/e2e-ftp.txt", target="sdmc:/3ds-mcp/e2e-dir/moved.txt", route="ftp")

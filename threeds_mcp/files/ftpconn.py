@@ -9,7 +9,10 @@ temporary name and the read-back belong to the callers. What it promises:
 - **No secrets in any text.** A fault's text is ours, never ftpd's words and never an exception's text; the password is read,
   sent and forgotten, and no attribute, ``repr`` or text carries it.
 - **One deadline.** ``open`` fixes the end time; every socket wait is the smaller of ``WAIT_S`` and what is left, and a changing
-  command waits at most ``CHANGE_WAIT_S``. A transfer checks the deadline between its reads and writes.
+  command waits at most ``CHANGE_WAIT_S``. A transfer checks the deadline between its reads and writes. A job's connection
+  (``total_s=None``) has no end time: instead every wait after the login may last ``SILENCE_S``, and that much silence is a fault.
+- **Streaming.** :meth:`FtpConn.fetch` and :meth:`FtpConn.store_from` hold one ``CHUNK`` at a time. Their ``stop`` is asked
+  before each piece; a stop closes **both** connections (no ``ABOR``), so the caller opens a new one.
 - **A fixed set of verbs** (:data:`VERBS`): no ``SITE`` (it changes ftpd's own login), no ``ABOR``, no ``NLST``.
 - **One look.** It sends nothing before the whole banner ``220 Hello!``; a listener that stays silent is :data:`SILENT`.
 
@@ -20,6 +23,7 @@ After any fault the connection is dead (``alive`` is false); a caller that wants
 from __future__ import annotations
 
 import ftplib
+import math
 import select
 import socket
 import time
@@ -37,11 +41,12 @@ BANNER_S = 1.5
 WAIT_S = 5.0
 CHANGE_WAIT_S = 3.0
 DEFAULT_TOTAL_S = 30.0
+SILENCE_S = 20.0  # a connection with no total limit: this much silence is a fault
 MAX_ENTRIES = 500
 CHUNK = 64 * 1024
 VERBS = frozenset({
     "USER", "PASS", "FEAT", "TYPE", "OPTS", "PASV", "MLST", "MLSD", "SIZE", "RETR", "STOR", "MKD", "RMD", "DELE", "RNFR",
-    "RNTO", "QUIT",
+    "RNTO", "QUIT", "REST",
 })  # fmt: skip
 CHANGING = frozenset({"MKD", "RMD", "DELE", "RNFR", "RNTO"})
 CHANGES_NAMES = frozenset({"MKD", "RMD", "DELE", "RNTO"})  # a sent one may have been done; RNFR only names the source
@@ -51,8 +56,11 @@ ABSENT_TEXT = "No such file or directory"
 # greeting or no MLST; ``login``: 430 or 530; ``lost``: the connection ended or an answer never came; ``error``: ftpd answered
 # with an error number; ``deadline``: no time left; ``data_port``: the data connection could not be made; ``unsafe``: a path
 # ftp cannot carry; ``too_big``: a read over its limit; ``short``: a read whose length is not the one ftpd announced;
-# ``config``: the login settings cannot be read.
+# ``config``: the login settings cannot be read; ``stopped``: the caller's ``stop`` said so; ``local``: the caller's ``sink``
+# or ``source`` raised ``OSError``.
 SILENT = "silent"
+STOPPED = "stopped"
+LOCAL = "local"
 
 T = TypeVar("T")
 
@@ -158,6 +166,7 @@ class FtpConn:
     def __init__(self, ftp: ftplib.FTP, deadline: float, clock: Callable[[], float]) -> None:
         self._ftp = ftp
         self._deadline = deadline
+        self._no_limit = deadline == math.inf
         self._clock = clock
         self._data: socket.socket | None = None
         self._replies: _Replies | None = None
@@ -183,9 +192,7 @@ class FtpConn:
         ``login="config"`` reads ``[ftp]`` of ``console.toml`` (or the two environment variables); a tuple is used as given;
         None logs in anonymously. ``total_s=None``: no total limit, only silence is a fault.
         """
-        if total_s is None:
-            raise NotImplementedError("a connection without a total limit: FULL-FTP lane A")
-        deadline = clock() + total_s
+        deadline = math.inf if total_s is None else clock() + total_s
         if login == "config":
             try:
                 login = read_ftp_login(console_id=console_id)
@@ -261,6 +268,10 @@ class FtpConn:
 
     def _left(self, cap: float) -> float:
         return min(cap, self.remaining())
+
+    def _wait(self, cap: float) -> float:
+        """The longest one wait may last: ``cap``, or ``SILENCE_S`` on a connection with no total limit."""
+        return SILENCE_S if self._no_limit else cap
 
     def _arm(self, cap: float) -> None:
         if self._replies is not None:
@@ -346,7 +357,7 @@ class FtpConn:
         assert verb in VERBS, verb
         if (fault := self._check()) is not None:
             return fault
-        self._arm(CHANGE_WAIT_S if verb in CHANGING else WAIT_S)
+        self._arm(self._wait(CHANGE_WAIT_S if verb in CHANGING else WAIT_S))
         try:
             return Done(self._ftp.sendcmd(f"{verb} {arg}" if arg else verb))
         except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError) as exc:
@@ -358,7 +369,7 @@ class FtpConn:
         """``MLST``: the entry at ``path``, or :class:`Absent` only for ftpd's "No such file or directory" to this command."""
         if (fault := self._check()) is not None:
             return fault
-        self._arm(WAIT_S)
+        self._arm(self._wait(WAIT_S))
         try:
             text = self._ftp.sendcmd(f"MLST {path}")
         except ftplib.error_perm as exc:
@@ -389,8 +400,6 @@ class FtpConn:
 
     def list(self, path: str, *, limit: int | None = MAX_ENTRIES) -> Result[Listing]:
         """``MLSD``: names, types and sizes; the folder's own ``cdir`` line is skipped; at most ``limit`` entries (None: all)."""
-        if limit != MAX_ENTRIES:
-            raise NotImplementedError("another limit than MAX_ENTRIES: FULL-FTP lane A")
         opened = self._transfer("MLSD", path)
         if isinstance(opened, Fault):
             return opened
@@ -412,7 +421,7 @@ class FtpConn:
                     if entry is None:
                         unread += 1 if _unreadable(text) else 0
                         continue
-                    if len(entries) >= MAX_ENTRIES:
+                    if limit is not None and len(entries) >= limit:
                         truncated = True
                         break
                     entries.append(entry)
@@ -453,8 +462,34 @@ class FtpConn:
         return self._finish_transfer(data, "RETR", bytes(body))
 
     def fetch(self, path: str, sink: Callable[[bytes], None], *, start: int = 0, stop: Callable[[], bool]) -> Result[int]:
-        """``RETR`` from ``start`` into ``sink``, piece by piece; ``stop`` is asked between pieces. The value is the bytes received."""
-        raise NotImplementedError("FULL-FTP lane A")
+        """``RETR`` from byte ``start`` into ``sink``, at most ``CHUNK`` bytes a call. The value is the bytes received.
+
+        ``Done`` does not mean the file is whole: the caller compares the length with the size on the card. ``stop`` true: a
+        ``stopped`` fault, both connections closed. A refused ``REST`` or ``RETR`` is an ``error`` fault. ``sink`` raising
+        ``OSError``: a ``local`` fault.
+        """
+        if stop():
+            return self._die(Fault(STOPPED, "stopped; the connection to ftpd was closed"))
+        opened = self._transfer("RETR", path, rest=start)
+        if isinstance(opened, Fault):
+            return opened
+        data = opened.value
+        received = 0
+        try:
+            while True:
+                if stop():
+                    return self._die(Fault(STOPPED, "stopped; the connection to ftpd was closed"))
+                chunk = self._recv(data)
+                if not chunk:
+                    break
+                try:
+                    sink(chunk)
+                except OSError:
+                    return self._die(Fault(LOCAL, "the bytes could not be written on the Mac"))
+                received += len(chunk)
+        except (OSError, EOFError) as exc:
+            return self._failure("RETR", exc)
+        return self._finish_transfer(data, "RETR", received)
 
     # --- writing -----------------------------------------------------------------------------------------------------
     def store(self, path: str, data: bytes) -> Result[None]:
@@ -468,15 +503,43 @@ class FtpConn:
             for start in range(0, len(view), CHUNK):
                 if self.remaining() <= 0:
                     return self._die(Fault("deadline", "the call ran out of time during STOR"))
-                sock.settimeout(max(0.05, self._left(WAIT_S)))
+                sock.settimeout(max(0.05, self._left(self._wait(WAIT_S))))
                 sock.sendall(view[start:start + CHUNK])
         except (OSError, EOFError) as exc:
             return self._failure("STOR", exc)
         return self._finish_transfer(sock, "STOR", None)
 
     def store_from(self, path: str, source: Callable[[int], bytes], *, stop: Callable[[], bool]) -> Result[int]:
-        """``STOR`` what ``source(size)`` gives until it gives nothing; ``stop`` is asked between pieces. The value is the bytes sent."""
-        raise NotImplementedError("FULL-FTP lane A")
+        """``STOR`` what ``source(CHUNK)`` gives until it gives nothing. The value is the bytes sent.
+
+        As :meth:`store`, ``Done`` means only that ftpd said 226. ``stop`` true: a ``stopped`` fault, both connections closed,
+        and the file on the card is cut short. ``source`` raising ``OSError``: a ``local`` fault.
+        """
+        if stop():
+            return self._die(Fault(STOPPED, "stopped; the connection to ftpd was closed"))
+        opened = self._transfer("STOR", path)
+        if isinstance(opened, Fault):
+            return opened
+        sock = opened.value
+        sent = 0
+        try:
+            while True:
+                if stop():
+                    return self._die(Fault(STOPPED, "stopped; the connection to ftpd was closed"))
+                try:
+                    piece = source(CHUNK)
+                except OSError:
+                    return self._die(Fault(LOCAL, "the file on the Mac could not be read"))
+                if not piece:
+                    break
+                if self.remaining() <= 0:
+                    return self._die(Fault("deadline", "the call ran out of time during STOR"))
+                sock.settimeout(max(0.05, self._left(self._wait(WAIT_S))))
+                sock.sendall(piece)
+                sent += len(piece)
+        except (OSError, EOFError) as exc:
+            return self._failure("STOR", exc)
+        return self._finish_transfer(sock, "STOR", sent)
 
     # --- changing ----------------------------------------------------------------------------------------------------
     def mkdir(self, path: str) -> Result[None]:
@@ -510,13 +573,14 @@ class FtpConn:
         return Done(None)
 
     # --- transfers ---------------------------------------------------------------------------------------------------
-    def _transfer(self, verb: str, path: str) -> Result[socket.socket]:
+    def _transfer(self, verb: str, path: str, *, rest: int = 0) -> Result[socket.socket]:
         """``PASV``, the data connection (to the console's own address, whatever the answer names), then the verb. A fault of the control
-        connection is ``lost`` or its ftpd error; only a data connection that cannot be made is ``data_port`` (FTPFIX m12)."""
+        connection is ``lost`` or its ftpd error; only a data connection that cannot be made is ``data_port`` (FTPFIX m12).
+        ``rest``: ``REST`` goes directly before the verb, because any other command resets ftpd's position."""
         assert verb in VERBS, verb
         if (fault := self._check()) is not None:
             return fault
-        self._arm(WAIT_S)
+        self._arm(self._wait(WAIT_S))
         try:
             _, port = ftplib.parse227(self._ftp.sendcmd("PASV"))
         except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError) as exc:
@@ -526,7 +590,15 @@ class FtpConn:
         except (TimeoutError, OSError):
             return self._die(Fault("data_port", "the data connection to ftpd could not be made (is its data port blocked?)"))
         self._data = conn
-        self._arm(WAIT_S)
+        if rest:
+            self._arm(self._wait(WAIT_S))
+            try:
+                reply = self._ftp.sendcmd(f"REST {rest}")
+                if not reply.startswith("350"):
+                    raise ftplib.error_reply(reply)
+            except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError) as exc:
+                return self._failure("REST", exc)
+        self._arm(self._wait(WAIT_S))
         try:
             reply = self._ftp.sendcmd(f"{verb} {path}")
             if not reply.startswith("1"):
@@ -538,7 +610,7 @@ class FtpConn:
     def _recv(self, sock: socket.socket) -> bytes:
         if self.remaining() <= 0:
             raise TimeoutError("deadline")
-        sock.settimeout(max(0.05, self._left(WAIT_S)))
+        sock.settimeout(max(0.05, self._left(self._wait(WAIT_S))))
         return sock.recv(CHUNK)
 
     def _finish_transfer(self, sock: socket.socket, verb: str, value: T) -> Result[T]:
@@ -547,7 +619,7 @@ class FtpConn:
         except OSError:
             pass
         self._data = None
-        self._arm(WAIT_S)
+        self._arm(self._wait(WAIT_S))
         try:
             self._ftp.voidresp()
         except (ftplib.Error, OSError, EOFError, UnicodeError) as exc:

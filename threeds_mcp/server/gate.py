@@ -299,6 +299,8 @@ class GateSession:
     unattended: bool | None = None  # what the last ``recheck`` of this session read from the guard; None: not asked yet
     effect_seen: bool = False  # sticky: an effect mark was out in this call, cleared or not (the latch class reads it)
     halts_before: int | None = None  # the client's ``unconfirmed_halts`` when this call started; None: not counted
+    guard_free: bool = False  # this call of this tool is a read that needs no guard (``ToolSpec.guard_free``)
+    guard_waived: bool = False  # the last ``recheck`` found no guard or no lease and let a guard-free read go on
 
     def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget, call: CallInfo | None = None) -> None:
         self._gate = gate
@@ -477,6 +479,8 @@ class GateSession:
     async def require_gdb(self) -> None:
         """Gate check 7 (Luma version and debugger) for a tool that decides at run time to use GDB.
         Raises ``Refused``. Done once per call."""
+        if self.guard_waived:
+            raise Refused(Reason.GUARD_UNREACHABLE, "a read that goes on without the guard never uses the debugger")
         if not self._gdb_checked:
             await self._gate.check_gdb(self)
             self._gdb_checked = True
@@ -512,6 +516,14 @@ class GateSession:
             self.latch_seen = self._gate.memory_latch
             raise Refused(Reason.LATCH_SET, self._gate.latch_how((await guard.status()).unattended))
         status = await guard.status()
+        self.guard_waived = False
+        # A guard-free read goes on without three findings only: the guard does not answer, does not admit this server, or gives
+        # no lease. A keeper (also a dead one) waives nothing, and every latch this Mac holds is asked before anything is waived.
+        waivable = self.guard_free and not await keeper_now(guard)
+        if waivable:
+            self._check_local_latches()
+            if not status.reachable:
+                return self._waive(status)
         self._check_status(status)
         if not status.bound:
             keeper = status.unattended  # read before the hello: a status that goes unreadable after it names no mode
@@ -524,6 +536,10 @@ class GateSession:
                     if why is None and not status.reachable:
                         raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
+                if waivable:
+                    if status.reachable:
+                        self._check_status(status)
+                    return self._waive(status)
                 raise Refused(Reason.GUARD_NOT_BOUND, f"click \"Allow 2 hours\" in the guard app, or press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
         self._gate._after_new_hello(status.unattended)  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
@@ -531,12 +547,28 @@ class GateSession:
         if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
             return status
         if status.lease_s is None or status.lease_s <= 0:
+            if waivable:
+                return self._waive(status)
             raise Refused(Reason.LEASE_NONE, words.GIVE_LEASE)
         if self.call.lease_left_s is None:
             self.call.lease_left_s = status.lease_s  # the lease when the call started (transcript)
         if status.lease_s < required:
+            if waivable:
+                return self._waive(status)
             raise Refused(Reason.LEASE_SHORT, f"lease {status.lease_s:.1f} s < required {required:.1f} s")
         return status
+
+    def _waive(self, status: GuardStatus) -> GuardStatus:
+        """A guard-free read goes on: nobody is taken to be a keeper, and the call is marked (no preview, no debugger)."""
+        self.unattended, self.guard_waived = False, True
+        return status
+
+    def _check_local_latches(self) -> None:
+        """The latches this Mac holds itself (memory, the latch files, the group, an open module update), asked with no guard."""
+        latch = self._gate.latch_reason() or module_update_latch(self._gate.directory)
+        if latch is not None:
+            self.latch_seen = latch
+            raise Refused(Reason.LATCH_SET, "this Mac holds a latch; a read without the guard is refused too. A person looks at the console and clears it")
 
     def _check_status(self, status: GuardStatus) -> None:
         """Latch (guard + both records), reachability and protocol; Raises Refused."""
@@ -1360,6 +1392,7 @@ class Gate:
             with anyio.fail_after(session.budget.deadline_s) as scope:
                 session._scope = scope
                 if checks:
+                    session.guard_free = spec.guard_free is not None and spec.guard_free(args)
                     await session.recheck()
                     if session.unattended:
                         self._check_tool(session, args)  # zero packets; recipe steps and group members come through here too

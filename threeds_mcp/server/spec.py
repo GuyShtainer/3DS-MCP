@@ -56,6 +56,9 @@ class ToolSpec:
     # R2-N10: a CONSOLE-kind tool that takes no ``console`` names its slot here. ``resolver(slots)`` gets the dispatcher's slots by id and
     # returns the ids it means (the recipe run's pinned console, a group's members); none found is REFUSED ``CONSOLE_REQUIRED``.
     resolver: Callable[[Mapping[str, Any]], Sequence[str]] | None = None
+    # CONSOLE only: ``guard_free(args)`` says this call only reads the card over FTP and needs no guard (FULL-FTP-PLAN 4.7). The
+    # gate then goes on when the guard does not answer, does not admit this server or gives no lease; every latch still refuses.
+    guard_free: Callable[[Mapping[str, Any]], bool] | None = None
 
     def __post_init__(self) -> None:
         if not self.name.startswith("n3ds_"):

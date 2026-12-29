@@ -66,7 +66,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
     default=("unattended_switch", "stopwatch", "swipe", "circle", "cstick", "template_save", "wait_for", "ir_health", "clock_refresh",
              "processes", "launch", "kill", "read", "put", "rm", "ls", "cia_inspect", "save_copy", "manifest_accept",
              "install_cia", "close", "return_to", "screen", "stream_start", "stream_stop", "watch", "mkdir", "rename", "hash",
-             "crash_list", "crash_get", "tree_put", "job_status", "job_cancel", "title_list", "title_install", "title_delete",
+             "crash_list", "crash_get", "tree_put", "tree_get", "job_status", "job_cancel", "title_list", "title_install", "title_delete",
              "3dsx_run", "run_diff",
              "sheet",  # AT6
              "find",  # HF-L2
