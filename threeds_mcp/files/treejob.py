@@ -319,7 +319,7 @@ class Preflight:
     free: int = 0
 
 
-def preflight(plan: TreePlan, sd_folder: str, ops: TreeOps, wall: Wall, grants: Sequence[str]) -> Preflight:
+def preflight(plan: TreePlan, sd_folder: str, ops: TreeOps, wall: Wall, grants: Sequence[str], replace: str = "yes") -> Preflight:
     """Steps 1 of PLAN 6.6 that need the console: the target folder's wall (a refusal names the folder to ask about), every name
     through the wall, STATUS, ``FS_STAT`` of every file (what is already there), and ``FS_FREE``. Read-only."""
     result = Preflight()
@@ -369,8 +369,9 @@ class TreeJob:
     def __init__(self, job_id: str, plan: TreePlan, sd_folder: str, ops: TreeOps, *, wall: Wall, grants: Sequence[str],
                  clock: Any = SYSTEM_CLOCK, on_unknown: Callable[[str], None] | None = None, report_dir: Path | None = None,
                  pause_s: float = PAUSE_S, poll_s: float = POLL_S, latched: Callable[[], str | None] | None = None,
-                 on_end: Callable[[], None] | None = None) -> None:
+                 on_end: Callable[[], None] | None = None, replace: str = "yes") -> None:
         self.job_id, self.plan, self.sd_folder, self.ops = job_id, plan, sd_folder, ops
+        self.replace = replace  # accepted and not yet used: the job replaces as before (FULL-FTP lane A, B3)
         self.wall, self.grants, self.clock, self.on_unknown = wall, list(grants), clock, on_unknown
         self.report_dir, self.pause_s, self.poll_s = report_dir, pause_s, poll_s
         self.on_end = on_end  # called once when the job thread ends, whatever happened (the bulk lock is given back there)

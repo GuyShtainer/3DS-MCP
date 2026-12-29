@@ -173,7 +173,7 @@ class FtpConn:
         host: str,
         port: int = FTPD_PORT,
         *,
-        total_s: float = DEFAULT_TOTAL_S,
+        total_s: float | None = DEFAULT_TOTAL_S,
         login: tuple[str, str] | None | str = "config",
         console_id: str | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -181,8 +181,10 @@ class FtpConn:
         """Look at the port, log in and prepare the session (``FEAT``, ``TYPE I``, ``OPTS MLST``).
 
         ``login="config"`` reads ``[ftp]`` of ``console.toml`` (or the two environment variables); a tuple is used as given;
-        None logs in anonymously.
+        None logs in anonymously. ``total_s=None``: no total limit, only silence is a fault.
         """
+        if total_s is None:
+            raise NotImplementedError("a connection without a total limit: FULL-FTP lane A")
         deadline = clock() + total_s
         if login == "config":
             try:
@@ -385,8 +387,10 @@ class FtpConn:
             return Done(int(parts[1]))
         return self._die(Fault("error", "ftpd answered SIZE with something not understood"))
 
-    def list(self, path: str) -> Result[Listing]:
-        """``MLSD``: names, types and sizes; the folder's own ``cdir`` line is skipped; at most ``MAX_ENTRIES`` entries."""
+    def list(self, path: str, *, limit: int | None = MAX_ENTRIES) -> Result[Listing]:
+        """``MLSD``: names, types and sizes; the folder's own ``cdir`` line is skipped; at most ``limit`` entries (None: all)."""
+        if limit != MAX_ENTRIES:
+            raise NotImplementedError("another limit than MAX_ENTRIES: FULL-FTP lane A")
         opened = self._transfer("MLSD", path)
         if isinstance(opened, Fault):
             return opened
@@ -448,6 +452,10 @@ class FtpConn:
             return self._die(Fault("short", f"ftpd sent {len(body)} of {announced.value} bytes", size=len(body)))
         return self._finish_transfer(data, "RETR", bytes(body))
 
+    def fetch(self, path: str, sink: Callable[[bytes], None], *, start: int = 0, stop: Callable[[], bool]) -> Result[int]:
+        """``RETR`` from ``start`` into ``sink``, piece by piece; ``stop`` is asked between pieces. The value is the bytes received."""
+        raise NotImplementedError("FULL-FTP lane A")
+
     # --- writing -----------------------------------------------------------------------------------------------------
     def store(self, path: str, data: bytes) -> Result[None]:
         """``STOR`` ``data`` to ``path``. ftpd empties the target when it opens it. ``Done`` means only that ftpd said 226."""
@@ -465,6 +473,10 @@ class FtpConn:
         except (OSError, EOFError) as exc:
             return self._failure("STOR", exc)
         return self._finish_transfer(sock, "STOR", None)
+
+    def store_from(self, path: str, source: Callable[[int], bytes], *, stop: Callable[[], bool]) -> Result[int]:
+        """``STOR`` what ``source(size)`` gives until it gives nothing; ``stop`` is asked between pieces. The value is the bytes sent."""
+        raise NotImplementedError("FULL-FTP lane A")
 
     # --- changing ----------------------------------------------------------------------------------------------------
     def mkdir(self, path: str) -> Result[None]:
