@@ -5,6 +5,7 @@
 Not collected by name, because it needs the emulator's clone, the test app and the saved state "booted" (git-ignored,
 in the main checkout). It starts one headless copy through the desk, opens no window, and leaves the pictures and
 ``results.json`` in ``rosalina-mcp/out/emu/runs/t15/`` of the main checkout. Nothing here is a hardware result.
+A run that the desk's memory rule ended, or that lacked the memory to start, is skipped as "not run".
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ import sys
 import time
 import zlib
 from pathlib import Path
+
+import pytest
 
 from threeds_mcp.ir import neutral_packet
 from threeds_mcp.script import Step
@@ -47,6 +50,14 @@ def say(*command: str, ok: bool = True) -> dict:
 def free_now() -> int:
     text = subprocess.run(["/usr/bin/memory_pressure", "-Q"], capture_output=True, text=True, check=True).stdout
     return desk.free_bytes(text)[0]
+
+
+def not_run_if_memory(run_dir: Path) -> None:
+    """Skip when the desk's memory rule ended the emulator: whatever else failed then says nothing."""
+    log = run_dir / "desk.log"
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if log.is_file() else []:
+        if line.split(" ", 1)[-1].startswith("ended bridge-") and desk.MEMORY_RULE in line:
+            pytest.skip(f"not run: {line}")
 
 
 # -- reading the app's own text off a picture ------------------------------------------
@@ -210,11 +221,15 @@ def test_t1_5_the_whole_chain(tmp_path, monkeypatch):
 
     # The memory rule of section 2, looked at before anything starts (the desk applies it again itself).
     free_before = free_now()
-    assert desk.memory_shortfall(1, free_before) == 0, f"only {free_before / desk.BYTES_PER_GB:.1f} GB free"
+    if desk.memory_shortfall(1, free_before):
+        pytest.skip(f"not run: only {free_before / desk.BYTES_PER_GB:.1f} GB free")
     note(free_gb_before=round(free_before / desk.BYTES_PER_GB, 2))
 
     began = time.monotonic()
-    started = say("start")
+    started = say("start", ok=False)
+    if "not enough free memory" in started.get("error", ""):
+        pytest.skip(f"not run: {started['error']}")
+    assert started["ok"], started
     ready = time.monotonic()
     run_dir = Path(started["run_dir"])
     try:
@@ -266,12 +281,17 @@ def test_t1_5_the_whole_chain(tmp_path, monkeypatch):
         note(free_gb_during=round(free_during / desk.BYTES_PER_GB, 2),
              drop_gb=round((free_before - free_during) / desk.BYTES_PER_GB, 2),
              load_during=round(os.getloadavg()[0], 1), desk_notes=say("status")["notes"])  # fmt: skip
+    except Exception:
+        not_run_if_memory(run_dir)
+        raise
     finally:
         say("stop", ok=False)
         for name in ("record.jsonl", "bridge-e1.log", "desk.log", "server.log", "fake-e1.log", "feed-e1.log"):
             if (run_dir / name).is_file():
                 shutil.copy2(run_dir / name, OUT / name)
 
+    not_run_if_memory(run_dir)  # the desk's own word comes first: a copy it ended explains what follows
+    assert results["desk_notes"] == [], results["desk_notes"]
     closing = [line for line in (run_dir / "bridge-e1.log").read_text(encoding="utf-8").splitlines()
                if line.startswith('{"ticks"')]  # fmt: skip
     assert closing, "the bridge printed no closing numbers"
@@ -282,4 +302,3 @@ def test_t1_5_the_whole_chain(tmp_path, monkeypatch):
               "speed": "Go" if fps >= 59 else "Rethink" if fps >= 50 else "Stop",
               "delay": "Go" if delay <= 70 else "Rethink" if delay <= 150 else "Stop"})  # fmt: skip
     assert "Stop" not in results["g1a"].values(), results["g1a"]
-    assert results["desk_notes"] == [], results["desk_notes"]
