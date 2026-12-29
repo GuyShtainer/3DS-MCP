@@ -495,7 +495,7 @@ class Proofs:
                     raise _Failed(NOTHING)
                 _keep(ROWS["restart"], None)
             start = self.parts.clock()
-            outcome = freeze._restart(console, force=True, status=before)  # noqa: SLF001 - no rules allow it before this test
+            outcome = freeze.restart_for_proof(console, title_ids=listed, status=before)  # no rules allow it before this test
             after = console.look() if outcome.kind == "restarted" else None
             took = self.parts.clock() - start
         finally:

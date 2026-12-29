@@ -1,6 +1,7 @@
 """What may be done with a stuck console, and one restart done right (UNATTENDED-PLAN revision 4, 4.1 and 4.2).
 
-``read_records`` reads the console's folder, ``decide`` is pure and names one step, ``restart_console`` carries the steps out.
+``read_records`` reads the console's folder, ``decide`` names one step (it writes nothing; of the outside it reads only the
+guard app's switches, before a forced restart), ``restart_console`` carries the steps out.
 Nothing here clears a latch or writes a park: a park's reason (``park.HAND_STEPS``) is returned to the caller.
 
 The restart note (``restart-note.json``) says a restart was sent and the console has not been seen since. A console that waits
@@ -10,12 +11,13 @@ for the A press starts no link and so looks as silent as a dead one; the note te
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -29,6 +31,7 @@ from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, 
 from threeds_mcp.server.linkrun import default_link_factory
 from threeds_mcp.server.results import Reason
 from threeds_mcp.unattended import policy as unattended_policy
+from threeds_mcp.unattended import positions as switches
 
 NOTE_FILE = "restart-note.json"
 PAUSED_AFTER_S = 180.0  # a restart this long ago with no answer: the console waits for A (its boot marker lives up to 120 s)
@@ -145,7 +148,8 @@ def read_records(directory: Path, console_id: str, *, needed: bool, now: float) 
 
 
 def decide(facts: Facts, policy: unattended_policy.Policy | None, console_id: str, now: float) -> Step:
-    """The one next step; the first rule that fits wins. ``policy`` None (none that holds) allows no forced restart."""
+    """The one next step; the first rule that fits wins. ``policy`` None (none that holds) allows no forced restart, and
+    neither does the guard app's switch for restarting with an app open when it is not On."""
     if not facts.needed:
         return Step("none")
     if facts.stopped:
@@ -186,7 +190,16 @@ def _may_force(policy: unattended_policy.Policy | None, console_id: str, title: 
     if policy is None or title is None:
         return False
     listed = any(f"{title:016X}" in app.title_ids for app in policy.titles.values())
-    return listed and unattended_policy.allows(policy, console_id, "reboot_open_app")
+    return listed and unattended_policy.allows(policy, console_id, "reboot_open_app") and _restart_open_on(policy, console_id)
+
+
+def _restart_open_on(policy: unattended_policy.Policy, console_id: str) -> bool:
+    """The guard app's switch for restarting with an app open. No file: as before there were switches, unless the rules
+    give full control. A broken file: no."""
+    positions = switches.load()
+    if positions.state == switches.MISSING:
+        return not policy.full_control
+    return switches.level(positions, policy, console_id, "restart_open", True) == switches.ON
 
 
 # ------------------------------------------------------------------------------------------------------ carrying out
@@ -228,9 +241,10 @@ class Parts:
         target = self._target()
         return target is not None and radiorecord.connect_only(target.host, target.port, link.CONNECT_TIMEOUT_S)
 
-    def _real_reboot(self, force: bool, boot_count: int) -> link.Settled:
+    def _real_reboot(self, force: bool, boot_count: int, *, proof_titles: frozenset[str] | None = None) -> link.Settled:
         """STATUS and REBOOT on one login: a console that started again since the look is left alone. A forced restart also
-        asks again, of that STATUS and the policy as it is now, for everything it was allowed for."""
+        asks again, of that STATUS and the policy as it is now, for everything it was allowed for. ``proof_titles`` is
+        set by ``restart_for_proof`` alone: the open app must then be one of them, in place of what the rules allow."""
         if (target := self._target()) is None:
             return link.Settled(link.ResultKind.REFUSED, "not_paired", "no link key is stored")
         with default_link_factory(target) as lk:
@@ -240,9 +254,14 @@ class Parts:
             status: frames.Status = settled.value  # type: ignore[assignment]
             if status.boot_count != boot_count or status.uptime_s < MIN_UPTIME_S:
                 return link._refused(_CHANGED, "another start of the console than the one looked at")  # noqa: SLF001
-            if force and not (_may_force(_policy_or_none(self), self.console_id, status.running_title) and status.debugger_arm == 0):
+            if force and not (self._may_still_force(status.running_title, proof_titles) and status.debugger_arm == 0):
                 return link._refused(_CHANGED, "what allowed a forced restart no longer holds")  # noqa: SLF001
             return lk.reboot(force)
+
+    def _may_still_force(self, title: int | None, proof_titles: frozenset[str] | None) -> bool:
+        if proof_titles is None:
+            return _may_force(_policy_or_none(self), self.console_id, title)
+        return title is not None and f"{title:016X}" in proof_titles
 
 
 @dataclass(frozen=True)
@@ -279,6 +298,15 @@ def _restart(parts: Parts, *, force: bool, status: frames.Status) -> Outcome:
     if settled.code == _CHANGED:
         return Outcome("changed", boot_before=before)
     return Outcome("failed", detail=settled.code, boot_before=before)
+
+
+def restart_for_proof(parts: Parts, *, title_ids: Collection[str], status: frames.Status) -> Outcome:
+    """The forced restart of the guard app's own test "restart with testapp open": the one forced restart no rules can
+    allow yet, because they need that test passed first. Only ``guardapp.proofs`` calls this, after Guy's click; no
+    policy, server or switches file leads here. At the last look, on the login that sends it, the open app must be one
+    of ``title_ids``, the debugger off, the boot count the one of ``status`` and the console long enough up."""
+    reboot = functools.partial(parts._real_reboot, proof_titles=frozenset(title_ids))  # noqa: SLF001
+    return _restart(replace(parts, reboot=reboot), force=True, status=status)
 
 
 def restart_console(parts: Parts, *, needed: bool) -> Outcome:

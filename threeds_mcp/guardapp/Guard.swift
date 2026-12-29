@@ -46,6 +46,7 @@ struct WireCard: Decodable {
 }
 
 private struct WireState: Decodable {
+    let page: WirePage?
     let headline: String
     let tone: String?
     let note: String?
@@ -74,6 +75,7 @@ struct Face {
     var result: (text: String, ok: Bool)?
     var refusal = ""
     var sending: (card: Int, button: String)?
+    var page: WirePage?
 }
 
 // MARK: the state between the host and the board
@@ -90,6 +92,9 @@ private final class Desk {
     private var said = Face()
     private var over = Over.none
     private var refusal = ""
+    private var pageRefusal: (words: String, since: TimeInterval) = ("", 0)
+    private var askIDs: Set<String> = []
+    var asks: (() -> Void)?  // a question that was not there before
     private var lostCards = 0  // the app's own cards have numbers below 0
     private(set) var leftSince: TimeInterval = 0  // when `left_s` of the card was told
     var send: (([String: Any]) -> Void)?
@@ -99,6 +104,7 @@ private final class Desk {
 
     var face: Face {
         var face = said
+        if !pageRefusal.words.isEmpty { face.page?.note = pageRefusal.words }
         face.refusal = refusal
         switch over {
         case .none:
@@ -118,6 +124,8 @@ private final class Desk {
         said = Face()
         over = .none
         refusal = ""
+        pageRefusal = ("", 0)
+        askIDs = []
         changed?()
     }
 
@@ -129,9 +137,13 @@ private final class Desk {
         case "state":
             guard let state = try? decoder.decode(WireState.self, from: line) else { return nil }
             said = Face(headline: state.headline, tone: state.tone ?? "calm", note: state.note ?? "",
-                        more: state.more ?? 0, card: state.card)
+                        more: state.more ?? 0, card: state.card, page: state.page)
             leftSince = now()
+            let ids = Set(state.page?.askIDs ?? [])
+            let new = !ids.subtracting(askIDs).isEmpty
+            askIDs = ids
             changed?()
+            if new { asks?() }
             if let card = state.card, card.ring == true { waits?(card) }
         case "result":
             guard let result = try? decoder.decode(WireResult.self, from: line) else { return nil }
@@ -147,6 +159,7 @@ private final class Desk {
     }
 
     private func answered(_ result: WireResult) {
+        if result.card == pageID { return }  // the page shows its own note
         if case let .sending(_, id, button, _) = over, result.card != id || result.button != button { return }
         over = .result(result.text, ok: result.ok, since: now())
         changed?()
@@ -156,6 +169,19 @@ private final class Desk {
         refusal = ""
         over = .sending(card: face.card, id: card, button: button, since: now())
         send?(button == "stop" ? ["t": "stop"] : ["t": "click", "card": card, "button": button])
+        changed?()
+    }
+
+    /// A click on the switches page: no "Sending..." card; the host's note says what came of it.
+    func pageClick(_ button: String) {
+        pageRefusal = ("", 0)
+        send?(["t": "click", "card": pageID, "button": button])
+        changed?()
+    }
+
+    func pageRefused(_ verdict: Verdict) {
+        // a page button never turns blue, so the card's words would not fit
+        pageRefusal = (verdict == .tooEarly ? "Not counted. Wait a second, then click again." : verdict.words, now())
         changed?()
     }
 
@@ -183,6 +209,10 @@ private final class Desk {
     }
 
     func tick() {
+        if !pageRefusal.words.isEmpty && now() - pageRefusal.since >= resultShown {
+            pageRefusal = ("", 0)
+            changed?()
+        }
         switch over {
         case let .sending(_, _, button, since) where now() - since >= (button == "take_over" ? takeOverLimit : answerLimit):
             over = .result("NOT COUNTED. The guard did not answer.", ok: false, since: now())
@@ -234,6 +264,10 @@ private final class Board: NSView {
     private var shookAt: TimeInterval = -10
     private var shownRefusal = ""
     var maxText: CGFloat = 520  // of the card's words before they scroll
+    var maxHeight: CGFloat = 100_000  // of the whole board; the switches page scrolls to stay within it
+    private lazy var page = PagePane(ledger: ledger)
+    var pageClicked: ((String) -> Void)?
+    var pageRefused: ((Verdict) -> Void)?
     var clicked: ((Int, String) -> Void)?
     var refused: ((Verdict) -> Void)?
     var entered: (() -> Void)?
@@ -244,6 +278,8 @@ private final class Board: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 200))
         stopButton.onPress = { [weak self] in self?.clicked?(0, "stop") }
         addSubview(stopButton)
+        page.list.clicked = { [weak self] id in self?.pageClicked?(id) }
+        page.list.refused = { [weak self] verdict in self?.pageRefused?(verdict) }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self))
     }
@@ -254,8 +290,12 @@ private final class Board: NSView {
     override var isFlipped: Bool { true }
     override func mouseEntered(with _: NSEvent) { entered?() }
 
+    /// Questions stand at the top of the switches page.
+    func scrollToAsks() { page.toTop() }
+
     /// The window appeared, came to the front or changed its card: the yes-buttons are grey for a second.
     func arm() {
+        page.list.arm()
         armedAt = now()
         for button in buttons.values {
             button.readyAt = nil
@@ -272,6 +312,7 @@ private final class Board: NSView {
 
     /// Fills the grey buttons, turns them blue, counts the question down and shakes.
     func tick() {
+        page.list.tick()
         if !lastLineSeen, let scroll, let text = scroll.documentView {
             lastLineSeen = scroll.contentView.bounds.maxY >= text.frame.height - 2
         }
@@ -291,6 +332,14 @@ private final class Board: NSView {
     }
 
 #if GUARD_TEST
+    /// A press by hand on a button of the switches page; false while it is grey or not there.
+    func pressPageByHand(_ id: String) -> Bool {
+        guard let button = page.list.button(id), !button.isYes || button.readyAt.map({ $0 < now() }) ?? false
+        else { return false }
+        press(button)
+        return true
+    }
+
     /// The height each button of the card is at.
     var rows: [String: Double] {
         Dictionary(uniqueKeysWithValues: buttons.values.map { ($0.id, Double($0.frame.minY)) })
@@ -303,6 +352,10 @@ private final class Board: NSView {
     /// A press by hand on a button of the board as it is now, made here and never posted.
     func pressByHand(_ card: Int, _ id: String) {
         guard let button = buttons["\(card)/\(id)"] else { return }
+        press(button)
+    }
+
+    private func press(_ button: ClickView) {
         button.seenForTest = true
         let middle = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
         for down in [true, false] {
@@ -313,6 +366,7 @@ private final class Board: NSView {
 
     /// As a picture shows it: blue, or grey with the bar half full.
     func pictureReady(_ ready: Bool) {
+        page.list.pictureReady(ready)
         for button in buttons.values where button.isYes {
             button.readyAt = ready && lastLineSeen ? 0 : nil
             button.progress = 0.55
@@ -402,6 +456,7 @@ private final class Board: NSView {
         } else if let card = face.card {
             y = layoutCard(card, at: y, margin: margin, inner: inner) + 12
         }
+        y = layoutPage(at: y, margin: margin, inner: inner)
 
         stopButton.label = face.sending?.button == "stop" ? "Sending..." : "Stop"
         stopButton.muted = face.sending?.button == "stop"
@@ -411,6 +466,26 @@ private final class Board: NSView {
             setFrameSize(NSSize(width: width, height: height))
             resized?(height)
         }
+    }
+
+    /// The switches: as high as they are, or as the screen leaves room for, then they scroll. Under them one line for
+    /// what a click did, always as high, so that nothing moves when it comes.
+    private func layoutPage(at top: CGFloat, margin: CGFloat, inner: CGFloat) -> CGFloat {
+        guard let shown = face.page else {
+            page.removeFromSuperview()
+            return top
+        }
+        let noteHeight: CGFloat = 40
+        let below = 8 + noteHeight + 4 + 48 + margin  // the note, then Stop
+        let content = page.show(shown, width: inner)
+        let height = min(content, max(180, maxHeight - top - below))
+        if page.superview == nil { addSubview(page) }
+        page.place(NSRect(x: margin, y: top, width: inner, height: height))
+        let note = label(shown.note ?? "", 14, .semibold)
+        note.alignment = .center
+        note.maximumNumberOfLines = 2
+        _ = place(note, x: margin, y: top + height + 8, width: inner, height: noteHeight)
+        return top + height + 8 + noteHeight
     }
 
     /// The card's words (scrolling when too long for the screen), the countdown, "not counted" and the buttons.
@@ -443,7 +518,9 @@ private final class Board: NSView {
         }
         used = max(0, used - 10)
         words.frame = NSRect(x: 0, y: 0, width: room - 16, height: used)
-        if used > maxText {
+        // with the switches under the card, long words scroll sooner
+        let textRoom = face.page == nil ? maxText : min(maxText, max(120, maxHeight - 620))
+        if used > textRoom {
             let view = NSScrollView()
             view.drawsBackground = false
             view.hasVerticalScroller = true
@@ -451,7 +528,7 @@ private final class Board: NSView {
             view.documentView = words
             if scroll == nil { lastLineSeen = false }
             scroll = view
-            y = place(view, x: x, y: y, width: room, height: maxText, onCard: true)
+            y = place(view, x: x, y: y, width: room, height: textRoom, onCard: true)
             let more = label("Scroll to the last line. Yes stays grey until then.", 13, .regular, .secondaryLabelColor)
             y = place(more, x: x, y: y + 4, width: room, onCard: true)
         } else if used > 0 {
@@ -716,6 +793,9 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         desk.send = { [weak self] message in self?.host?.send(message) }
         desk.changed = { [weak self] in self?.draw() }
         desk.waits = { [weak self] card in self?.ring(card) }
+        desk.asks = { [weak self] in self?.ringForAsk() }
+        board.pageClicked = { [weak self] button in self?.clicked(pageID, button) }
+        board.pageRefused = { [weak self] verdict in self?.desk.pageRefused(verdict) }
         desk.stays = { [weak self] in self?.stay() }
         board.clicked = { [weak self] card, button in self?.clicked(card, button) }
         board.refused = { [weak self] verdict in self?.desk.refused(verdict) }
@@ -745,7 +825,9 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             center.requestAuthorization(options: [.alert]) { @Sendable _, _ in }  // nothing depends on it
         }
         self.panel = panel
-        board.maxText = max(200, (NSScreen.main?.visibleFrame.height ?? 800) - 430)
+        let screenHeight = NSScreen.main?.visibleFrame.height ?? 800
+        board.maxText = max(200, screenHeight - 430)
+        board.maxHeight = screenHeight - 32  // the title bar
         board.resized = { [weak self] height in self?.fit(height) }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(woke), name: NSWorkspace.screensDidWakeNotification, object: nil)
@@ -797,7 +879,9 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func draw() {
         let face = desk.face
         board.apply(face, leftSince: desk.leftSince)
-        if face.card?.ring != true && face.sending == nil && face.result == nil { rest() }
+        if face.card?.ring != true && face.page?.askIDs.isEmpty != false && face.sending == nil && face.result == nil {
+            rest()
+        }
 #if GUARD_TEST
         said(face)
 #endif
@@ -819,6 +903,15 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func ring(_ card: WireCard) {
         guard visible, card.id != rungCard else { return }
         rungCard = card.id
+        callOwner()
+    }
+
+    private func ringForAsk() {
+        board.scrollToAsks()
+        if visible { callOwner() }
+    }
+
+    private func callOwner() {
         ringingSince = now()
         panel?.level = .floating
         show()
@@ -895,6 +988,8 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if button == "restart" {
             desk.reset()
             startHost()
+        } else if host != nil && card == pageID {
+            desk.pageClick(button)
         } else if host != nil {
             desk.click(card: card, button: button)
         } else if button == "stop" {  // no host: Stop still sends neutral
@@ -977,6 +1072,8 @@ private final class Guard: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   card.buttons?.contains(where: { "early:" + $0.id == next }) == true {
             steps.removeFirst()
             board.pressByHand(card.id, String(next.dropFirst(6)))
+        } else if next.hasPrefix("page:") {
+            if board.pressPageByHand(String(next.dropFirst(5))) { steps.removeFirst() }
         } else if next == "answered" {
             if face.sending == nil && face.result != nil { steps.removeFirst() }
         } else if next.hasPrefix("blue:"), let card = face.card,
@@ -1121,6 +1218,7 @@ private func picture(_ file: URL, _ png: URL, dark: Bool) -> Int32 {
             ready = false
         } else if what == "low_screen" {
             board.maxText = 200  // the words scroll, as a long question does on a small screen
+            board.maxHeight = 775  // the switches too: a 1440 x 900 screen less the bars
         } else if what == "grey" {
             ready = false
         } else if what == "lost" || what == "lost_failed" {

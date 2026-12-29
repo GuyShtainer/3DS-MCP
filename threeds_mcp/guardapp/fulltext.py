@@ -17,6 +17,8 @@ NOT_SAVING_NO_COPY = "Off: chats cannot change the save files. They can still pr
 TEST_NAMES = {"STOP-FRONT": "an app is in front", "STOP-KILL": "the keeper was stopped on purpose",
               "STOP-WIFI": "Wi-Fi off for 20 seconds", "SN-B9": "restart with testapp open"}  # fmt: skip
 TEST_APP = "testapp"
+SWITCHES_DECIDE = ("These rules are the widest limit: the switches in this app decide what a chat may really do, and some "
+                   "start at Ask me or Off.")
 
 
 def _and(names: list[str]) -> str:
@@ -66,6 +68,6 @@ def on_lines(checked: sign.Checked, full: sign.Checked, *, today: date) -> tuple
     never = sorted({combo for title in policy.titles.values() for combo in title.never_keys})
     consoles = ", ".join(f"{pages.name_of(ident)} ({ident})" for ident in policy.proofs.consoles)
     tests = [f"Test passed {row.passed_on:%d %b}: {TEST_NAMES.get(name, name)}." for name, row in sorted(policy.proofs.rows.items())]
-    return (*said, *_given_up(policy), *_saves(policy), f"Consoles: {consoles}. Any other console keeps the plain rules.",
+    return (*said, SWITCHES_DECIDE, *_given_up(policy), *_saves(policy), f"Consoles: {consoles}. Any other console keeps the plain rules.",
             f"Runs until the end of {policy.expires:%d %b %Y}.", f"Apps: {_and(list(policy.titles))}.",
             f"Never sent: {', '.join(never) or 'nothing'}.", *tests, "", *full.lines)  # fmt: skip
