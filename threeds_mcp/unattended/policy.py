@@ -449,7 +449,8 @@ def warns(policy: Policy, today: date) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------------------ network
-_ROUTE, _ARP = "/sbin/route", "/usr/sbin/arp"
+_ROUTE, _ARP, _SCUTIL = "/sbin/route", "/usr/sbin/arp", "/usr/sbin/scutil"
+_SERVICE_KEY = re.compile(r"State:/Network/Service/[0-9A-Fa-f-]{36}/IPv4")
 _NO_ROUTER = "cannot read the home router; is a VPN on?"
 _MAC_PART = re.compile(r"[0-9A-Fa-f]{1,2}")
 _INTERFACE = re.compile(r"[a-z][a-z0-9]{0,15}")  # also keeps a parsed word from being read as an option
@@ -481,9 +482,10 @@ def check_gateway(policy: Policy, mac: str) -> None:
         raise PolicyError("not_home_network", "network.gateway_hash: this is not the recorded home router")
 
 
-def _output(run: Callable[..., subprocess.CompletedProcess], command: list[str]) -> str:
+def _output(run: Callable[..., subprocess.CompletedProcess], command: list[str], words: str | None = None) -> str:
+    given = {"stdin": subprocess.DEVNULL} if words is None else {"input": words}
     try:
-        done = run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+        done = run(command, **given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
                    encoding="ascii", errors="replace")
     except (OSError, subprocess.TimeoutExpired):
         raise PolicyError("gateway_unreadable", _NO_ROUTER) from None
@@ -499,9 +501,8 @@ def _found(pattern: str, text: str) -> str:
     return match.group(1)
 
 
-def read_gateway_mac(console_host: str, *, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
-    """The hardware address of the router on the interface that reaches the console, so a VPN that takes the default
-    route does not hide it. The address is returned for hashing only: never print, log or store it."""
+def _router(console_host: str, run: Callable[..., subprocess.CompletedProcess]) -> tuple[str, str]:
+    """The interface that reaches the console and the router's IPv4 address on it."""
     check_console_host(console_host)
     interface = _found(r"^\s*interface:\s*(\S+)\s*$", _output(run, [_ROUTE, "-n", "get", console_host]))
     if _INTERFACE.fullmatch(interface) is None:
@@ -511,7 +512,26 @@ def read_gateway_mac(console_host: str, *, run: Callable[..., subprocess.Complet
         ipaddress.IPv4Address(gateway)
     except ValueError:
         raise PolicyError("gateway_unreadable", _NO_ROUTER) from None
+    return interface, gateway
+
+
+def read_gateway_mac(console_host: str, *, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
+    """The hardware address of the router on the interface that reaches the console, so a VPN that takes the default
+    route does not hide it. The address is returned for hashing only: never print, log or store it."""
+    _interface, gateway = _router(console_host, run)
     return _found(r" at ((?:[0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2}) ", _output(run, [_ARP, "-n", gateway]))
+
+
+def read_gateway_record(console_host: str, *, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
+    """As ``read_gateway_mac``, from macOS's own record of the network: ``arp`` answers "no entry" to a program that a Mac
+    app started (measured 2026-12-29, macOS 27.3). Only a record of the same interface and router address counts."""
+    interface, gateway = _router(console_host, run)
+    for key in _SERVICE_KEY.findall(_output(run, [_SCUTIL], "list State:/Network/Service/.*/IPv4\nquit\n")):
+        shown = _output(run, [_SCUTIL], f"show {key}\nquit\n")
+        fields = dict(re.findall(r"^\s*(\w+) : (\S+)\s*$", shown, re.MULTILINE))
+        if fields.get("InterfaceName") == interface and fields.get("ARPResolvedIPAddress") == gateway:
+            return _found(r"^((?:[0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2})$", fields.get("ARPResolvedHardwareAddress", ""))
+    raise PolicyError("gateway_unreadable", _NO_ROUTER)
 
 
 def record_gateway(text: str, mac: str, salt_hex: str) -> str:

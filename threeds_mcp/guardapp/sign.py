@@ -200,7 +200,7 @@ def _card_lines(found: policycmd.Review) -> tuple[str, ...]:
     return (*found.lines, "", "The whole file:", *found.data.decode("utf-8").split("\n"), f"SHA-256: {found.digest}")
 
 
-def check(path: Path, *, today: date | None = None, reader: Callable[[str], str] = pol.read_gateway_mac,
+def check(path: Path, *, today: date | None = None, reader: Callable[[str], str] = pol.read_gateway_record,
           registry: ManifestRegistry | None = None, git: Callable | None = None) -> Checked:
     """Judge the draft at ``path``. ``ok`` only when the card may have a Sign button."""
     today = today or date.today()
