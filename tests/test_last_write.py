@@ -213,6 +213,7 @@ TABLE = {
     ("files/ftpchange.py", "ftp_rename", "effect"): UNKNOWN,
     ("files/ftpchange.py", "ftp_rm", "effect"): UNKNOWN,
     ("files/ftpchange.py", "ftp_rm_tree", "effect"): UNKNOWN,
+    ("files/ftpjob.py", "_JobPut.__init__", "PutEnv"): UNKNOWN,  # drops the mark: the job itself notes it unknown first
     ("files/ftpput.py", "_Put.step4_move_old", "effect"): UNKNOWN,
     ("files/ftpput.py", "_Put.step5_move_new", "effect"): UNKNOWN,
     ("files/ftpput.py", "_Put.step7_delete_old", "effect"): UNKNOWN,
