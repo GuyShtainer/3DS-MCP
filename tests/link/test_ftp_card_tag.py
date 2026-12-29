@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,7 @@ from threeds_mcp.files import cardtag, ftpls
 from threeds_mcp.files.ftpconn import Done, FtpConn
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
+from threeds_mcp.link import client
 from threeds_mcp.link.client import ResultKind
 
 pytestmark = pytest.mark.anyio
@@ -106,6 +108,32 @@ def test_t14_the_tag_is_written_over_the_link_once_and_only_with_two_consoles(tm
     writer(ops, 5.0)
     writer(ops, 5.0)
     assert ops.written == [(TAG, cardtag.stored(tmp_path).encode())] and len(cardtag.stored(tmp_path)) == 32
+
+
+@pytest.mark.parametrize("lost", ["mkdir", "write"])
+async def test_an_unknown_from_the_tag_write_is_passed_on_and_the_write_gets_the_time_left(rigs, tmp_path, lost):
+    clock, budgets = [100.0], []
+
+    class Unsure(Ops):
+        def mkdir(self, path, budget_s):
+            budgets.append(budget_s)
+            clock[0] += 3.0
+            return Settled(ResultKind.UNKNOWN if lost == "mkdir" else ResultKind.OK)
+
+        def write(self, path, data, budget_s):
+            budgets.append(budget_s)
+            return Settled(ResultKind.UNKNOWN)
+
+    writer = cardtag.LinkTagWriter(tmp_path, lambda: 2)
+    answer = writer(Unsure(), 5.0, lambda: clock[0])
+    assert answer is not None and answer.kind is ResultKind.UNKNOWN and not writer.written
+    assert budgets == ([5.0] if lost == "mkdir" else [5.0, 2.0])
+    with ModelFtpd({}) as fake:
+        rig = rigs(fake.port)
+    rig.link_files.tag_writer = lambda ops, budget_s, now: client.Settled(ResultKind.UNKNOWN, "no_reconnect", "none", "no answer")
+    change = rig.link_files.tagged(lambda lk, budget_s: client.Settled(ResultKind.OK, "ok", "console_reply"))
+    settled = change(SimpleNamespace(clock=SimpleNamespace(now=lambda: 0.0)), 5.0)
+    assert settled.kind is ResultKind.UNKNOWN and "tag write could not be proven" in settled.message
 
 
 @pytest.mark.parametrize("typed,card,code", [("1", None, 0), ("7", None, 1), ("1", b"bbbb", 1)])

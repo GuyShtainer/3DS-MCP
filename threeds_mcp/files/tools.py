@@ -274,7 +274,7 @@ class LinkFiles:
         # The Mac's first wall (PLAN 6.3): the same Policy the stock route uses, built WITHOUT grants (they widen the link wall only).
         self.policy = policy or Policy(lambda: [], lambda: [], lambda: [])
         self.errdisp_size: int | None = None  # the file's length at the last errf check (its mtime is always 0, so growth is the "newer")
-        self.tag_writer: Callable[[FsOps, float], None] | None = None  # ``cardtag.LinkTagWriter``: it rides on a change over the link
+        self.tag_writer: Callable[..., link.Settled | None] | None = None  # ``cardtag.LinkTagWriter``: it rides on a change over the link
 
     @staticmethod
     def path(text: str) -> str:
@@ -369,7 +369,10 @@ class LinkFiles:
             t0 = lk.clock.now()
             settled = call(lk, budget_s)
             if settled.kind is link.ResultKind.OK:
-                self.tag_writer(FsOps(lk), max(budget_s - (lk.clock.now() - t0), 0.0))  # type: ignore[misc]
+                left = max(budget_s - (lk.clock.now() - t0), 0.0)
+                unknown = self.tag_writer(FsOps(lk), left, lk.clock.now)  # type: ignore[misc]
+                if unknown is not None:
+                    return dataclasses.replace(unknown, message=f"the change was made, but the card tag write could not be proven: {unknown.message}")
             return settled
 
         return with_tag

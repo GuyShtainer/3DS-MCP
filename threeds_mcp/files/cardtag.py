@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ from threeds_mcp.files.ftpconn import Absent, Done, Fault
 from threeds_mcp.files.policy import CARD_TAG_NAME
 
 if TYPE_CHECKING:
+    from threeds_mcp.link.client import Settled
     from threeds_mcp.files.ftpconn import FtpConn
     from threeds_mcp.link.fsops import FsOps
 
@@ -95,19 +97,27 @@ def write_by_person(conn: FtpConn, directory: Path, others: Sequence[Path] = ())
 
 class LinkTagWriter:
     """Puts the tag on the card over a link that accepted the console's key, once per server run, and only when two or more
-    consoles are configured (with one, nothing changes). It never changes the answer of the call it rides on."""
+    consoles are configured (with one, nothing changes). It returns the link's answer when that answer is UNKNOWN, so the caller
+    latches, and otherwise never changes the answer of the call it rides on."""
 
     def __init__(self, directory: Path, consoles: Callable[[], int]) -> None:
         self.directory, self._consoles, self.written = directory, consoles, False
 
-    def __call__(self, ops: FsOps, budget_s: float) -> None:
+    def __call__(self, ops: FsOps, budget_s: float, now: Callable[[], float] = time.monotonic) -> Settled | None:
         if self.written or self._consoles() < 2:
-            return
+            return None
         from threeds_mcp.link.client import ResultKind  # noqa: PLC0415 - the link is loaded only when a change goes over it
 
         try:
             text = keep(self.directory)
-            ops.mkdir(TAG_FOLDER, budget_s)  # it is there already on most cards
-            self.written = ops.write(TAG_PATH, text.encode("ascii"), budget_s).kind is ResultKind.OK
+            t0 = now()
+            made = ops.mkdir(TAG_FOLDER, budget_s)  # it is there already on most cards
+            if made.kind is ResultKind.UNKNOWN:
+                return made
+            wrote = ops.write(TAG_PATH, text.encode("ascii"), max(budget_s - (now() - t0), 0.0))
+            if wrote.kind is ResultKind.UNKNOWN:
+                return wrote
+            self.written = wrote.kind is ResultKind.OK
         except Exception as exc:  # noqa: BLE001 - the change before this one is done and keeps its own answer
             LOG.warning("the card tag was not written (%s)", type(exc).__name__)
+        return None
