@@ -20,7 +20,12 @@ Switches (all keyword arguments):
 ``cut_at=(verb, when[, match])`` once: ``when`` is ``"before"`` (control closed, nothing done), ``"after"`` (done, no reply,
                           control closed) or ``"data"`` (a ``STOR``: control closed after ``cut_bytes`` arrived and the file
                           saved short, the rest held until :meth:`release_tail`; a ``RETR`` or ``MLSD``: half the bytes, then an orderly
-                          close and ``226``). ``match`` is a substring or a predicate of the argument
+                          close and ``226``; or ``"drop"`` for a ``RETR``: half the bytes, then the control connection is reset too).
+                          ``match`` is a substring or a predicate of the argument
+``rest``                  how ``REST`` behaves: ``"8cd5e109"`` (default), ``"v321"`` (the default with ``v321``; an offset above
+                          2 GiB says 350 and the ``RETR`` then 450), ``"off"`` (502), ``"350_then_450"``. In every mode any other
+                          command after ``REST`` resets the position
+``swap_on_connect``       ``{n: {path: bytes}}``: those files hold other bytes from the n-th connection on
 ``fail_at=[(verb, code[, match])]`` each answers ``<code> <text>`` once, with no effect
 ``lose_tail``             a ``STOR`` ends with ``226`` but its last 256 KiB (or all of a smaller file) never reaches the file
 ``refuse_reconnect``      the second and every later connection is closed on accept
@@ -29,21 +34,30 @@ Switches (all keyword arguments):
                           can change ``files`` between two steps (a stranger's file appearing); it may be set after construction
 ``v321``                  release 3.2.1: ``MKD`` answers 250, ``SIZE`` has no 504 in text mode
 
+A listing has no limit of names. :class:`FtpdProcess` runs the fake in a process of its own (for a test that measures the client's memory).
+
 Where the fake had to guess (ftpd's source gives only the number): the text of ``DELE`` on a missing name, the exact ``MLST``
-layout, the line numbers in ``550`` answers, and ``RNTO`` onto a non-empty folder. Each is marked ``guess`` below.
+layout, the line numbers in ``550`` answers, ``RNTO`` onto a non-empty folder,
+and a ``REST`` offset past the end of the file (an empty transfer). Each is marked ``guess`` below.
 """
 
 from __future__ import annotations
 
+import hashlib
+import multiprocessing
+import random
 import selectors
 import socket
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from multiprocessing.connection import Connection
 
 BANNER = "220 Hello!"
 TAIL_BYTES = 256 * 1024
+REST_V321_MAX = 2**31 - 1  # v3.2.1 seeks with a signed 32-bit number
+REST_MODES = ("v321", "8cd5e109", "off", "350_then_450")
 PATH_VERBS = frozenset({"MLST", "MLSD", "SIZE", "RETR", "STOR", "MKD", "RMD", "DELE", "RNFR", "RNTO"})
 
 Match = str | Callable[[str], bool] | None
@@ -88,6 +102,8 @@ class _Session:
         self.data: socket.socket | None = None
         self.xfer: _Xfer | None = None
         self.close_after_flush = False
+        self.rest = 0  # the position REST set; only the very next command may use it
+        self.restart = 0  # that position, as the command being run sees it
 
     # --- output -----------------------------------------------------------------------------------------------------
     def reply(self, text: str) -> None:
@@ -124,8 +140,10 @@ class _Session:
         self.close_data()
         self.close_pasv()
         self.xfer = None
+        if xfer.cut:
+            self.drop_ctl()
+            return
         self.reply("226 OK")
-        del xfer
 
     # --- teardown ---------------------------------------------------------------------------------------------------
     def drop_ctl(self, hard: bool = True) -> None:
@@ -285,6 +303,7 @@ class _Session:
         if handler is None:
             self.reply("502 Command not implemented")
             return
+        self.restart, self.rest = self.rest, 0
         with server.lock:
             handler(arg)
 
@@ -318,6 +337,15 @@ class _Session:
 
     def do_site(self, arg: str) -> None:  # fact 2: SITE changes user, password and port; the fake only accepts it
         self.reply("200 OK")
+
+    def do_rest(self, arg: str) -> None:
+        if self.server.rest == "off":
+            self.reply("502 Command not implemented")
+        elif not arg.strip().isdigit():
+            self.reply("504 Invalid argument")
+        else:
+            self.rest = int(arg)
+            self.reply("350 OK")
 
     def do_pasv(self, arg: str) -> None:
         self.close_pasv()
@@ -379,12 +407,18 @@ class _Session:
         if self.pasv is None:
             self.reply("503 Bad sequence of commands")
             return
-        payload = self.server.files[path]
+        mode = self.server.rest
+        if self.restart and (mode == "350_then_450" or (mode == "v321" and self.restart > REST_V321_MAX)):
+            self.reply("450 Failed to seek")
+            return
+        payload = self.server.files[path][self.restart :]
+        dropped = False
         cut = self.server.cut_rule
-        if cut is not None and not cut.used and cut.verb == "RETR" and cut.when == "data" and _matches(cut.match, arg):
+        if cut is not None and not cut.used and cut.verb == "RETR" and cut.when in ("data", "drop") and _matches(cut.match, arg):
             cut.used = True
             payload = payload[: len(payload) // 2]
-        self.xfer = _Xfer("retr", path, payload=payload)
+            dropped = cut.when == "drop"
+        self.xfer = _Xfer("retr", path, payload=payload, cut=dropped)
         self.reply("150 Ready")
         if self.data is not None:
             self.start_xfer()
@@ -493,6 +527,8 @@ class ModelFtpd:
         late_command: tuple | None = None,
         v321: bool = False,
         on_command: Callable[[str, str], None] | None = None,
+        rest: str | None = None,
+        swap_on_connect: dict[int, dict[str, bytes]] | None = None,
     ) -> None:
         self.files: dict[str, bytes] = dict(files or {})
         self.dirs: set[str] = {"/", *(dirs or set())}
@@ -511,6 +547,9 @@ class ModelFtpd:
         self.refuse_reconnect = refuse_reconnect
         self.late_rule = _Rule(*late_command) if late_command else None
         self.v321 = v321
+        self.rest = rest or ("v321" if v321 else "8cd5e109")
+        assert self.rest in REST_MODES, self.rest
+        self.swap_on_connect = swap_on_connect or {}
         self.on_command = on_command
         self.commands: list[str] = []  # every command line, with its argument
         self.verbs: list[str] = []
@@ -643,6 +682,8 @@ class ModelFtpd:
         except (BlockingIOError, OSError):
             return
         self.connections += 1
+        with self.lock:
+            self.files.update(self.swap_on_connect.get(self.connections, {}))
         if self.refuse_reconnect and self.connections > 1:
             self.reset(conn)
             return
@@ -687,3 +728,45 @@ class ModelFtpd:
             for session in list(self._sessions):
                 session.flush()
             self._sessions = [s for s in self._sessions if s.ctl is not None or s.xfer is not None or s.wbuf]
+
+
+# --- the fake in its own process ------------------------------------------------------------------------------------------
+def made_bytes(seed: int, size: int) -> bytes:
+    """``size`` bytes that any process makes the same from ``seed``."""
+    return random.Random(seed).randbytes(size)
+
+
+def _serve(pipe: Connection, made: dict[str, tuple[int, int]], dirs: set[str]) -> None:
+    with ModelFtpd({path: made_bytes(*spec) for path, spec in made.items()}, dirs) as fake:
+        pipe.send(fake.port)
+        while (path := pipe.recv()) is not None:  # a path: answer the SHA-256 of that file (None when absent)
+            with fake.lock:
+                data = fake.files.get(path)
+            pipe.send(None if data is None else hashlib.sha256(data).hexdigest())
+
+
+class FtpdProcess:
+    """The fake in a spawned process. ``made`` is ``{path: (seed, size)}``; ``port`` and :meth:`sha256` are all a test gets."""
+
+    def __init__(self, made: dict[str, tuple[int, int]], dirs: set[str] | None = None) -> None:
+        context = multiprocessing.get_context("spawn")
+        self._pipe, child = context.Pipe()
+        self._process = context.Process(target=_serve, args=(child, made, dirs or set()), daemon=True)
+        self._process.start()
+        child.close()
+        assert self._pipe.poll(60), "the fake ftpd process did not start"
+        self.port: int = self._pipe.recv()
+
+    def sha256(self, path: str) -> str | None:
+        self._pipe.send(path)
+        assert self._pipe.poll(60), "the fake ftpd process does not answer"
+        return self._pipe.recv()
+
+    def __enter__(self) -> FtpdProcess:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._pipe.send(None)
+        self._process.join(10)
+        if self._process.is_alive():  # only the process this object started
+            self._process.terminate()
