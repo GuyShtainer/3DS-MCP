@@ -447,3 +447,16 @@ async def test_status_shows_the_switches_and_release_frees_the_chats_place():
         assert words in status, status
     assert seats.seats()[0]["consoles"] == ["n1"]
     assert (await b.text("n3ds_release")).startswith("OK") and seats.seats() == []
+
+
+async def test_a_chat_with_no_console_and_no_call_for_a_long_time_gives_up_its_place(monkeypatch):
+    """Red when a silent chat keeps its place for as long as it stays open."""
+    put()
+    b = bench()
+    assert (await b.text("n3ds_screenshot")).startswith("OK")
+    await b.h.gate.let_go()
+    await app.idle_release_tick(b.h.gate)
+    assert [seat["chat"] for seat in seats.seats()] == [seats.chat_id()]
+    monkeypatch.setattr(app, "LOCK_IDLE_RELEASE_S", 0.0)
+    await app.idle_release_tick(b.h.gate)
+    assert seats.seats() == []
