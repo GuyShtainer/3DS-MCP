@@ -1354,7 +1354,7 @@ class FtpPutJob(_FtpJob):
         """A change that cannot be proven: the latch first, then the open record goes, then the job's last word."""
         self.latching = True
         try:
-            if self.rules.on_unknown(f"FTP upload {self.job_id}: {why}") is not False:
+            if self.rules.on_unknown(f"FTP upload {self.job_id}: {TITLE_ID.sub('<id>', why)}") is not False:
                 self.record("", "", "")
             else:  # not on disk: the next start must latch from the record, whatever step it was left at
                 with suppress(OSError):  # the disk that refused the latch may refuse this too; the older record then stays
@@ -1394,6 +1394,8 @@ class FtpPutJob(_FtpJob):
         failed_count = self._failed_count()
         if failed_count:
             self._finish("failed", "files_failed", f"{failed_count} files failed (named in the report file). {text}")
+        elif self.refused:  # never a plain success: nothing at all when no file was sent or already there
+            self._finish("done" if sent or kept or self.left else "failed", "files_refused", text)
         else:
             self._finish("done", "", text)
 

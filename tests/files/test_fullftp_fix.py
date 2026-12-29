@@ -100,3 +100,26 @@ def test_m3_the_gate_says_whether_its_job_latch_is_on_disk(monkeypatch):
     assert h.gate.latch_from_thread("first") is True
     monkeypatch.setattr(h.rig.guard, "latch_pending", full)
     assert h.gate.latch_from_thread("second") is False
+
+
+# ---- minor 1 --------------------------------------------------------------------------------------------------------------
+def test_minor_refused_files_give_a_code_and_nothing_sent_is_not_done(tmp_path):
+    def may(op, path, exists):
+        return "the rules say no" if path.endswith("a.bin") else None
+
+    with ModelFtpd({A: OLD_BYTES}, {"/3ds", SD}) as fake:
+        job = put(fake, tmp_path, plan_of(tmp_path, {"a.bin": blob(1)}), replace="yes", may_change=may)
+        assert (job.state, job.code) == ("failed", "files_refused"), job.message
+        job = put(fake, tmp_path, plan_of(tmp_path, TWO, "two"), replace="yes", may_change=may, job_id="up-2")
+        assert (job.state, job.code) == ("done", "files_refused") and fake.files[f"{SD}/b.bin"] == TWO["b.bin"], job.message
+
+
+# ---- minor 4 --------------------------------------------------------------------------------------------------------------
+def test_minor_the_latch_text_carries_no_title_id(tmp_path):
+    said: list[str] = []
+    folder = "/3ds/0004000000AABBCC"
+    with ModelFtpd({f"{folder}/a.bin": OLD_BYTES}, {"/3ds", folder}, cut_at=("RNTO", "after", lambda a: a.endswith(OLD_SUFFIX)),
+                   refuse_reconnect=True) as fake:  # fmt: skip
+        job = put(fake, tmp_path, plan_of(tmp_path, {"a.bin": blob(1)}), replace="yes", sd=folder, on_unknown=said.append)
+
+    assert job.state == "unknown" and said and "/3ds/<id>/a.bin" in said[0] and "0004000000AABBCC" not in said[0], said
