@@ -13,6 +13,14 @@
  *     --menu               the Rosalina menu is open (no arena: strip route)
  *     --free <bytes>       free SYSTEM memory; --floor <bytes> the floor in force (defaults 8 MiB and 1 MiB)
  *     --top-addr <hex>     physical address of the top buffer (to try a bad framebuffer address)
+ * An emulated console (EMU-PLAN, item 362; POSIX only, not with --top-wide):
+ *     --screen-file <path>   the pictures and the running title come from this shared file (screenfile.h), not from the synthetic
+ *                            screens; --fmt and --stride still say how they are stored, the --stream bar stays off. While its
+ *                            heartbeat has not moved for 1 s, or never did, every connection is closed, also a new one, unless the
+ *                            state says "frozen". The file may appear after the start; it is then mapped once, so its writer must
+ *                            not replace it
+ *     --screen-pause-ms <n>  a test hook of the above: each conversion stops for n ms in the middle of the top screen, after
+ *                            printing "screen pause <sequence>"
  * Fault switches (PLAN 9.5; all off by default, none changes the bytes of HELLO, AUTH, PING, STATUS or SHOT):
  *     --arm                  plat_arm / plat_disarm exist (ARM and DISARM are then answered, not UNSUPPORTED); capability bit 3 is set;
  *                            STATUS bytes 110 and 111 come from a model: ARM turns a service that is off to 2 (by the link), DISARM a 2 to 0
@@ -117,6 +125,10 @@
  * connection, as on the console. --reboot-fails leaves the fake listening (S3). Not a model of the console's timing,
  * memory map, or errors.
  */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L /* --screen-file: mmap, fstat, clock_gettime (as plat_posix.c) */
+#endif
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,6 +146,14 @@
 #include "../src/core/pixfmt.h"
 #include "plat_mem.h"
 #include "plat_posix.h"
+#include "screenfile.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 #ifdef MCP_AUTO_UPDATE
 #include "../src/core/fsseq.h"
 #include "../src/core/sha256.h"
@@ -158,6 +178,8 @@ typedef struct {
     uint32_t floor;
     int have_top_addr;
     uint32_t top_addr;
+    const char *screen_file;  /* --screen-file, NULL = the synthetic screens */
+    unsigned screen_pause_ms; /* --screen-pause-ms */
     int arm;
     int radio;              /* --radio (WO-1): RADIO_OFF exists, capability bit 14; the listener closes while the off is in force */
     int radio_hand_on_after; /* --radio-hand-on-after seconds, -1 = never */
@@ -313,13 +335,153 @@ static void stream_scene(const Opts *o)
     }
     if (sent != g_scene_seen) {
         g_scene_seen = sent;
-        if ((o->stream_still < 0 || (long)g_scene_moves < o->stream_still) && px.vram != NULL && addr >= SHOT_VRAM_PA &&
+        if (o->screen_file == NULL && (o->stream_still < 0 || (long)g_scene_moves < o->stream_still) && px.vram != NULL && addr >= SHOT_VRAM_PA &&
             (uint64_t)addr + (uint64_t)r->stride * 400u <= (uint64_t)SHOT_VRAM_PA + SHOT_VRAM_SIZE) {
             memset(px.vram + (addr - SHOT_VRAM_PA) + (size_t)(g_scene_moves % 400u) * r->stride, (int)(0x11u + g_scene_moves * 7u), r->stride);
             g_scene_moves++;
         }
     }
 }
+
+/* ---- --screen-file: the pictures and the title of an emulated console (screenfile.h) ----------------------------- */
+#ifndef _WIN32
+typedef struct {
+    const uint8_t *map; /* SF_FILE_BYTES, read only; NULL until the file is there */
+    int hb_read;        /* hb holds a value of the file */
+    int moved;          /* the heartbeat changed at least once */
+    uint32_t hb;
+    uint64_t moved_ms;  /* this host's monotonic clock */
+    uint32_t seq;       /* the sequence number of the picture now served; 0 = none yet */
+    uint64_t title;
+} ScreenFile;
+static ScreenFile g_screen;
+
+static uint64_t mono_ms(void)
+{
+    struct timespec t = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &t); /* cannot fail for this clock */
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
+/* A 32-bit field that the writer changes while it is read; the file and this host are both little-endian. */
+static uint32_t screen_u32(size_t off)
+{
+    assert(g_screen.map != NULL && off % 4u == 0u);
+    return __atomic_load_n((const uint32_t *)(const void *)(g_screen.map + off), __ATOMIC_ACQUIRE);
+}
+
+static void screen_map(const char *path)
+{
+    struct stat st;
+    void *m;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return; /* not there yet: the writer makes it */
+    }
+    if (fstat(fd, &st) == 0 && st.st_size >= (off_t)SF_FILE_BYTES) {
+        m = mmap(NULL, SF_FILE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) {
+            g_screen.map = (const uint8_t *)m;
+        }
+    }
+    (void)close(fd); /* the mapping stays */
+}
+
+/* One screen of an upright RGBA picture into the framebuffer the register set does not show, as the console stores it: a stored
+ * line is a screen column, its first pixel is the bottom row. pause_ms > 0 sleeps half way (the --screen-pause-ms hook). */
+static void screen_convert(unsigned screen, unsigned width, const uint8_t *src, unsigned pause_ms)
+{
+    const PlatFbRegs *r = &px.regs[screen];
+    unsigned fmt = r->fmt & 7u;
+    unsigned bpp = pixfmt_bpp(fmt);
+    uint32_t addr = ((r->sel & 1u) != 0u) ? r->addr1 : r->addr2;
+    unsigned x;
+    unsigned y;
+    assert(px.vram != NULL && src != NULL);
+    if (bpp == 0u || r->stride < SF_H * bpp || addr < SHOT_VRAM_PA ||
+        (uint64_t)addr + (uint64_t)r->stride * width > (uint64_t)SHOT_VRAM_PA + SHOT_VRAM_SIZE) {
+        return; /* --top-addr or --stride point elsewhere: the core refuses that buffer itself */
+    }
+    for (x = 0; x < width; x++) {
+        uint8_t *line = px.vram + (addr - SHOT_VRAM_PA) + (size_t)x * r->stride;
+        if (pause_ms != 0u && x == width / 2u) {
+            plat_sleep_ms(pause_ms);
+        }
+        for (y = 0; y < SF_H; y++) {
+            const uint8_t *p = src + ((size_t)y * width + x) * SF_BPP;
+            (void)pixfmt_from_rgba(fmt, p[0], p[1], p[2], p[3], line + (size_t)(SF_H - 1u - y) * bpp); /* fmt was checked by bpp */
+        }
+    }
+}
+
+/* Take a new picture when there is one: convert into the hidden buffers, look at the number again, and only then show them. A
+ * number that moved meanwhile means the writer may have been inside the buffer just read: nothing is shown, the next turn tries. */
+static void screen_picture(const Opts *o)
+{
+    uint32_t seq = screen_u32(SF_OFF_SEQ);
+    const uint8_t *buf;
+    unsigned s;
+    if (seq == g_screen.seq) {
+        return;
+    }
+    buf = g_screen.map + (((seq & 1u) != 0u) ? SF_OFF_BUF1 : SF_OFF_BUF0);
+    if (o->screen_pause_ms != 0u) {
+        printf("screen pause %u\n", (unsigned)seq);
+        (void)fflush(stdout);
+    }
+    screen_convert(0u, SF_TOP_W, buf + SF_BUF_TOP, o->screen_pause_ms);
+    screen_convert(1u, SF_BOTTOM_W, buf + SF_BUF_BOTTOM, 0u);
+    screen_convert(2u, SF_TOP_W, buf + ((screen_u32(SF_OFF_RIGHT_EYE) == 1u) ? SF_BUF_RIGHT : SF_BUF_TOP), 0u);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE); /* the pixel reads above stay before the second look */
+    if (screen_u32(SF_OFF_SEQ) != seq) {
+        return;
+    }
+    for (s = 0; s < 3u; s++) {
+        px.regs[s].sel ^= 1u;
+    }
+    g_screen.seq = seq;
+}
+
+/* One turn of the loop. 1: the writer is alive (or says "frozen") and its latest whole picture and title are in place;
+ * 0: there is no console to serve. */
+static int screen_poll(const Opts *o)
+{
+    uint64_t now = mono_ms();
+    uint64_t title = 0;
+    uint32_t hb;
+    unsigned i;
+    int frozen;
+    if (g_screen.map == NULL) {
+        screen_map(o->screen_file);
+    }
+    if (g_screen.map == NULL || memcmp(g_screen.map + SF_OFF_MAGIC, SF_MAGIC, 4u) != 0 || screen_u32(SF_OFF_VERSION) != SF_VERSION) {
+        return 0;
+    }
+    hb = screen_u32(SF_OFF_HEARTBEAT);
+    if (g_screen.hb_read && hb != g_screen.hb) { /* the first value read proves nothing: a dead writer leaves one behind */
+        g_screen.moved = 1;
+        g_screen.moved_ms = now;
+    }
+    g_screen.hb = hb;
+    g_screen.hb_read = 1;
+    frozen = screen_u32(SF_OFF_STATE) == SF_STATE_FROZEN;
+    if (!frozen && (!g_screen.moved || now - g_screen.moved_ms > SF_HEARTBEAT_MS)) {
+        return 0;
+    }
+    screen_picture(o);
+    for (i = 0; i < 8u; i++) {
+        title |= (uint64_t)g_screen.map[SF_OFF_TITLE + i] << (8u * i);
+    }
+    if (title != g_screen.title) {
+        g_screen.title = title;
+        px.running_title = title;
+#ifdef MCP_LAUNCH
+        (void)cmd_title_poll(&g_cmd, 1); /* STATUS shows it now, not at the next 5 s beat */
+#endif
+    }
+    return 1;
+}
+#endif
 
 static int hexval(char c)
 {
@@ -447,6 +609,12 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->trial_stuck = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--screen-file") == 0) {
+            o->screen_file = v;
+            i++;
+        } else if (strcmp(a, "--screen-pause-ms") == 0) {
+            o->screen_pause_ms = (unsigned)strtoul(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--build") == 0) {
             char *end;
             unsigned long n = strtoul(v, &end, 10);
@@ -710,6 +878,15 @@ static int parse_opts(int argc, char **argv, Opts *o)
                       o->radio_by_hand != 0u || o->radio_forced || o->radio_reboot_after >= 0 || o->radio_on_fail != 0)) {
         return -1; /* the --radio-* switches need --radio, or a test would pass for the wrong reason */
     }
+    if (o->screen_file == NULL ? o->screen_pause_ms != 0u : o->wide) {
+        return -1; /* the pause needs the file; the file's top screen is 400 lines, not 800 */
+    }
+#ifdef _WIN32
+    if (o->screen_file != NULL) {
+        fprintf(stderr, "fakeconsole: --screen-file needs a POSIX host\n");
+        return -1;
+    }
+#endif
 #ifndef MCP_AUTO_UPDATE
     if (o->build >= 0 || o->trial_health_fail || o->trial_silence || o->trial_stuck || o->drop_apply != 0 || o->drop_commit != 0 ||
         o->have_app_in_trial) {
@@ -788,7 +965,7 @@ static void apply_opts(const Opts *o)
     if (o->have_top_addr) {
         px.regs[0].addr1 = o->top_addr;
     }
-    for (s = 0; s < 3u; s++) {
+    for (s = 0; s < 3u && o->screen_file == NULL; s++) { /* with a screen file nothing synthetic is ever there to serve */
         (void)px_fake_paint(s); /* a buffer outside the VRAM image stays unpainted: the core must refuse it first */
     }
 }
@@ -1276,6 +1453,19 @@ static int serve_all(PxSock *lp, const Opts *o, unsigned port)
         if (o->fake_clock != 0u) {
             px.now_ms += wait_ms * o->fake_clock;
         }
+#ifndef _WIN32
+        if (o->screen_file != NULL && !screen_poll(o)) { /* a silent bridge is a lost console, not a frozen picture */
+            for (i = 0; i < PX_CONNS; i++) {
+                if (g_used[i]) {
+                    close_conn((int)i);
+                }
+            }
+            if (c != PX_NOSOCK) {
+                px_close(c);
+                c = PX_NOSOCK;
+            }
+        }
+#endif
         if (c != PX_NOSOCK) {
             accepted += admit(c) ? 1u : 0u;
             idle_ms = 0;
@@ -1421,7 +1611,7 @@ int main(int argc, char **argv)
     int rc;
     if (parse_opts(argc, argv, &o) != 0 || px_net_startup() != 0) {
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
-                        "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
+                        "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX] [--screen-file PATH [--screen-pause-ms N]]\n"
                         "       [--arm] [--radio] [--arm-state N] [--arm-hand BITS] [--arm-byte-input V] [--arm-byte-debugger V] [--status-len N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
                         "       [--drop-after-frame N] [--drop-update-end|--drop-update-end-gone] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
                         "       [--titles] [--delete-setting N] [--app] [--launch-setting N] [--app-ns-err HEX] [--app-no-launch] [--app-other-title HEX] [--app-home-route] [--app-close-stuck] [--app-no-debugger] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
