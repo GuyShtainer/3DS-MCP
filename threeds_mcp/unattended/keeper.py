@@ -6,7 +6,8 @@ claims the socket and starts, ``close`` ends neutral and frees the socket. While
 keeper is closed and waits; then it builds and serves again, the same way as at a start (3.2 point 5). A console that
 latches is parked and the owner is told once (3.2 point 6). Once a day, after the quiet hours, the owner is told what the
 keeper did (4.3). A play the machine slept through is aborted and latched,
-and a changed console list rebuilds the keeper once no script plays (3.2 points 7 and 8). Where the policy says
+and a changed console list rebuilds the keeper once no script plays (3.2 points 7 and 8). The guard app's Off and the end of
+a chat abort that chat's play at once, with no latch; a question a chat filed for the owner sends one phone message. Where the policy says
 ``latch.mode = "recover"``, ``recovery`` checks a latched console and clears it (3.7). Log lines go to stderr with a time
 and never hold an address, a folder or a title id.
 """
@@ -43,7 +44,8 @@ from threeds_mcp.guard import (
     listener_mode,
     make_udp_sender,
 )
-from threeds_mcp.unattended import jobs, windowlock
+from threeds_mcp.unattended import jobs, seats, windowlock
+from threeds_mcp.unattended import positions as switches
 from threeds_mcp.unattended.digest import Stopped, collect, note_park, read_sent, running_build, write_sent
 from threeds_mcp.unattended.digest import text as digest_text
 from threeds_mcp.unattended.housekeeping import Housekeeping
@@ -67,6 +69,8 @@ LATCH_LOOK_S = 2.0  # of the sleep clock
 RESUME_RETRY_S = 1.0  # after a try to serve again that failed
 CONSOLE_LOOK_S = 2.0  # of the sleep clock
 POLICY_LOOK_S = 60.0  # of the sleep clock
+ASK_LOOK_S = 2.0  # of the sleep clock
+ASK_TEXT = "3ds-mcp: a chat waits for your yes or no. Open the guard app."  # nothing a chat wrote goes into it
 NOTICE_AGAIN_S = (30.0, 120.0, 600.0, 3600.0)  # the waits after a failed phone send; the last one repeats
 POLICY_GONE_TEXT = (
     "3ds-mcp: the policy file cannot be used any more ({code}), so nothing plays. In Terminal, run: 3ds-mcp policy doctor"
@@ -292,6 +296,10 @@ class Keeper:
         self._next_look = 0.0
         self.rebuild_due = False  # the console list is no longer what the engines serve
         self._next_console_look = 0.0
+        self._switches_judged: dict[str, tuple[object, tuple[int, int, int] | None]] = {}  # {id: (play, the file's mark)}
+        self._next_ask_look = 0.0
+        self._ask_again: _Again | None = None  # the message about waiting questions; its key is when the round began
+        self._ask_telling: threading.Thread | None = None
         self.recovery = Recovery(self)
         self.housekeeping = Housekeeping(self)
 
@@ -308,13 +316,14 @@ class Keeper:
         """
         parts = self.parts
         self.rebuild_due = False
+        self._switches_judged = {}
         served, shared = _servable(dict(parts.consoles()))
         for ident in shared:
             self._log_once(f"{ident} shares its host with another console; it is left out")
         if not served:
             return False
         self.rules = PolicyRules(load=parts.load, consoles=parts.consoles, folder=parts.folder, read_mac=parts.read_mac,
-                                 combo=parts.combo, sleep_clock=parts.sleep_clock, uid=os.getuid())  # fmt: skip
+                                 combo=parts.combo, sleep_clock=parts.sleep_clock, uid=os.getuid(), wall=parts.wall)  # fmt: skip
         engine: GuardEngine | None = None
         self._watched = {}
         for ident, host in served.items():
@@ -411,6 +420,91 @@ class Keeper:
         for engine in self.engine.all_engines():
             if not engine.save_latch():
                 self._owed.setdefault(engine.console_id, {}).update(engine.owed_reasons())
+
+    def look_at_switches(self) -> None:
+        """Abort a play that the guard app's switches refuse now, or whose chat was ended there. A play is judged when it is
+        new and when ``positions.json`` changed. The time never cuts a play off."""
+        assert self.engine is not None
+        for member in self.engine.all_engines():
+            play = member._play  # noqa: SLF001 - one read; abort_play acts only if it is still this one
+            if play is None:
+                continue
+            try:
+                info = os.lstat(state_dir() / switches.POSITIONS_FILE)
+                mark = (info.st_ino, info.st_mtime_ns, info.st_size)
+            except OSError:
+                mark = None
+            judged = self._switches_judged.get(member.console_id)
+            if judged is not None and judged[0] is play and judged[1] == mark:
+                continue
+            self._switches_judged[member.console_id] = (play, mark)
+            reason = self._why_cut(member.console_id, play.owner)
+            if reason:
+                self.engine.abort_play(play, reason)
+                log(f"the play on {member.console_id} was stopped by the guard app")
+
+    def _why_cut(self, console_id: str, owner: int | None) -> str:
+        """Why the play of client ``owner`` must stop now, "" when it goes on. An inner error stops it."""
+        assert self.engine is not None and self.rules is not None
+        try:
+            refused = self.rules.switches_refusal(console_id)
+            if refused:
+                return refused
+            ended = set(switches.load().ended)
+            if not ended:
+                return ""
+            pids = {seat.get("pid") for seat in seats.seats() if seat.get("chat") in ended}
+            owned = any(client.token == owner and client.pid in pids for client in self.engine.hello_clients())
+            return "chat_ended: the chat was ended in the guard app" if owned else ""
+        except Exception as exc:  # noqa: BLE001 - unknown is not "may go on"
+            self._log_once(f"the switches could not be looked at ({type(exc).__name__})")
+            return f"rules_error: {type(exc).__name__}"
+
+    def look_at_asks(self) -> None:
+        """Every ``ASK_LOOK_S``: drop dead questions, and tell the owner once that one waits.
+
+        One message, then none until the guard app was opened or clicked (it touches ``asks/seen``), and none in the quiet
+        hours. A failed send is tried again after ``NOTICE_AGAIN_S``. It goes out on its own thread.
+        """
+        now = self.parts.sleep_clock()
+        if now < self._next_ask_look:
+            return
+        self._next_ask_look = now + ASK_LOOK_S
+        if self._ask_telling is not None and self._ask_telling.is_alive():
+            return
+        try:
+            wall = self.parts.wall()
+            switches.drop_dead_asks(wall)
+            waiting = switches.asks()
+            try:
+                seen = os.lstat(state_dir() / switches.ASKS_DIR / switches.SEEN_FILE).st_mtime
+            except FileNotFoundError:
+                seen = 0.0
+            if self._ask_again is not None and seen > float(self._ask_again.key):  # type: ignore[arg-type]
+                self._ask_again = None  # the owner looked: the next new question is told again
+            if not any(ask["filed"] > seen for ask in waiting):
+                return
+            policy = self.parts.load()
+            if in_quiet_hours(policy, datetime.fromtimestamp(wall)):
+                return
+            if self._ask_again is None:
+                self._ask_again = _Again(now, key=wall)
+            again = self._ask_again
+            if not again.take(now):
+                return
+        except Exception as exc:  # noqa: BLE001 - no message is owed to a failed look: log the type, look again
+            self._log_once(f"the questions could not be looked at ({type(exc).__name__})")
+            return
+        argv, first = list(policy.notify_command), again.tries == 1
+
+        def tell() -> None:
+            try:
+                again.delivered = send_message(ASK_TEXT, argv, banner=first)
+            except Exception as exc:  # noqa: BLE001 - the thread boundary: log the type, try again when due
+                self._log_once(f"the owner could not be told about a question ({type(exc).__name__})")
+
+        self._ask_telling = threading.Thread(target=tell, name="keeper-notify-ask")  # not a daemon, as above
+        self._ask_telling.start()
 
     def retry_failed_sends(self) -> None:
         """Ask again for neutral on a console whose last send failed (macOS may still be asking about the local
@@ -750,6 +844,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
                 log("the socket thread ended; stopping so that the keeper is started again")
                 break
             keeper.save_latches()
+            keeper.look_at_switches()
             keeper.retry_failed_sends()
             keeper.look_at_latches()
             keeper.recovery.look()
@@ -757,6 +852,7 @@ def _run(keeper: Keeper, serving: bool) -> None:
             keeper.look_at_consoles()
             keeper.look_at_policy()
             keeper.look_at_digest()
+            keeper.look_at_asks()
             assert keeper.engine is not None
             if keeper.rebuild_due and keeper.engine.close_if_idle():
                 serving, next_try = False, 0.0  # served again below the window check, at the next pass
