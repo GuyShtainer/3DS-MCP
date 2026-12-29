@@ -43,3 +43,7 @@ class FakeClock:
 
     def add_sample(self, sample: ClockSample) -> None:
         self.samples.append(sample)
+
+    def forget(self) -> None:
+        self.samples.clear()
+        self.console_estimate = None

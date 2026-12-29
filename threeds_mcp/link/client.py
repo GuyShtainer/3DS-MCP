@@ -1561,7 +1561,8 @@ class Link:
         """CLOCK_SET: the console's clock becomes ``local_ms()`` (ms since 2000, local time), asked for just before the send.
         OK only when the time read back is within ``CLOCK_SLACK_MS`` of ``local_ms()``; ``value`` is ``(sent, before,
         read back, raw)``. A lost reply that OP_QUERY calls done ok is proven by STATUS's clock, ``before`` and ``raw``
-        then unknown (None). The console refuses while an application runs."""
+        then unknown (None). The console refuses while an application runs. A set the console reports as failed may be half
+        done, so the clock is then read from STATUS: FAILED with what it shows, UNKNOWN when it cannot be read."""
         if budget_s is not None and budget_s <= 0:
             return _refused("no_budget", "CLOCK_SET was not sent: the tool's time is used up")
         try:
@@ -1591,7 +1592,25 @@ class Link:
             return proven(_ok("op_query:done_ok"), None, status.clock_s * 1000, None)
 
         budget_end = None if budget_s is None else self.clock.now() + budget_s
-        return self.run(Op(op_id, "CLOCK_SET", frames.T_CLOCK_SET, verify=verify, on_done_ok=on_done_ok, budget_end=budget_end), body)
+        op = Op(op_id, "CLOCK_SET", frames.T_CLOCK_SET, verify=verify, on_done_ok=on_done_ok, budget_end=budget_end)
+        settled = self.run(op, body)
+        if settled.kind is ResultKind.FAILED and settled.code == "io":
+            return self._clock_after_failed_set(op, settled, sent, local_ms)
+        return settled
+
+    def _clock_after_failed_set(self, op: Op, failed: Settled, sent: int, local_ms: Callable[[], int]) -> Settled:
+        """CLOCK_SET answered ``io``: the console sets two clocks one after the other, so one may have moved."""
+        try:
+            status = self._status(op, self._window_end(op, self.clock.now()))
+        except Exception as exc:  # noqa: BLE001 - whatever stops the read, the clock's state is not known
+            self.close_role(op.role)
+            return _unknown("clock_unread", f"the set failed, maybe half way, and the clock could not be read ({type(exc).__name__})")
+        if status.clock_s == 0:
+            return _unknown("clock_unread", "the set failed, maybe half way, and STATUS does not give the clock")
+        read_ms = status.clock_s * 1000
+        message = (f"the console reports that the set failed; the clock may have changed all the same: it now reads "
+                   f"{(read_ms - local_ms()) // 1000} s from this Mac's time")
+        return Settled(ResultKind.FAILED, failed.code, failed.proof, message, value=(sent, None, read_ms, None))
 
     def net_release(self, minutes: int, budget_s: float | None = None, *, reply_bound_s: float | None = None) -> Settled:
         """NET_RELEASE: the console hands the network back for ``minutes``. Afterwards it cannot be reached; a lost reply

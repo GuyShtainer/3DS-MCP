@@ -378,6 +378,10 @@ class ClockFacade(Protocol):
         """Feed a sample (lane V's shots, lane G's ``clock_refresh``)."""
         ...
 
+    def forget(self) -> None:
+        """Drop the model: the console clock was set."""
+        ...
+
 
 @dataclass(frozen=True)
 class Manifest:

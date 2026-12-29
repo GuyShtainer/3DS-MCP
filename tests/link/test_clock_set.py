@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from tests.fakes.clock import FakeClock
 from tests.link.scripted import Conn, status_payload
 from tests.link.test_routing import CAPS_ALL, anyio_backend, det, make, rig_for  # noqa: F401 - fixtures
 from threeds_mcp.link import frames
@@ -55,7 +56,7 @@ async def test_ok_sends_the_mac_time_and_reports_all_three(make, isolated_env):
     text = await run(make, isolated_env, console_of(seen, reply=reply()))
     assert text.startswith("OK"), text
     assert len(seen) == 1 and len(seen[0]) == 24 and seen[0][16:] == struct.pack("<Q", SENT)
-    assert "old 2003-03-03 09:46:40, new 2025-05-08 06:13:20, read back 2025-05-08 06:13:20, hardware clock 2022-03-07 20:26:40" in text, text
+    assert "old 2003-03-03 09:46:40, sent 2025-05-08 06:13:20, read back 2025-05-08 06:13:20, hardware clock 2022-03-07 20:26:40" in text, text
 
 
 async def test_a_read_back_far_from_the_asked_time_is_failed(make, isolated_env):
@@ -85,6 +86,48 @@ async def test_a_lost_reply_is_proven_by_the_clock_in_status(make, isolated_env,
     text = await run(make, isolated_env, console_of(seen, lose=True, clock_s=clock_s))
     assert text.startswith(word) and len(seen) == 1, text  # never sent twice
     assert "old not read" in text, text
+
+
+@pytest.mark.parametrize("lose", [False, True], ids=["the-error-arrives", "the-reply-is-lost"])
+async def test_a_failed_set_says_what_the_clock_reads_now(make, isolated_env, lose):
+    """Red when a half done set (the clock moved, then the error) reads as nothing changed."""
+    def clock_set(conn: Conn, frame):
+        if lose:
+            raise ConnectionError
+        conn.err(frames.ErrorCode.IO, 2)
+
+    table = {frames.T_CLOCK_SET: clock_set, frames.T_STATUS: lambda c, f: c.ok(status(SENT // 1000)),
+             frames.T_OP_QUERY: lambda c, f: c.ok(bytes([int(frames.OpState.DONE_ERROR)]) + struct.pack("<H", frames.ErrorCode.IO))}  # fmt: skip
+    text = await run(make, isolated_env, lambda conn: conn.serve(table))
+    assert text.startswith("FAILED") and "may have changed" in text and "read back 2025-05-08 06:13:20" in text, text
+
+
+async def test_a_failed_set_with_no_clock_to_read_is_unknown(make, isolated_env):
+    failed = []  # outlives a reconnect
+
+    def scenario(conn: Conn):
+        def clock_set(conn: Conn, frame):
+            failed.append(True)
+            conn.err(frames.ErrorCode.IO, 2)
+
+        def read(conn: Conn, frame):
+            if failed:
+                raise ConnectionError
+            conn.ok(status(SENT // 1000))
+
+        conn.serve({frames.T_CLOCK_SET: clock_set, frames.T_STATUS: read})
+
+    text = await run(make, isolated_env, scenario)
+    assert "UNKNOWN link_unsettled" in text and "could not be read" in text and "LATCH SET" in text, text
+
+
+@pytest.mark.parametrize(("err", "forgets"), [(None, 1), (frames.ErrorCode.IO, 1), (frames.ErrorCode.RUNNING_TITLE, 0)],
+                         ids=["set", "failed-maybe-half-way", "refused-by-the-console"])  # fmt: skip
+async def test_the_stored_clock_samples_are_dropped_when_the_clock_may_have_moved(make, isolated_env, monkeypatch, err, forgets):
+    calls: list = []
+    monkeypatch.setattr(FakeClock, "forget", lambda self: calls.append(True))
+    await run(make, isolated_env, console_of([], reply=reply(), err=err))
+    assert len(calls) == forgets
 
 
 def test_frames():

@@ -69,6 +69,10 @@ RELEASE_GROUP: contextvars.ContextVar[tuple[float, str] | None] = contextvars.Co
 _EPOCH_2000_S = 946_684_800  # 2000-01-01 00:00 UTC in Unix seconds
 
 
+#: console ERR codes CLOCK_SET gives before it touches the clock (``io`` is not one: a set may be half done)
+_CLOCK_UNTOUCHED = frozenset({"running_title", "perm_off", "busy", "too_big", "unsupported", "bad_frame"})
+
+
 def mac_local_ms() -> int:
     """Now as this Mac's local time in ms since 2000-01-01, the console's way of counting. The zone (summer time included) is
     the Mac's own at this moment. Unix time has no leap seconds, so neither has this."""
@@ -83,7 +87,7 @@ def _clock_text(ms: int | None) -> str:
 
 def _clock_facts(value: object) -> str:
     sent, old, new, rtc = value  # type: ignore[misc]
-    return f"old {_clock_text(old)}, new {_clock_text(sent)}, read back {_clock_text(new)}, hardware clock {_clock_text(rtc)}"
+    return f"old {_clock_text(old)}, sent {_clock_text(sent)}, read back {_clock_text(new)}, hardware clock {_clock_text(rtc)}"
 
 
 def _net_release_budget(arguments: Mapping[str, Any]) -> ToolBudget:
@@ -399,7 +403,10 @@ def build_link_tools(
         (games keep time and may punish a jump), so close the game first. Reports the old time, the time sent and the time
         read back. Afterwards call n3ds_clock_refresh again before anything that used the old clock. No restart is sent."""
         def call(lk: link.Link, b: float) -> link.Settled:
-            return lk.clock_set(mac_local_ms, b)
+            settled = lk.clock_set(mac_local_ms, b)
+            if settled.proof != "nothing_sent" and settled.code not in _CLOCK_UNTOUCHED:
+                session.console.clock.forget()  # the stored samples describe the clock as it was
+            return settled
 
         return await _link_command(session, "n3ds_clock_set", CAP_CLOCK_SET, "set the clock", call, facts=_clock_facts)
 
