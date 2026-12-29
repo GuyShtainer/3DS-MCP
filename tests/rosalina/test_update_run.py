@@ -710,7 +710,7 @@ def test_m7_settle_reads_a_busy_result_file_again(world):
     open_not_applied(world)
     restarted_with_the_digit(world.sim)
     out, err = io.StringIO(), io.StringIO()
-    updatecmds.run_settle(out, err, target=world.sim.target(), link_factory=lambda _t: world.link(), now=lambda: 1_700_000_000.0)
+    updatecmds.run_settle(out, err, target=world.sim.target(), is_tty=True, link_factory=lambda _t: world.link(), now=lambda: 1_700_000_000.0)
     assert [r.cause for r in world.ledger().rollbacks] == ["timer"], err.getvalue()
 
 

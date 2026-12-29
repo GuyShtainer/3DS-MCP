@@ -294,6 +294,11 @@ def _lock_held_text(holder: LockHolder) -> str:
     return f"{text}; frees by itself in about {minutes} min unless a run or a catch keeps it"
 
 
+def _job_words(job: str) -> str:
+    """The running background job as a refusal names it: a module update's id starts ``update-``."""
+    return f"{'module update' if job.startswith('update-') else 'folder copy'} {job}"
+
+
 def module_update_latch(directory: Path) -> str | None:
     """The latch an open module update stands for, or None. It reads the console's update ledger and changes nothing; no file is
     "no open update". A run that died between the apply and its end leaves only this row (``kill -9``, a restart left owed), and
@@ -1292,7 +1297,7 @@ class Gate:
             if fence_token is not None:
                 fence_token.entered = time.monotonic()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
-                return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
+                return self._finish(refused(Reason.BUSY, f"{_job_words(job)} is running; n3ds_job_cancel or wait"))
             try:
                 if spec.name not in VIEW_STAYS:
                     await self._take_view()

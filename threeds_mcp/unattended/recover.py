@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,8 @@ from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.rosalina import autoupdate, updatecmds
+from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.server import lastwrite
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, Entry, latch_lock, read_entries
 from threeds_mcp.server.linkrun import default_link_factory
@@ -309,6 +312,46 @@ def check_other(run: Run) -> list[Check]:
     return [*check_input(run), _part(run, lastwrite.TITLE_SLOT, _title_read), _part(run, lastwrite.FILE_SLOT, _file_read)]
 
 
+# ------------------------------------------------------------------------------------------------------- module_update
+def check_module_update(run: Run) -> list[Check]:
+    """The latch a chat's module update writes before it sends anything. An open update is settled first, by the reading of
+    ``--settle``; then the row must be closed, no trial open and the running digits those of the old or the new module.
+    A record that cannot be read or written, and a console that does not answer, leave the latch."""
+    store = LedgerStore(run.directory)
+    try:
+        before = store.read()
+    except LedgerError:
+        return [Check("update_record", "unreadable", None)]
+    lk = _opened(run)
+    if lk is None:
+        return [Check("status", "no link key", None)]
+    with lk:
+        if (open_row := before.open) is not None:
+            _, end = updatecmds.read_open_end(lk, open_row)
+            assert end is not None
+            try:
+                autoupdate.write_end(store, end, open_row, time.time())
+            except (LedgerError, OSError):
+                return [Check("update_record", "not written", None)]
+        got = FsOps(lk).status()
+    try:
+        after = store.read()
+    except LedgerError:
+        return [Check("update_record", "unreadable", None)]
+    checks = [Check("update_row", "closed" if after.open is None else "open", after.open is None)]
+    if got.kind is not link.ResultKind.OK:
+        return [*checks, Check("status", "no answer", None)]
+    status: frames.Status = got.value  # type: ignore[assignment]
+    if open_row is not None:
+        allowed = {open_row.old_sha4, open_row.new.sha256[:8]}
+    else:
+        allowed = set() if after.running is None else {after.running.sha256[:8]}
+    if status.trial_state is None or status.running_sha4 is None:
+        return [*checks, Check("trial_state", "not reported", None)]
+    return [*checks, Check("trial_state", status.trial_state, status.trial_state == frames.TrialState.NONE),
+            Check("running_build", status.build, status.running_sha4.hex() in allowed)]
+
+
 # -------------------------------------------------------------------------------------------------------------- others
 def check_not_built(run: Run) -> list[Check]:
     return [Check("not_built", "no check for this class yet", None)]
@@ -316,7 +359,7 @@ def check_not_built(run: Run) -> list[Check]:
 
 RESTARTING = ("input", "catch_lost", "other")
 _CHECKS = {"input": check_input, "catch_lost": check_input, "wireless": check_wireless, "group": check_group,
-           "link_write": check_link_write, "install": check_install, "other": check_other}
+           "link_write": check_link_write, "install": check_install, "module_update": check_module_update, "other": check_other}
 _SLOTS_OF = {"link_write": (lastwrite.FILE_SLOT,), "install": (lastwrite.TITLE_SLOT,),
              "other": (lastwrite.TITLE_SLOT, lastwrite.FILE_SLOT)}
 

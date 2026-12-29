@@ -17,6 +17,9 @@ refuses (exit 2, nothing sent) without a Terminal, while the UNKNOWN latch is se
 Exit codes of ``--apply``: 0 updated (a fresh read says the new module runs), 1 failed or unknown, 2 refused before any frame that
 changes the console went out.
 
+``--apply`` takes only a build the approved list names by its full SHA-256 (``approved.py``). ``--settle`` needs a Terminal too.
+A chat's update is ``chatupdate.py``; it uses ``default_link_factory`` here and settles nothing.
+
 All three take the machine lock of the console's own state folder. Exit codes: 0 done (``--settle``: the new module runs, or nothing is
 open), 1 the console could not be read (``--settle``: any other end), 2 refused or not a Terminal or the lock is held (nothing was
 changed).
@@ -36,7 +39,7 @@ from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.frames import Status, TrialState
 from threeds_mcp.link.fsops import FsOps, settle_by_stat
-from threeds_mcp.rosalina import autoupdate, install
+from threeds_mcp.rosalina import approved, autoupdate, install
 from threeds_mcp.rosalina.guards import frozen_complete, frozen_key_ok
 from threeds_mcp.rosalina.ledger import BuildRow, Ledger, LedgerError, LedgerStore, OpenRow
 from threeds_mcp.server import latchfiles
@@ -208,14 +211,19 @@ def run_settle(
     *,
     target: link.LinkTarget | None,
     console_id: str | None = None,
+    is_tty: bool = False,
     link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
     now: Callable[[], float] = time.time,
 ) -> int:
     """Read the console's STATUS (and, when the cause needs it, the update-result file), say where the open update ended and settle the
     ledger. Exit 0 when the new module runs and is kept, or when no update is open; 1 for every other end and when STATUS cannot be read;
-    2 when nothing was read or changed (no link key, lock held, damaged ledger). A pending trial is not settled: it has no outcome yet."""
+    2 when nothing was read or changed (no Terminal, no link key, lock held, damaged ledger). A pending trial is not settled: it has
+    no outcome yet. A chat never settles: the keeper's check or a person here does."""
     name = "3ds-mcp rosalina update --settle"
     cid = console_id or config.ONE_CONSOLE_ID
+    if not is_tty:
+        print(f"{name}: {NO_TERMINAL}", file=err)
+        return 2
     if target is None:
         print(f"{name}: no link key is stored; pair first (`3ds-mcp pair`). Nothing was changed.", file=err)
         return 2
@@ -248,6 +256,26 @@ def _latch_unknown(err: TextIO, name: str, end: autoupdate.End, cid: str) -> Non
           f"click {words.UNLOCK_BUTTON}, or run `3ds-mcp guard` and press c.", file=err)
 
 
+def read_open_end(lk: link.Link, open_row: OpenRow | None) -> tuple[Status | None, autoupdate.End | None]:
+    """The reading half of ``--settle``, shared with the keeper's check of a dead update: one STATUS and, when the cause needs
+    it, the update-result file and one stat. Returns the STATUS (None: not read) and where the open update ended (None: no
+    update is open). It changes nothing, on the console or on this Mac."""
+    fs = FsOps(lk)
+    read = fs.status()
+    status = read.value if read.kind is ResultKind.OK else None
+    if open_row is None:
+        return status, None
+    unsettled = False
+    view, file_digit = _view_and_digit(fs, status, open_row)
+    if view is autoupdate.View.OLD_RUNS and autoupdate.old_runs_cause(status, file_digit, open_row) == autoupdate.NOT_APPLIED:
+        # one STATUS is not enough: an apply still queued on the console would be called harmless (m1)
+        status = settle_by_stat(lk)
+        unsettled = status is None
+        if not unsettled:
+            view, file_digit = _view_and_digit(fs, status, open_row)
+    return status, autoupdate.end_of(autoupdate.View.UNSETTLED if unsettled else view, status, file_digit, open_row)
+
+
 def _settle(out, err, name, target, cid, link_factory, now) -> int:
     store = LedgerStore(config.console_state_dir(cid))
     try:
@@ -256,24 +284,11 @@ def _settle(out, err, name, target, cid, link_factory, now) -> int:
         print(f"{name}: {exc}. Nothing was changed.", file=err)
         return 2
     open_row = ledger.open
-    file_digit = None
-    unsettled = False
     with link_factory(target) as lk:
-        fs = FsOps(lk)
-        read = fs.status()
-        status = read.value if read.kind is ResultKind.OK else None
-        if open_row is not None:
-            view, file_digit = _view_and_digit(fs, status, open_row)
-            if view is autoupdate.View.OLD_RUNS and autoupdate.old_runs_cause(status, file_digit, open_row) == autoupdate.NOT_APPLIED:
-                # one STATUS is not enough: an apply still queued on the console would be called harmless (m1)
-                status = settle_by_stat(lk)
-                unsettled = status is None
-                if not unsettled:
-                    view, file_digit = _view_and_digit(fs, status, open_row)
-    if open_row is None:
+        status, end = read_open_end(lk, open_row)
+    if open_row is None or end is None:
         print(_no_open_text(status, ledger), file=out)
         return 0 if status is not None else 1
-    end = autoupdate.end_of(autoupdate.View.UNSETTLED if unsettled else view, status, file_digit, open_row)
     print(f"{end.kind.value} {end.code}: {end.text}", file=out if end.kind is ResultKind.OK else err)
     if end.kind is ResultKind.UNKNOWN:
         _latch_unknown(err, name, end, cid)
@@ -349,6 +364,14 @@ def _apply(out, err, name, target, set_name, build_dir, cid, sitting, no_commit,
     wrong = install.set_family_problem(cid, install.manifest_set(build.manifest or {}))
     if wrong:
         print(f"{name}: {wrong}. Nothing was sent.", file=err)
+        return 2
+    try:
+        listed = approved.by_sha(build.sha256)
+    except approved.ApprovedError as exc:
+        print(f"{name}: {exc}. Nothing was sent.", file=err)
+        return 2
+    if listed is None or listed.build != build.build_number:
+        print(f"{name}: this build is not on the list of approved builds ({approved.APPROVED_FILE.name}). Nothing was sent.", file=err)
         return 2
     store = LedgerStore(config.console_state_dir(cid))
 

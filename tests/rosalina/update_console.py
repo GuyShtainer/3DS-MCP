@@ -35,6 +35,7 @@ class Sim:
         self.flags = 1  # trial_flags: bit 0 is auto-update on
         self.title: int | None = 0  # running_title: None is "not read"
         self.job = 0
+        self.battery: dict[str, int] = {}  # ``battery_pct`` and ``charging`` of STATUS; empty: not reported
         self.uptime = 3600
         self.staged: bytes | None = None
         self.new_sha4: bytes | None = None
@@ -80,6 +81,7 @@ class Sim:
 
     def payload(self) -> bytes:
         tail: dict[str, int | bytes] = {"running_title": NOT_READ_U64 if self.title is None else self.title, "permissions": 1}
+        tail.update(self.battery)
         if self.staged is not None:
             tail.update(staged_update=1, staged_sha4=self.new_sha4)
         else:

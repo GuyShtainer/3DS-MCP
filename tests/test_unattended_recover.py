@@ -32,7 +32,10 @@ from threeds_mcp.unattended import freeze, recover
 from threeds_mcp.link import client as link
 from threeds_mcp.server import radiorecord
 from threeds_mcp.run.unknowns import UnknownLedger
-from threeds_mcp.rosalina.ledger import LEDGER_FILE
+from tests.rosalina.test_autoupdate import opened
+from tests.rosalina.test_settle import consoles, factory  # noqa: F401 - fixture
+from threeds_mcp.link.frames import TrialState
+from threeds_mcp.rosalina.ledger import LEDGER_FILE, LedgerStore
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, write_pending, read_entries
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import maint
@@ -858,3 +861,53 @@ def test_g1b_could_not_look_holds_the_restart_back(tmp_path):
     assert checked(report, "wireless")["radio_end"] == ("not reported", None)
     assert report.outcome == "cannot_run" and checked(report)["restart"] == ("not sent", None)
     assert rig.fake.reboots == []
+
+
+# ---- T14: the latch a chat's module update leaves ----------------------------------------------------------------------
+def dead_update(tmp_path: Path, monkeypatch, *answers: Any, sim: Any = None, **row: Any) -> Rig:
+    """An open update in the console's ledger and the latch of class ``module_update`` beside it, as a job that died leaves."""
+    rig = Rig(tmp_path, *(answers or (status(),)))
+    opened_row = opened(**row)
+    LedgerStore(rig.folder).open_update(new=opened_row.new, old=opened_row.old, old_sha4=opened_row.old_sha4, now=10.0,
+                                        step=opened_row.step, sitting=False, boot_count=opened_row.boot_count,
+                                        result_file=opened_row.result_file)
+    latch(rig, "module update from a chat: started", "module_update")
+    monkeypatch.setattr(recover, "_opened", lambda run: factory(sim.target()))
+    return rig
+
+
+def test_t14_a_dead_run_is_settled_and_its_latch_passes(tmp_path, monkeypatch, consoles):
+    sim = consoles(boot=7, file=b"2\n")  # the Mac died before the apply: the old module runs
+    rig = dead_update(tmp_path, monkeypatch, sim=sim, boot=7, result_file=2)
+    report = rig.run()
+    assert (report.outcome, report.park) == ("pass", ""), (report.reason, report.checks)
+    assert {name: ok for name, (_value, ok) in checked(report, "module_update").items()} == {
+        "update_row": True, "trial_state": True, "running_build": True}
+    assert LedgerStore(rig.folder).read().open is None and rig.fake.reboots == []
+
+
+@pytest.mark.parametrize("seen", [{"state": TrialState.STUCK, "stuck": 1}, {"running": bytes(range(4))}], ids=["stuck", "another"])
+def test_t14_a_console_in_a_bad_state_keeps_its_latch(tmp_path, monkeypatch, consoles, seen):
+    sim = consoles(boot=7, **seen)
+    rig = dead_update(tmp_path, monkeypatch, sim=sim, boot=7)
+    report = rig.run()
+    assert report.outcome != "pass", report.checks
+    assert read_entries(rig.folder / PENDING_LATCH_FILE)
+
+
+def test_t14_an_unreadable_record_keeps_the_latch(tmp_path, monkeypatch, consoles):
+    sim = consoles()
+    rig = dead_update(tmp_path, monkeypatch, sim=sim)
+    (rig.folder / LEDGER_FILE).write_text("{", encoding="utf-8")
+    report = rig.run()
+    assert report.outcome == "cannot_run" and checked(report, "module_update") == {"update_record": ("unreadable", None)}
+    assert sim.seen == []
+
+
+def test_t14_a_console_that_is_in_use_is_left_alone_and_not_parked(tmp_path, monkeypatch, consoles):
+    rig = dead_update(tmp_path, monkeypatch, sim=consoles())
+    other = MachineLock(rig.folder)
+    assert other.acquire() is None
+    report = maint.recover_console("n1", True, rig.sources)
+    assert (report.outcome, report.park, report.checks) == ("lock_held", "", [])
+    other.release()

@@ -806,7 +806,7 @@ def _rosalina(args: argparse.Namespace) -> int:
                              console_id=console_id, sitting=args.sitting, no_commit=args.no_commit, ask=input,
                              is_tty=sys.stdin.isatty())
         if args.settle:
-            return run_settle(sys.stdout, sys.stderr, target=target, console_id=console_id)
+            return run_settle(sys.stdout, sys.stderr, target=target, console_id=console_id, is_tty=sys.stdin.isatty())
         return run_record_running(sys.stdout, sys.stderr, target=target, set_name=args.set_name, build_dir=args.build_dir,
                                   console_id=console_id, ask=input, is_tty=sys.stdin.isatty())
     if args.rosalina_cmd == "update":

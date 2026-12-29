@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import time as time_module
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -487,3 +488,31 @@ def test_two_apps_that_differ_only_in_capitals_are_refused():
     error = refused(parse, edit(block, block + second))
     assert error.code == "bad_value" and str(error) == (
         "titles: two apps have names that differ only in capitals, so they would share one folder on the Mac: rename one")
+
+
+# --- T7: the line that lets a chat update Rosalina-MCP
+def test_t7_a_signed_file_without_the_update_line_loads_and_does_not_allow_it():
+    """The files signed before the line existed. Red when the line becomes required, or a missing one means "auto"."""
+    loaded = pol.load_installed(today=TODAY, fs=FakeFs(installed_text()))
+    assert loaded.module_update == "off"
+    full = replace(loaded, full_control=True, proofs=replace(loaded.proofs, consoles=("n1",)))
+    assert not pol.module_update_allowed(full, "n1")
+    assert "update Rosalina-MCP" not in "\n".join(pol.describe(full))
+
+
+def test_t7_the_update_line_needs_full_control_and_recover():
+    """Red when one of the three conditions goes, or another word than "off" and "auto" is taken."""
+    line = lambda word: edit("enabled = true\n", f'enabled = true\nmodule_update = "{word}"\n')  # noqa: E731
+    auto = parse(line("auto"))
+    assert auto.module_update == "auto" and parse(line("off")).module_update == "off"
+    full = replace(auto, full_control=True, proofs=replace(auto.proofs, consoles=("n1",)))
+    assert pol.module_update_allowed(full, "n1")
+    assert not pol.module_update_allowed(auto, "n1") and not pol.module_update_allowed(full, "o1")
+    assert not pol.module_update_allowed(replace(full, latch=replace(full.latch, mode="human")), "n1")
+    assert not pol.module_update_allowed(replace(full, module_update="off"), "n1")
+    assert not pol.module_update_allowed(None, "n1")
+    assert "A chat may update Rosalina-MCP under full control: yes" in pol.describe(full)
+    for bad in ('"on"', "true"):
+        text = edit("enabled = true\n", f"enabled = true\nmodule_update = {bad}\n")
+        got = refused(parse, text)
+        assert got.code == "bad_value" and "module_update" in str(got), got

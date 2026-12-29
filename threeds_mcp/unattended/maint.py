@@ -209,6 +209,8 @@ def _persons_part(directory: Path, entries: list[Entry]) -> tuple[str, str]:
         if any(_stopped_app(entry) for entry in entries):
             return "needs_person", "debugger_stopped"
         return "needs_person", "module_update_open" if update_open else ""
+    if update_open and any(entry.cls == "module_update" for entry in entries):
+        return "", ""  # a chat's update died: the class's own check settles the open update (``recover.check_module_update``)
     return ("module_update_open", "module_update_open") if update_open else ("", "")
 
 

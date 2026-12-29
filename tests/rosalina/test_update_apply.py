@@ -10,6 +10,7 @@ import warnings
 
 import pytest
 
+from tests.rosalina.approve import list_builds
 from tests.rosalina.test_update_run import OLD_BUILD, NEW_BUILD, World, short_watch  # noqa: F401 - short_watch is autouse
 from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse
 from threeds_mcp import config
@@ -27,12 +28,13 @@ from threeds_mcp.server.machinelock import MachineLock
 
 
 @pytest.fixture
-def made(tmp_path):
+def made(tmp_path, monkeypatch):
     worlds = []
 
     def build(cid=config.ONE_CONSOLE_ID):
         w = World(tmp_path / cid, cid)
         worlds.append(w)
+        list_builds(monkeypatch, tmp_path, w.build)  # --apply takes only a listed build
         return w
 
     yield build
@@ -423,3 +425,10 @@ def test_m4_the_consoles_lock_is_held_to_the_last_ledger_write(made, monkeypatch
     monkeypatch.setattr(autoupdate, "write_end", spy)
     assert apply(w)[0] == 0
     assert refused == [True]
+
+
+def test_apply_refuses_a_build_that_is_not_on_the_approved_list(made, monkeypatch, tmp_path):
+    w = made()
+    list_builds(monkeypatch, tmp_path)  # an empty list
+    code, _out, err, asked = apply(w)
+    assert code != 0 and "approved" in err and asked == [] and w.sim.count("SELF_UPDATE") == 0, (code, err)

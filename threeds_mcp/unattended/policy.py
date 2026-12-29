@@ -141,12 +141,14 @@ class Policy:
     latch: Latch
     proofs: Proofs
     full_control: bool = False  # the owner gave every answer a chat would ask him for, within the rules of this file
+    module_update: str = "off"  # "auto": a chat under full control may update Rosalina-MCP; a file without it: "off"
 
 
 # ------------------------------------------------------------------------------------------------------------ parsing
 _TOP_KEYS = ("enabled", "expires", "consoles", "projects", "notify_command", "titles", "tools", "quiet_hours",
              "network", "latch", "proofs")
-_OPTIONAL_TOP_KEYS = ("full_control",)
+_OPTIONAL_TOP_KEYS = ("full_control", "module_update")
+MODULE_UPDATE_WORDS = ("off", "auto")
 _TOOL_KEYS = ("input", "screens", "files_own", "install_own", "sound", "stereo", "debugger_own", "wireless_off",
               "room_mic", "stimuli")
 _TITLE_ID = re.compile(r"[0-9A-Fa-f]{16}")
@@ -274,6 +276,12 @@ def _proofs(value: object, today: date) -> Proofs:
     return Proofs(consoles, MappingProxyType(rows))
 
 
+def _module_update(value: object) -> str:
+    _require(isinstance(value, str) and value in MODULE_UPDATE_WORDS, "module_update", 'must be "off" or "auto"')
+    assert isinstance(value, str)
+    return value
+
+
 def _switched_on(policy: Policy, switch: str) -> bool:
     """The value of a switch; an unknown name is a KeyError."""
     if switch == "reboot_open_app":
@@ -327,6 +335,7 @@ def parse_policy(text: str, *, today: date, draft: bool = False) -> Policy:
         latch=_latch(top["latch"]),
         proofs=_proofs(top["proofs"], today),
         full_control=_bool(top.get("full_control", False), "full_control"),
+        module_update=_module_update(top.get("module_update", "off")),
     )
     if not policy.enabled:
         raise PolicyError("disabled", "enabled is false")
@@ -342,6 +351,13 @@ def allows(policy: Policy, console_id: str, switch: str) -> bool:
     if not _switched_on(policy, switch):
         return False
     return switch not in REQUIRED_ROWS or console_id in policy.proofs.consoles
+
+
+def module_update_allowed(policy: Policy | None, console_id: str) -> bool:
+    """True when the rules let a chat update Rosalina-MCP on ``console_id``: their own line says "auto", the console
+    has full control (which needs rules in date) and ``latch.mode`` is "recover", so a dead update can be settled."""
+    return (policy is not None and policy.module_update == "auto" and policy.latch.mode == "recover"
+            and allows(policy, console_id, "full_control"))
 
 
 def proofs_on_other_build(policy: Policy, running_build: int) -> list[str]:
@@ -605,6 +621,7 @@ def describe(policy: Policy) -> list[str]:
         f"Phone command: {_yes(bool(policy.notify_command))}",
         f"Proof rows: {len(policy.proofs.rows)}, for {_count(len(policy.proofs.consoles), 'console')}",
         *(_full_control_lines(policy) if policy.full_control else ()),
+        *(["A chat may update Rosalina-MCP under full control: yes"] if policy.module_update == "auto" else ()),
     ]
 
 

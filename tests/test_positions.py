@@ -55,7 +55,7 @@ def test_the_start_values():
         "room": "ask", "uncommitted": "ask", "saves": "ask", "restart_open": "ask", "clock": "ask", "wifi": "ask",
         "debugger": "ask", "kit": "ask", "update": "off"}
     assert len(pos.SWITCHES) == 16
-    assert {key for key, s in pos.SWITCHES.items() if not s.hour} == {"install", "uncommitted", "saves", "restart_open", "clock"}
+    assert {key for key, s in pos.SWITCHES.items() if not s.hour} == {"install", "uncommitted", "saves", "restart_open", "clock", "update"}
 
 
 @pytest.mark.parametrize(("tool", "args", "unattended", "keys"), [
@@ -111,8 +111,8 @@ def test_the_keeper_ceiling_follows_the_rules():
     assert [off[k] for k in ("press", "look", "room", "install", "read", "change")] == ["off"] * 6
     assert [off[k] for k in ("wifi", "debugger")] == ["ask"] * 2
     full = with_titles(dataclasses.replace(policy(), full_control=True), chats_may_save=True, install_uncommitted=True)
-    assert [tops(full)[k] for k in ("restart", "saves", "uncommitted", "update", "clock")] == ["on"] * 5
-    assert tops(full, "n2")["update"] == "off"  # a console full control does not count for
+    assert [tops(full)[k] for k in ("restart", "saves", "uncommitted", "clock")] == ["on"] * 4
+    assert tops(full)["update"] == "off"  # it has a line of its own (T7 below)
     # a console without the proofs: the proven switches fall, saves does not
     assert [tops(full, "n2")[k] for k in ("restart", "wifi", "debugger", "restart_open", "saves")] == [
         "off", "ask", "ask", "ask", "on"]
@@ -275,3 +275,20 @@ def test_a_clock_set_back_makes_nothing_on_and_refuses_the_time():
     os.utime(path, (ahead, ahead))
     PageFiles(None, lambda: (), clock=time.monotonic, wall=time.time).tidy()
     assert path.stat().st_mtime == pytest.approx(ahead) and pos.load().no == {"old": 0.0}
+
+
+# ------------------------------------------------------------------------------------------------ T7: the chat's update
+def test_t7_the_update_switch_follows_its_own_line_of_the_rules():
+    """Red when full control alone, or a latch mode other than recover, lifts the switch, or it can be given for an hour."""
+    full = dataclasses.replace(policy(), full_control=True)
+    allowed = dataclasses.replace(full, module_update="auto", latch=dataclasses.replace(full.latch, mode="recover"))
+    assert tops(allowed)["update"] == "on"
+    assert tops(allowed, "n2")["update"] == "off"
+    assert tops(full)["update"] == "off"
+    assert tops(dataclasses.replace(allowed, latch=dataclasses.replace(full.latch, mode="human")))["update"] == "off"
+    assert tops(allowed, unattended=False)["update"] == "off"
+    assert not pos.SWITCHES["update"].hour and pos.SWITCHES["update"].start == "off"
+    for click in ("off", "ask", "on"):
+        value = put(levels={"update": click})
+        assert pos.level(value, allowed, "n1", "update", True) == click
+        assert pos.level(value, full, "n1", "update", True) == "off"

@@ -22,7 +22,7 @@ MIN_UPTIME_S = 130  # the module's own trial check ends by 120 s; a margin
 DAILY_CAP = 6
 ROLLBACK_LIMIT = 2
 SWITCH = "MCP_AUTO_UPDATE"
-REBUILD = "./rosalina-mcp/build.sh --debug=auto --pack --link-tests"
+REBUILD = "./rosalina-mcp/build.sh --debug=launch-auto --pack --link-tests"
 _KEY = re.compile(r"[0-9a-fA-F]{64}")
 
 
