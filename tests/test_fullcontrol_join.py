@@ -29,7 +29,7 @@ from threeds_mcp.script import Step
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.gate import Look, ServerIdentity
 from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
-from threeds_mcp.unattended import menumodel
+from threeds_mcp.unattended import menumodel, positions
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended.toolswitch import SwitchBoard
 
@@ -96,6 +96,7 @@ async def server(tmp_path, monkeypatch, policy: pol.Policy):
                                   directory=state_dir(), console_id="n1")  # fmt: skip
         gate.bind_validator(registry.validate_args)
         gate.switches = SwitchBoard(lambda: policy, {"testapp": TITLE}.get)
+        positions.save(replace(positions.Positions(), levels=dict.fromkeys(positions.SWITCHES, positions.ON)))
         gate.arm_link = console
 
         async def check_gdb(session=None):

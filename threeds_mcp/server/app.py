@@ -32,8 +32,9 @@ from threeds_mcp.server.presence import Presence
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
+from threeds_mcp.server import switches
 from threeds_mcp.server.facade import Console
-from threeds_mcp.server.gate import Gate, ServerIdentity, keeper_now
+from threeds_mcp.server.gate import Gate, ServerIdentity, chat_running, held_consoles, keeper_now, note_seat
 from threeds_mcp.server.groupslots import group_spec
 from threeds_mcp.server.together import together_spec
 from threeds_mcp.server.results import Reason, ResultClass
@@ -42,9 +43,12 @@ from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.tools import StatusExtras, build_small_tools
 from threeds_mcp.server.wiring import Wiring, build_wiring
+from threeds_mcp.unattended import positions as pos
+from threeds_mcp.unattended import seats
 
 LOG = logging.getLogger("threeds_mcp.server")
 VIEW_MARK_S = 1.0
+TURN_IDLE_S = 120.0  # a chat that another waits for gives its console up after this long without a call
 IDLE_CHECK_S = 60.0
 EXIT_DISARM_EACH_S = 10.0  # one console's DISARM at the server's exit
 EXIT_DISARM_TOTAL_S = 20.0  # all consoles together
@@ -146,12 +150,50 @@ async def idle_release_tick(gate: Gate) -> None:
     ``LOCK_IDLE_RELEASE_S`` without a console tool (``Gate.let_go``). It never raises."""
     try:
         gate._free_if_latched()  # noqa: SLF001 - before the pin is looked at: a pinned latched console is freed too
+        if await _chats_tick(gate):
+            return
         if gate.pin() is None and gate.lock.idle_due(gate.busy):  # S4, R2-N8: a pinned console keeps its lock
             released = await gate.let_go()
             if released.cls is ResultClass.OK:
                 LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
     except Exception:  # noqa: BLE001 - one bad tick never stops the releaser
         LOG.exception("idle release failed")
+
+
+def _nothing_open(gate: Gate) -> bool:
+    return not (gate.busy or gate.still_runs() or gate.recipe_probe() or gate.pin() is not None
+                or gate.console.run.current() is not None or gate.latch_reason() is not None)
+
+
+async def _turn_due(gate: Gate) -> bool:
+    """Under a keeper: another chat waits for this console, can have a place, and this chat had no call for ``TURN_IDLE_S``
+    and has nothing open on it (TOGGLES-PLAN 5)."""
+    mark = seats.next_waiting(gate.console_id)
+    if mark is None or mark["chat"] == seats.chat_id() or gate.lock.idle_for() < TURN_IDLE_S or not _nothing_open(gate):
+        return False
+    limit, seated = pos.load().chats, seats.seats()
+    if limit and len(seated) >= limit and all(seat["chat"] != mark["chat"] for seat in seated):
+        return False
+    return await keeper_now(gate.console.guard)
+
+
+async def _chats_tick(gate: Gate) -> bool:
+    """The 60 s look for the chats: an ended chat lets go at once, a chat whose console another waits for after
+    ``TURN_IDLE_S``, and a chat with no console and no call for ``LOCK_IDLE_RELEASE_S`` gives up its place. True when
+    this tick has dealt with the lock."""
+    gone = switches.ended()
+    due = gate.lock.held and (not gate.busy and gate.pin() is None if gone else await _turn_due(gate))
+    if due:
+        released = await gate.let_go()
+        if released.cls is ResultClass.OK:
+            LOG.warning("machine lock released: %s", "Guy ended this chat" if gone else "another chat's turn")
+    running = chat_running()
+    note_seat(running)
+    mine = next((seat for seat in seats.seats() if seat["chat"] == seats.chat_id()), None)
+    idle = mine is not None and time.time() - mine["last"] >= LOCK_IDLE_RELEASE_S  # no console call for that long
+    if not held_consoles() and not running and not gate.busy and (gone or idle):
+        seats.leave()
+    return due
 
 
 async def _view_marker(gate: Gate) -> None:
@@ -183,6 +225,7 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
                               status_extras=wiring.status_extras, presence=wiring.presence, link=wiring.link, overrides_left=wiring.overrides_left,
                               effects_left=wiring.effects_left, console_id=wiring.console_id, net_stop=wiring.net_stop)  # fmt: skip
     wiring.bind_gate(gate)
+    gate.recipe_probe = registry.recipe_open
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
     if wiring.emu_binding is not None:
         wiring.emu_binding.bind(lambda: RecipeServices.from_wiring(wiring, gate, registry))  # K13-BIND: the emulator tool's resolve and hardware seams
@@ -307,6 +350,7 @@ async def _serve_async() -> None:
                 close = getattr(slot.wiring.console.files, "close", None)
                 if close is not None:
                     close()  # drop the vFile connection
+            seats.leave()  # this chat closes: its place is free
             tasks.cancel_scope.cancel()
 
 

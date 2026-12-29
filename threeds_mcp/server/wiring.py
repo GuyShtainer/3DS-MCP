@@ -103,7 +103,7 @@ from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.recipes.emu_bind import EmuBinding
 from threeds_mcp.recipes.emu_tool import build_emu_tools
 from threeds_mcp.screens import Screens, build_screen_specs
-from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
+from threeds_mcp.server.results import Reason, Refused, ToolResult, ok, refused
 from threeds_mcp.appprobe.sound_source import LinkSoundSource
 from threeds_mcp.screens.audio import build_audio_tools
 from threeds_mcp.screens.consent import build_consent_tools
@@ -118,6 +118,7 @@ from threeds_mcp.install.kit_guard import KIT_TITLE_ID, load_reviewed
 from threeds_mcp.kit.client import KitClient
 from threeds_mcp.kit.tools import RunDeps, build_kit_tools
 from threeds_mcp.kit.transport_link import PUT_PATH, LinkKitFiles
+from threeds_mcp.server import switches
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.releaserecord import build_release_watch
@@ -560,7 +561,8 @@ def build_wiring(
     wiring.net_host = FixtureHost(note=partial(_net_note, console))
     wiring.specs.extend(build_netfix_tools(console, wiring.net_host, latch_reason=wiring.job_latched,  # the gate's, once bound
                                            on_unconfirmed=wiring.net_unconfirmed, console_ip=_console_host, state_dir=state_dir()))
-    wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
+    wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration,
+                                                  save_wall=partial(_save_wall, wiring, console_id, manifests))))  # K12
     wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens, link_hooks, console_id)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
@@ -674,9 +676,20 @@ def _same_title(text: str, wanted: int) -> bool:
         return False
 
 
+def _save_wall(wiring: Wiring, console_id: str, manifests: ManifestRegistry, tool: str,
+               args: Mapping[str, Any]) -> ToolResult | None:
+    """A save write inside another tool's body passes the ``saves`` switch and, under a keeper, the rules' own check, as
+    the same tool would when the agent calls it (TOGGLES-PLAN 10)."""
+    refusal = switches.require_save_write(tool, args, manifests)
+    state = switches.CURRENT.get()
+    if refusal is None and state is not None and state.unattended and wiring.switches is not None:
+        refusal = wiring.switches.check_save_write(console_id, tool, args)
+    return None if refusal is None else refused(refusal.reason, refusal.text)
+
+
 def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants: GrantView, link_files: LinkFiles,
                 manifests: ManifestRegistry, *, ops_of: Callable[[Any], Any] = FsOps, arming: Any = None, link_hooks: Any = None,
-                calibration: Any = None) -> ResetDeps:
+                calibration: Any = None, save_wall: Callable[[str, Mapping[str, Any]], ToolResult | None] | None = None) -> ResetDeps:
     """K12: ``n3ds_reset_to`` calls the tools already built (each keeps its own gate rules); the kit's save part is None until K10."""
     import anyio  # noqa: PLC0415
 
@@ -714,6 +727,17 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
 
         return await link_files.runner.run(session, "n3ds_reset_to", f"ls {path}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
 
+    async def tree_put(session: Any, local: str, path: str) -> ToolResult:
+        args = {"local": local, "path": path}
+        if save_wall is not None and (no := save_wall("n3ds_tree_put", args)) is not None:
+            return no
+        return await fn["n3ds_tree_put"](session, local, path)
+
+    async def rm(session: Any, path: str, recursive: bool) -> ToolResult:
+        if save_wall is not None and (no := save_wall("n3ds_rm", {"path": path, "recursive": recursive})) is not None:
+            return no
+        return await fn["n3ds_rm"](session, path, recursive)
+
     def install_key(app: str) -> str:
         """S1: the title id (hex, from the manifest) and the console's address; the app's name when there is no title id."""
         tid = _title_id_of(manifests, app)
@@ -726,10 +750,10 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         is_running=is_running, install_key=install_key,
         reboot=lambda session, force: fn["n3ds_reboot"](session, force),
         install=lambda session, path, app, apps_closed: fn["n3ds_title_install"](session, path, app, apps_closed=apps_closed),
-        tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path),
+        tree_put=tree_put,
         wait_job=wait_job,
         ls=ls,
-        rm=lambda session, path, recursive: fn["n3ds_rm"](session, path, recursive),
+        rm=rm,
         launch=lambda session, app, catch: fn["n3ds_launch"](session, app, catch),
         time_offset=lambda session, app, ms: fn["n3ds_probe_override"](session, app, {"time_offset_ms": ms}),
         granted=lambda: grants.folders, save=None,  # K10 sets save; until then the save part is REFUSED kit_absent

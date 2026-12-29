@@ -17,10 +17,12 @@ import anyio
 from threeds_mcp.config import ConfigError
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
-from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity
+from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity, held_consoles
 from threeds_mcp.server.presence import Presence, context_fields
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.unattended import positions as pos
+from threeds_mcp.unattended import seats
 
 STOP_BUDGET = ToolBudget(10.0, 0.0)  # abort + neutral; no lease is needed to stop
 
@@ -116,6 +118,7 @@ def build_small_tools(
             "server": {"pid": identity.pid, "code": identity.code, "tools": tool_names()},
         }
         data["unattended"] = switch.status_fields()
+        data.update(_switches_status(gate, guard.unattended))
         if tools_status is not None:
             data["tools"] = dict(tools_status())
         if status_extras is not None:
@@ -174,7 +177,10 @@ def build_small_tools(
 
     async def n3ds_release() -> ToolResult:
         """Release the machine-wide console lock (only when no console tool is running; the latch is untouched)."""
-        return await gate.let_go()
+        result = await gate.let_go()
+        if result.cls is ResultClass.OK and not held_consoles():
+            seats.leave()  # the last console: this chat's place is free for another
+        return result
 
     return [
         ToolSpec("n3ds_status", n3ds_status, Kind.LOCAL, n3ds_status.__doc__ or "", inert_ok=True),
@@ -186,6 +192,19 @@ def build_small_tools(
         ToolSpec("n3ds_unattended_switch", n3ds_unattended_switch, Kind.SAFETY, n3ds_unattended_switch.__doc__ or "",
                  SWITCH_BUDGET, inert_ok=True, reasons=frozenset({Reason.SWITCH_FORBIDDEN})),
     ]
+
+
+def _switches_status(gate: Gate, unattended: bool) -> dict[str, Any]:
+    """The guard app's switches as they hold for this console, the questions that wait and the chats with a place."""
+    positions = pos.load()
+    policy = gate.rules() if unattended else None
+    levels = {} if positions.state == pos.MISSING else {
+        key: pos.level(positions, policy, gate.console_id, key, unattended) for key in pos.SWITCHES}
+    return {
+        "switches": {"state": positions.state, "levels": levels, "ended": seats.chat_id() in positions.ended},
+        "asks": pos.asks(),
+        "chats": {"this": seats.chat_id(), "seats": seats.seats()},
+    }
 
 
 async def _switch_unattended(on: bool) -> ToolResult:

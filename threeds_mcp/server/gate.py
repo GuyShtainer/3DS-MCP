@@ -29,6 +29,7 @@ import logging
 import math
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from threeds_mcp.guardapp import words
 from threeds_mcp.link.livefiles import FOLDER_NAME, showing
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
+from threeds_mcp.server import switches
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
@@ -63,6 +65,8 @@ from threeds_mcp.server.results import (
     unknown,
 )
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.unattended import seats
+from threeds_mcp.unattended.policy import Policy
 from threeds_mcp.unattended.toolswitch import TOOL_SWITCH, Refusal, SwitchBoard
 
 if TYPE_CHECKING:
@@ -263,6 +267,24 @@ async def keeper_now(guard: Any) -> bool:
     return getattr(guard, "last_mode", None) == "unattended"
 
 
+_GATES: weakref.WeakSet[Gate] = weakref.WeakSet()  # the gates of this process, which is one chat
+
+
+def held_consoles() -> list[str]:
+    """The consoles this chat holds now."""
+    return sorted(gate.console_id for gate in tuple(_GATES) if gate.lock.held)
+
+
+def chat_running() -> str:
+    """``still_runs`` of any console of this chat."""
+    return next((text for gate in tuple(_GATES) if (text := gate.still_runs())), "")
+
+
+def note_seat(running: str | None = None) -> None:
+    """Write into this chat's seat what it holds and what still runs. Raises ``OSError``."""
+    seats.note(consoles=held_consoles(), running=running)
+
+
 def _lock_held_text(holder: LockHolder) -> str:
     """Who holds the machine lock and, when the holder's last use is known, about when it frees by itself."""
     text = f"held by pid {holder.pid} in {holder.session_dir}"
@@ -307,6 +329,8 @@ class GateSession:
         self.spec = spec
         self.budget = budget
         self.call = call or CallInfo.new(gate.console)
+        self.call_switches: switches.CallSwitches | None = None  # what the guard app's switches said of this call (None: free)
+        self.parent_switches: switches.CallSwitches | None = None  # a step: those of the judged call that runs it
         self.console = dataclasses.replace(gate.console, guard=_GuardView(self, gate.console.guard))
         self.played = False  # sticky: some play of this tool reached the guard
         self.settled = False  # proven settled since the last play (menu closed / app proven running): see settle()
@@ -634,6 +658,7 @@ class GateSession:
             raise Refused(Reason.BAD_ARGUMENT, f"invalid script: {exc}") from exc
         if await self.is_unattended():
             await self._gate.check_input(self)  # before the ARM: input that is switched off is never armed either
+        self._gate.check_in_call(self, "press")  # the guard app's switch, as it is at this play
         await self._gate.ensure_input_armed(self)
         link = self._gate.link
         if link.due and self.spec.name not in HEALTH_TOOLS:
@@ -834,6 +859,8 @@ class Gate:
         self._lock_generation = self._lock.generation  # another value later: the lock was away (``_after_new_lock``)
         self._hello_count = 0  # the guard's ``hello_count`` this gate saw last (``_after_new_hello``)
         self._mutex = anyio.Lock()
+        _GATES.add(self)  # this chat's seat names the consoles its gates hold
+        self.recipe_probe: Callable[[], bool] = lambda: False  # True while a recipe run is open on this console
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
         self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
         self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
@@ -1041,11 +1068,14 @@ class Gate:
                 raise
             if result.cls is ResultClass.OK:
                 self.link.healthy(spec.name)
-            return await self._record(spec, args, result, call)
+            result = await self._record(spec, args, result, call)
+            self._give_back(call.session, result)
         finally:
             if counted:
                 self.in_flight -= 1
             self._free_if_latched()
+        await self._after_call(result)
+        return result
 
     # ---- observers and the step entry (Phase 4, lane K7-2a) --------------------------------
     def add_observer(self, fn: Observer) -> Callable[[], None]:
@@ -1098,6 +1128,7 @@ class Gate:
         call.parent_call_id = parent.call.call_id
         call.tag = tag
         child = GateSession(self, spec, ToolBudget(0.0, 0.0), call)
+        child.parent_switches = parent.call_switches or parent.parent_switches
         validated: dict[str, Any] = dict(args)
         result: ToolResult | None = None
         try:
@@ -1111,6 +1142,7 @@ class Gate:
             if result.cls is ResultClass.OK:
                 self.link.healthy(spec.name)
             result = await self._record(spec, validated, result, call)
+            self._give_back(child, result)
         finally:
             self._lock.touch()
             self._absorb_step(parent, child, result, call, tag)
@@ -1146,6 +1178,8 @@ class Gate:
                 return await spec.fn(**validated)
             return await spec.fn(session, **validated)
 
+        if spec.kind is not Kind.CONSOLE and (turned_away := await self._check_other(child, spec, validated)) is not None:
+            return turned_away
         return await self._guarded(child, body, validated, checks=spec.kind is Kind.CONSOLE)
 
     def _absorb_step(
@@ -1202,11 +1236,16 @@ class Gate:
         self._notify_observers(spec, call)
         if spec.kind is Kind.SAFETY:
             call.session = GateSession(self, spec, budget, call)
+            if (turned_away := await self._check_other(call.session, spec, args)) is not None:
+                return turned_away
             return await self._guarded(call.session, body, args, checks=False)
+        had_it = self._lock.held
         if (turned_away := self._take_lock()) is not None:
-            return turned_away
+            return await self._queue(spec, turned_away)
         async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
             if (turned_away := self._take_lock()) is not None:  # a ``let_go`` ahead of this call in the queue has freed it
+                return await self._queue(spec, turned_away)
+            if (turned_away := await self._give_turn(spec, had_it)) is not None:
                 return turned_away
             if (turned_away := self._after_new_lock()) is not None:
                 return turned_away
@@ -1394,6 +1433,7 @@ class Gate:
                 if checks:
                     session.guard_free = spec.guard_free is not None and spec.guard_free(args)
                     await session.recheck()
+                    await self._check_positions(session, args)  # End, the chat limit, the time, Off: zero packets
                     if session.unattended:
                         self._check_tool(session, args)  # zero packets; recipe steps and group members come through here too
                     if spec.precheck is not None:
@@ -1414,6 +1454,7 @@ class Gate:
                                 await self._ensure_latched(session, gone.latch or gone.text)
                                 self.release.end_record()  # the record ends only after the latch is down
                             return self._finish(gone, session)
+                    await self._ask_switches(session.call_switches)
                     if session.unattended:
                         await self._check_first_setup(session)
                     if spec.needs_gdb:
@@ -1422,7 +1463,11 @@ class Gate:
                         else:
                             await self.check_gdb(session)
                 session.call.body_started = True
-                result = await body(session)
+                current = switches.CURRENT.set(session.call_switches)
+                try:
+                    result = await body(session)
+                finally:
+                    switches.CURRENT.reset(current)
         except Refused as exc:
             if session.effect_pending is not None:  # a marker is out: whatever refused, its effect is not known
                 return await self._pending_unknown(session, session.effect_reason, f"{exc.reason.value}: {exc.text}")
@@ -1554,7 +1599,135 @@ class Gate:
     def _check_tool(self, session: GateSession, args: Mapping[str, Any]) -> None:
         board = self._board(session.spec.name)
         if board is not None:
-            self._obey(board.check(self._console_id, session.spec.name, args))
+            state = session.call_switches
+            asked = state is not None and state.active and "kit" in state.keys  # its yes, asked below, is the person
+            self._obey(board.check(self._console_id, session.spec.name, args, **({"asked": True} if asked else {})))
+
+    # ---- the guard app's switches (TOGGLES-PLAN 3 to 5) -------------------------------------
+    def _switches_of(self, session: GateSession, args: Mapping[str, Any], unattended: bool) -> switches.CallSwitches:
+        """Judge one call of a tool that is not free: the time, unless it is a step of a judged call, and Off. A window
+        never has the rules loaded for this. Sets ``session.call_switches``; raises ``Refused``."""
+        policy = self.rules() if unattended else None
+        state = switches.begin(session.spec.name, args, self._console_id, unattended=unattended, policy=policy,
+                               manifests=getattr(self.console, "manifests", None))
+        if session.parent_switches is not None:
+            state.covered.update(session.parent_switches.covered)  # a call's steps take its yes
+        self._obey(switches.judge(state, budget_s=session.budget.deadline_s, timed=session.parent_switches is None))
+        session.call_switches = state
+        return state
+
+    def rules(self) -> Policy | None:
+        """The installed rules for the switches' ceiling, or None (also with a board that holds none)."""
+        load = getattr(self.switches, "policy", None)
+        policy = load() if load is not None else None
+        return policy if isinstance(policy, Policy) else None
+
+    async def _check_positions(self, session: GateSession, args: Mapping[str, Any]) -> None:
+        if switches.is_free(session.spec.name):
+            return
+        self._obey(switches.refuse_ended())
+        self._obey(await switches.take_place(session.unattended))
+        self._switches_of(session, args, session.unattended)
+
+    async def _ask_switches(self, state: switches.CallSwitches | None) -> None:
+        if state is None or not state.active:
+            return
+        if switches.waits(state, state.keys):
+            await anyio.to_thread.run_sync(switches.name_call, state)  # it reads a file that is sent
+        self._obey(switches.require(state, state.keys))
+
+    def check_in_call(self, session: GateSession, key: str) -> None:
+        """A switch a running call comes to (a play, the debugger): End and Off act at once; Ask me asks only a call
+        that got no yes. Raises ``Refused``."""
+        state = session.call_switches
+        if state is None or not state.active:
+            return
+        self._obey(switches.refuse_ended())
+        self._obey(switches.require_in_call(state, key))
+
+    async def _switches_for(self, session: GateSession, args: Mapping[str, Any]) -> None:
+        """The same checks for a safety or local tool, which passes none of the console's: End, the time, Off, Ask me."""
+        if switches.is_free(session.spec.name):
+            return
+        self._obey(switches.refuse_ended())
+        state = self._switches_of(session, args, await keeper_now(self.console.guard))
+        await self._ask_switches(state)
+
+    async def _check_other(self, session: GateSession, spec: ToolSpec, args: Mapping[str, Any]) -> ToolResult | None:
+        try:
+            await self._switches_for(session, args)
+        except Refused as exc:
+            return self._finish(refused(exc.reason, exc.text), session)
+        return None
+
+    async def run_local(self, spec: ToolSpec, args: Mapping[str, Any], fn: Callable[[], Awaitable[Any]]) -> Any:
+        """Run a LOCAL tool behind the switches. It takes no lock and leaves no line, as before."""
+        if switches.is_free(spec.name):
+            return await fn()
+        try:
+            budget = spec.budget_for(args)
+        except ValueError as exc:
+            return self._finish(refused(Reason.BAD_ARGUMENT, str(exc)))
+        session = GateSession(self, spec, budget)
+        if (turned_away := await self._check_other(session, spec, args)) is not None:
+            return turned_away
+        current = switches.CURRENT.set(session.call_switches)
+        try:
+            result = await fn()
+        finally:
+            switches.CURRENT.reset(current)
+        self._give_back(session, result)
+        return result
+
+    @staticmethod
+    def _give_back(session: GateSession | None, result: Any) -> None:
+        """A call that ended REFUSED sent nothing: its yes is not spent."""
+        if session is not None and getattr(result, "cls", None) is ResultClass.REFUSED:
+            switches.give_back(session.call_switches)
+
+    # ---- chats: their turns and their end (TOGGLES-PLAN 5) ----------------------------------
+    async def _queue(self, spec: ToolSpec, turned_away: ToolResult) -> ToolResult:
+        """``_take_lock`` refused. Under a keeper a chat that may have a seat waits for its turn and hears so."""
+        if (turned_away.reason is not Reason.LOCK_HELD or switches.is_free(spec.name) or switches.ended()
+                or not await keeper_now(self.console.guard)):
+            return turned_away
+        if (refusal := await switches.take_place(True)) is not None:
+            return self._finish(refused(refusal.reason, refusal.text))
+        return self._wait_turn()
+
+    def _wait_turn(self) -> ToolResult:
+        try:
+            seats.wait_mark(self._console_id)
+            first = seats.next_waiting(self._console_id)
+        except OSError as exc:
+            return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
+        place = "You are next." if first is None or first["chat"] == seats.chat_id() else "Another chat waits before you."
+        return self._finish(refused(Reason.LOCK_HELD,
+                                    f"Another chat uses {self._console_id}. {place} Call again in 3 minutes."))
+
+    async def _give_turn(self, spec: ToolSpec, had_it: bool) -> ToolResult | None:
+        """A chat that newly took a console while an older mark of another chat stands frees it and queues behind."""
+        if switches.is_free(spec.name):
+            return None
+        first = seats.next_waiting(self._console_id)
+        if (not had_it and first is not None and first["chat"] != seats.chat_id() and not switches.ended()
+                and await keeper_now(self.console.guard) and await switches.take_place(True) is None):
+            if self.pin() is None:  # a console that was not held has no job or catch of ours
+                self._lock.release()
+                return self._wait_turn()
+        seats.clear_mark(self._console_id)
+        return None
+
+    async def _after_call(self, result: ToolResult) -> None:
+        """Free the console of an ended chat, and keep in the seat which consoles this chat holds."""
+        try:
+            if result.reason is Reason.CHAT_ENDED and self._lock.held:
+                await self.let_go()
+            note_seat()
+            if result.reason is Reason.CHAT_ENDED and not held_consoles() and not chat_running():
+                seats.leave()
+        except OSError:
+            LOG.warning("the chat's seat could not be updated")
 
     async def _check_first_setup(self, session: GateSession) -> None:
         board = self._board(session.spec.name)
@@ -1601,6 +1774,8 @@ class Gate:
 
     # ---- check 7 -------------------------------------------------------------------------
     async def check_gdb(self, session: GateSession | None = None) -> None:
+        if session is not None:
+            self.check_in_call(session, "debugger")
         if session is not None and await session.is_unattended() and (board := self._board(session.spec.name)) is not None:
             self._obey(board.check_switch(self._console_id, "debugger_own"))
         check = await self.console.gdb.check()
@@ -1718,6 +1893,14 @@ class Gate:
                 self.group_mirror(self._console_id, reason)
             except Exception:  # noqa: BLE001 - a mirror is a convenience; the derived latch holds without it
                 LOG.exception("group latch mirror failed")
+
+    def still_runs(self) -> str:
+        """What still runs on the console between two calls, for this chat's seat; "" for nothing."""
+        if self._job_probe() is not None:
+            return "a folder copy"
+        if self._catch_probe():
+            return "a catch"
+        return "a stream" if self.view_probe() else ""
 
     def pin(self) -> tuple[str, str] | None:
         """Why this console's lock is pinned (an open group, a release record, a wireless-off in force), or None (S4, R2-N8)."""

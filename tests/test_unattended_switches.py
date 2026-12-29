@@ -229,7 +229,7 @@ async def test_g5d_a_recipe_step_is_checked_too():
     b = bench(value=policy(screens=False))
     reply = await b.text("n3ds_recipe_next", child="n3ds_screenshot")
     assert "step: REFUSED switched_off" in reply, reply
-    assert b.ran == [] and b.load.calls == 2  # the parent and the step
+    assert b.ran == [] and b.load.calls == 3  # the free parent's table; the step's switches and its table
 
 
 async def test_a_listed_tool_with_no_board_is_refused_under_a_keeper():

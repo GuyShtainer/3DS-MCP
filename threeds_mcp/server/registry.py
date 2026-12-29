@@ -118,7 +118,7 @@ class Registry:
         spec = self._specs[name]
         args = dict(kwargs)
         if spec.kind is Kind.LOCAL:
-            return await spec.fn(**args)
+            return await self._gate.run_local(spec, args, lambda: spec.fn(**args))
 
         async def body(session: GateSession) -> ToolResult:
             return await spec.fn(session, **args)
@@ -202,7 +202,7 @@ class Registry:
                 use_id = tool_use_id_of(kwargs.pop("mcp_ctx", None)) if gated else None
                 return to_call_tool_result(await dispatcher.call(spec, kwargs, console, use_id, by_client=True))  # the only caller that says True
             if not gated:
-                return to_call_tool_result(await spec.fn(**kwargs))
+                return to_call_tool_result(await gate.run_local(spec, kwargs, lambda: spec.fn(**kwargs)))
             tool_use_id = tool_use_id_of(kwargs.pop("mcp_ctx", None))
 
             async def body(session: GateSession) -> ToolResult:

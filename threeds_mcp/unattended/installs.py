@@ -14,6 +14,7 @@ from pathlib import Path
 from threeds_mcp import config
 from threeds_mcp.install import scan
 from threeds_mcp.install.cia import CiaError
+from threeds_mcp.server import switches
 from threeds_mcp.server.results import Reason
 from threeds_mcp.standing.log import StandingLog, make_line
 from threeds_mcp.unattended import policy as pol
@@ -75,6 +76,8 @@ class InstallPolicy:
             except scan.Untracked:
                 if not (title.install_uncommitted and self._full_control()):  # the policy is asked only when it could matter
                     raise
+                if (refusal := switches.require_current("uncommitted")) is not None:  # the guard app's own switch
+                    raise InstallRefused(refusal.reason, f"{refusal.text}; nothing was sent")
                 vetted = scan.vet(path, folder, tracked=False, **git)  # every other check of the first read, again
                 uncommitted = True
             if vetted.data != data:
