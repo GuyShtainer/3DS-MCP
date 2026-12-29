@@ -1128,8 +1128,16 @@ class FtpPutJob(_FtpJob):
             if found.value.is_dir:
                 return self._finish("failed", "is_dir", "a folder is on the card where a file is to go; nothing was sent")
             line = self._done.get(send.item.rel)
-            if line is not None and (line.get("sha256"), line.get("size"), line.get("tag")) == (
-                    send.item.sha256, send.item.size, self._tag) and found.value.size == send.item.size:
+            kept = line is not None and (line.get("sha256"), line.get("size"), line.get("tag")) == (
+                send.item.sha256, send.item.size, self._tag) and found.value.size == send.item.size
+            if kept and not (found.value.modify and line.get("modify") == found.value.modify):
+                # changed since we saw it, or no time to compare: the size alone never says these are our bytes
+                digest = self._card_digest(send.card)
+                if digest is None:
+                    return False
+                if kept := digest == send.item.sha256:
+                    line["modify"] = found.value.modify
+            if kept:
                 self._settle(send, "kept")
             elif self.replace == "skip":
                 self._leave(send, found.value.size or 0)
@@ -1139,6 +1147,25 @@ class FtpPutJob(_FtpJob):
             return self._finish("failed", "exists", f"the card has files of those names, nothing was sent "
                                 f'({TITLE_ID.sub("<id>", names_of(conflicts))}); say replace="yes" or replace="skip"')
         return True
+
+    def _card_digest(self, path: str) -> str | None:
+        """The SHA-256 of the card's file, read whole. None: the job has its verdict."""
+
+        def read(conn: FtpConn) -> Any:
+            digest = hashlib.sha256()
+            got = conn.fetch(path, digest.update, stop=self._halt_piece)
+            return Done(digest.hexdigest()) if isinstance(got, Done) else got
+
+        answer = self._ask(read)
+        if answer is None:
+            return None
+        if self._halt():
+            self._stopped()
+            return None
+        if isinstance(answer, Fault):
+            self._finish("failed", answer.kind, f"a file on the card could not be read back: {answer.text}")
+            return None
+        return answer.value
 
     def _make_folders(self) -> bool:
         for folder in self._missing:
@@ -1252,7 +1279,9 @@ class FtpPutJob(_FtpJob):
             self.replaced += put.existed
             self.files_done += 1
             self.bytes_done += send.item.size
-        self._done[send.item.rel] = {"sha256": send.item.sha256, "size": send.item.size, "tag": self._tag}
+        seen = self._conn.stat(send.card) if self._conn is not None and self._conn.alive else None
+        self._done[send.item.rel] = {"sha256": send.item.sha256, "size": send.item.size, "tag": self._tag,
+                                     "modify": seen.value.modify if isinstance(seen, Done) else None}
         write_done(self.records, self.console_id, DoneList(self._words_now(), self._done))
         self._ours = True
         return True
