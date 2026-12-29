@@ -11,12 +11,13 @@ for the A press starts no link and so looks as silent as a dead one; the note te
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -240,9 +241,10 @@ class Parts:
         target = self._target()
         return target is not None and radiorecord.connect_only(target.host, target.port, link.CONNECT_TIMEOUT_S)
 
-    def _real_reboot(self, force: bool, boot_count: int) -> link.Settled:
+    def _real_reboot(self, force: bool, boot_count: int, *, proof_titles: frozenset[str] | None = None) -> link.Settled:
         """STATUS and REBOOT on one login: a console that started again since the look is left alone. A forced restart also
-        asks again, of that STATUS and the policy as it is now, for everything it was allowed for."""
+        asks again, of that STATUS and the policy as it is now, for everything it was allowed for. ``proof_titles`` is
+        set by ``restart_for_proof`` alone: the open app must then be one of them, in place of what the rules allow."""
         if (target := self._target()) is None:
             return link.Settled(link.ResultKind.REFUSED, "not_paired", "no link key is stored")
         with default_link_factory(target) as lk:
@@ -252,9 +254,14 @@ class Parts:
             status: frames.Status = settled.value  # type: ignore[assignment]
             if status.boot_count != boot_count or status.uptime_s < MIN_UPTIME_S:
                 return link._refused(_CHANGED, "another start of the console than the one looked at")  # noqa: SLF001
-            if force and not (_may_force(_policy_or_none(self), self.console_id, status.running_title) and status.debugger_arm == 0):
+            if force and not (self._may_still_force(status.running_title, proof_titles) and status.debugger_arm == 0):
                 return link._refused(_CHANGED, "what allowed a forced restart no longer holds")  # noqa: SLF001
             return lk.reboot(force)
+
+    def _may_still_force(self, title: int | None, proof_titles: frozenset[str] | None) -> bool:
+        if proof_titles is None:
+            return _may_force(_policy_or_none(self), self.console_id, title)
+        return title is not None and f"{title:016X}" in proof_titles
 
 
 @dataclass(frozen=True)
@@ -291,6 +298,15 @@ def _restart(parts: Parts, *, force: bool, status: frames.Status) -> Outcome:
     if settled.code == _CHANGED:
         return Outcome("changed", boot_before=before)
     return Outcome("failed", detail=settled.code, boot_before=before)
+
+
+def restart_for_proof(parts: Parts, *, title_ids: Collection[str], status: frames.Status) -> Outcome:
+    """The forced restart of the guard app's own test "restart with testapp open": the one forced restart no rules can
+    allow yet, because they need that test passed first. Only ``guardapp.proofs`` calls this, after Guy's click; no
+    policy, server or switches file leads here. At the last look, on the login that sends it, the open app must be one
+    of ``title_ids``, the debugger off, the boot count the one of ``status`` and the console long enough up."""
+    reboot = functools.partial(parts._real_reboot, proof_titles=frozenset(title_ids))  # noqa: SLF001
+    return _restart(replace(parts, reboot=reboot), force=True, status=status)
 
 
 def restart_console(parts: Parts, *, needed: bool) -> Outcome:

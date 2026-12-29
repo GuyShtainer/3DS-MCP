@@ -6,15 +6,18 @@ Every effect is a fake: no process is signalled, Wi-Fi is not touched, no consol
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from threeds_mcp.config import console_state_dir
 from threeds_mcp.guardapp import proofs
+from threeds_mcp.link import client as link
 from threeds_mcp.server.machinelock import MachineLock
-from threeds_mcp.unattended import freeze
+from threeds_mcp.unattended import freeze, policy
 from threeds_mcp.unattended.controlcmd import Answer
 
 TESTAPP = 0x1122334455667788  # made up
@@ -274,13 +277,62 @@ def test_front_fails_when_a_press_played(rig: Rig, answer: Answer) -> None:
 def restart(rig: Rig, monkeypatch: pytest.MonkeyPatch, kind: str = "restarted") -> list:
     sent: list = []
 
-    def fake(parts, *, force, status):
-        sent.append(force)
+    def fake(parts, *, title_ids, status):
+        sent.append(True)
         return freeze.Outcome(kind, boot_before=7)
 
-    monkeypatch.setattr(freeze, "_restart", fake)
+    monkeypatch.setattr(freeze, "restart_for_proof", fake)
     rig.arm("restart")
     return sent
+
+
+class FakeLink:
+    """One login: the STATUS of the last look, and a REBOOT that is written down."""
+
+    def __init__(self, status) -> None:
+        self.status, self.reboots = status, []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
+
+    def read_only(self, role, call):
+        return SimpleNamespace(kind=link.ResultKind.OK, code="ok", value=self.status)
+
+    def reboot(self, force):
+        self.reboots.append(force)
+        return link.Settled(link.ResultKind.OK, "ok", "boot_count+1")
+
+
+@pytest.mark.parametrize(("open_now", "sends"), [
+    ({}, [True]), ({"running_title": TESTAPP + 1}, []), ({"debugger_arm": 1}, []), ({"boot_count": 8}, []),
+    ({"uptime_s": 10}, []),
+], ids=["testapp", "not-listed", "debugger-on", "started-again", "just-started"])  # fmt: skip
+def test_the_restart_test_passes_the_real_last_look_only_for_a_listed_app(monkeypatch, open_now, sends) -> None:
+    """The real ``freeze`` path: no rules allow a forced restart before this test, and the last look must not ask them."""
+
+    def no_rules():
+        raise policy.PolicyError("no rules")
+
+    lk = FakeLink(console_status(**open_now))
+    monkeypatch.setattr(freeze, "default_link_factory", lambda target: lk)
+    monkeypatch.setattr(freeze.link, "default_link_target", lambda console: object())
+    monkeypatch.setattr(freeze, "_may_force", lambda *_arguments: False)  # as without any rules
+    rig = Rig()
+    looks = [console_status(), console_status(boot_count=8, running_title=0)]
+    rig.proofs.parts = replace(rig.proofs.parts, console=lambda: freeze.Parts(
+        console_state_dir("n1"), "n1", load=no_rules, look=lambda: looks.pop(0) if len(looks) > 1 else looks[0]))
+    rig.arm("restart")
+    assert lk.reboots == sends
+    assert (rig.proofs.phase == "asking") is bool(sends)
+
+
+def test_only_the_tests_on_purpose_ask_for_that_way_in() -> None:
+    root = Path(proofs.__file__).parent.parent
+    named = {path.name for path in root.rglob("*.py") if "restart_for_proof" in path.read_text(encoding="utf-8")}
+    assert named == {"freeze.py", "proofs.py"}
 
 
 def test_restart_row(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -328,10 +380,10 @@ def test_the_card(rig: Rig) -> None:
     assert os.getpid() not in rig.killed
 
 
-@pytest.mark.parametrize("pid", [-1, 0, 1, os.getpid()])
+@pytest.mark.parametrize("pid", [-1, 0, 1, "own"])
 def test_only_a_keepers_process_is_signalled(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
     sent: list = []
     monkeypatch.setattr(proofs.os, "kill", lambda *a: sent.append(a))
     with pytest.raises(OSError):
-        proofs._kill(pid)
+        proofs._kill(os.getpid() if pid == "own" else pid)
     assert sent == []
