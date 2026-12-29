@@ -171,6 +171,7 @@ class FtpConn:
         self._data: socket.socket | None = None
         self._replies: _Replies | None = None
         self.alive = True
+        self.last_fault: Fault | None = None  # what killed the connection
 
     def __repr__(self) -> str:
         return f"<FtpConn alive={self.alive} left={self.remaining():.1f}s>"
@@ -282,6 +283,7 @@ class FtpConn:
 
     # --- fault handling ----------------------------------------------------------------------------------------------
     def _die(self, fault: Fault) -> Fault:
+        self.last_fault = fault
         self.alive = False
         self._kill()
         return fault

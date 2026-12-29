@@ -79,6 +79,11 @@ def clear_open(directory: Path, console_id: str) -> None:
     _record(directory, OPEN_PREFIX, console_id).unlink(missing_ok=True)
 
 
+def write_report(path: Path, body: dict[str, Any]) -> None:
+    """A job's report: the same private, whole-or-nothing write as the records."""
+    _write(path, body)
+
+
 def put_recorder(directory: Path, console_id: str, job_id: str = "put") -> Callable[[str, str, str], None]:
     """``PutEnv.record`` for one console: ``(op, path, temp)`` is written, ``("", "", "")`` removes the record."""
 
