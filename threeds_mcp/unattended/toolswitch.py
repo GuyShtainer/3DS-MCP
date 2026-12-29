@@ -17,7 +17,6 @@ from types import MappingProxyType
 from typing import Any
 
 from threeds_mcp.config import ConfigError, console_state_dir, read_console_config
-from threeds_mcp.files import paths
 from threeds_mcp.server.results import Reason
 from threeds_mcp.standing.log import StandingLog, make_line
 from threeds_mcp.testapp import TEST_APP_NAME
@@ -198,6 +197,7 @@ class SwitchBoard:
 def _check_save_write(policy: Policy, tool: str, args: Mapping[str, Any]) -> Refusal | None:
     """Refuse a file tool that would change the save folder of an app without ``chats_may_save``. It sees the file tools
     only: a Save pressed inside the game is not a file tool."""
+    from threeds_mcp.files import paths  # noqa: PLC0415 - deferred: the files package imports the gate, which imports this
     targets = []
     for name in WRITE_TOOLS.get(tool, ()):
         try:

@@ -13,14 +13,17 @@ import shutil
 from collections.abc import Awaitable, Callable
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from threeds_mcp.config import current_console_id
 from threeds_mcp.link import client as link
 from threeds_mcp.link.detect import CAP_FILES
 from threeds_mcp.link.fsops import FsOps
-from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused
 from threeds_mcp.unattended import policy as pol
+
+if TYPE_CHECKING:
+    from threeds_mcp.server.gate import GateSession
 
 KEEP_DAYS = 7
 COPY_LIMIT_S = 120.0

@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from threeds_mcp.config import current_console_id
-from threeds_mcp.files import paths
 from threeds_mcp.manifests import accept as _accept
 from threeds_mcp.manifests.accept import AcceptanceStore, AcceptOutcome, question_for
 from threeds_mcp.manifests.elf import MAX_ELF_BYTES, ElfError, ElfSymbols, parse_elf
@@ -68,6 +67,7 @@ def _within_rule(model: ManifestModel, title: pol.Title) -> bool:
     """True for a manifest of the listed title whose every path lies below ``sdmc:/3ds`` or in the title's save folder.
 
     Narrow on purpose: a loader host or a probe (its folder is outside both) is left for a person."""
+    from threeds_mcp.files import paths  # noqa: PLC0415 - deferred: the files package imports the gate, which imports this
     if model.title_id.upper() not in title.title_ids or model.kind or model.probe:
         return False
     save = paths.key(title.save_folder.rstrip("/")) if title.save_folder else ""

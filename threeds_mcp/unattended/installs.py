@@ -67,14 +67,13 @@ class InstallPolicy:
             raise InstallRefused(Reason.C10_UNTRACKED, f"the manifest of {app} has no repo line; nothing was sent")
         folder = Path(repo)
         folder = folder if folder.is_absolute() else config.config_dir() / folder
-        full = self._full_control()
         uncommitted = False
         try:
             git = {"git": self._git} if self._git else {}
             try:
                 vetted = scan.vet(path, folder, **git)
             except scan.Untracked:
-                if not (full and title.install_uncommitted):
+                if not (title.install_uncommitted and self._full_control()):  # the policy is asked only when it could matter
                     raise
                 vetted = scan.vet(path, folder, tracked=False, **git)  # every other check of the first read, again
                 uncommitted = True
@@ -86,7 +85,7 @@ class InstallPolicy:
             hits = [*vetted.hits, *scan.scan_cia_services(data)]  # the .cia's own list, whatever the file is called
         except (scan.Untracked, CiaError) as exc:
             raise InstallRefused(Reason.C10_UNTRACKED, f"{exc}; commit, build, install; nothing was sent") from exc
-        passed = _judge_finds(title, hits, any_service=full)
+        passed = _judge_finds(title, hits, any_service=self._full_control)
         digest = hashlib.sha256(data).hexdigest()
         for klass, used in (("uncommitted", uncommitted), ("scan_finds", bool(passed))):
             if used:
@@ -109,17 +108,18 @@ class InstallPolicy:
             raise InstallRefused(Reason.NEEDS_HUMAN, "the install log could not be written; nothing was sent") from exc
 
 
-def _judge_finds(title: pol.Title, hits: list[scan.Hit], *, any_service: bool = False) -> list[str]:
+def _judge_finds(title: pol.Title, hits: list[scan.Hit], *, any_service: Callable[[], bool] = lambda: False) -> list[str]:
     """Refuse a save-id find always, then any find the policy does not name (only a service or svc find can be named).
 
-    ``any_service`` (full control) lets every service and svc find pass; the unnamed ones that did are returned."""
+    ``any_service`` (full control; asked only when a find is unnamed) lets every service and svc find pass; those are returned."""
     if scan.refusal(hits) == scan.REASON_SECURE_VALUE:  # before the list is looked at: no list opens this one
         raise InstallRefused(Reason.C10_SECURE_VALUE, "the build can reach the save-data secure value; nothing was sent")
     finds = {f"{hit.kind} {hit.name}": hit.kind for hit in hits}
     allowable = sorted(find for find, kind in finds.items()  # what parse_policy takes in scan_ok
                        if kind in _ALLOWABLE_KINDS and pol._SCAN_FIND.fullmatch(find))  # noqa: SLF001
     unnamed = sorted(find for find in finds if find not in allowable or find not in title.scan_ok)
-    passed = [find for find in unnamed if any_service and finds[find] in _ALLOWABLE_KINDS]
+    full = bool(unnamed) and any_service()
+    passed = [find for find in unnamed if full and finds[find] in _ALLOWABLE_KINDS]
     if len(passed) == len(unnamed):
         return passed
     unnamed = [find for find in unnamed if find not in passed]
