@@ -34,14 +34,19 @@ OpenLink = Callable[[str], AbstractContextManager[link_client.LinkClient]]
 
 
 class Failed(Exception):
-    """The command did nothing; the message says why and holds no path, address or key."""
+    """The command did nothing; the message says why and holds no path, address or key. ``code`` is one word for the kind,
+    for a caller that has its own words (the guard app): ``none``, ``torn``, ``busy``, ``exists`` or ``failed``."""
+
+    def __init__(self, message: str, code: str = "failed") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def open_link(console_id: str) -> link_client.LinkClient:
     """A not yet connected link to ``console_id`` from the project's own config; ``Failed`` when no key is stored."""
     target = link_client.default_link_target(console_id)
     if target is None:
-        raise Failed(f"no link key is stored for {console_id}: pair the console first")
+        raise Failed(f"no link key is stored for {console_id}: pair the console first", "none")
     return link_client.LinkClient(target.host, target.port, target.key)
 
 
@@ -54,19 +59,19 @@ def take_lower(console_id: str, connect: OpenLink) -> Pixels:
         raise Failed(f"the config of {console_id} cannot be read") from None
     except link_client.LinkError as exc:
         what = getattr(exc, "name", "") or type(exc).__name__
-        raise Failed(f"no picture from {console_id} ({what}): nothing saved") from None
+        raise Failed(f"no picture from {console_id} ({what}): nothing saved", "busy" if what == "BUSY" else "none") from None
     lower = shot.pixels.get("bottom")
     if lower is None or (lower.width, lower.height) != (WHOLE_LOWER.w, WHOLE_LOWER.h):
-        raise Failed("the picture is not the whole lower screen: nothing saved")
+        raise Failed("the picture is not the whole lower screen: nothing saved", "none")
     if shot.late_torn or shot.headers["bottom"].torn:
-        raise Failed("the picture is torn (the screen changed while it was read): nothing saved, run it again")
+        raise Failed("the picture is torn (the screen changed while it was read): nothing saved, run it again", "torn")
     return lower
 
 
 def save(store: TemplateStore, console_id: str, name: str, replace: bool, connect: OpenLink) -> str:
     """Keep the lower screen under ``name`` and return the line to print."""
     if name in store.names() and not replace:
-        raise Failed(f"{name!r} is saved already: give --replace to overwrite it")
+        raise Failed(f"{name!r} is saved already: give --replace to overwrite it", "exists")
     lower = take_lower(console_id, connect)
     try:
         store.save(name, "bottom", WHOLE_LOWER, lower)

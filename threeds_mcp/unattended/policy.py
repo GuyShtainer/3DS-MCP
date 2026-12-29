@@ -26,6 +26,9 @@ from threeds_mcp.config import CONSOLE_ID_PATTERN
 
 # ---------------------------------------------------------------------------------------------- constants and errors
 POLICY_PATH = Path("/Library/Application Support/3ds-mcp/unattended.toml")  # no variable or flag moves it
+# The switch that ends full control: empty, root's and append-only, beside the rules. One line appended to it refuses
+# every file that has full control; only the owner's password can empty it again. A file without it never looks.
+OFF_PATH = POLICY_PATH.with_name("full-control-off")
 MAX_TERM_DAYS = 90
 WARN_DAYS = 3
 RECOVER_ALLOWED = True  # the rule text that lets a machine clear an unclear result is in force (docs/map/rules.md)
@@ -49,6 +52,11 @@ REQUIRED_ROWS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "reboot_open_app": (
         "SN-B9",     # sheet SIT-NEXT, row B9: a forced restart with an app open
     ),
+    "full_control": (
+        "STOP-KILL",   # the guard app's own sitting: its Stop ends a running keeper
+        "STOP-WIFI",   # the same with the Wi-Fi lost
+        "STOP-FRONT",  # the same with another app in front
+    ),
 })
 
 
@@ -70,6 +78,8 @@ class Title:
     save_folder: str
     scan_ok: tuple[str, ...]
     never_keys: tuple[str, ...] = ()
+    install_uncommitted: bool = False  # full control only: a build with uncommitted sources may be installed
+    chats_may_save: bool = False  # full control only: a chat's file tools may write in ``save_folder``
 
 
 @dataclass(frozen=True)
@@ -129,11 +139,13 @@ class Policy:
     network: Network
     latch: Latch
     proofs: Proofs
+    full_control: bool = False  # the owner gave every answer a chat would ask him for, within the rules of this file
 
 
 # ------------------------------------------------------------------------------------------------------------ parsing
 _TOP_KEYS = ("enabled", "expires", "consoles", "projects", "notify_command", "titles", "tools", "quiet_hours",
              "network", "latch", "proofs")
+_OPTIONAL_TOP_KEYS = ("full_control",)
 _TOOL_KEYS = ("input", "screens", "files_own", "install_own", "sound", "stereo", "debugger_own", "wireless_off",
               "room_mic", "stimuli")
 _TITLE_ID = re.compile(r"[0-9A-Fa-f]{16}")
@@ -195,7 +207,8 @@ def _never_keys(value: object, where: str) -> tuple[str, ...]:
 
 def _title(value: object) -> Title:
     where = "titles.<app>"  # the app's own name is private
-    table = _table(value, where, ("title_ids", "save_folder", "scan_ok"), ("never_keys",))
+    table = _table(value, where, ("title_ids", "save_folder", "scan_ok"),
+                   ("never_keys", "install_uncommitted", "chats_may_save"))
     title_ids = _texts(table["title_ids"], f"{where}.title_ids")
     _require(all(_TITLE_ID.fullmatch(item) for item in title_ids), f"{where}.title_ids", "each must be 16 hex digits")
     folder = table["save_folder"]
@@ -206,7 +219,9 @@ def _title(value: object) -> Title:
     _require(all(_SCAN_FIND.fullmatch(item) for item in finds), f"{where}.scan_ok",
              "each must be 'service <name>' or 'svc <name>'")
     never = _never_keys(table.get("never_keys", []), f"{where}.never_keys")
-    return Title(tuple(item.upper() for item in title_ids), folder, finds, never)
+    return Title(tuple(item.upper() for item in title_ids), folder, finds, never,
+                 _bool(table.get("install_uncommitted", False), f"{where}.install_uncommitted"),
+                 _bool(table.get("chats_may_save", False), f"{where}.chats_may_save"))
 
 
 def _hour(value: object, where: str) -> time:
@@ -260,7 +275,9 @@ def _proofs(value: object, today: date) -> Proofs:
 
 def _switched_on(policy: Policy, switch: str) -> bool:
     """The value of a switch; an unknown name is a KeyError."""
-    return policy.latch.reboot_open_app if switch == "reboot_open_app" else policy.tools[switch]
+    if switch == "reboot_open_app":
+        return policy.latch.reboot_open_app
+    return policy.full_control if switch == "full_control" else policy.tools[switch]
 
 
 def _check_proofs(policy: Policy) -> None:
@@ -278,7 +295,7 @@ def parse_policy(text: str, *, today: date, draft: bool = False) -> Policy:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         raise PolicyError("bad_value", "the file is not valid TOML") from None
-    top = _table(data, "the file", _TOP_KEYS)
+    top = _table(data, "the file", _TOP_KEYS, _OPTIONAL_TOP_KEYS)
 
     expires = top["expires"]
     _require(type(expires) is date, "expires", "must be a day, written YYYY-MM-DD")
@@ -306,6 +323,7 @@ def parse_policy(text: str, *, today: date, draft: bool = False) -> Policy:
         network=_network(top["network"], draft),
         latch=_latch(top["latch"]),
         proofs=_proofs(top["proofs"], today),
+        full_control=_bool(top.get("full_control", False), "full_control"),
     )
     if not policy.enabled:
         raise PolicyError("disabled", "enabled is false")
@@ -376,18 +394,41 @@ def _check_term(policy: Policy, today: date) -> None:
         raise PolicyError("term_too_long", f"expires: may be at most {MAX_TERM_DAYS} days ahead")
 
 
+def _check_off_file(fs: _RealFs) -> None:
+    """Refuse unless ``OFF_PATH`` is there, plain, root's, append-only and empty: every other state means full control is off."""
+    try:
+        info = fs.lstat(OFF_PATH)
+    except OSError:
+        raise PolicyError("full_control_off", "full control: its off file is not there or cannot be examined") from None
+    for ok, rule in ((stat.S_ISREG(info.st_mode), "is not a plain file"),
+                     (info.st_uid == 0, "does not belong to root"),
+                     (bool(getattr(info, "st_flags", 0) & stat.SF_APPEND), "is not append-only"),
+                     (info.st_size == 0, "is not empty: full control was switched off")):
+        if not ok:
+            raise PolicyError("full_control_off", f"full control: its off file {rule}")
+
+
 def load_installed(*, today: date, fs: _RealFs = REAL_FS) -> Policy:
-    """The policy at ``POLICY_PATH``, the only place read. Raises PolicyError when it or a folder above it is not safe."""
+    """The policy at ``POLICY_PATH``, the only place read. Raises PolicyError when it or a folder above it is not safe, or when
+    the file has full control and the off file does not allow it."""
+    return load_installed_with_bytes(today=today, fs=fs)[0]
+
+
+def load_installed_with_bytes(*, today: date, fs: _RealFs = REAL_FS) -> tuple[Policy, bytes]:
+    """``load_installed`` with the bytes that were judged."""
     _check_owned(fs, POLICY_PATH, folder=False)
     for above in POLICY_PATH.parents:
         _check_owned(fs, above, folder=True)
     try:
-        text = fs.read_bytes(POLICY_PATH).decode("utf-8")
+        data = fs.read_bytes(POLICY_PATH)
+        text = data.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         raise PolicyError("unreadable", "the policy file: cannot be read as text") from None
     policy = parse_policy(text, today=today)
     _check_term(policy, today)  # also here: a file copied into place without the check must not run for years
-    return policy
+    if policy.full_control:
+        _check_off_file(fs)
+    return policy, data
 
 
 def check_draft(text: str, *, today: date) -> Policy:
@@ -527,4 +568,13 @@ def describe(policy: Policy) -> list[str]:
         f"Restart with an app open: {_yes(policy.latch.reboot_open_app)}",
         f"Phone command: {_yes(bool(policy.notify_command))}",
         f"Proof rows: {len(policy.proofs.rows)}, for {_count(len(policy.proofs.consoles), 'console')}",
+        *(_full_control_lines(policy) if policy.full_control else ()),
     ]
+
+
+def _full_control_lines(policy: Policy) -> list[str]:
+    uncommitted = sum(title.install_uncommitted for title in policy.titles.values())
+    saving = sum(title.chats_may_save for title in policy.titles.values())
+    return ["Full control: yes",
+            f"Uncommitted builds install: {_count(uncommitted, 'app')}",
+            f"A chat may write in the save folder: {_count(saving, 'app')}"]

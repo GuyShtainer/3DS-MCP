@@ -24,6 +24,7 @@ class Caller(Enum):
     MENU = "menu"
     TERMINAL = "terminal"
     AGENT = "agent"
+    APP = "app"  # the guard app, calling the switch from its own process; `who` never answers it
 
 
 class NotTheMenu(Exception):

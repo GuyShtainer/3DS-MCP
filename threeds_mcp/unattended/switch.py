@@ -200,7 +200,7 @@ def _write_last(on: bool, caller: Caller, folder: str, changed: bool, code: int,
     if changed:
         name = Path(folder).name if caller is Caller.AGENT else ""
         value["last"] = {"on": on, "by": caller.value, "at": time.time(), "folder": clean_text(name)}
-    if caller is Caller.MENU and code != 0:
+    if caller in (Caller.MENU, Caller.APP) and code != 0:  # a click: the clicker reads no terminal
         kept = [clean_text(line) for line in lines[:MAX_KEPT_LINES]]
         value["refused"] = {"on": on, "at": time.time(), "lines": kept}
         while kept and len(_encode(value)) > MAX_BYTES:  # it must be read back

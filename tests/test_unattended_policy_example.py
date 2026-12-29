@@ -53,8 +53,8 @@ def test_the_example_holds_nothing_real_and_nothing_risky():
     assert policy.tools["install_own"] is False
     assert policy.latch.mode == "human"
     for switch in REQUIRED_ROWS:
-        on = policy.latch.reboot_open_app if switch == "reboot_open_app" else policy.tools[switch]
-        assert on is False, switch
+        on = {"reboot_open_app": policy.latch.reboot_open_app, "full_control": policy.full_control}.get(switch)
+        assert (policy.tools[switch] if on is None else on) is False, switch
 
 
 def test_policy_check_can_fill_the_router_lines():

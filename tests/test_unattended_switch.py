@@ -838,3 +838,13 @@ def test_last_switch_off_of_a_silent_keeper_that_is_not_wanted():
     made = parts(way=FakeWay(), ask=lambda sock: None, clock=clock, sleep=sleep)
     assert switch.switch(False, Caller.MENU, made).code == 0
     assert switch.last_switch()["last"]["on"] is False
+
+
+def test_the_guard_app_counts_as_a_person_and_its_refusals_are_kept(tmp_path):
+    """Red when the app's click is taken as an agent's: refused under the setting, or its refusal dropped."""
+    switch.set_agents(False)
+    refused = switch.switch(True, Caller.APP, parts(load=refuses("absent")))
+    assert refused.why == "refused" and switch.last_switch()["refused"]["lines"] == list(refused.lines)
+    way = FakeWay(wanted=True)
+    assert switch.switch(False, Caller.APP, parts(way=way, ask=lambda sock: None)).code == 0
+    assert switch.last_switch()["last"] == {"on": False, "by": "app", "at": switch.last_switch()["last"]["at"], "folder": ""}

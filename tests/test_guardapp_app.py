@@ -4,11 +4,13 @@ engine host and ``neutral`` are a stand-in that writes down how it was run."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import plistlib
 import pwd
+import signal
 import subprocess
 import sys
 import types
@@ -347,7 +349,10 @@ def test_the_build_makes_a_dock_app_of_both_files(tmp_path):
     compiled = next(argv for argv in mac.calls if "-o" in argv)
     assert compiled[-2:] == [str(path) for path in build.source_files()]
     settings = json.loads(build.config_file().read_bytes())
-    assert (settings["python"], settings["source_sha"]) == ("/made/up/python", build.source_sha())
+    assert settings["python"] == "/made/up/python"
+    baked = build.baked_source("/made/up/python", str(mac.root))
+    assert settings["source_sha"] == hashlib.sha256(build.source_sha().encode() + baked.encode()).hexdigest()
+    assert compiled[-3].endswith(build.BAKED_NAME)  # the two paths are compiled in
     assert build.config_file().stat().st_mode & 0o777 == 0o600
     assert not any(argv[0] == apps.OPEN for argv in mac.calls), "build opens nothing"
 
@@ -379,3 +384,27 @@ def test_the_command_loads_only_its_own_module(monkeypatch, word, module):
     monkeypatch.setitem(sys.modules, stand_in.__name__, stand_in)
     monkeypatch.setattr(sys.modules["threeds_mcp.guardapp"], module, stand_in, raising=False)
     assert cli.main(["guardapp", word]) == 7
+
+
+def test_the_paths_are_built_in_as_swift_words():
+    """Red when a quote or a backslash in a path ends the Swift string, or a line break is built in."""
+    text = build.baked_source('/a b/"py"', "/c\\(d)")
+    assert text == 'let bakedPython = "/a b/\\"py\\""\nlet bakedRoot = "/c\\\\(d)"\n'
+    with pytest.raises(apps.BuildError):
+        build.baked_source("/py\n", "/root")
+
+
+def test_a_quit_by_signal_ends_the_app(testing, tmp_path):
+    """Red when the SIGTERM handler calls ``terminate`` from a block of the main queue: the quit's own loop then
+    never gets the host's lines and the app stays (row A6)."""
+    stand_in = StandIn(tmp_path, [state(ASK)], "listen")
+    app = subprocess.Popen([str(testing), "--run", str(stand_in.config), "60"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)  # fmt: skip
+    try:
+        assert app.stdout is not None and app.stdout.readline()
+        app.send_signal(signal.SIGTERM)
+        app.wait(timeout=10)
+    finally:
+        app.kill()
+        app.wait()
+    assert {"t": "quit"} in stand_in.written("said")

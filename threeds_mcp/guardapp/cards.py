@@ -111,6 +111,25 @@ NOT_YET = Button("not_yet", "Not yet", place="second")
 
 
 @dataclass(frozen=True)
+class Sheet:
+    """A card of the app's own acts, given by the ``home`` function. A ``pinned`` one is shown after questions, locks and
+    askers (a ``first`` one before askers too, so no time is given
+    while it stands); an unpinned one only fills a quiet time, and lends ``running`` to the card of a chat whose time runs."""
+
+    serial: int
+    title: str
+    body: str = ""
+    lines: tuple[str, ...] = ()
+    buttons: tuple[Button, ...] = ()
+    headline: str = ""
+    tone: str = "calm"
+    pinned: bool = True
+    first: bool = False
+    running: tuple[Button, ...] = ()
+    act: Callable[[str], tuple[bool, str]] | None = None
+
+
+@dataclass(frozen=True)
 class _Who:
     """One server process as a click knows it: the pid and the code it says at each of its hellos."""
 
@@ -134,6 +153,7 @@ class _View:
     buttons: tuple[Button, ...] = ()
     ring: bool = False
     left_s: int | None = None
+    home: Any = None  # the Sheet whose buttons this card carries
     subject: Any = None  # what a click acts on: a server, a question, a ran-out record, what the unlock card showed
 
 
@@ -186,7 +206,8 @@ class Cards:
     def __init__(self, engine: GuardEngine, *, clock: Callable[[], float] | None = None,
                  wall: Callable[[], float] = time.time, processes: ProcessTable = ps_process,
                  lock_holder: LockReader = read_lock_holder,
-                 pause: Callable[[float], None] = time.sleep) -> None:  # fmt: skip
+                 pause: Callable[[float], None] = time.sleep,
+                 home: Callable[[], Sheet | None] | None = None) -> None:  # fmt: skip
         """``clock`` (monotonic, for the quiet time) defaults to the engine's own; ``wall`` is used for every time of
         day shown and for a process's age."""
         self._engine = engine
@@ -195,6 +216,7 @@ class Cards:
         self._processes = processes
         self._lock_holder = lock_holder
         self._pause = pause
+        self.home = home or (lambda: None)
         self._recent: dict[_Who, tuple[Client, float]] = {}  # who asked lately, and when it was last connected
         self._mutex = threading.RLock()
         self._drawn: _Drawn | None = None
@@ -207,9 +229,8 @@ class Cards:
         self._ran_out: list[_RanOut] = []
         self._ran_out_serial = 0
         self._stopped = ""  # the headline of a stop, until time is given again
-        self._sent_seen = 0
-        self._errors_seen = 0
         self._network_down = False
+        self._sends: dict[str, tuple[int, int, bool]] = {}  # id -> (sent, errors, the last one failed)
         self._lock_seen: tuple = ()  # the lock card answered "Not yet": shown on, without a ring
         self._again = 0
         self._not_now = 0
@@ -237,6 +258,9 @@ class Cards:
             if self._network_down:
                 headline, tone = "Nothing reaches the network.", "locked"
                 note = "macOS may be blocking this app: System Settings, Privacy & Security, Local Network."
+            elif down := [ident for ident, (_, _, failed) in self._sends.items() if failed]:
+                fine = [ident for ident in self._sends if ident not in down]
+                note = f"{', '.join(down)} does not answer. {', '.join(fine)} is fine."
             elif self._clock() < self._lost_until and view.tone != "locked" and view.kind != "question":
                 headline, tone, note = LOST_HEADLINE, "warn", LOST_NOTE
             card = self._draw(view)
@@ -311,14 +335,15 @@ class Cards:
         self._watched = still
 
     def _watch_sends(self) -> None:
-        engines = self._engine.all_engines()
-        sent = sum(each.packets_sent for each in engines)
-        errors = sum(each.send_errors for each in engines)
-        if errors > self._errors_seen:
-            self._network_down = True
-        elif sent > self._sent_seen:
-            self._network_down = False
-        self._sent_seen, self._errors_seen = sent, errors
+        """Console by console: one that fails is named; the red headline only when all do."""
+        for engine in self._engine.all_engines():
+            sent, errors, failed = self._sends.get(engine.console_id, (0, 0, False))
+            if engine.send_errors > errors:
+                failed = True
+            elif engine.packets_sent > sent:
+                failed = False
+            self._sends[engine.console_id] = (engine.packets_sent, engine.send_errors, failed)
+        self._network_down = bool(self._sends) and all(failed for _, _, failed in self._sends.values())
 
     # -- names -----------------------------------------------------------------------
     def _clock_text(self, wall_time: float) -> str:
@@ -341,6 +366,7 @@ class Cards:
         """The most urgent state, and how many further things wait behind it."""
         bound = self._engine.bound_client()
         lease = self._engine.lease_remaining()
+        sheet = self.home()
         askers = self._askers(bound)
         questions = self._engine.waiting_confirms()
         waiting = len(questions) + len(askers) + len(self._ran_out)
@@ -353,19 +379,31 @@ class Cards:
                          title="Nothing to click. Claude settles it.")  # fmt: skip
         elif any(each.locked for each in locks):
             view = self._lock_view(locks)
+        elif sheet is not None and sheet.pinned and (sheet.first or not (askers or self._ran_out)):
+            view = self._sheet_view(sheet, _View(sheet.headline, sheet.tone))
         elif askers:
             view = self._asker_view(askers[0], bound, lease)
         elif self._ran_out:
             view = self._ran_out_view(self._ran_out[0])
         elif bound is not None and bound.name in TIME_NAMES and lease is not None:
             view = self._running_view(bound, lease)
+            if sheet is not None and sheet.running:
+                view = replace(view, buttons=(*view.buttons, *sheet.running), home=sheet)
         else:
             view = self._quiet_view(bound)
+            if sheet is not None and sheet.buttons and not view.kind:
+                view = self._sheet_view(sheet, view)
         holding = self._holding_line(bound, lease, _chat_pid(view.subject) if view.kind in ("ask", "helper") else None)
         if holding and view.kind not in ("question", "lock", "update"):
             view = replace(view, note=holding)
         behind = waiting - (1 if view.kind in ("question", "ask", "helper", "ran_out") else 0)
         return view, max(0, behind)
+
+    def _sheet_view(self, sheet: Sheet, over: _View) -> _View:
+        """``sheet`` as a card, under the headline of ``over``."""
+        key = ("home", sheet.serial, tuple(button.id for button in sheet.buttons))
+        return replace(over, kind="home", key=key, title=sheet.title, body=sheet.body, lines=sheet.lines,
+                       buttons=sheet.buttons, home=sheet)  # fmt: skip
 
     def _quiet_view(self, bound: Client | None) -> _View:
         """Nothing waits and nobody's time runs."""
@@ -533,6 +571,8 @@ class Cards:
             return result
 
     def _act(self, view: _View, button: str) -> tuple[bool, str]:
+        if view.home is not None and button in (each.id for each in (*view.home.buttons, *view.home.running)):
+            return view.home.act(button)
         if button in ("allow_120", "give_120"):
             return self._give(view.subject, LONG_MINUTES)
         if button == "allow_30":

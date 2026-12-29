@@ -24,6 +24,7 @@ import anyio
 from threeds_mcp.gdb.client import AppStart
 from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.input.tools import home_script
+from threeds_mcp.install.daily_save import copy_before_open
 from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
@@ -121,6 +122,7 @@ def build_link_hooks(runner: LinkRunner, *, app_close: bool = False) -> LinkHook
 
     async def launch_app(session: GateSession, title_id_hex: str, catch: bool) -> AppStart:
         title = int(title_id_hex, 16)
+        await copy_before_open(session, title_id_hex, one)  # full control: today's copy of the save folder, or no open
         got = raise_for(
             await one(session, "n3ds_launch", CAP_APP_LAUNCH,
                       lambda lk, b: lk.app_launch(title, catch=catch, mode=APP_MODE_NS, wait_ms=APP_WAIT_MS, ns_flags=APP_NS_FLAGS, budget_s=b),

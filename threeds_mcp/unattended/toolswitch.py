@@ -7,14 +7,18 @@ console comes through a ``read`` callable the gate hands over.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
 
-from threeds_mcp.config import ConfigError, read_console_config
+from threeds_mcp.config import ConfigError, console_state_dir, read_console_config
 from threeds_mcp.server.results import Reason
+from threeds_mcp.standing.log import StandingLog, make_line
 from threeds_mcp.testapp import TEST_APP_NAME
 from threeds_mcp.unattended.policy import REQUIRED_ROWS, Policy, PolicyError, allows
 
@@ -55,6 +59,14 @@ APP_TOOLS = frozenset(f"n3ds_{name}" for name in (
     "probe_record probe_record_get probe_ring").split())  # fmt: skip
 FIRST_SETUP_TOOLS = frozenset({"n3ds_title_install", "n3ds_title_delete"})
 
+# The person's tools that full control answers; freeze.py still decides whether a restart may happen.
+FULL_CONTROL_TOOLS = frozenset({"n3ds_app_front", "n3ds_reboot"})
+# The file tools that change the card, and the arguments that name what they change.
+WRITE_TOOLS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "n3ds_put": ("path",), "n3ds_mkdir": ("path",), "n3ds_tree_put": ("path",), "n3ds_rm": ("path",),
+    "n3ds_rename": ("source", "target"),
+})  # fmt: skip
+
 LUMA_CONFIG = "/luma/config.ini"
 CONFIG_CAP = 64 * 1024
 KEEP_S = 600.0  # a good answer of the console is used this long (monotonic clock)
@@ -70,6 +82,10 @@ class Refusal:
     text: str
 
 
+def _log_of(console_id: str) -> StandingLog:
+    return StandingLog(console_state_dir(console_id) / "unattended-installs.log")  # the one the installs write
+
+
 def _console_combo(console_id: str) -> str:
     return read_console_config(console_id=console_id).combo
 
@@ -78,27 +94,43 @@ class SwitchBoard:
     """The installed policy, asked at every use, and the two things a console is asked about before it is trusted."""
 
     def __init__(self, load: Callable[[], Policy], title_id_of: Callable[[str], str | None], *,
-                 combo: Callable[[str], str] = _console_combo) -> None:  # fmt: skip
+                 combo: Callable[[str], str] = _console_combo,
+                 log_of: Callable[[str], StandingLog] = _log_of) -> None:  # fmt: skip
         self._load = load
         self._title_id_of = title_id_of  # the title id of the accepted app file of a name; None: no such file
         self._combo = combo
+        self._log_of = log_of
         self._own_until: dict[str, float] = {}  # console id -> monotonic time the delete setting "own" is believed until
         self._combo_until: dict[str, float] = {}  # the same for an equal menu combo
 
     def check(self, console_id: str, tool: str, args: Mapping[str, Any]) -> Refusal | None:
-        """Why the policy does not let ``tool`` run with these arguments, or None. Sends nothing."""
+        """Why the policy does not let ``tool`` run with these arguments, or None. Sends nothing to the console."""
         try:
             policy = self._load()
         except PolicyError as exc:
             return _refused_policy(exc)
         switch = TOOL_SWITCH.get(tool, PERSON)
         if switch == PERSON:
+            if tool in FULL_CONTROL_TOOLS and allows(policy, console_id, "full_control"):
+                return self._answered(console_id, tool, args)
             return Refusal(Reason.NEEDS_HUMAN, f"{tool} needs a person")
         if tool == "n3ds_audio_capture" and args.get("input") == "room":
             switch = "room_mic"
         if switch != COVERED and (refusal := _switch(policy, console_id, switch)) is not None:
             return refusal
+        if allows(policy, console_id, "full_control") and (refusal := _check_save_write(policy, tool, args)) is not None:
+            return refusal
         return self._check_app(policy, tool, args)
+
+    def _answered(self, console_id: str, tool: str, args: Mapping[str, Any]) -> Refusal | None:
+        """Write the line of an answer given without the owner; a line that cannot be written refuses the call."""
+        digest = hashlib.sha256(json.dumps([tool, dict(args)], sort_keys=True, default=str).encode()).hexdigest()
+        try:
+            self._log_of(console_id).append(make_line(time=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), grant="full_control",
+                                                      klass=tool.removeprefix("n3ds_"), digest=digest, tool=tool, slot=console_id))
+        except (OSError, ValueError):
+            return Refusal(Reason.NEEDS_HUMAN, "the log of answers could not be written; nothing was sent")
+        return None
 
     def check_switch(self, console_id: str, switch: str) -> Refusal | None:
         """The same for one switch: ``input`` before a play, ``debugger_own`` before the debugger."""
@@ -160,6 +192,27 @@ class SwitchBoard:
                 return _wrong_combo(value)
         self._combo_until[console_id] = now + KEEP_S
         return None
+
+
+def _check_save_write(policy: Policy, tool: str, args: Mapping[str, Any]) -> Refusal | None:
+    """Refuse a file tool that would change the save folder of an app without ``chats_may_save``. It sees the file tools
+    only: a Save pressed inside the game is not a file tool."""
+    from threeds_mcp.files import paths  # noqa: PLC0415 - deferred: the files package imports the gate, which imports this
+    targets = []
+    for name in WRITE_TOOLS.get(tool, ()):
+        try:
+            targets.append(paths.key(paths.canonical(str(args.get(name, "")), allow_trailing_slash=True)))
+        except paths.PathError:
+            continue  # the tool itself refuses a path of this form
+    for title in policy.titles.values():
+        if title.chats_may_save or not title.save_folder:
+            continue
+        folder = paths.key(title.save_folder.rstrip("/"))
+        # a delete or a rename of a folder above takes the save folder with it
+        moves = tool in ("n3ds_rm", "n3ds_rename")
+        if any(paths.is_under(target, folder) or (moves and paths.is_under(folder, target)) for target in targets):
+            return Refusal(Reason.NEEDS_HUMAN, "this is an app's save folder and the policy does not let a chat write there")
+    return None
 
 
 def _wrong_combo(combo: str) -> Refusal:

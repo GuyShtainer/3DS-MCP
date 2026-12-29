@@ -366,13 +366,15 @@ def scan_cia_services(cia: bytes) -> list[Hit]:
     return hits
 
 
-def vet(binary: Path, repo: Path, *, git: Callable[..., subprocess.CompletedProcess[bytes]] = _git) -> Vetted:
+def vet(binary: Path, repo: Path, *, git: Callable[..., subprocess.CompletedProcess[bytes]] = _git, tracked: bool = True) -> Vetted:
     """R10.1 and R10.2 for one local binary of a manifest project at ``repo``: the record, the commit, the hashes and the scan.
 
     Raises :class:`Untracked` for every way the binary is not vouched for. ``CiaError`` and ``ElfError`` are folded into it: a
-    binary or ELF that cannot be read is not reviewed code. Nothing here touches the network."""
+    binary or ELF that cannot be read is not reviewed code. ``tracked=False`` leaves out the commit check only (full control's
+    uncommitted builds). Nothing here touches the network."""
     record = load_record(repo)
-    check_tracked(record, repo, git=git)
+    if tracked:
+        check_tracked(record, repo, git=git)
     try:
         data = read_regular(Path(binary), 64 << 20)
     except (OSError, ValueError, CiaError) as exc:

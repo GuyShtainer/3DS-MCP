@@ -59,13 +59,24 @@ class InstallPolicy:
     def check_scan(self, title: pol.Title, app: str, path: Path, data: bytes, repo: str | None) -> None:
         """Pass when ``data`` is the recorded build of a committed tree and the policy names every find. Blocking (git, files).
 
+        With full control for this console, unnamed service and svc finds pass, and so does an uncommitted build when the
+        app's ``install_uncommitted`` line is true; each is logged first. Every other check stays.
+
         ``repo`` is the manifest's ``repo`` line (relative: under the config folder). Raises ``InstallRefused``."""
         if not repo:
             raise InstallRefused(Reason.C10_UNTRACKED, f"the manifest of {app} has no repo line; nothing was sent")
         folder = Path(repo)
         folder = folder if folder.is_absolute() else config.config_dir() / folder
+        uncommitted = False
         try:
-            vetted = scan.vet(path, folder, **({"git": self._git} if self._git else {}))
+            git = {"git": self._git} if self._git else {}
+            try:
+                vetted = scan.vet(path, folder, **git)
+            except scan.Untracked:
+                if not (title.install_uncommitted and self._full_control()):  # the policy is asked only when it could matter
+                    raise
+                vetted = scan.vet(path, folder, tracked=False, **git)  # every other check of the first read, again
+                uncommitted = True
             if vetted.data != data:
                 raise scan.Untracked("the file changed while it was checked")
             elf_sha = vetted.record.elf_sha256
@@ -74,27 +85,44 @@ class InstallPolicy:
             hits = [*vetted.hits, *scan.scan_cia_services(data)]  # the .cia's own list, whatever the file is called
         except (scan.Untracked, CiaError) as exc:
             raise InstallRefused(Reason.C10_UNTRACKED, f"{exc}; commit, build, install; nothing was sent") from exc
-        _judge_finds(title, hits)
+        passed = _judge_finds(title, hits, any_service=self._full_control)
+        digest = hashlib.sha256(data).hexdigest()
+        for klass, used in (("uncommitted", uncommitted), ("scan_finds", bool(passed))):
+            if used:
+                self.write_line(klass, digest, "n3ds_title_install", config.current_console_id(), grant="full_control")
 
-    def write_line(self, klass: str, digest: str, tool: str, console_id: str) -> None:
+    def _full_control(self) -> bool:
+        """True when the policy gives full control for the console this call runs for. Raises ``InstallRefused``."""
+        try:
+            policy = self._load()
+        except pol.PolicyError as exc:
+            raise InstallRefused(Reason.POLICY_REFUSED, f"{exc.code}: {exc}") from exc
+        return pol.allows(policy, config.current_console_id(), "full_control")
+
+    def write_line(self, klass: str, digest: str, tool: str, console_id: str, *, grant: str = "policy") -> None:
         """Append one line to the install log and fsync it. Raises ``InstallRefused`` when it cannot be written."""
         try:
             stamp = self._clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            self._log.append(make_line(time=stamp, grant="policy", klass=klass, digest=digest, tool=tool, slot=console_id))
+            self._log.append(make_line(time=stamp, grant=grant, klass=klass, digest=digest, tool=tool, slot=console_id))
         except (OSError, ValueError) as exc:
             raise InstallRefused(Reason.NEEDS_HUMAN, "the install log could not be written; nothing was sent") from exc
 
 
-def _judge_finds(title: pol.Title, hits: list[scan.Hit]) -> None:
-    """Refuse a save-id find always, then any find the policy does not name (only a service or svc find can be named)."""
+def _judge_finds(title: pol.Title, hits: list[scan.Hit], *, any_service: Callable[[], bool] = lambda: False) -> list[str]:
+    """Refuse a save-id find always, then any find the policy does not name (only a service or svc find can be named).
+
+    ``any_service`` (full control; asked only when a find is unnamed) lets every service and svc find pass; those are returned."""
     if scan.refusal(hits) == scan.REASON_SECURE_VALUE:  # before the list is looked at: no list opens this one
         raise InstallRefused(Reason.C10_SECURE_VALUE, "the build can reach the save-data secure value; nothing was sent")
     finds = {f"{hit.kind} {hit.name}": hit.kind for hit in hits}
     allowable = sorted(find for find, kind in finds.items()  # what parse_policy takes in scan_ok
                        if kind in _ALLOWABLE_KINDS and pol._SCAN_FIND.fullmatch(find))  # noqa: SLF001
     unnamed = sorted(find for find in finds if find not in allowable or find not in title.scan_ok)
-    if not unnamed:
-        return
+    full = bool(unnamed) and any_service()
+    passed = [find for find in unnamed if full and finds[find] in _ALLOWABLE_KINDS]
+    if len(passed) == len(unnamed):
+        return passed
+    unnamed = [find for find in unnamed if find not in passed]
     text = f"the scan found what the policy does not name for this app: {'; '.join(unnamed)}. Nothing was sent."
     if any(find in allowable for find in unnamed):
         text += f" To allow what can be named, put this line in the policy: scan_ok = {json.dumps(allowable)}"

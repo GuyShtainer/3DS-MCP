@@ -344,7 +344,7 @@ PRIVATE = (TITLE_ID, "fake-app", "3ds/fake-app", "fake-project", "/tmp/", "/Libr
 
 CODES = {"absent", "unreadable", "symlink", "not_root_owned", "writable", "folder_writable", "missing_key", "unknown_key",
          "bad_value", "disabled", "expired", "term_too_long", "recover_not_signed", "proof_missing", "not_private",
-         "not_home_network", "gateway_unreadable"}
+         "not_home_network", "gateway_unreadable", "full_control_off"}
 
 
 def test_text_nothing_private_is_said(monkeypatch):
@@ -382,6 +382,7 @@ def test_text_nothing_private_is_said(monkeypatch):
     errors += [refused(pol.check_console_host, "fake-app"), refused(pol.gateway_hash, SALT, address(23)),
                refused(pol.check_gateway, pol.parse_policy(installed_text(), today=TODAY), mac("02")),
                refused(pol.record_gateway, installed_text(), mac(), SALT)]
+    errors.append(refused(pol._check_off_file, Broken("")))  # noqa: SLF001
     monkeypatch.setattr(pol, "RECOVER_ALLOWED", False)
     errors.append(refused(parse))
     monkeypatch.undo()
