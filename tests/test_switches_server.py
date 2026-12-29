@@ -593,3 +593,17 @@ async def test_nothing_is_asked_about_a_source_that_cannot_be_read(tmp_path):
     b = extended({"n3ds_put": (n3ds_put, Kind.CONSOLE)}, guard=FakeGuard())
     reply = await b.text("n3ds_put", local=str(tmp_path / "none"), path="sdmc:/a.bin")
     assert reply.startswith("REFUSED bad_argument") and pos.asks() == [], reply
+
+
+def test_a_call_let_in_is_not_stopped_by_a_later_ask_me_and_one_yes_covers_only_its_own_switch():
+    """Red when a grant or On does not mark its switches, or one yes lets every later switch of the call pass."""
+    put()
+    state = state_of("n3ds_press")
+    assert state.keys and switches.require(state, state.keys) is None
+    first = state.keys[0]
+    put(**{first: pos.ASK})  # Guy moves it between two plays
+    assert switches.require_in_call(state, first) is None
+    other = next(key for key in pos.SWITCHES if key not in state.keys)
+    put(**{other: pos.ASK})
+    refusal = switches.require_in_call(state, other)
+    assert refusal is not None and refusal.reason is Reason.ASKED

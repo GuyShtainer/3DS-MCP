@@ -250,6 +250,7 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
         return refusal
     need = waits(state, keys, positions)
     if not need:
+        state.covered.update(keys)  # let in by On or by a grant: a change in the middle asks nothing of this call
         return None
     if not state.call:
         name_call(state)
@@ -275,7 +276,7 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
 def require_in_call(state: CallSwitches, key: str) -> Refusal | None:
     """``require`` for what a running call comes to: Off refuses; a call that got a yes is not asked again."""
     positions = pos.load()
-    if positions.state == pos.SET and state.covered:
+    if positions.state == pos.SET and key in state.covered:
         return _off(state, positions, (key,))
     return require(state, (key,), extra=True)
 

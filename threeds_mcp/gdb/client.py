@@ -1231,8 +1231,10 @@ class GdbClient:
             try:
                 started = await frame()
             except Failed:
-                if await running() == title:
-                    raise Unknown(Reason.INTERNAL, f"APP_LAUNCH reported a failure but {name} is running: the outcome is not known") from None
+                found = await running()
+                if found in (title, None):  # an unread title proves nothing: the latch
+                    saw = f"{name} is running" if found == title else "the running title could not be read"
+                    raise Unknown(Reason.INTERNAL, f"APP_LAUNCH reported a failure and {saw}: the outcome is not known") from None
                 raise
             self._owned.add(normalise(name))
             self._close_ordered.discard(normalise(name))

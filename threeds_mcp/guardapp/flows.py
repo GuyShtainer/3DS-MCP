@@ -313,7 +313,8 @@ class Flows:
         self.cancel_tests()
         self._generation += 1
         self._busy, self._wait_until = "", None
-        self._pending = [self._take_after_stop]
+        # an Off that was clicked and not yet started stays, behind the Stop
+        self._pending = [self._take_after_stop, *(s for s in self._pending if s in (self._full_off, self._switch_off))]
 
     # -- the acts ----------------------------------------------------------------------
     def _pin(self, title: str, *, body: str = "", lines: tuple[str, ...] = (), buttons: tuple[Button, ...] = (),

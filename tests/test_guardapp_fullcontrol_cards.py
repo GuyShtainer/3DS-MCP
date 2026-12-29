@@ -156,6 +156,20 @@ def test_m5_m6_off_stops_the_keeper_first_and_withdraws_the_click_that_waits(goo
     assert calls == [("switch", False), ("off", False)]
 
 
+def test_m8_a_stop_keeps_an_off_that_was_clicked_just_before():
+    """Red when a Stop in the same pass of the loop drops the Off."""
+    made, calls, _ = make(installed=(True, True))
+    assert made.act("full_off")[0]
+    made.stopped()
+    run_pending(made)
+    assert ("switch", False) in calls
+
+
+def run_pending(made) -> None:
+    made.tick()
+    assert until(lambda: (made.tick(), not made._busy)[1])  # noqa: SLF001 - the worker's end has no other sign
+
+
 def test_the_tests_card_arms_ticks_from_a_worker_and_follows():
     """Red when a click does not reach the tests, no status is read, or the card keeps the old words."""
     made, _, tests = make()
