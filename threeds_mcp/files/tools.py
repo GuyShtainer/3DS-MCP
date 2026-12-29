@@ -38,7 +38,8 @@ from threeds_mcp.files.local import BULK_HINT, default_put_sources, read_local
 from threeds_mcp.files.paths import (  # noqa: F401 - TITLE_NAME stays importable from here
     TITLE_MASK, TITLE_NAME, basename, is_image_path, is_under, key, title_mask,
 )
-from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, grant_need, in_kit_tree, in_probe_tree, never_write, under_gm9_out, wall_allows
+from threeds_mcp.files.policy import (KIT_INBOX, KIT_STATE, Policy, grant_need, in_kit_tree, in_probe_tree, is_card_tag, never_write,
+                                      under_gm9_out, wall_allows)
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
@@ -273,6 +274,7 @@ class LinkFiles:
         # The Mac's first wall (PLAN 6.3): the same Policy the stock route uses, built WITHOUT grants (they widen the link wall only).
         self.policy = policy or Policy(lambda: [], lambda: [], lambda: [])
         self.errdisp_size: int | None = None  # the file's length at the last errf check (its mtime is always 0, so growth is the "newer")
+        self.tag_writer: Callable[[FsOps, float], None] | None = None  # ``cardtag.LinkTagWriter``: it rides on a change over the link
 
     @staticmethod
     def path(text: str) -> str:
@@ -326,7 +328,7 @@ class LinkFiles:
                 continue
             canon = f"sdmc:{one}"
             probe = f"{canon}/x" if op == "mkdir" else canon
-            if never_write(probe) or in_probe_tree(canon) or self.policy.is_protected_log(canon):
+            if never_write(probe) or in_probe_tree(canon) or is_card_tag(canon) or self.policy.is_protected_log(canon):
                 return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
             if not kit_own and (in_kit_tree(canon) or (op in ("rename", "delete", "write") and holds_kit_tree(canon))):
                 return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of the kit app, which generic tools may only stat")
@@ -356,6 +358,20 @@ class LinkFiles:
                 return link._refused("not_granted", f"{need.folder} is not an allowed folder. Ask the user; if they agree, call n3ds_grant_folder")
         return link._refused("path_policy", f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else ""))
 
+    def tagged(self, call: Callable[[link.Link, float], link.Settled]) -> Callable[[link.Link, float], link.Settled]:
+        """``call``, a change, followed by the card tag on the same link when the change went well (FULL-FTP-PLAN 4.6)."""
+        if self.tag_writer is None:
+            return call
+
+        def with_tag(lk: link.Link, budget_s: float) -> link.Settled:
+            t0 = lk.clock.now()
+            settled = call(lk, budget_s)
+            if settled.kind is link.ResultKind.OK:
+                self.tag_writer(FsOps(lk), max(budget_s - (lk.clock.now() - t0), 0.0))  # type: ignore[misc]
+            return settled
+
+        return with_tag
+
     async def change(self, session: GateSession, tool: str, op: str, path: str, path2: str | None,
                      act: Callable[[FsOps, float], link.Settled], what: str, *, decision: Any = None) -> ToolResult:
         decision = decision or await self.runner.decide(tool, link_only=True)
@@ -364,8 +380,9 @@ class LinkFiles:
             refusal = self.wall(op, path, path2, self.runner.grants.folders)
             return refusal if refusal is not None else act(FsOps(lk), budget_s)
 
-        return await self.runner.run(session, tool, what, call, decision=decision, render_with=lambda settled: render(settled, what),
-                                     margin_s=FILE_MARGIN_S, effect=f"{what} may be under way on the console")
+        return await self.runner.run(session, tool, what, self.tagged(call), decision=decision,
+                                     render_with=lambda settled: render(settled, what), margin_s=FILE_MARGIN_S,
+                                     effect=f"{what} may be under way on the console")
 
 
 ERRF_BUDGET = ToolBudget.of(180.0)  # a shot, the press and its 5 s wait, then a forced reboot (up to 120 s) and a read
@@ -857,7 +874,8 @@ def build_file_tools(
     async def _link_run(session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled],
                         decision: Any, done: Callable[[link.Settled], ToolResult], *, effect: bool = False) -> ToolResult:
         assert link_files is not None  # noqa: S101
-        return await link_files.runner.run(session, tool, what, call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S,
+        return await link_files.runner.run(session, tool, what, link_files.tagged(call) if effect else call, decision=decision,
+                                           render_with=done, margin_s=FILE_MARGIN_S,
                                            effect=f"{what} may be under way on the console" if effect else None)
 
     def _read_call(op: Callable[[FsOps, str, float], link.Settled], target: str, kind: str) -> Callable[[link.Link, float], link.Settled]:

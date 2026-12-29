@@ -12,7 +12,8 @@ What the runner holds to:
   an FBI push is open) and only after ``ftp_standing`` said the link's answer allows it;
 * reads keep 1 s: the connection's own limit is the gate's time left minus ``READ_RESERVE_S``; fewer than 3 s left after the
   look is REFUSED ``deadline`` with nothing sent;
-* a change is REFUSED ``ftp_not_proven`` when ``ftp_standing`` says so (FTP-PLAN 3.1, 4.7), after the look and before any command
+* a change is REFUSED ``ftp_not_proven`` when ``ftp_standing`` says so (FTP-PLAN 3.1, 4.7) or the card tag it asks for does not
+  match (FULL-FTP-PLAN 4.6), after the look and before any command
   that names a path; a read in the two not-proven rows, and with two or more consoles, carries the note of 4.7;
 * the gate marks of 4.4 reach the work through ``FtpMarks``; the effect mark is cleared here once the thread has a verdict.
 
@@ -25,14 +26,16 @@ import dataclasses
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.files import cardtag
 from threeds_mcp.files.ftpconn import Fault, FtpConn, Result
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ToolResult, failed, refused
-from threeds_mcp.server.routing import FtpLook, RouteTable, ftp_standing
+from threeds_mcp.server.routing import FtpLook, FtpStanding, RouteTable, ftp_standing
 
 READ_RESERVE_S = 1.0  # a read keeps this much of the gate's time (the connection's limit is time left minus this)
 LOOK_MIN_LEFT_S = 3.0  # fewer than this left after the look: REFUSED deadline, nothing sent
@@ -115,21 +118,45 @@ class FtpRunner:
 
     def __init__(self, host: str, port: int, look: FtpLook, routes: RouteTable, *, holds_key: Callable[[], bool] = lambda: False,
                  consoles: Callable[[], int] = lambda: 1, login: tuple[str, str] | None | str = "config",
-                 console_id: str | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+                 console_id: str | None = None, clock: Callable[[], float] = time.monotonic, tag_dir: Path | None = None,
+                 other_tag_dirs: Callable[[], list[Path]] = list) -> None:
         self.host, self.port, self.look, self.routes = host, port, look, routes
         self._holds_key, self._consoles = holds_key, consoles
         self._login, self._console_id, self._clock = login, console_id, clock
+        self._tag_dir, self._other_tag_dirs = tag_dir, other_tag_dirs
         self._notice_made = False  # the first reply of this server run carries NO_LOGIN_NOTICE
         routes.attach_ftp(look, NO_LOGIN_NOTICE)  # ``describe`` shows it once the look found ftpd (it never connects itself)
+
+    def _standing(self) -> FtpStanding:
+        return ftp_standing(self.routes.detection, holds_key=self._holds_key(), consoles=self._consoles(),
+                            link_fresh=not self.routes.ftp_change_detect_due())
+
+    def _proof(self, conn: FtpConn, standing: FtpStanding) -> str | None:
+        """Why ``conn`` may not change anything, or None."""
+        if not standing.changes:
+            return standing.why
+        if not standing.needs_tag:
+            return None
+        if self._tag_dir is None:
+            return "two or more consoles are configured and no card tag is kept here"
+        why = cardtag.check(conn, self._tag_dir, self._other_tag_dirs())
+        return None if why is None else f"two or more consoles are configured and {why}"
+
+    def prove(self, conn: FtpConn) -> str | None:
+        """The proof of 4.6 for a background job, on each of its connections. Blocking: the job thread calls it; it asks the link
+        again when its "link" answer is old, and always with two or more consoles."""
+        if self._consoles() >= 2 or self.routes.ftp_change_detect_due():
+            self.routes.refresh()
+        return self._proof(conn, self._standing())
 
     async def run(self, session: GateSession, what: str, work: Callable[[FtpConn, FtpMarks], ToolResult], *, forced: bool = False,
                   change: bool = False) -> FtpOutcome:
         """Look at port 5000 and run ``work(conn, marks)`` on the connection in a worker thread (closed at the end, whatever
         happens). ``forced``: the caller named ``route="ftp"``, so a missing ftpd is its answer (REFUSED ``ftp_unreachable``) and not
         a fall back. ``change``: the work changes the card; it needs ``ftp_standing(...).changes``. The result always names its road."""
-        if forced and change:
+        if change and (forced or self._consoles() >= 2):
             await self.routes.redetect_for_ftp_change()  # a "link" answer older than 30 s is asked again (FTPFIX m6)
-        standing = ftp_standing(self.routes.detection, holds_key=self._holds_key(), consoles=self._consoles())
+        standing = self._standing()
         if not standing.look:
             return FtpOutcome(with_route(refused(Reason.FTP_UNREACHABLE, f"{what} {OVER_FTP}: {standing.why}")) if forced else None)
         if not self.look.may_look(forced):
@@ -156,8 +183,8 @@ class FtpRunner:
             try:
                 if conn.remaining() + READ_RESERVE_S < LOOK_MIN_LEFT_S:
                     return with_route(refused(Reason.DEADLINE, f"{what} {OVER_FTP}: too little time is left after the look")), None
-                if change and not standing.changes:
-                    return with_route(refused(Reason.FTP_NOT_PROVEN, f"{what} {OVER_FTP}: {standing.why}")), None
+                if change and (why := self._proof(conn, standing)) is not None:
+                    return with_route(refused(Reason.FTP_NOT_PROVEN, f"{what} {OVER_FTP}: {why}")), None
                 return work(conn, marks), None
             finally:
                 conn.close()

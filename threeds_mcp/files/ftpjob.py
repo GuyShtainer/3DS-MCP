@@ -92,6 +92,7 @@ class _FtpJob:
         self._verdict: tuple[str, str, str] | None = None
         self._conn: FtpConn | None = None
         self._tag: str | None = None
+        self._greeted = False  # a connection has been made: every later one must reach a card with the same tag (or the same lack of one)
         self._dropped = False
         self._phase_before = ""
 
@@ -231,11 +232,11 @@ class _FtpJob:
                     conn = opened.value
                     tag = self.rules.tag(conn)
                     if conn.alive:
-                        if self._tag is not None and tag != self._tag:
+                        if self._greeted and tag != self._tag:
                             conn.close()
                             return self._finish("paused", "other_card", "paused: another card answered at this address. "
                                                 f"Put the console back, then {self.RESUME_WORDS}")
-                        self._conn, self._tag, self._dropped = conn, tag, False
+                        self._conn, self._tag, self._dropped, self._greeted = conn, tag, False, True
                         return True
                 elif opened.kind in PAUSE_KINDS:
                     return self._finish("paused", opened.kind, f"paused: {opened.text}; one look, nothing was sent. "
@@ -289,6 +290,7 @@ class _Item:
     size: int
     rel: str
     kept: dict[str, Any] | None = None  # the done list's line: this file is not fetched again
+    modify: str | None = None  # the card's time of the file's last write: a file of the same size with another time is another file
 
 
 def _card_path(path: str) -> str:
@@ -438,10 +440,10 @@ class FtpGetJob(_FtpJob):
                     return
             self._end_of_copy()
 
-    def _start_entry(self) -> tuple[bool, int] | None:
-        """``(is_dir, size)`` of the path asked for, or None with the verdict set."""
+    def _start_entry(self) -> tuple[bool, int, str | None] | None:
+        """``(is_dir, size, modify)`` of the path asked for, or None with the verdict set."""
         if self.path == "/":
-            return (True, 0) if self._connect() else None
+            return (True, 0, None) if self._connect() else None
         folder, _, name = self.path.rpartition("/")
         if refusal := self.rules.may_copy(folder or "/", name):
             self._finish("failed", "refused", f"refused: {refusal}")
@@ -453,20 +455,20 @@ class FtpGetJob(_FtpJob):
             code, text = ("not_found", "no such file or folder on the card") if not isinstance(found, Fault) else (found.kind, found.text)
             self._finish("failed", code, text)
             return None
-        return found.value.is_dir, found.value.size or 0
+        return found.value.is_dir, found.value.size or 0, found.value.modify
 
     def _scan(self) -> bool:
         """Walk the card and plan the Mac's names. Entries are taken in name order, so the plan is the same every time."""
         start = self._start_entry()
         if start is None:
             return False
-        is_dir, size = start
+        is_dir, size, modify = start
         if not is_dir:
             name = self.path.rpartition("/")[2]
             mac = _mac_name(name, {LIST_NAME + ".json"})
             if mac != name:
                 self._renamed.append({"card": self.path, "mac": mac})
-            self._add(_Item(self.path, size, mac))
+            self._add(_Item(self.path, size, mac, modify=modify))
             return True
         queue: list[tuple[str, str]] = [(self.path, "")]
         while queue:
@@ -505,7 +507,7 @@ class FtpGetJob(_FtpJob):
                         self._failed.append({"card": card, "why": "its size could not be read"})
                         continue
                     size = answer.value
-                self._add(_Item(card, size, rel + mac))
+                self._add(_Item(card, size, rel + mac, modify=entry.modify))
         return True
 
     def _add(self, item: _Item) -> None:
@@ -584,7 +586,8 @@ class FtpGetJob(_FtpJob):
 
     def _still_there(self, item: _Item, line: dict[str, Any]) -> bool:
         """True when the listed copy may stand for the card's file. A save never does: it can change and keep its size."""
-        if self.rules.is_save(item.card) or line.get("size") != item.size or line.get("tag") != self._tag:
+        if self.rules.is_save(item.card) or line.get("size") != item.size or line.get("tag") != self._tag \
+                or line.get("modify") != item.modify:
             return False
         copy = self.target / str(line.get("mac", ""))
         try:
@@ -599,8 +602,8 @@ class FtpGetJob(_FtpJob):
         that the list does not know."""
         before = self._done.get(item.card, {})
         older = [*before.get("older", []), *([before["mac"]] if before.get("mac") not in (None, item.rel) else [])]
-        self._done[item.card] = {"mac": item.rel, "size": item.size, "sha256": digest, "parts": parts, "tag": self._tag,
-                                 "older": older}
+        self._done[item.card] = {"mac": item.rel, "size": item.size, "modify": item.modify, "sha256": digest, "parts": parts,
+                                 "tag": self._tag, "older": older}
         write_done(self.records, self.console_id, DoneList(_words(self.path, self.target), self._done))
         self._ours = True
 
@@ -665,7 +668,7 @@ class FtpGetJob(_FtpJob):
         return True
 
     def _what_is_it(self, item: _Item) -> dict[str, Any]:
-        return {"console": self.console_id, "path": item.card, "size": item.size, "tag": self._tag}
+        return {"console": self.console_id, "path": item.card, "size": item.size, "modify": item.modify, "tag": self._tag}
 
     def _transfer(self, item: _Item, out: IO[bytes], info: Path) -> int | None:
         """Read ``item`` into ``out``. Returns the number of transfers it is joined from; 0: this file failed (noted);
@@ -700,11 +703,11 @@ class FtpGetJob(_FtpJob):
                     continue
                 if not isinstance(found, Done) or found.value.is_dir:
                     return lost("it is gone from the card")
-                if found.value.size != item.size:  # another content: what was read is worth nothing
+                if (found.value.size, found.value.modify) != (item.size, item.modify):  # another content: what was read is worth nothing
                     with self._lock:
                         self.bytes_total += (found.value.size or 0) - item.size
                         self.cur_bytes = 0
-                    item.size = found.value.size or 0
+                    item.size, item.modify = found.value.size or 0, found.value.modify
                     out.seek(0)
                     out.truncate()
                     stalls += 1

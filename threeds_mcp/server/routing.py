@@ -155,17 +155,23 @@ NOT_PROVEN_NOTE = "FTP cannot prove which console this is"
 @dataclass(frozen=True)
 class FtpStanding:
     """What FTP may do, by what the link said (FTP-PLAN 3.1 and 4.7). ``look`` False: no look at all (no address, or nothing detected).
-    ``changes`` False: a change is REFUSED ``ftp_not_proven`` and ``why`` says which row. ``read_note`` is carried by a read."""
+    ``changes`` False: a change is REFUSED ``ftp_not_proven`` and ``why`` says which row. ``read_note`` is carried by a read.
+    ``needs_tag``: a change also needs the card tag on the connection that makes it (FULL-FTP-PLAN 4.6)."""
 
     look: bool
     changes: bool
     why: str = ""
     read_note: str = ""
+    needs_tag: bool = False
 
 
-def ftp_standing(detection: Detection | None, *, holds_key: bool, consoles: int = 1) -> FtpStanding:
+def ftp_standing(detection: Detection | None, *, holds_key: bool, consoles: int = 1, link_fresh: bool = True) -> FtpStanding:
     """The table of FTP-PLAN 3.1, plus the two-consoles rule of 4.7. Pure: no I/O, no clock. ``holds_key``: this Mac holds a link key
-    for the console; ``consoles``: how many consoles are configured. A code that is not listed is treated as not proven."""
+    for the console; ``consoles``: how many consoles are configured; ``link_fresh``: a "link" answer is less than 30 s old.
+    A code that is not listed is treated as not proven.
+
+    With two or more consoles (FULL-FTP-PLAN 4.6) a change needs a fresh "link" answer, or, only when the link does not answer
+    at all, the card tag. Any other answer of the link refuses, whatever the tag says."""
     if detection is None or detection.code == "no_host":
         return FtpStanding(False, False, "no address to look at" if detection is not None else "the link was not detected yet")
     if detection.route == "link" or detection.code in _FTP_ALLOWED_CODES:
@@ -177,9 +183,14 @@ def ftp_standing(detection: Detection | None, *, holds_key: bool, consoles: int 
     else:
         changes, why = False, f"the link answered {detection.code or 'unexpectedly'} and not as this console should: FTP cannot prove it is the same one"
     note = "" if changes else NOT_PROVEN_NOTE
+    needs_tag = False
     if consoles >= 2:
-        changes, why, note = False, "two or more consoles are configured: FTP cannot prove which one it reached", NOT_PROVEN_NOTE
-    return FtpStanding(True, changes, why, note)
+        note = NOT_PROVEN_NOTE
+        if detection.route == "link" and not link_fresh:
+            changes, why = False, "two or more consoles are configured and the link's answer is older than 30 s"
+        elif detection.route != "link":
+            needs_tag = changes  # the answers that let one console be changed: the link is silent, so the card must say which it is
+    return FtpStanding(True, changes, why, note, needs_tag)
 
 
 class FtpLook:

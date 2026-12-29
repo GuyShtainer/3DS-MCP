@@ -114,6 +114,7 @@ class Entry:
     name: str
     is_dir: bool
     size: int | None = None
+    modify: str | None = field(default=None, compare=False)  # ftpd's ``Modify`` fact as sent (the card's time of the last write), None when it gives none
 
 
 @dataclass(frozen=True)
@@ -234,7 +235,7 @@ class FtpConn:
         fault = self._login(login)
         if fault is not None:
             return self._die(fault)
-        for verb, arg in (("FEAT", ""), ("TYPE", "I"), ("OPTS", "MLST type;size;")):
+        for verb, arg in (("FEAT", ""), ("TYPE", "I"), ("OPTS", "MLST type;size;modify;")):
             answer = self._command(verb, arg)
             if isinstance(answer, Fault):
                 return self._die(answer)
@@ -385,7 +386,7 @@ class FtpConn:
                     last = path.rstrip("/").rsplit("/", 1)[-1]
                     if entry.name and path != "/" and key(entry.name) not in (key(path), key(last)):  # m2: the answer must be about this name
                         return self._die(Fault("error", "ftpd answered MLST about another name than the one asked"))
-                    return Done(Entry(last, entry.is_dir, entry.size))
+                    return Done(Entry(last, entry.is_dir, entry.size, entry.modify))
         return self._die(Fault("error", "ftpd answered MLST with a line that is not understood"))
 
     def size(self, path: str) -> Result[int]:
@@ -650,4 +651,4 @@ def _parse_facts(line: str, *, with_name: bool) -> Entry | None:
     if kind in ("cdir", "pdir") or kind not in ("file", "dir"):
         return None
     size = facts.get("size")
-    return Entry(name, kind == "dir", int(size) if size is not None and size.isdigit() else None)
+    return Entry(name, kind == "dir", int(size) if size is not None and size.isdigit() else None, facts.get("modify"))

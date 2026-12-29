@@ -58,6 +58,7 @@ BANNER = "220 Hello!"
 TAIL_BYTES = 256 * 1024
 REST_V321_MAX = 2**31 - 1  # v3.2.1 seeks with a signed 32-bit number
 REST_MODES = ("v321", "8cd5e109", "off", "350_then_450")
+FAKE_MTIME = "20261229120000"  # every file's ``Modify`` fact unless a test sets ``mtimes[path]``
 PATH_VERBS = frozenset({"MLST", "MLSD", "SIZE", "RETR", "STOR", "MKD", "RMD", "DELE", "RNFR", "RNTO"})
 
 Match = str | Callable[[str], bool] | None
@@ -326,7 +327,7 @@ class _Session:
         self.close_after_flush = True
 
     def do_feat(self, arg: str) -> None:
-        self.reply("211-Features\r\n MLST Type*;Size*;\r\n UTF8\r\n211 End")
+        self.reply("211-Features\r\n MLST Type*;Size*;Modify*;\r\n UTF8\r\n211 End")
 
     def do_type(self, arg: str) -> None:
         self.text_mode = arg.strip().upper().startswith("A")
@@ -531,6 +532,7 @@ class ModelFtpd:
         swap_on_connect: dict[int, dict[str, bytes]] | None = None,
     ) -> None:
         self.files: dict[str, bytes] = dict(files or {})
+        self.mtimes: dict[str, str] = {}  # path -> ``Modify`` fact, for a test that changes a file without changing its size
         self.dirs: set[str] = {"/", *(dirs or set())}
         for path in self.files:  # every parent of a given file exists
             parent = path.rsplit("/", 1)[0]
@@ -622,7 +624,7 @@ class ModelFtpd:
     def facts(self, path: str, kind: str) -> str:
         if kind == "dir":
             return "Type=dir;"
-        return f"Type=file;Size={len(self.files[path])};"
+        return f"Type=file;Size={len(self.files[path])};Modify={self.mtimes.get(path, FAKE_MTIME)};"
 
     def move(self, source: str, target: str) -> None:
         if source in self.files:

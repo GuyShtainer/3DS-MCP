@@ -23,6 +23,7 @@ import anyio.to_thread
 
 from threeds_mcp.config import current_console_id, state_dir
 from threeds_mcp.gdb.catch import catch_guard
+from threeds_mcp.files import cardtag
 from threeds_mcp.files.ftpconn import Absent, Fault
 from threeds_mcp.files.ftpjob import FtpGetJob, JobRules, resume_target
 from threeds_mcp.files.local import check_download_folder, check_download_targets, check_local_folder, default_put_sources, read_local
@@ -250,7 +251,8 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         assert seen is not None  # a forced call always has an answer
         if seen.cls is not ResultClass.OK:
             return seen
-        rules = JobRules(open=ftp.open_job, prove=lambda conn: None, tag=lambda conn: None, may_copy=ftp_copy_refusal,
+        rules = JobRules(open=ftp.open_job, prove=lambda conn: None, tag=cardtag.read_card,  # a download changes nothing: no proof
+                     may_copy=ftp_copy_refusal,
                          may_change=lambda op, where, exists: "a copy from the card changes nothing on it", is_save=manifest_save,
                          pushing=ftp.look.pushing, latched=latched or (lambda: None), on_unknown=latch)
         from threeds_mcp.server.budgets import release_bulk, take_bulk  # noqa: PLC0415 - budgets imports the screens, which import this package

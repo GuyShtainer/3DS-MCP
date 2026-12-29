@@ -51,7 +51,7 @@ from threeds_mcp.config import (
     state_dir,
 )
 from threeds_mcp.fence.proof import HookFence
-from threeds_mcp.files import SdFiles, build_file_tools
+from threeds_mcp.files import SdFiles, build_file_tools, cardtag
 from threeds_mcp.files.grants import GrantLog, build_grant_tools
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.link import lannet
@@ -461,7 +461,8 @@ def build_wiring(
         record_reader=run_record_reader(run),
     )  # fmt: skip
     link_files = LinkFiles(runner, files.policy, save_check=files.check_saves)  # the Mac's first wall and read list; grants widen the link wall only
-    ftp = _ftp_runner(host, console_id, routes, luma_version)  # FTP-F2a: this console's FTP road and its look at port 5000
+    link_files.tag_writer = cardtag.LinkTagWriter(where, lambda: len(consoles.configured_ids()))  # FULL-FTP-PLAN 4.6
+    ftp = _ftp_runner(host, console_id, routes, luma_version, where)  # FTP-F2a: this console's FTP road and its look at port 5000
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
     # read only after a ``hello``) and ``note_processes`` (every osdata read prunes hush entries of pids that are gone).
@@ -805,7 +806,7 @@ def _console_host() -> str | None:
         return None
 
 
-def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Callable[[], str]) -> FtpRunner:
+def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Callable[[], str], state: Path) -> FtpRunner:
     """The FTP road of one console (FTP-PLAN 3.4, 3.1, 4.7): host, the FTP port (``THREEDS_MCP_FTP_PORT`` on a loopback host), the look's
     memory, and the two words the table of 3.1 needs: whether this Mac holds a link key for the console, and how many consoles are
     configured. The login is read by the client from the console's settings (``login="config"``)."""
@@ -826,7 +827,11 @@ def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Ca
         return (None if found is None else (found.route, found.code), bool(luma_version()))
 
     look = FtpLook(time.monotonic, answers=answers, pushing=lambda: push_open(host, port))
-    return FtpRunner(host, port, look, routes, holds_key=holds_key, consoles=lambda: len(consoles.configured_ids()), console_id=console_id)
+    def other_tags() -> list[Path]:
+        return [console_state_dir(other) for other in consoles.configured_ids() if other != console_id]
+
+    return FtpRunner(host, port, look, routes, holds_key=holds_key, consoles=lambda: len(consoles.configured_ids()), console_id=console_id,
+                     tag_dir=state, other_tag_dirs=other_tags)
 
 
 def _detector(host: str | None, console_id: str = ONE_CONSOLE_ID) -> Callable[[], Any] | None:

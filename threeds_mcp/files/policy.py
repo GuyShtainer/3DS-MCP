@@ -455,7 +455,7 @@ class Policy:
 
     def can_write(self, canon: str) -> bool:
         """True when ``put`` may write ``canon``."""
-        if never_write(canon) or in_probe_tree(canon) or in_kit_tree(canon) or self.is_protected_log(canon):
+        if never_write(canon) or in_probe_tree(canon) or in_kit_tree(canon) or is_card_tag(canon) or self.is_protected_log(canon):
             return False
         path_key = key(canon)
         return any(path_key.startswith(p + "/") for p in self.write_prefixes())  # strict child (F10)
