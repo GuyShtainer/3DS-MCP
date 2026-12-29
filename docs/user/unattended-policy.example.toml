@@ -5,12 +5,16 @@ expires = 2026-12-01                 # the last day it counts; at most 90 days f
 consoles = "every-paired"            # or a list of console ids: ["n1", "o3"]
 projects = ["/path/to/your/project"] # full paths: only a session started in one of these folders is served
 notify_command = []                  # your phone message: ["/full/path/of/program", "argument"]; the text is added at the end
+# full_control = true                # the guard app writes this line, with its three proof rows; leave it out by hand
 
 [titles."my-app"]                    # the app's name in its accepted manifest; one table per app
 title_ids = ["000400000F3DE7E0"]     # made up: put your own app's title id
 save_folder = ""                     # its folder on the SD card, for example "sdmc:/3ds/my-app"; "" for none
 scan_ok = []                         # what the safety scan may find; `policy check` prints the line to paste
 never_keys = ["L+R+START"]           # optional: keys never sent together to this app (made up); a circle pad counts as the d-pad
+# Both lines below count only with full control, and are off when left out.
+# install_uncommitted = true         # a build of this app with uncommitted sources may be installed
+# chats_may_save = true              # a chat may write files in save_folder, after the day's copy of it
 
 [tools]                              # ten switches, true or false
 input = true
