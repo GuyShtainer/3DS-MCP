@@ -143,10 +143,10 @@ def test_full_control_is_not_offered_to_sign_without_proof(good, rows, build, ti
 
 
 def test_off_says_what_stays(good):
-    """Red when the Off card says nothing about an accepted manifest (ruling 7)."""
+    """Red when the Off card says nothing about an accepted manifest (ruling 7), or that what runs may finish (m7)."""
     made, _, _ = make(installed=(True, True))
     run(made, "full_off")
-    assert made.sheet.body == flows.STAYS_ACCEPTED
+    assert made.sheet.body == (f"{flows.STAYS_ACCEPTED} A play, folder copy or stream that runs now may still finish.")
 
 
 def test_m5_m6_off_stops_the_keeper_first_and_withdraws_the_click_that_waits(good):
@@ -217,7 +217,7 @@ def test_stop_off_and_quit_cancel_a_running_test(how):
 
 def test_a_wireless_page_is_saved_shown_and_saved_again():
     """Red when the card shows no picture, or Save again does not replace."""
-    made, calls, _ = make()
+    made, calls, _ = make(keep_page=lambda console: True)
     assert made.act("save_page")[0] and [b.id for b in made.sheet.buttons] == ["page_n1", "page_n2", "page_o1", "close"]
     run(made, "page_n1")
     assert made.sheet.picture == "/nowhere/wireless.png" and calls == [("page", "n1", False)]
@@ -229,7 +229,7 @@ def test_a_wireless_page_is_saved_shown_and_saved_again():
 def test_j3_every_acting_button_is_a_yes_button_on_both_sides():
     """J3. Red when a button that gives, signs, tests or restarts can be clicked at once."""
     plain = {"close", "more", "not_now", "no", "leave", "not_yet", "cancel", "proof_no", "check_rules", "switch_off", "tests",
-             "save_page", "full_on", "full_off", "page_ok"}  # fmt: skip
+             "save_page", "full_on", "full_off"}  # fmt: skip
     found = {b.id: b for module in (cards, flows) for b in vars(module).values() if isinstance(b, cards.Button)}
     tests = CardTests()
     for phase in ("idle", "asking"):

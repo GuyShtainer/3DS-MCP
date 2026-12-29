@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 from types import MappingProxyType
 
@@ -18,6 +19,7 @@ import pytest
 from tests.test_tool_groups import wired
 from tests.test_unattended_switches import policy
 from threeds_mcp.config import state_dir
+from threeds_mcp.guardapp.pagefiles import PageFiles
 from threeds_mcp.unattended import positions as pos
 
 CARD = "sdmc:/3ds/fake/save"
@@ -249,3 +251,27 @@ def test_neither_module_imports_mcp():
     code = ("import sys; import threeds_mcp.unattended.positions as p, threeds_mcp.unattended.seats; "
             "p.keys_of('n3ds_put', {'path': 'sdmc:/a/b'}, ('sdmc:/a',), True); sys.exit('mcp' in sys.modules)")
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_a_clock_set_back_makes_nothing_on_and_refuses_the_time():
+    """Red when a clock set back over 10 minutes stretches the end, keeps a switch On or a grant alive (m9); or when it
+    does not heal once the clock is right."""
+    pos.save(pos.Positions(levels={**pos.Positions().levels, "press": pos.ON},
+                           grants=({"chat": "c", "key": "press", "console": "n1", "until": time.time() + 3600},)))
+    path = state_dir() / pos.POSITIONS_FILE
+    ahead = time.time() + 3600  # the same as the clock set back an hour
+    os.utime(path, (ahead, ahead))
+    behind = pos.load()
+    assert pos.time_says(behind, time.time(), 0) == pos.CLOCK_BEHIND
+    assert pos.level(behind, None, "n1", "press", False) == pos.ASK
+    assert pos.level(behind, None, "n1", "debugger", False) == pos.ASK
+    assert not pos.granted(behind, "c", "press", "n1", time.time())
+    near = time.time() + 540  # nine minutes: within the slack
+    os.utime(path, (near, near))
+    healed = pos.load()
+    assert pos.time_says(healed, time.time(), 0) == "" and pos.level(healed, None, "n1", "press", False) == pos.ON
+    assert pos.granted(healed, "c", "press", "n1", time.time())
+    pos.save(pos.Positions(no={"old": 0.0}))  # tidying would drop this answer, and so write the file
+    os.utime(path, (ahead, ahead))
+    PageFiles(None, lambda: (), clock=time.monotonic, wall=time.time).tidy()
+    assert path.stat().st_mtime == pytest.approx(ahead) and pos.load().no == {"old": 0.0}

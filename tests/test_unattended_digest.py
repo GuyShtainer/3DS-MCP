@@ -4,6 +4,7 @@ Each test names the change that must turn it red. Every id, path and address is 
 keeper is ``Told``, whose phone command and banner are fakes.
 """
 
+import dataclasses
 import json
 import os
 import time
@@ -89,8 +90,8 @@ def said(world, evidence, builds=None, day=TODAY):
     return digest.text(day, per_console, world.policy, builds or {})
 
 
-G1_TEXT = ("3ds-mcp daily: n1: 2 recoveries, 1 park (console_silent), 1 policy answer, "
-           "4 refusals (needs_human 2, busy 1, others 1); o3: nothing")
+G1_TEXT = ("3ds-mcp daily: full control is off; n1: 2 recoveries, 1 park (no answer from the console), "
+           "1 question answered by the rules, 4 refusals (needed you 2, console busy 1, others 1); o3: nothing")
 
 
 # ---- G1 to G3: the counts and the words ----------------------------------------------
@@ -119,7 +120,7 @@ def test_a_torn_history_is_not_known_and_no_file_is_nothing(world):
     evidence.folder.mkdir(parents=True)
     (evidence.folder / HISTORY_FILE).write_text('{"t": 1.0, "event": "clear"}', encoding="utf-8")
     assert evidence.collect().recoveries is None
-    assert "n1: recoveries not known, 0 parks, 0 policy answers, 0 refusals; o3: nothing" in said(world, evidence)
+    assert "n1: recoveries not known, 0 parks, 0 questions answered by the rules, 0 refusals; o3: nothing" in said(world, evidence)
 
 
 @pytest.mark.parametrize(("name", "field"), [(digest.PARK_LOG, "parks"), (digest.INSTALL_LOG, "answers"),
@@ -133,7 +134,7 @@ def test_a_file_that_cannot_be_read_makes_only_its_own_count_not_known(world, na
     counts = evidence.collect()
     assert getattr(counts, field) is None
     assert sum(getattr(counts, other) is None for other in ("recoveries", "parks", "answers", "refusals")) == 1
-    assert f"{field if field != 'answers' else 'policy answers'} not known" in said(world, evidence)
+    assert f"{field if field != 'answers' else 'questions answered by the rules'} not known" in said(world, evidence)
 
 
 def test_only_files_changed_in_the_span_are_opened(world):
@@ -153,7 +154,7 @@ def test_the_text_holds_code_words_and_counts_only(world):
     evidence.calls(evidence.now, [("REFUSED", "needs_human", extra), ("REFUSED", words, {})], label="day")
     digest.note_park(evidence.folder, words, evidence.now)
     message = said(world, evidence)
-    assert "1 park (others)" in message and "2 refusals (needs_human 1, others 1)" in message
+    assert "1 park (others)" in message and "2 refusals (needed you 1, others 1)" in message
     assert not any(private in message for private in PRIVATE), message
     many = {f"n{number}": evidence.collect() for number in range(20)}
     cut = digest.text(TODAY, many, world.policy, {})
@@ -194,6 +195,22 @@ def told(isolated_env, tmp_path, capsys, monkeypatch):
 def park_lines(told, ident):
     path = told.world.folder(ident) / digest.PARK_LOG
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_the_message_says_whether_full_control_is_on_and_until_when(world):
+    """Red when the line is missing, or names the rules' end although an earlier end time was set."""
+    now = datetime(TODAY.year, TODAY.month, TODAY.day, 9).timestamp()
+    on = dataclasses.replace(world.policy, full_control=True, expires=TODAY + timedelta(days=30))
+    last = f"{on.expires.day} {on.expires:%B}"
+
+    def line(ends=None, policy=on):
+        return digest.text(TODAY, {}, policy, {}, ends=ends, now=now).split("; ")[0].removeprefix("3ds-mcp daily: ")
+
+    assert line() == f"full control is on until the end of {last}"
+    assert line(now + 3600) == f"full control is on until {TODAY.day} {TODAY:%B} 10:00"
+    assert line(now - 1) == "full control is off: the end time you set has passed"
+    assert line(now + 90 * 86400) == f"full control is on until the end of {last}"
+    assert line(policy=world.policy) == "full control is off"
 
 
 # ---- G9: a park leaves one line ------------------------------------------------------
@@ -259,7 +276,7 @@ def marked(told):
     return digest.read_sent(told.parts.digest_folder())
 
 
-QUIET_DAY = "3ds-mcp daily: n1: nothing; o3: nothing"
+QUIET_DAY = "3ds-mcp daily: full control is off; n1: nothing; o3: nothing"
 
 
 def test_once_a_day_at_the_end_of_the_quiet_hours(told):
@@ -312,7 +329,8 @@ def test_an_hour_that_was_slept_through_gives_one_message_with_every_day_in_it(t
         append_event(folder, {"t": moment(days, 10), "event": "clear", "by": "maint_recover"})
     look(told, moment(2, 13), seconds=2 * 86400)
     look(told, moment(2, 14))
-    assert told.sends.phone == ["3ds-mcp daily: n1: 2 recoveries, 0 parks, 0 policy answers, 0 refusals; o3: nothing"]
+    assert told.sends.phone == [("3ds-mcp daily: full control is off; n1: 2 recoveries, 0 parks, "
+                                 "0 questions answered by the rules, 0 refusals; o3: nothing")]
 
 
 @pytest.mark.parametrize("content", [None, "torn{", '{"day": "soon", "until": 1}\n', '{"day": "2027-01-15", "until": NaN}\n'])
@@ -338,8 +356,8 @@ def test_a_console_that_stays_parked_is_said_every_day(told):
     for days in (1, 2, 3):
         look(told, moment(days, 8), seconds=86400)
     assert len(told.sends.phone) == 3
-    assert all("n1: parked now (debugger_stopped), " in message for message in told.sends.phone), told.sends.phone
-    assert told.sends.phone[1:] == ["3ds-mcp daily: n1: parked now (debugger_stopped), nothing; o3: nothing"] * 2
+    assert all("n1: parked now (debugger stopped), " in message for message in told.sends.phone), told.sends.phone
+    assert told.sends.phone[1:] == ["3ds-mcp daily: full control is off; n1: parked now (debugger stopped), nothing; o3: nothing"] * 2
 
 
 def test_a_failed_digest_is_not_tried_again_in_the_quiet_hours(told):
@@ -444,7 +462,7 @@ def test_the_end_of_the_policy_and_proof_rows_of_another_build_are_said(told):
     digest.write_sent(told.parts.digest_folder(), TODAY + timedelta(days=last - 3), moment(last - 3, 9))
     serve(told, moment(last - 2, 8))
     look(told, moment(last - 2, 8))
-    assert told.sends.phone == [f"{QUIET_DAY}; policy ends in 2 days; proof rows of another build on n1: "
+    assert told.sends.phone == [f"{QUIET_DAY}; policy ends in 2 days; on n1, tests passed on another module build (repeat them): "
                                 f"{', '.join(sorted(WIRELESS_ROWS))}"]  # fmt: skip
 
 

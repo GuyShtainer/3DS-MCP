@@ -3,10 +3,14 @@
 The picture, the checks and the file are those of ``tools/oneway_save.py``; this module adds the console hold (the machine
 lock, so a chat that uses the console is told from a console that is silent), an outcome with its own words and the card
 that shows the picture. ``save`` talks to the console and may take some seconds: call it from a worker, not from a click.
+
+A new picture waits in a folder of its own that no look reads: ``keep`` (the "Yes" click) moves it into the store, so the
+earlier picture stays in use until then. ``drop`` is the "No, delete it" click.
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import time
 from collections.abc import Callable
@@ -24,12 +28,13 @@ from threeds_mcp.unattended.oneway import STORE_FOLDER
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "oneway_save.py"
 NAMES = {"n1": "n3dsxl", "n2": "n3ds", "o1": "o3ds"}
 WIRELESS = "wireless"
+PENDING_FOLDER = f"{STORE_FOLDER}-pending"  # read and not yet answered "Yes"
 
 
 @dataclass(frozen=True)
 class Outcome:
     """How a save ended. ``code`` is ``saved``, ``exists``, ``torn``, ``none``, ``busy`` or ``failed``; ``picture`` is the
-    file of the saved page (of the earlier one for ``exists``) and None otherwise; ``at`` is its wall time."""
+    file of the page just read (of the saved one for ``exists``) and None otherwise; ``at`` is its wall time."""
 
     ok: bool
     code: str
@@ -54,7 +59,7 @@ def _tool() -> ModuleType:
 
 def _words(code: str, who: str) -> str:
     return {
-        "saved": f"Saved the wireless page of {who}.",
+        "saved": f"Read the wireless page of {who}. It is used once you click Yes.",
         "exists": f"The wireless page of {who} is saved already.",
         "torn": "NOT saved. The screen changed while it was read. Click Save again.",
         "none": f"NOT saved. {who} gave no picture. Is it on, with its link on?",
@@ -65,14 +70,14 @@ def _words(code: str, who: str) -> str:
 
 def save(console: str, page: str = WIRELESS, replace: bool = False, *, connect: Callable | None = None,
          wall: Callable[[], float] = time.time) -> Outcome:  # fmt: skip
-    """Keep the lower screen of ``console`` under the name ``page``; ``replace`` overwrites an earlier one. It presses
-    nothing and writes a file only for a whole, untorn picture."""
+    """Read the lower screen of ``console`` as ``page``, to be kept by ``keep``; a page saved already is read again only
+    with ``replace``. It presses nothing and writes a file only for a whole, untorn picture."""
     who = name_of(console)
     if console not in NAMES:
         return Outcome(False, "failed", "NOT saved. No such console.")
     tool = _tool()
     folder = console_state_dir(console)
-    store = TemplateStore(folder / STORE_FOLDER)
+    store, waiting = _stores(console)
     lock = MachineLock(folder)
     try:
         if lock.acquire() is not None:
@@ -80,15 +85,46 @@ def save(console: str, page: str = WIRELESS, replace: bool = False, *, connect: 
     except OSError:
         return Outcome(False, "failed", _words("failed", who))
     try:
-        tool.save(store, console, page, replace, connect or tool.open_link)
-    except tool.Failed as exc:
-        if exc.code == "exists":
+        if not replace and page in store.names():
             picture = store.directory / f"{page}.png"
             return Outcome(False, "exists", _words("exists", who), picture, _written(picture))
+        with contextlib.suppress(tool.Failed):
+            tool.remove(waiting, page)  # one left without an answer
+        tool.save(waiting, console, page, True, connect or tool.open_link)
+    except tool.Failed as exc:
         return Outcome(False, exc.code, _words(exc.code, who))
     finally:
         lock.release()
-    return Outcome(True, "saved", _words("saved", who), store.directory / f"{page}.png", wall())
+    return Outcome(True, "saved", _words("saved", who), waiting.directory / f"{page}.png", wall())
+
+
+def _stores(console: str) -> tuple[TemplateStore, TemplateStore]:
+    """The store the look before a press reads, and the one where a new picture waits for its "Yes"."""
+    folder = console_state_dir(console)
+    return TemplateStore(folder / STORE_FOLDER), TemplateStore(folder / PENDING_FOLDER)
+
+
+def keep(console: str, page: str = WIRELESS) -> bool:
+    """Put the waiting picture in use, over an earlier one; False when there is none or it cannot be moved."""
+    store, waiting = _stores(console)
+    try:
+        store.directory.mkdir(parents=True, exist_ok=True)
+        for suffix in (".png", ".json"):
+            (waiting.directory / f"{page}{suffix}").replace(store.directory / f"{page}{suffix}")
+    except OSError:
+        return False
+    return True
+
+
+def drop(console: str, pending: bool, page: str = WIRELESS) -> bool:
+    """Delete the waiting picture (``pending``) or the one in use; False when nothing was deleted."""
+    store, waiting = _stores(console)
+    tool = _tool()
+    try:
+        tool.remove(waiting if pending else store, page)
+    except tool.Failed:
+        return False
+    return True
 
 
 def _written(picture: Path) -> float | None:
@@ -106,4 +142,5 @@ def view(console: str, outcome: Outcome) -> dict[str, object]:
         return {"title": outcome.text, "body": "", "picture": None, "buttons": (again,)}
     when = "" if outcome.at is None else time.strftime("Taken %d %b %H:%M.", time.localtime(outcome.at))
     return {"title": f"Is this the wireless page of {who}?", "body": f"{outcome.text} {when}".strip(),
-            "picture": str(outcome.picture), "buttons": (Button("page_ok", "Yes, it is"), again)}  # fmt: skip
+            "picture": str(outcome.picture), "buttons": (Button("page_ok", "Yes, it is", True), again,
+                                                    Button("page_no", "No, delete it", True, "second"))}  # fmt: skip

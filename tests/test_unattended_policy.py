@@ -8,6 +8,7 @@ import ast
 import stat
 import subprocess
 import sys
+import time as time_module
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -199,6 +200,19 @@ class FakeFs:
         return self.text.encode()
 
 
+class Written(FakeFs):
+    """The policy file as last written ``ahead_s`` seconds after now: the clock is that far behind it."""
+
+    def __init__(self, ahead_s):
+        super().__init__(installed_text())
+        self.ahead_s = ahead_s
+
+    def lstat(self, path):
+        found = super().lstat(path)
+        found.st_mtime = time_module.time() + self.ahead_s
+        return found
+
+
 MIDDLE = pol.POLICY_PATH.parents[1]
 UNSAFE = {
     "owner": ({pol.POLICY_PATH: (501, stat.S_IFREG | 0o644)}, "not_root_owned"),
@@ -367,7 +381,7 @@ PRIVATE = (TITLE_ID, "fake-app", "3ds/fake-app", "fake-project", "/tmp/", "/Libr
 
 CODES = {"absent", "unreadable", "symlink", "not_root_owned", "writable", "folder_writable", "missing_key", "unknown_key",
          "bad_value", "disabled", "expired", "term_too_long", "recover_not_signed", "proof_missing", "not_private",
-         "not_home_network", "gateway_unreadable", "full_control_off"}
+         "not_home_network", "gateway_unreadable", "full_control_off", "clock_behind"}
 
 
 def test_text_nothing_private_is_said(monkeypatch):
@@ -405,6 +419,7 @@ def test_text_nothing_private_is_said(monkeypatch):
     errors += [refused(pol.check_console_host, "fake-app"), refused(pol.gateway_hash, SALT, address(23)),
                refused(pol.check_gateway, pol.parse_policy(installed_text(), today=TODAY), mac("02")),
                refused(pol.record_gateway, installed_text(), mac(), SALT)]
+    errors.append(refused(pol.load_installed, today=TODAY, fs=Written(3600)))
     errors.append(refused(pol._check_off_file, Broken("")))  # noqa: SLF001
     monkeypatch.setattr(pol, "RECOVER_ALLOWED", False)
     errors.append(refused(parse))
@@ -455,3 +470,20 @@ def test_import_is_light():
     done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], check=True,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, encoding="utf-8", timeout=60)
     assert done.stdout.strip() == "[]"
+
+
+def test_a_clock_behind_the_signed_file_refuses_it():
+    """Red when a clock set back stretches the rules' last day: the file was written later than "now" says (m9)."""
+
+    assert refused(pol.load_installed, today=TODAY, fs=Written(3600)).code == "clock_behind"
+    assert pol.load_installed(today=TODAY, fs=Written(540))
+
+
+def test_two_apps_that_differ_only_in_capitals_are_refused():
+    """Red when such rules pass: the second app would get no save copy of its own and still be opened (m14)."""
+    block = FIXTURE[FIXTURE.index('[titles."fake-app"]'):]
+    block = block[:block.index("\n[", 1) + 1]
+    second = block.replace('"fake-app"', '"Fake-App"')
+    error = refused(parse, edit(block, block + second))
+    assert error.code == "bad_value" and str(error) == (
+        "titles: two apps have names that differ only in capitals, so they would share one folder on the Mac: rename one")

@@ -728,7 +728,9 @@ class Keeper:
         try:
             counts = {ident: collect(folder, since, until, stopped) for ident, folder in folders.items()}
             builds = {ident: running_build(folder) for ident, folder in folders.items()}
-            message = digest_text(day, counts, policy, builds)
+            read = switches.load()
+            ends = read.until if read.state == switches.SET else None
+            message = digest_text(day, counts, policy, builds, ends=ends, now=until)
             if stopped():
                 return
             try:

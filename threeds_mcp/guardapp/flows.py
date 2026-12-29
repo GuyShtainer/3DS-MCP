@@ -57,6 +57,7 @@ NOT_ON = "Unattended mode was NOT switched on."
 STOPPED = "Stopped. Nobody can press."
 SENT_RESTART = "A restart that was already sent cannot be called back."
 STAYS_ACCEPTED = "A manifest accepted under full control stays accepted."
+MAY_FINISH = "A play, folder copy or stream that runs now may still finish."
 NEEDS_TESTS = "Full control needs the three tests first."
 REPEAT_TESTS = "Repeat the three tests."
 
@@ -138,6 +139,8 @@ class FlowParts:
     today: Callable[[], date] = field(default_factory=lambda: date.today)
     ask: Callable[[], Any] = field(default_factory=lambda: lambda: controlcmd.ask(Path(guard_socket_path())))
     save_page: Callable[..., pages.Outcome] = field(default_factory=lambda: pages.save)
+    keep_page: Callable[[str], bool] = field(default_factory=lambda: pages.keep)
+    drop_page: Callable[[str, bool], bool] = field(default_factory=lambda: pages.drop)
     policy: Callable[[], pol.Policy | None] = field(default_factory=lambda: _installed_policy)
 
 
@@ -170,6 +173,7 @@ class Flows:
         self._ticked = 0.0
         self._ticking = False
         self._page = ""  # the console whose page was saved last
+        self._shown: tuple[str, bool] | None = None  # the picture asked about: its console, and True while it waits
         self._left: int | None = None  # days until full control ends
         self._policy: pol.Policy | None = None  # the installed rules, while full control is on
         self.full_installed: Callable[[], None] = lambda: None  # told when the big On or a Renew was installed
@@ -290,9 +294,8 @@ class Flows:
             return self._start_later(self._save_page, "Saving the page.")
         if button == "save_again" and self._page:
             return self._start_later(lambda: self._save_page(replace=True), "Saving the page.")
-        if button == "page_ok":
-            self.sheet = None
-            return True, "Kept."
+        if button in ("page_ok", "page_no"):
+            return self._answer_page(button == "page_ok")
         if button == SIGN.id and self._checked is not None and self._checked.ok:
             return self._start_later(self._sign, "Look for the password window.")
         if button in (SWITCH_ON.id, TRY_AGAIN.id):
@@ -377,12 +380,26 @@ class Flows:
 
             def show() -> None:
                 view = pages.view(console, outcome)
+                self._shown = (console, outcome.code == "saved") if outcome.picture else None
                 self._pin(view["title"], body=view["body"], buttons=(*view["buttons"], CLOSE), picture=view["picture"],
                           tone="calm" if outcome.ok or outcome.picture else "warn")  # fmt: skip
 
             return show
 
         self._work("page", job)
+
+    def _answer_page(self, yes: bool) -> tuple[bool, str]:
+        shown, self._shown = self._shown, None
+        self.sheet = None
+        if shown is None:
+            return False, "NOT COUNTED. That button does nothing now."
+        console, pending = shown
+        if not yes:
+            done = self.parts.drop_page(console, pending)
+            return (True, "Deleted.") if done else (False, "NOT deleted. Tell the chat.")
+        if pending and not self.parts.keep_page(console):
+            return False, "NOT kept. Save the page again."
+        return True, "Kept."
 
     # -- full control ------------------------------------------------------------------
     def _check_full(self) -> None:
@@ -566,7 +583,7 @@ class Flows:
                 self._seen = None
                 if not self._claimed():
                     self._claim(True)
-                body = STAYS_ACCEPTED if outcome.ok else "Full control is STILL in the rules."
+                body = f"{STAYS_ACCEPTED} {MAY_FINISH}" if outcome.ok else "Full control is STILL in the rules."
                 self._pin(outcome.text, body=body, lines=tuple(failed), buttons=(CLOSE,), tone="calm" if outcome.ok else "warn")
 
             return show
