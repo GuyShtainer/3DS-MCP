@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -358,7 +359,7 @@ def test_a_keeper_keeps_the_console_until_take_over(apps, udp_receiver):
     app = claimed(apps())
     lock = windowlock.lock_path(Path(guard_socket_path()))
     assert app.of("state")[-1]["headline"] == "Unattended mode has the console."
-    assert [b["id"] for b in app.card()["buttons"]] == ["take_over", "quit"]
+    assert [b["id"] for b in app.card()["buttons"]] == ["take_over", "tests", "quit"]
     assert app.card()["id"] >= host.HOST_CARD_BASE and app.cards.clicks == []
     assert app.click("take_over")["text"] == host.TOO_EARLY
     assert udp_receiver.drain(0.2) == [] and not windowlock.held(lock) and keeper.thread.is_alive()
@@ -369,6 +370,24 @@ def test_a_keeper_keeps_the_console_until_take_over(apps, udp_receiver):
     reply = guardclient.status()
     assert reply["reachable"] and "mode" not in reply
     assert udp_receiver.drain(0.3)[-1] == NEUTRAL_PACKET
+
+
+def test_the_tests_open_from_the_keepers_card(apps):
+    """Red when the card shows the button and the host drops its click."""
+    keeper = Listener(mode="unattended")
+    app = claimed(apps())
+    assert app.click("tests")["ok"]
+    assert wait_until(lambda: "test_front" in [b["id"] for b in app.card()["buttons"]]), app.card()
+    keeper.close()
+
+
+@pytest.mark.parametrize("act", ["_cancel_and_take", "_stop_pressed"])
+def test_take_over_and_stop_cancel_a_running_test_first(act):
+    """Red when Take over or Stop leaves a test armed, which could still write its row."""
+    stand_in = MagicMock()
+    stand_in._claim_now.claimed = True
+    getattr(host.Host, act)(stand_in)
+    assert stand_in.mock_calls[0][0] == "flows.cancel_tests", stand_in.mock_calls
 
 
 def test_a_wanted_keeper_that_does_not_run_is_not_pushed_aside(apps, udp_receiver):

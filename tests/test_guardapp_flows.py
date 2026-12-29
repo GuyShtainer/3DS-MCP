@@ -18,6 +18,7 @@ import pytest
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.guard import GuardServer, make_udp_sender
 from threeds_mcp.guardapp import flows, host, sign
+from threeds_mcp.script import Step
 from threeds_mcp.unattended import controlcmd, windowlock
 from threeds_mcp.unattended.switch import Result
 
@@ -290,6 +291,8 @@ def test_switch_on_give_back_and_a_second_claim(make, unattended):
     assert app.shows("more") and "give_back" in app.ids(), app.card()  # the card of a chat whose time runs
     assert app.host.engine.lease_remaining() is not None
     ticker_engine = app.host.engine
+    assert ticker_engine.start_play([Step(("A",), 100)])[1] == ""  # one play that ends by itself, in the second claim
+    assert wait_until(lambda: not ticker_engine.status()["playing"])
     assert app.click("give_back")["ok"]  # give back with time running
     assert app.shows("take_over") and not claimed(app)
     assert ticker_engine.lease_remaining() is None

@@ -19,7 +19,8 @@ private let ringAtMost: TimeInterval = 120
 private let maxLineBytes = 1 << 20
 private let yesIDs: Set<String> = ["allow_120", "allow_30", "give_120", "let_ask", "yes", "again", "unlock",
                                    "take_over", "restart", "sign", "switch_on", "try_again", "give_back",
-                                   "go_on"]  // wait for blue whatever the line says
+                                   "go_on", "renew", "test_front", "test_kill", "test_wifi",
+                                   "test_restart", "proof_yes", "save_again", "page_n1", "page_n2", "page_o1"]  // wait for blue whatever the line says
 private let width: CGFloat = 640
 
 // MARK: the lines of the host
@@ -41,6 +42,7 @@ struct WireCard: Decodable {
     let left_s: Double?
     let ring: Bool?
     let buttons: [WireButton]?
+    var picture: String? = nil
 }
 
 private struct WireState: Decodable {
@@ -423,6 +425,15 @@ private final class Board: NSView {
         if face.more > 0 { parts.append(label("\(face.more) more waiting after this.", 15, .semibold)) }
         let words = Flipped()
         var used: CGFloat = 0
+        if let path = card.picture, let image = NSImage(contentsOfFile: path), image.size.width > 0 {
+            let shown = min(room - 16, image.size.width * 1.5)
+            let height = ceil(shown * image.size.height / image.size.width)
+            let view = NSImageView(frame: NSRect(x: 0, y: 0, width: shown, height: height))
+            view.image = image
+            view.imageScaling = .scaleProportionallyUpOrDown
+            words.addSubview(view)
+            used = height + 10
+        }
         for part in parts {
             let height = ceil(part.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: room - 16, height: 10_000))
                 .height ?? 0)

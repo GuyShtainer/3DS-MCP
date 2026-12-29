@@ -18,15 +18,21 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from threeds_mcp.guardapp import sign
+from threeds_mcp.guardapp import fulltext, pages, proofs, sign
 from threeds_mcp.guardapp.cards import Button, Sheet
+from threeds_mcp.config import guard_socket_path
+from threeds_mcp.unattended import controlcmd, policycmd
 from threeds_mcp.unattended import policy as pol
-from threeds_mcp.unattended import policycmd
 from threeds_mcp.unattended import switch as switch_module
 from threeds_mcp.unattended.caller import Caller
 
 WAIT_KEEPER_S = 30.0
 LOOK_AGAIN_S = 2.0  # how long what the files say (wanted, installed) is kept
+TEST_TICK_S = 0.5  # how often a running test reads the keeper
+FULL_DAYS = pol.MAX_TERM_DAYS
+RENEW_DAYS = 14  # from this many days before the end the home card offers Renew
+PROOF_CONSOLE = proofs.CONSOLE
+NEEDED_ROWS = ("STOP-FRONT", "STOP-KILL", "STOP-WIFI")
 
 CHECK = Button("check_rules", "Check the rules")
 SIGN = Button("sign", "Sign these rules", True)
@@ -38,11 +44,20 @@ GIVE_BACK = Button("give_back", "Give back", True)
 GO_ON = Button("go_on", "Go on", True)
 MORE = Button("more", "More", place="second")
 FULL_OFF = Button("full_off", "Turn full control off", place="alone")
+FULL_ON = Button("full_on", "Turn full control on", place="second")
+RENEW = Button("renew", "Renew", True)
+TURN_ON = Button("sign", "Turn it on", True)
+TESTS = Button("tests", "Tests on purpose", place="second")
+SAVE_PAGE = Button("save_page", "Save a wireless page", place="second")
+PAGE_BUTTONS = {f"page_{ident}": ident for ident in pages.NAMES}
 
 KEEPER_SILENT = "Unattended mode is wanted but does not run."
 NOT_ON = "Unattended mode was NOT switched on."
 STOPPED = "Stopped. Nobody can press."
 SENT_RESTART = "A restart that was already sent cannot be called back."
+STAYS_ACCEPTED = "A manifest accepted under full control stays accepted."
+NEEDS_TESTS = "Full control needs the three tests first."
+REPEAT_TESTS = "Repeat the three tests."
 
 
 def _installed_rules() -> tuple[bool, bool]:
@@ -52,12 +67,25 @@ def _installed_rules() -> tuple[bool, bool]:
         loads = True
     except pol.PolicyError:
         loads = False
+    raw = _raw_rules()
     try:
-        full = tomllib.loads(pol.REAL_FS.read_bytes(pol.POLICY_PATH).decode("utf-8")).get("full_control") is True
-        full = full and sign.off_path().stat().st_size == 0
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        full = raw.get("full_control") is True and sign.off_path().stat().st_size == 0
+    except OSError:
         full = False
     return loads, full
+
+
+def _raw_rules() -> dict[str, Any]:
+    """The installed file as written, also when it is refused; empty when it cannot be read."""
+    try:
+        return tomllib.loads(pol.REAL_FS.read_bytes(pol.POLICY_PATH).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def _days_left() -> int | None:
+    expires = _raw_rules().get("expires")
+    return (expires - date.today()).days if type(expires) is date else None
 
 
 def _doctor_lines() -> list[str]:
@@ -84,6 +112,13 @@ class FlowParts:
     installed: Callable[[], tuple[bool, bool]] = field(default_factory=lambda: _installed_rules)
     draft: Callable[[], Path] = field(default_factory=lambda: draft_path)
     window: Callable[[], sign.PasswordWindow] = field(default_factory=lambda: sign.PasswordWindow)
+    days_left: Callable[[], int | None] = field(default_factory=lambda: _days_left)
+    proofs: Callable[[], proofs.Proofs] = field(default_factory=lambda: proofs.current)
+    rows: Callable[[], dict[str, Any]] = field(default_factory=lambda: proofs.rows)
+    build: Callable[[str], int | None] = field(default_factory=lambda: policycmd._running_build)  # noqa: SLF001
+    today: Callable[[], date] = field(default_factory=lambda: date.today)
+    ask: Callable[[], Any] = field(default_factory=lambda: lambda: controlcmd.ask(Path(guard_socket_path())))
+    save_page: Callable[..., pages.Outcome] = field(default_factory=lambda: pages.save)
 
 
 class Flows:
@@ -108,6 +143,13 @@ class Flows:
         self._done: queue.SimpleQueue[tuple[int, Callable[[], None]]] = queue.SimpleQueue()
         self._checked: sign.Checked | None = None
         self._seen: tuple[float, bool, tuple[bool, bool]] | None = None
+        self._tests_serial: int | None = None  # the sheet that shows the tests, so it follows what the test says
+        self._tests_view: tuple = ()
+        self._offer: tuple[Button, ...] = ()  # "Turn full control on": rules load, the three tests passed, it is not on
+        self._due: tuple[Button, ...] = ()  # "Renew": full control ends within RENEW_DAYS or has ended
+        self._ticked = 0.0
+        self._ticking = False
+        self._page = ""  # the console whose page was saved last
 
     # -- what the host asks ----------------------------------------------------------
     @property
@@ -124,13 +166,23 @@ class Flows:
         return self._busy == "sign" or self.window.open
 
     def close(self) -> None:
+        self.cancel_tests()
         self.window.close()
+
+    def cancel_tests(self) -> None:
+        """Stop, Off, Take over and Quit: a running test writes no row."""
+        self.parts.proofs().cancel()
 
     def _files(self) -> tuple[bool, tuple[bool, bool]]:
         """(wanted, (rules load, full control)), read again every ``LOOK_AGAIN_S``."""
         now = self._clock()
         if self._seen is None or now - self._seen[0] >= LOOK_AGAIN_S:
             self._seen = (now, self._wanted(), self.parts.installed())
+            loads, full = self._seen[2]
+            rows = self.parts.rows() if loads and not full else {}
+            left = self.parts.days_left() if full else None
+            self._offer = (FULL_ON,) if loads and not full and all(row in rows for row in NEEDED_ROWS) else ()
+            self._due = (RENEW,) if left is not None and left <= RENEW_DAYS else ()
         return self._seen[1], self._seen[2]
 
     def full_on(self) -> bool:
@@ -142,7 +194,7 @@ class Flows:
             return self.sheet
         wanted, (loads, full) = self._files()
         first = (GIVE_BACK,) if wanted else (SWITCH_ON,) if loads else ()
-        buttons = (*first, CHECK, *((FULL_OFF,) if full else ()))
+        buttons = (*first, *self._due, CHECK, *self._offer, *((FULL_OFF,) if full else ()), MORE)
         body = ("Installed: rules with full control." if full else "Installed: rules, without full control." if loads
                 else "Installed: no rules that load.")  # fmt: skip
         return Sheet(0, "Unattended mode", body=body, buttons=buttons, running=(GIVE_BACK, MORE) if wanted else (), act=self.act,
@@ -157,6 +209,7 @@ class Flows:
             generation, apply = self._done.get()
             if generation == self._generation:
                 apply()
+        self._follow_tests()
         if self._wait_until is None:
             return
         if self._keeper_answers():
@@ -169,6 +222,28 @@ class Flows:
     def act(self, button: str) -> tuple[bool, str]:
         if button == CHECK.id:
             return self._start_later(self._check, "Checking the rules.")
+        if button in (FULL_ON.id, RENEW.id):
+            return self._start_later(self._check_full, "Checking the rules.")
+        if button == TESTS.id:
+            self._show_tests()
+            return True, ""
+        if button.startswith("test_") or button in ("proof_yes", "proof_no", "cancel"):
+            answer = self.parts.proofs().click(button)
+            self._show_tests()
+            return answer
+        if button == SAVE_PAGE.id:
+            self._pin("Save which wireless page?", body="Open the wireless page on that console first.",
+                      buttons=(*(Button(ident, f"Save {pages.name_of(console)}", True) for ident, console in PAGE_BUTTONS.items()),
+                               CLOSE))  # fmt: skip
+            return True, ""
+        if button in PAGE_BUTTONS:
+            self._page = PAGE_BUTTONS[button]
+            return self._start_later(self._save_page, "Saving the page.")
+        if button == "save_again" and self._page:
+            return self._start_later(lambda: self._save_page(replace=True), "Saving the page.")
+        if button == "page_ok":
+            self.sheet = None
+            return True, "Kept."
         if button == SIGN.id and self._checked is not None and self._checked.ok:
             return self._start_later(self._sign, "Look for the password window.")
         if button in (SWITCH_ON.id, TRY_AGAIN.id):
@@ -182,7 +257,8 @@ class Flows:
         if button == MORE.id:
             wanted, (loads, full) = self._files()
             first = () if wanted or not loads else (SWITCH_ON,)
-            self._pin("Unattended mode", buttons=(*first, CHECK, *((FULL_OFF,) if full else ()), CLOSE))
+            self._pin("Unattended mode", buttons=(*first, CHECK, *self._offer, *self._due, TESTS,
+                                                  SAVE_PAGE, *((FULL_OFF,) if full else ()), CLOSE))  # fmt: skip
             return True, ""
         if button == CLOSE.id:
             self.sheet, self._checked = None, None
@@ -197,16 +273,102 @@ class Flows:
 
     def stopped(self) -> None:
         """A Stop while the keeper has the console or is being switched on: take it over on the next turn."""
+        self.cancel_tests()
         self._generation += 1
         self._busy, self._wait_until = "", None
         self._pending = [self._take_after_stop]
 
     # -- the acts ----------------------------------------------------------------------
     def _pin(self, title: str, *, body: str = "", lines: tuple[str, ...] = (), buttons: tuple[Button, ...] = (),
-             headline: str = "", tone: str = "calm", first: bool = False) -> None:  # fmt: skip
+             headline: str = "", tone: str = "calm", first: bool = False, picture: str | None = None) -> None:  # fmt: skip
         self._serial += 1
         self.sheet = Sheet(self._serial, title, body, lines, buttons, headline=headline or title, tone=tone, act=self.act,
-                           first=first)  # fmt: skip
+                           first=first, picture=picture)  # fmt: skip
+
+    # -- the tests on purpose ----------------------------------------------------------
+    def _tests_now(self) -> tuple[str, str, tuple[str, ...], tuple[Button, ...]]:
+        view = self.parts.proofs().view()
+        buttons = view["buttons"]
+        if self.parts.proofs().phase == "idle":
+            buttons = (*buttons, CLOSE)
+        return view["title"], view["body"], tuple(view["lines"]), tuple(buttons)
+
+    def _show_tests(self) -> None:
+        title, body, lines, buttons = self._tests_view = self._tests_now()
+        self._pin(title, body=body, lines=lines, buttons=buttons)
+        self._tests_serial = self._serial
+
+    def _follow_tests(self) -> None:
+        """While a test runs: read the keeper every ``TEST_TICK_S`` from a worker, and keep its card current."""
+        tests = self.parts.proofs()
+        now = self._clock()
+        if tests.phase != "idle" and not self._ticking and now - self._ticked >= TEST_TICK_S:
+            self._ticked, self._ticking = now, True
+
+            def run() -> None:
+                try:
+                    tests.tick(self.parts.ask())  # a tick may run a program: never on the click thread
+                except Exception:  # noqa: BLE001 - the thread boundary: the next tick reads again
+                    pass
+                finally:
+                    self._ticking = False
+
+            threading.Thread(target=run, name="guardapp-test", daemon=True).start()
+        if self.sheet is not None and self.sheet.serial == self._tests_serial and self._tests_now() != self._tests_view:
+            self._show_tests()
+
+    # -- the wireless page -------------------------------------------------------------
+    def _save_page(self, replace: bool = False) -> None:
+        console = self._page
+        self._pin("Saving the page.")
+
+        def job() -> Callable[[], None]:
+            outcome = self.parts.save_page(console, replace=replace)
+
+            def show() -> None:
+                view = pages.view(console, outcome)
+                self._pin(view["title"], body=view["body"], buttons=(*view["buttons"], CLOSE), picture=view["picture"],
+                          tone="calm" if outcome.ok or outcome.picture else "warn")  # fmt: skip
+
+            return show
+
+        self._work("page", job)
+
+    # -- full control ------------------------------------------------------------------
+    def _check_full(self) -> None:
+        """On and Renew: the draft judged again, the tests' rows added, the whole card shown before the password."""
+        self._checked = None
+        self._pin("Checking the rules.")
+        path = self.parts.draft()
+        today = self.parts.today()
+
+        def refused(title: str, lines: tuple[str, ...] = (), *, tests: bool = False) -> Callable[[], None]:
+            return lambda: self._pin(title, lines=lines, buttons=(*((TESTS,) if tests else ()), CLOSE), tone="warn")
+
+        def job() -> Callable[[], None]:
+            checked = self.parts.check(path)
+            if not checked.ok:
+                return refused("These rules cannot be signed.", checked.lines)
+            rows = self.parts.rows()
+            if not all(row in rows for row in NEEDED_ROWS):
+                return refused(NEEDS_TESTS, tests=True)
+            build = self.parts.build(PROOF_CONSOLE)
+            if build is not None and any(rows[row]["build"] != build for row in NEEDED_ROWS):
+                return refused(REPEAT_TESTS, ("The console's module was updated since the tests.",), tests=True)
+            full = sign.full(checked, rows, FULL_DAYS, today=today)
+            if not full.ok:
+                return refused("These rules cannot be signed.", full.lines)
+            lines = fulltext.on_lines(checked, full, today=today)
+            if build is None:
+                lines = (f"The module build now on {pages.name_of(PROOF_CONSOLE)} is not known here.", *lines)
+
+            def show() -> None:
+                self._checked = full
+                self._pin("Turn full control on?", body=sign.PASSWORD_HINT, lines=lines, buttons=(TURN_ON, CLOSE), tone="warn")
+
+            return show
+
+        self._work("check", job)
 
     def _work(self, kind: str, job: Callable[[], Callable[[], None]]) -> None:
         """Run ``job`` in the worker; what it returns is run on the main thread."""
@@ -264,7 +426,10 @@ class Flows:
 
             def show() -> None:
                 self._checked, self._seen = None, None
-                loads = self.parts.installed()[0]
+                loads, full = self.parts.installed()
+                if full and outcome.ok and outcome.text == sign.INSTALLED and not self._wanted():
+                    self._switch_on()  # full control: the plan's third step follows by itself
+                    return
                 first = (SWITCH_ON,) if outcome.ok and loads and not self._wanted() else ()
                 self._pin(outcome.text, lines=lines, buttons=(*first, CLOSE), tone="calm" if outcome.ok else "warn")
 
@@ -329,6 +494,7 @@ class Flows:
 
     def _full_off(self) -> None:
         """Never waits for the worker: what an older one says no longer counts."""
+        self.cancel_tests()
         self._generation += 1
         self._busy, self._wait_until, self._checked = "", None, None
         self._pin("Turning full control off.")
@@ -342,7 +508,7 @@ class Flows:
                 if not self._claimed():
                     self._claim(True)
                 lines = () if result.code == 0 else tuple(result.lines)
-                body = "" if outcome.ok else "Full control is STILL in the rules."
+                body = STAYS_ACCEPTED if outcome.ok else "Full control is STILL in the rules."
                 self._pin(outcome.text, body=body, lines=lines, buttons=(CLOSE,), tone="calm" if outcome.ok else "warn")
 
             return show

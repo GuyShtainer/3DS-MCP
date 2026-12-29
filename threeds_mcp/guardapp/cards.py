@@ -127,6 +127,7 @@ class Sheet:
     first: bool = False
     running: tuple[Button, ...] = ()
     act: Callable[[str], tuple[bool, str]] | None = None
+    picture: str | None = None  # a picture file the app draws above the words
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,7 @@ class _View:
     left_s: int | None = None
     home: Any = None  # the Sheet whose buttons this card carries
     subject: Any = None  # what a click acts on: a server, a question, a ran-out record, what the unlock card showed
+    picture: str | None = None
 
 
 @dataclass(frozen=True)
@@ -274,8 +276,9 @@ class Cards:
         if self._drawn is None or self._spent or self._drawn.view.key != view.key:
             self._number += 1
         self._drawn, self._spent = _Drawn(self._number, view), False
-        return {"id": self._number, "kind": view.kind, "title": view.title, "body": view.body, "list": list(view.lines),
+        card = {"id": self._number, "kind": view.kind, "title": view.title, "body": view.body, "list": list(view.lines),
                 "left_s": view.left_s, "ring": view.ring, "buttons": [button.as_json() for button in view.buttons]}
+        return {**card, "picture": view.picture} if view.picture else card
 
     # -- watching the engine ---------------------------------------------------------
     def _observe(self) -> None:
@@ -403,7 +406,7 @@ class Cards:
         """``sheet`` as a card, under the headline of ``over``."""
         key = ("home", sheet.serial, tuple(button.id for button in sheet.buttons))
         return replace(over, kind="home", key=key, title=sheet.title, body=sheet.body, lines=sheet.lines,
-                       buttons=sheet.buttons, home=sheet)  # fmt: skip
+                       buttons=sheet.buttons, home=sheet, picture=sheet.picture)  # fmt: skip
 
     def _quiet_view(self, bound: Client | None) -> _View:
         """Nothing waits and nobody's time runs."""

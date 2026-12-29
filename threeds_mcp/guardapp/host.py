@@ -39,7 +39,7 @@ from threeds_mcp.config import (
 from threeds_mcp.guard import PROMPT_GRACE_S, GuardEngine, listener_mode, make_udp_sender, pid_is_alive
 from threeds_mcp.guardapp import waitcmd
 from threeds_mcp.guardapp.claim import RETRY_SEND_S, Claim
-from threeds_mcp.guardapp.flows import FULL_OFF, FlowParts, Flows
+from threeds_mcp.guardapp.flows import FULL_OFF, TESTS, FlowParts, Flows
 from threeds_mcp.server.answers import REASK_GAP_S
 from threeds_mcp.unattended import controlcmd, windowlock
 from threeds_mcp.unattended.keeper import sleep_seconds
@@ -377,9 +377,11 @@ class Host:
             shows = ("sheet", sheet.serial)
             card = {"kind": "home", "title": sheet.title, "body": sheet.body, "list": list(sheet.lines),
                     "buttons": [button.as_json() for button in sheet.buttons]}  # fmt: skip
+            if sheet.picture:
+                card["picture"] = sheet.picture
         elif self._kept_from():
             headline, tone, note = "Unattended mode has the console.", "warn", ""
-            buttons = [{"id": "take_over", "label": "Take over", "yes": True, "place": "main"}]
+            buttons = [{"id": "take_over", "label": "Take over", "yes": True, "place": "main"}, TESTS.as_json()]
             if self.flows.full_on():
                 buttons.append(FULL_OFF.as_json())
             buttons.append({"id": "quit", "label": "Quit", "yes": False, "place": "second"})
@@ -442,16 +444,21 @@ class Host:
         elif button == "quit":
             self._result(card, button, True, "Unattended mode keeps the console.")
             self.stop.set()
-        elif button == FULL_OFF.id:
+        elif button in (FULL_OFF.id, TESTS.id):
             self._result(card, button, *self.flows.act(button))
         elif button != "take_over":
             self._result(card, button, False, GONE_CARD)
-        elif not self._take(True):
+        elif not self._cancel_and_take():
             self._result(card, button, False, "NOT taken. Unattended mode did not let go. Try again.")
         else:
             self._result(card, button, True, "DONE. This app has the console.")
 
+    def _cancel_and_take(self) -> bool:
+        self.flows.cancel_tests()  # Take over: a running test writes no row
+        return self._take(True)
+
     def _stop_pressed(self) -> None:
+        self.flows.cancel_tests()
         if not self._claim_now.claimed:
             if listener_mode(self.sock_path) is not None:  # an abort is always safe to ask for
                 ok = guardclient.abort(self.sock_path).get("ok") is True

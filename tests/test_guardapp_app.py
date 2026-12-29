@@ -311,6 +311,40 @@ def test_the_cards_draw_whole(testing, tmp_path):
     assert len(drawn) == len(PICTURES)
 
 
+def test_a_keeper_card_with_two_locks_keeps_stop_on_the_smallest_screen(testing, tmp_path):
+    """A7. Red when the card grows with its lines so far that the red Stop leaves a 13 inch screen."""
+    locks = ("n3dsxl is locked since 17:31: a title install is not clear.", "n3ds is locked since 17:40: a packet could not be sent.")
+    buttons = (a_button("take_over", "Take over"), a_button("tests", "Tests", "second", False),
+               a_button("full_off", "Turn full control off", "alone", False), a_button("quit", "Quit", "second", False))  # fmt: skip
+    card = a_card(15, *buttons, body="Full control is on until 28 March.", list_=locks)
+    source = tmp_path / "keeper.jsonl"
+    lines = [state(card, headline="Unattended mode has the console.", tone="warn", more=2), {"t": "picture", "do": "low_screen"}]
+    source.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    width, height = drawn_size(testing, source, tmp_path / "keeper.png")
+    assert height * 640 / width <= 775  # a 1440 x 900 screen, less the menu bar, the title bar and the Dock
+
+
+def test_a_card_with_a_picture_draws_it(testing, tmp_path):
+    """Red when the card's picture is not drawn: the saved wireless page could not be checked by eye."""
+    shown = tmp_path / "shown.png"
+    first = tmp_path / "first.jsonl"
+    first.write_text(json.dumps(state(ASK)) + "\n")
+    drawn_size(testing, first, shown)
+    sizes = []
+    for extra in ({}, {"picture": str(shown)}):
+        source = tmp_path / f"card{len(sizes)}.jsonl"
+        source.write_text(json.dumps(state({**a_card(16, NOT_NOW, title="Saved."), **extra})) + "\n")
+        sizes.append(drawn_size(testing, source, tmp_path / f"card{len(sizes)}.png")[1])
+    assert sizes[1] > sizes[0] + 100
+
+
+def drawn_size(exe: Path, source: Path, picture: Path) -> tuple[int, int]:
+    done = run(exe, "--picture", str(source), str(picture))
+    assert done.returncode == 0, done.stderr
+    head = picture.read_bytes()[:24]
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
 # --- building and starting it (plan 5) -------------------------------------------
 
 
