@@ -362,7 +362,9 @@ static int recover_swap_in(Journal *j, const Pending *p, const FsSeqOp *op, Clos
     }
 #endif
     if (exists(neu)) {
-        if (fsseq_stop_now() != 0 || swap_steps(p->target, bak, neu) != 0) { /* the console is going off: nothing moves, the line stays open */
+        /* the console is going off: nothing moves, the line stays open. Not when the module is missing (the second rename of a
+         * swap failed): without it our recovery never runs again, so that one rename is tried even then */
+        if ((exists(p->target) && fsseq_stop_now() != 0) || swap_steps(p->target, bak, neu) != 0) {
             return FSSEQ_E_IO;
         }
         return close_line(j, op, JSTEP_DONE, p->target, 0, c);

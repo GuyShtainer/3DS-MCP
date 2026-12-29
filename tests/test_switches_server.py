@@ -384,6 +384,16 @@ async def test_a_kit_tool_under_a_keeper_runs_with_guys_yes_and_gives_it_back_wh
         assert reply.startswith("REFUSED needs_human"), reply
 
 
+async def test_setting_the_clock_needs_its_own_yes_under_full_control():
+    """Red when full control, or the switch for restarts, sets the clock by itself."""
+    ran: list[str] = []
+    b = extended(console_of(ran, "n3ds_clock_set"), value=dataclasses.replace(policy(), full_control=True))
+    put(restart=pos.ON, clock=pos.ASK)
+    assert (await b.text("n3ds_clock_set")).startswith("REFUSED asked") and ran == []
+    yes()
+    assert (await b.text("n3ds_clock_set")).startswith("OK") and ran == ["n3ds_clock_set"]
+
+
 # ---- switches found inside a tool body ------------------------------------------
 
 

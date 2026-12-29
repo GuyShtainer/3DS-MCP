@@ -129,6 +129,10 @@ void plat_arena_give(void *p);
 uint32_t plat_now_ms(void);          /* monotonic milliseconds; wraps at 2^32 (compare by subtracting) */
 uint64_t plat_ticks(void);           /* the console's tick counter */
 uint32_t plat_clock_secs2000(void);  /* seconds since 2000-01-01, the console clock */
+/* CLOCK_SET. *user_ms: the time HOME shows, *rtc_ms: the raw hardware clock (0 when it cannot be read), both ms since 2000.
+ * set changes the user time (the offset from the hardware clock) as the Rosalina menu's NTP item does. PLAT_OK or PLAT_E_IO. */
+int plat_clock_get(uint64_t *user_ms, uint64_t *rtc_ms);
+int plat_clock_set(uint64_t user_ms);
 void plat_sleep_ms(uint32_t ms);
 /* n random bytes. PLAT_OK or PLAT_E_IO. */
 int plat_random(void *buf, size_t n);

@@ -48,6 +48,7 @@ enum { JOB_NONE = 0, JOB_WRITE, JOB_READ, JOB_HASH, JOB_INSTALL, JOB_TITLE_DELET
 
 #define CMD_T_OP_QUERY 0x16u
 #define CMD_T_REBOOT 0x19u
+#define CMD_T_CLOCK_SET 0x1Fu /* control, S: op_id(16), u64 the console's new local time, ms since 2000 */
 #define CMD_T_SELF_REMOVE 0x51u
 #define CMD_T_SELFTEST 0x60u /* debug builds only (MCP_SELFTEST); release answers UNSUPPORTED */
 #ifdef MCP_SELFTEST
@@ -188,6 +189,9 @@ typedef struct CmdCtx {
     uint32_t test_status_len; /* host fault switch --status-len: when 72 or more, the STATUS reply is cut to this many bytes */
 #endif
     int auto_worker;
+    /* CLOCK_SET: the asked time and plat_now_ms() when it came in (mcp_net writes them before the entry is queued; one CLOCK_SET at a time) */
+    uint64_t clock_ms;
+    uint32_t clock_at_ms;
     uint32_t sess_serial;  /* last Session.serial handed out */
     uint32_t pend_order;
     uint32_t test_job_secs; /* host fault switch --hash-s: when not 0, every SELFTEST fake job lasts this long */
@@ -348,6 +352,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #define CMD_CAP_PAIROPS (1u << 2)  /* capability bit 2: OP_QUERY, QUIET, KEEP_AWAKE, NET_RELEASE; cmd_init sets it (cmd.c is always in the build) */
 #define CMD_CAP_FILES (1u << 4)    /* capability bit 4: the file commands; cmd_fs_init sets it */
 #define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */
+#define CMD_CAP_CLOCK (1u << 19)  /* capability bit 19: CLOCK_SET exists; cmd_init sets it */
 #define CMD_CAP_REBOOT (1u << 11)  /* capability bit 11: REBOOT and SELF_REMOVE; cmd_init sets it */
 #define CMD_CAP_GRANTS (1u << 12)  /* capability bit 12: GRANT_ADD, GRANT_REVOKE, GRANT_LIST; cmd_fs_init sets it */
 #ifdef MCP_AUTO_UPDATE
@@ -403,6 +408,7 @@ int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload);
 
 int cmd_op_query(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_reboot(Session *s, const ProtoHeader *h, const uint8_t *payload);
+int cmd_clock_set(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_self_remove(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload);
 

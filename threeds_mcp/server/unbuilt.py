@@ -53,6 +53,9 @@ class HostClock:
     def add_sample(self, sample: ClockSample) -> None:
         """Samples are dropped until the ClockStore exists."""
 
+    def forget(self) -> None:
+        """There is no model to drop."""
+
 
 class UnbuiltFence:
     """Lane H not landed: no allow record can exist, so every console call is refused."""
