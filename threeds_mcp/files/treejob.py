@@ -95,7 +95,8 @@ class TreePlan:
         return [{"path": f.rel, "size": f.size, "sha256": f.sha256} for f in self.files]
 
 
-def scan_tree(root_real: str, open_file: Callable[[str, str], tuple[int, os.stat_result]] = open_tree_file) -> tuple[TreePlan | None, list[str]]:
+def scan_tree(root_real: str, open_file: Callable[[str, str], tuple[int, os.stat_result]] = open_tree_file,
+              max_files: int | None = MAX_FILES) -> tuple[TreePlan | None, list[str]]:
     """Walk ``root_real`` (already checked by ``check_local_folder``) and hash every file. Returns ``(plan, [])`` or
     ``(None, problems)``: every link, special file, multiply linked file or unreadable file is listed, and an empty tree is a
     problem. Blocking: call it in a worker thread."""
@@ -132,14 +133,30 @@ def scan_tree(root_real: str, open_file: Callable[[str, str], tuple[int, os.stat
                 problems.append(f"{rel}: is not a regular file")
 
     walk(root_real, "")
-    if len(files) > MAX_FILES:
-        problems.append(f"{len(files)} files; a folder copy takes at most {MAX_FILES}")
+    if max_files is not None and len(files) > max_files:
+        problems.append(too_many(len(files)))
     if not files and not problems:
         problems.append("the folder holds no files")
     if problems:
         return None, problems
     folders.sort(key=lambda p: (p.count("/"), p))
     return TreePlan(root_real, tuple(files), tuple(folders)), []
+
+
+def too_many(count: int) -> str:
+    return f"{count} files; a folder copy takes at most {MAX_FILES}"
+
+
+def scan_file(real: str, open_file: Callable[[str, str], tuple[int, os.stat_result]] = open_tree_file) -> tuple[TreePlan | None, list[str]]:
+    """``scan_tree`` for one checked file: a plan of that file alone, under its own name. Blocking."""
+    problems: list[str] = []
+    folder, name = os.path.split(real)
+    try:
+        info = os.lstat(real)
+    except OSError as exc:
+        return None, [f"{name}: cannot read ({exc.strerror})"]
+    measured = _measure(real, name, info, open_file, folder, problems)
+    return (None, problems) if measured is None else (TreePlan(folder, (measured,), ()), [])
 
 
 def _measure(full: str, rel: str, info: os.stat_result, open_file: Callable[[str, str], tuple[int, os.stat_result]], root_real: str,
@@ -187,9 +204,10 @@ def _norm(rel: str) -> str:
     return rel[2:] if rel.startswith("./") else rel  # a prefix, not lstrip's character set: "./.hidden/x" keeps its dot
 
 
-def bad_names(plan: TreePlan, sd_folder: str, mac_refusal: Callable[[str], Settled | link.Settled | None]) -> list[str]:
+def bad_names(plan: TreePlan, sd_folder: str, mac_refusal: Callable[[str], Settled | link.Settled | None], *, walls: bool = True) -> list[str]:
     """Names that cannot be copied, each with its reason: the path rules, the console's wall (as if ``sd_folder`` were granted),
-    the Mac's wall (``mac_refusal`` gets the console path), and two names that FAT would treat as one."""
+    the Mac's wall (``mac_refusal`` gets the console path), and two names that FAT would treat as one. ``walls`` False: the two
+    name checks only (an FTP copy asks its own fence per file and leaves out what it refuses)."""
     out: list[str] = []
     seen: dict[str, str] = {}
     for rel in (*plan.folders, *(f.rel for f in plan.files)):
@@ -202,7 +220,7 @@ def bad_names(plan: TreePlan, sd_folder: str, mac_refusal: Callable[[str], Settl
         refusal = mac_refusal(dest)
         if refusal is not None:
             out.append(f"{rel}: {refusal.message}")
-        elif not wall_allows("write", dest, [sd_folder]):
+        elif walls and not wall_allows("write", dest, [sd_folder]):
             out.append(f"{rel}: the console's wall refuses this name")
         folded = dest.casefold()
         if folded in seen:
@@ -282,6 +300,19 @@ class LinkTreeOps:
 
 
 # ---- the preflight ----------------------------------------------------------------------------------------------------------------
+def battery_problems(status: frames.Status) -> list[str]:
+    """The battery rule of a folder copy: the charger or 50 %."""
+    problems: list[str] = []
+    if "battery_pct" not in status.carried or "battery_pct" in status.unread:
+        problems.append("battery_unreadable: the battery level is not reported")
+    elif status.battery_pct is not None and status.battery_pct < MIN_BATTERY_PCT:
+        if "charging" not in status.carried or "charging" in status.unread:
+            problems.append(f"battery_low: {status.battery_pct} % and the charging state is not reported")
+        elif status.charging is False:
+            problems.append(f"battery_low: {status.battery_pct} % and not charging (needs {MIN_BATTERY_PCT} % or the charger)")
+    return problems
+
+
 def tree_problems(status: frames.Status) -> list[str]:
     """Why a folder copy should not start, from one STATUS (PLAN 6.6 step 1): the link healthy, the charger or 50 % battery,
     input and debugger disarmed. A reading the console does not carry counts against it: a go needs the evidence."""
@@ -290,13 +321,7 @@ def tree_problems(status: frames.Status) -> list[str]:
         problems.append("link_inert: the fork reports that it is inert")
     if status.state_flags & STATE_PAUSED:
         problems.append("link_paused: the fork paused after a failed start")
-    if "battery_pct" not in status.carried or "battery_pct" in status.unread:
-        problems.append("battery_unreadable: the battery level is not reported")
-    elif status.battery_pct is not None and status.battery_pct < MIN_BATTERY_PCT:
-        if "charging" not in status.carried or "charging" in status.unread:
-            problems.append(f"battery_low: {status.battery_pct} % and the charging state is not reported")
-        elif status.charging is False:
-            problems.append(f"battery_low: {status.battery_pct} % and not charging (needs {MIN_BATTERY_PCT} % or the charger)")
+    problems += battery_problems(status)
     for name in ("input_arm", "debugger_arm"):
         if name not in status.carried or name in status.unread:
             problems.append(f"{name}_unreadable: whether {name.split('_')[0]} is armed is not reported")

@@ -710,7 +710,7 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         is_running=is_running, install_key=install_key,
         reboot=lambda session, force: fn["n3ds_reboot"](session, force),
         install=lambda session, path, app, apps_closed: fn["n3ds_title_install"](session, path, app, apps_closed=apps_closed),
-        tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path),
+        tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path, route="link", replace="yes"),
         wait_job=wait_job,
         ls=ls,
         rm=lambda session, path, recursive: fn["n3ds_rm"](session, path, recursive),
