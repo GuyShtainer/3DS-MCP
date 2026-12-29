@@ -3,9 +3,12 @@ without its fix. The helpers and the fake clock are test_fullftp_put's."""
 
 from __future__ import annotations
 
+import pytest
+
 from tests.fakes.ftpd_model import ModelFtpd
 from tests.files.test_fullftp_put import SD, Away, blob, lines, plan_of, put, rules, sent, stand_ins  # noqa: F401 - fixture
 from threeds_mcp.files import ftpjob, ftprecord
+from threeds_mcp.files.ftpput import OLD_SUFFIX
 
 TWO = {"a.bin": blob(1), "b.bin": blob(2)}
 A = f"{SD}/a.bin"
@@ -41,3 +44,36 @@ def test_m1_a_finished_file_with_another_time_but_the_same_bytes_is_read_and_kep
         job = put(fake, tmp_path, plan)
         assert job.state == "done" and "1 already there" in job.message, job.message
         assert ("RETR", A) in lines(fake) and sent(fake) == [f"{SD}/b.bin"]
+
+
+# ---- M2 -------------------------------------------------------------------------------------------------------------------
+OLD_BYTES = blob(8, 50_000)
+
+
+@pytest.mark.parametrize("stop", ["cancel", "latch"])
+@pytest.mark.parametrize("second", [False, True], ids=["first rename", "second rename"])
+def test_m2_a_stop_and_a_drop_at_a_swaps_rename_still_leave_a_file_at_the_name(tmp_path, stand_ins, stop, second):
+    """The answer to a rename is lost, the job is stopped at that moment, the console is back 6 s later."""
+    plan, away, latch, back = plan_of(tmp_path, {"a.bin": blob(1)}), Away(), [], []
+    at = (lambda arg: arg == A) if second else (lambda arg: arg.endswith(OLD_SUFFIX))
+    with ModelFtpd({A: OLD_BYTES}, {"/3ds", SD}, cut_at=("RNTO", "after", at)) as fake:
+        job = ftpjob.FtpPutJob("up-1", "n1", plan, SD, rules(fake.port, latch, open=away.opener(fake.port)),
+                               records=tmp_path / "records", replace="yes", verify="full", first_line="")  # fmt: skip
+
+        def drop(verb, arg):
+            if verb == "RNTO" and at(arg) and not back:
+                back.append(stand_ins.t + 6.0)
+                away.gone = True
+                job.cancel() if stop == "cancel" else latch.append("another change is unproven")
+
+        def return_later(now):
+            if back and now >= back[0]:
+                away.gone = False
+
+        fake.on_command = drop
+        stand_ins.hooks.append(return_later)
+        job.run()
+
+    assert back and job.state != "unknown", job.message
+    assert fake.files[A] == (blob(1) if second else OLD_BYTES), sorted(fake.files)
+    assert latch == ([] if stop == "cancel" else ["another change is unproven"])

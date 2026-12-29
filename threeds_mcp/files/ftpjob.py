@@ -89,6 +89,7 @@ class _FtpJob:
 
     in_flight = ""
     latching = False
+    _settling = False  # a swap's finding out: it waits for the console through a cancel or a latch, still bounded by ``PAUSE_S``
     RESUME_WORDS = "make the same call again"
 
     def __init__(self, job_id: str, console_id: str, rules: JobRules, records: Path, on_end: Callable[[], None] | None) -> None:
@@ -191,7 +192,9 @@ class _FtpJob:
 
     # ---- stopping
     def _halt(self) -> bool:
-        """True when the job must stop: cancelled, or the console is latched (read now)."""
+        """True when the job must stop: cancelled, or the console is latched (read now). Not while a swap is being found out."""
+        if self._settling:
+            return False
         if self._stop.is_set():
             return True
         if reason := self.rules.latched():
@@ -930,6 +933,7 @@ class _JobPut(_Put):
         self.job = job
         self.row = ""  # what the finding out saw
         self.left_out = ""  # why nothing was sent, when the words or the rules say so
+        self.swapping = False  # a rename of the swap has been asked for
 
     def fenced(self) -> ToolResult | None:
         return None
@@ -960,7 +964,17 @@ class _JobPut(_Put):
     def step4_move_old(self) -> ToolResult | None:
         if self.job._halt():
             return self._drop_temp("the job was stopped")
+        self.swapping = True
         return super().step4_move_old()
+
+    def step5_move_new(self) -> ToolResult | None:
+        self.swapping = True
+        return super().step5_move_new()
+
+    def _remove_temp(self, conn: FtpConn) -> str:
+        if self.job.rules.latched():  # latched: the old file goes back, nothing is deleted
+            return f"the copy is at {self.temp}"
+        return super()._remove_temp(conn)
 
     def _drop_temp(self, why: str, conn: FtpConn | None = None) -> ToolResult:
         if self.job._latch_reason:  # latched: nothing more is changed
@@ -968,6 +982,13 @@ class _JobPut(_Put):
         return super()._drop_temp(why, conn)
 
     def find(self) -> Found | None:
+        self.job._settling = self.swapping
+        try:
+            return self._find_out()
+        finally:
+            self.job._settling = False
+
+    def _find_out(self) -> Found | None:
         """As ``ftpput.find_out``, but the console is waited for (``_connect``: up to ``PAUSE_S``, proven again)."""
         job = self.job
         fault = self.conn.last_fault
