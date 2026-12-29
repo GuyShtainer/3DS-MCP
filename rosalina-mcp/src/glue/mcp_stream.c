@@ -1,4 +1,5 @@
-/* mcp_stream.c - the mcp_enc thread and the stream's arena hooks (PLAN 5.5, 12.1 M8b-2).
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * mcp_stream.c - the mcp_enc thread and the stream's arena hooks (PLAN 5.5, 12.1 M8b-2).
  *
  * mcp_enc runs at priority 0x3F, below mcp_work (0x30) and mcp_net (0x21): it only encodes. It asks for core 3 first (row H0-7
  * says an application-core thread may run there) and falls back to core 1. It touches only what StreamCtx owns and the

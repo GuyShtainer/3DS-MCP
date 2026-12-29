@@ -8,9 +8,10 @@ home Wi-Fi. The goal: move files, install and
 launch homebrew, press buttons and touch the screen, read your own app's memory, and take exact screenshots — so a
 homebrew developer can hand hardware testing to the assistant instead of doing every round by hand.
 
-It builds only on services the console already offers: Luma's Rosalina (InputRedirection, the GDB stub and its file
-I/O, screenshots), plus [FBI](https://github.com/Steveice10/FBI) and [ftpd](https://github.com/mtheall/ftpd). It ships
-no Nintendo code or keys and bypasses nothing.
+It works with services the console already offers: Luma's Rosalina (InputRedirection, the GDB stub and its file
+I/O, screenshots), plus [FBI](https://github.com/Steveice10/FBI) and [ftpd](https://github.com/mtheall/ftpd). An optional
+modified build of Luma's Rosalina ([rosalina-mcp/](rosalina-mcp/)) adds more. It ships no Nintendo code or keys and
+bypasses nothing.
 
 ## Status
 
@@ -195,12 +196,19 @@ also counts against PASS until a person runs `python -m threeds_mcp unknowns --c
 
 ## License
 
-Free for everyone. Use it for anything you like, change it any way you like, and share it, changed or not. The licence is
-the GPLv3 (see [LICENSE](LICENSE)); its main rule is that whoever hands out a copy, changed or not, hands out its source
-under the same licence.
+Free for everyone. Use it for anything you like, change it any way you like, and share it, changed or not. Copyright (C)
+2026 Guy Shtainer. Licensed under the GNU GPL, version 3 or (at your option) any later version (see [LICENSE](LICENSE)),
+with no warranty. Using it, or changing it for yourself, asks nothing of you. If you hand out a copy, keep the notices,
+mark your changes, and give its source under the same licence. That includes an app build with the test probe
+(`debugprobe/`) compiled in; a release build without the probe is not affected.
+
+Some parts are by others and keep their own terms. `rosalina-mcp/` is a modified version of
+[Luma3DS](https://github.com/LumaTeam/Luma3DS) (Aurora Wright, TuxSH), whose authors require that their notices stay and
+that modified versions are marked. See [rosalina-mcp/NOTICE.md](rosalina-mcp/NOTICE.md),
+[testapp/NOTICE.md](testapp/NOTICE.md) and [threeds_mcp/rosalina/NOTICE.md](threeds_mcp/rosalina/NOTICE.md).
 
 **Credit is welcome.** If 3DS-MCP helped you build or test something, a line like this in your README or credits would make me
-happy. It is a wish, not a condition:
+happy. This is a wish, not a condition (the notices of the parts by others, above, must stay):
 
 > Developed with the help of [3DS-MCP](https://github.com/GuyShtainer/3DS-MCP) by Guy Shtainer.
 
