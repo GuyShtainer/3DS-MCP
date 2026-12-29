@@ -96,7 +96,7 @@ def default_download_folder() -> Path:
 def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs | None = None,
                      put_sources: Callable[[], Sequence[str]] = default_put_sources,
                      latched: Callable[[], str | None] | None = None,
-                     on_unknown: Callable[[str], None] | None = None,
+                     on_unknown: Callable[[str], object] | None = None,
                      ftp: FtpRunner | None = None, records: Path | None = None) -> list[ToolSpec]:
     """The folder-copy tool specs. ``ftp`` is this console's FTP road and ``records`` the folder of its open steps and done lists
     (None: the state folder); without ``ftp`` a copy from the card is REFUSED. ``jobs`` is the registry (a test passes its own). ``latched`` and ``on_unknown`` are the
@@ -113,11 +113,11 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
     def mac_wall(op: str, path: str, grants: Sequence[str]) -> link.Settled | None:
         return link_files.wall(op, path, None, grants)
 
-    def latch(reason: str) -> None:
+    def latch(reason: str) -> object:
         if on_unknown is not None:
-            on_unknown(reason)
-        else:
-            console.guard.latch_pending(own_id, reason)
+            return on_unknown(reason)
+        console.guard.latch_pending(own_id, reason)
+        return None
 
     async def n3ds_tree_put(session: GateSession, local: str, path: str, hash_list: str = "", route: str = "auto",
                             replace: str = "no", verify: str = "full") -> ToolResult:

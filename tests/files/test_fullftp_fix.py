@@ -7,6 +7,7 @@ import pytest
 
 from tests.fakes.ftpd_model import ModelFtpd
 from tests.files.test_fullftp_put import SD, Away, blob, lines, plan_of, put, rules, sent, stand_ins  # noqa: F401 - fixture
+from tests.server_helpers import build
 from threeds_mcp.files import ftpjob, ftprecord
 from threeds_mcp.files.ftpput import OLD_SUFFIX
 
@@ -77,3 +78,25 @@ def test_m2_a_stop_and_a_drop_at_a_swaps_rename_still_leave_a_file_at_the_name(t
     assert back and job.state != "unknown", job.message
     assert fake.files[A] == (blob(1) if second else OLD_BYTES), sorted(fake.files)
     assert latch == ([] if stop == "cancel" else ["another change is unproven"])
+
+
+# ---- M3 -------------------------------------------------------------------------------------------------------------------
+def test_m3_a_latch_that_could_not_be_written_keeps_the_record_for_the_next_start(tmp_path):
+    """``on_unknown`` answers False, as ``Gate.latch_from_thread`` does when both latch writes fail."""
+    said: list[str] = []
+    with ModelFtpd({A: OLD_BYTES}, {"/3ds", SD}, cut_at=("RNTO", "after", lambda a: a.endswith(OLD_SUFFIX)),
+                   refuse_reconnect=True) as fake:  # fmt: skip
+        job = put(fake, tmp_path, plan_of(tmp_path, {"a.bin": blob(1)}), replace="yes", on_unknown=lambda why: said.append(why) or False)
+
+    assert job.state == "unknown" and said, job.message
+    assert [step.path for step in ftprecord.stale_at_start(tmp_path / "records", None)] == [A]
+
+
+def test_m3_the_gate_says_whether_its_job_latch_is_on_disk(monkeypatch):
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    h = build()
+    assert h.gate.latch_from_thread("first") is True
+    monkeypatch.setattr(h.rig.guard, "latch_pending", full)
+    assert h.gate.latch_from_thread("second") is False

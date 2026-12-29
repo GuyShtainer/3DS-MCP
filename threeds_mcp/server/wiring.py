@@ -239,12 +239,12 @@ class Wiring:
         """The latch reason as the folder-copy job reads it before each change; with no gate bound it fails closed."""
         return self._gates[0].latch_reason() if self._gates else "no gate is bound"
 
-    def job_latch(self, reason: str) -> None:
+    def job_latch(self, reason: str) -> bool | None:
         """A folder-copy job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN)."""
         if not self._gates:  # no gate to route through: the guard's own pending record still holds the latch
             self.console.guard.latch_pending(self.console_id, reason)
-            return
-        self._gates[0].latch_from_thread(reason)
+            return None
+        return self._gates[0].latch_from_thread(reason)
 
     def _stop_net_on_latch(self, _reason: str) -> None:
         """The gate's latch listener: a helper thread stops the fixture; nothing here waits."""

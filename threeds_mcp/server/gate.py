@@ -953,20 +953,22 @@ class Gate:
             return status.latches.get(self._console_id)
         return status.latch if self._console_id == ONE_CONSOLE_ID else None
 
-    def latch_from_thread(self, reason: str) -> None:
+    def latch_from_thread(self, reason: str) -> bool:
         """Latch for a background job's UNKNOWN, from the job's thread: what ``_ensure_latched`` does for a foreground UNKNOWN
         (the guard's durable latch with a short timeout, else the pending record, then the run's note and the context). It runs
-        on the server's event loop; with no loop to reach it writes the pending record and the run's note directly."""
+        on the server's event loop; with no loop to reach it writes the pending record and the run's note directly.
+        False: neither write worked and the latch lives in memory only, so the caller's own record must stay."""
         token = self._token
         if token is not None:
             try:
                 anyio.from_thread.run(self._latch_for_job, reason, token=token)
-                return
+                return self.memory_latch is None
             except Exception as exc:  # noqa: BLE001 - a stopped loop, a cancelled task, a guard error: the latch must still land
                 LOG.error("job latch could not go through the event loop: %r", exc)
         self._invalidate_context()
         self._write_pending(None, reason)
         self._note_run_latch(reason)
+        return self.memory_latch is None
 
     def peek_latch(self) -> str | None:
         """The on-disk latch reason (no network), an open module update included; used to name the latch on early refusals."""

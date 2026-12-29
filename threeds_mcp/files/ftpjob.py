@@ -33,6 +33,7 @@ import sys
 import threading
 import unicodedata
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
@@ -80,7 +81,7 @@ class JobRules:
     is_save: Callable[[str], bool]
     pushing: Callable[[], bool]
     latched: Callable[[], str | None]
-    on_unknown: Callable[[str], None]
+    on_unknown: Callable[[str], object]  # False: the latch is in memory only, the open record must stay
 
 
 class _FtpJob:
@@ -1047,6 +1048,7 @@ class FtpPutJob(_FtpJob):
         self._blocked: list[str] = []  # folders the rules did not let the job make
         self._done: dict[str, dict[str, Any]] = {}
         self._ours = self._other_words = False
+        self._temp = ""  # the temporary name of the file being sent
         self._why_refused = ""
         self._litter: list[tuple[str, float]] = []  # temporary files of a dropped STOR, with the time of the drop
         self._leftovers: list[str] = []  # names on the card that are left for a human
@@ -1239,7 +1241,7 @@ class FtpPutJob(_FtpJob):
                     return self._finish("failed", "source_changed", "a source file changed after the scan")
                 source = _FileSource(self, fd, send)
                 put = _JobPut(self, send, source)
-                self.in_flight = send.card
+                self.in_flight, self._temp = send.card, put.temp
                 result = put.run()
             finally:
                 os.close(fd)
@@ -1352,8 +1354,11 @@ class FtpPutJob(_FtpJob):
         """A change that cannot be proven: the latch first, then the open record goes, then the job's last word."""
         self.latching = True
         try:
-            self.rules.on_unknown(f"FTP upload {self.job_id}: {why}")
-            self.record("", "", "")  # not reached when the latch failed: the next start finds the record
+            if self.rules.on_unknown(f"FTP upload {self.job_id}: {why}") is not False:
+                self.record("", "", "")
+            else:  # not on disk: the next start must latch from the record, whatever step it was left at
+                with suppress(OSError):  # the disk that refused the latch may refuse this too; the older record then stays
+                    self.record("unknown", card, self._temp)
         finally:
             self.in_flight = ""
             self._verdict = ("unknown", "ftp_unsettled", "a change on the card could not be proven, so the console is latched. "
