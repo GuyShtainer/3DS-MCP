@@ -335,6 +335,16 @@ def test_cancel_in_the_read_back_stops_within_one_piece(tmp_path):
     assert "1 temporary or old files" in job.message or job.snapshot()["leftovers"] == 1
 
 
+def test_a_latch_after_the_first_file_stops_every_further_change(tmp_path):
+    latch: list[str] = []
+    with ModelFtpd() as fake:
+        fake.on_command = lambda verb, arg: verb == "RNTO" and not latch and latch.append("another change is unproven")
+        job = put(fake, tmp_path, plan_of(tmp_path, THREE), latch=latch)
+
+    assert (job.state, job.code, job.files_done) == ("cancelled", "latch_set", 1), job.message
+    assert sent(fake) == [f"{SD}/a.bin"] and list(fake.files) == [f"{SD}/a.bin"]
+
+
 def _child(port: int, folder: str) -> None:
     base = Path(folder)
     plan, _ = scan_tree(os.path.realpath(base / "src"))
