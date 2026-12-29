@@ -115,9 +115,11 @@ class SwitchBoard:
         if tool == "n3ds_audio_capture" and not app and args.get("input") != "link":
             return None  # a capture through the Mac's own input opens nothing
         title = policy.titles.get(app)
-        title_id = None if title is None else self._title_id_of(app)
-        if title is None or title_id is None:
+        if title is None:
             return Refusal(Reason.NEEDS_HUMAN, "this app is not in the policy")
+        title_id = self._title_id_of(app)
+        if title_id is None:  # app files are accepted per console
+            return Refusal(Reason.NEEDS_HUMAN, "there is no accepted app file of this name on this console")
         if title_id.upper() not in title.title_ids:  # a name alone would open whatever app an app file of that name holds
             return Refusal(Reason.NEEDS_HUMAN, "the accepted app file of this name is not the title the policy lists")
         return None
