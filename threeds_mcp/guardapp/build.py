@@ -29,7 +29,7 @@ BUILT = "the guard app is built; `3ds-mcp guardapp open` opens it"
 UP_TO_DATE = "the guard app is up to date"
 OPENED = "the guard app is open (it gives nobody time by itself)"
 NOT_MACOS = "the guard app is for macOS only; `3ds-mcp guard` is the terminal window"
-SOURCES = ("Guard.swift", "ClickView.swift")
+SOURCES = ("Guard.swift", "ClickView.swift", "Page.swift")
 
 
 def app_dir() -> Path:

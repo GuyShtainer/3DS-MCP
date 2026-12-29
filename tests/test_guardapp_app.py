@@ -371,7 +371,7 @@ class Mac:
                           alive=lambda _pid: False, clock=lambda: 0.0, sleep=lambda _s: None, out=self.out)  # fmt: skip
 
 
-def test_the_build_makes_a_dock_app_of_both_files(tmp_path):
+def test_the_build_makes_a_dock_app_of_all_its_files(tmp_path):
     """Red when the guard app gets the icon's names, loses a source file, or has no Dock icon."""
     mac = Mac(tmp_path / "checkout")
     assert build.main("build", mac.parts()) == 0
@@ -381,12 +381,12 @@ def test_the_build_makes_a_dock_app_of_both_files(tmp_path):
     assert build.app_exe() == Path.home() / "Applications/3ds-mcp guard.app/Contents/MacOS/3ds-mcp-guard"
     assert "LSUIElement" not in info and "NSLocalNetworkUsageDescription" in info
     compiled = next(argv for argv in mac.calls if "-o" in argv)
-    assert compiled[-2:] == [str(path) for path in build.source_files()]
+    assert compiled[-3:] == [str(path) for path in build.source_files()]
     settings = json.loads(build.config_file().read_bytes())
     assert settings["python"] == "/made/up/python"
     baked = build.baked_source("/made/up/python", str(mac.root))
     assert settings["source_sha"] == hashlib.sha256(build.source_sha().encode() + baked.encode()).hexdigest()
-    assert compiled[-3].endswith(build.BAKED_NAME)  # the two paths are compiled in
+    assert compiled[-4].endswith(build.BAKED_NAME)  # the two paths are compiled in
     assert build.config_file().stat().st_mode & 0o777 == 0o600
     assert not any(argv[0] == apps.OPEN for argv in mac.calls), "build opens nothing"
 
@@ -442,3 +442,20 @@ def test_a_quit_by_signal_ends_the_app(testing, tmp_path):
         app.kill()
         app.wait()
     assert {"t": "quit"} in stand_in.written("said")
+
+
+# --- the switches page (item mcp-357) ---------------------------------------------
+
+
+def test_a_click_on_the_switches_page_goes_to_the_host_and_more_waits(testing, tmp_path):
+    """Red when a page button sends no click, sends a card's number, or a "more" button counts before it is blue."""
+    rows = [{"kind": "switch", "text": "Press buttons and touch", "buttons": [
+        {"id": "sw:press:ask", "label": "Ask me", "yes": False, "picked": False, "off": False},
+        {"id": "sw:press:on", "label": "On", "yes": True, "picked": False, "off": False},
+    ]}]  # fmt: skip
+    line = {**state(None), "page": {"id": 2_000_000_000, "note": "", "rows": rows}}
+    stand_in = StandIn(tmp_path, [line], "listen")
+    faces(run(testing, "--run", str(stand_in.config), "8", "page:sw:press:ask", "page:sw:press:on", "quit"))
+    assert stand_in.written("said") == [{"t": "click", "card": 2_000_000_000, "button": "sw:press:ask"},
+                                        {"t": "click", "card": 2_000_000_000, "button": "sw:press:on"},
+                                        {"t": "quit"}]  # fmt: skip
