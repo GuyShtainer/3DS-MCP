@@ -134,6 +134,21 @@ def _app_lines(name: str, title: pol.Title, registry: ManifestRegistry,
     return lines
 
 
+def _other_console_lines(policy: pol.Policy) -> list[str]:
+    """What the other listed consoles still miss: accepted manifests are kept per console, and the scan reads the first one's."""
+    enabled = consoles.enabled_ids()
+    listed = enabled if policy.consoles == pol.EVERY_PAIRED else policy.consoles
+    lines = []
+    for console_id in (c for c in listed if c != config.ONE_CONSOLE_ID):
+        if console_id not in enabled:
+            lines.append(f"Console {console_id}: not set up on this Mac yet; the rules count for it once it is")
+            continue
+        registry = ManifestRegistry(config.console_state_dir(console_id), recipes_dir=default_recipes_dir())
+        missing = [name for name in policy.titles if registry.get(name) is None]
+        lines.append(f"Console {console_id}: " + (f"no accepted manifest for {', '.join(missing)}" if missing else "every app accepted"))
+    return lines
+
+
 def check(path: Path, *, today: date, out: TextIO, reader: Callable[[str], str] = pol.read_gateway_mac,
           registry: ManifestRegistry | None = None, git: Callable | None = None) -> int:
     """Judge the draft at ``path``; 0 and a checked copy, or 1 and nothing written."""
@@ -164,6 +179,8 @@ def check(path: Path, *, today: date, out: TextIO, reader: Callable[[str], str] 
     for name, title in policy.titles.items():
         for line in _app_lines(name, title, registry, git):
             print(line, file=out)
+    for line in _other_console_lines(policy):
+        print(line, file=out)
 
     data = filled.encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
