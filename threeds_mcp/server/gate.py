@@ -1639,7 +1639,7 @@ class Gate:
         board = self._board(session.spec.name)
         if board is not None:
             state = session.call_switches
-            asked = state is not None and state.active and "kit" in state.keys  # its yes, asked below, is the person
+            asked = state is not None and state.active and bool({"kit", "clock"} & set(state.keys))  # that yes is the person
             self._obey(board.check(self._console_id, session.spec.name, args, **({"asked": True} if asked else {})))
 
     # ---- the guard app's switches (TOGGLES-PLAN 3 to 5) -------------------------------------

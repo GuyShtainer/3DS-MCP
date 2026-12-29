@@ -71,6 +71,7 @@ SWITCHES: Mapping[str, Switch] = MappingProxyType({
     "change": Switch("Change files on the SD card", "Files", ON, True),
     "restart": Switch("Restart a console", "Console", ON, True),
     "restart_open": Switch("Restart it while a game is open (unsaved play is lost)", "Console", ASK, False),
+    "clock": Switch("Set a console's date and time", "Console", ASK, False),  # its own: a restart's yes never sets it
     "wifi": Switch("Switch the console's Wi-Fi off for a while", "Console", ASK, True),
     "debugger": Switch("Look inside a running app (memory)", "Expert", ASK, True),
     "kit": Switch("Test helpers and mods", "Expert", ASK, True),
@@ -95,7 +96,8 @@ TOOL_KEY: Mapping[str, str] = _tools({
     "read": "exists ls get hash find tree_get save_copy crash_list crash_get grants title_list processes clock_refresh "
             "probe_status probe_counters probe_log probe_frame probe_hush",
     "change": "put mkdir rm rename tree_put grant_folder grant_revoke probe_record probe_record_get probe_ring",
-    "restart": "reboot app_front clock_set",
+    "restart": "reboot app_front",
+    "clock": "clock_set",
     "wifi": "wireless_off net_release",
     "debugger": "read peek var regs threads backtrace memmap break watchpoint continue step_over_break wait_value "
                 "wait_for_global catch_attach catch_log hang_check probe_mem",
@@ -341,6 +343,7 @@ def save(positions: Positions) -> None:
 # The rules' tool switch behind each switch whose "no" means Off.
 _RULE_TOOL = MappingProxyType({"press": "input", "look": "screens", "room": "room_mic", "install": "install_own",
                                "read": "files_own", "change": "files_own", "restart": "full_control",
+                               "clock": "full_control",
                                "update": "full_control"})
 # A switch that stays at Ask me until the rules have it with its proof rows.
 _PROVEN = MappingProxyType({"restart_open": "reboot_open_app", "wifi": "wireless_off", "debugger": "debugger_own"})

@@ -61,7 +61,7 @@ APP_TOOLS = frozenset(f"n3ds_{name}" for name in (
 FIRST_SETUP_TOOLS = frozenset({"n3ds_title_install", "n3ds_title_delete"})
 
 # The person's tools that full control answers; freeze.py still decides whether a restart may happen.
-FULL_CONTROL_TOOLS = frozenset({"n3ds_app_front", "n3ds_reboot", "n3ds_clock_set"})
+FULL_CONTROL_TOOLS = frozenset({"n3ds_app_front", "n3ds_reboot"})
 # The file tools that change the card, and the arguments that name what they change.
 WRITE_TOOLS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "n3ds_put": ("path",), "n3ds_mkdir": ("path",), "n3ds_tree_put": ("path",), "n3ds_rm": ("path",),
