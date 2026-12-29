@@ -352,6 +352,19 @@ class FtpConn:
             return self._die(Fault("lost", "ftpd sent a reply that no command asked for; the connection was dropped"))
         return None
 
+    def _refusal_instead(self, exc: BaseException) -> BaseException:
+        """A send that broke: ftpd may have said why on the control connection (426: the card is full). Else ``exc``."""
+        if self._ftp.sock is None:
+            return exc
+        try:
+            self._ftp.sock.settimeout(2.0)
+            self._ftp.voidresp()
+        except (ftplib.error_perm, ftplib.error_temp) as refusal:
+            return refusal
+        except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError):
+            pass
+        return exc
+
     def _command(self, verb: str, arg: str = "") -> Result[str]:
         """Send one verb of the fixed set and return the whole reply text."""
         assert verb in VERBS, verb
@@ -538,7 +551,7 @@ class FtpConn:
                 sock.sendall(piece)
                 sent += len(piece)
         except (OSError, EOFError) as exc:
-            return self._failure("STOR", exc)
+            return self._failure("STOR", self._refusal_instead(exc))
         return self._finish_transfer(sock, "STOR", sent)
 
     # --- changing ----------------------------------------------------------------------------------------------------

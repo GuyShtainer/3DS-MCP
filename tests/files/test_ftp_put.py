@@ -439,11 +439,11 @@ def test_a_stranger_found_by_the_finding_out_for_a_new_file_costs_only_the_copy(
 
 def test_the_stranger_row_is_recognised_by_its_looks():
     from threeds_mcp.files.ftpconn import Entry
-    from threeds_mcp.files.ftpput import _Put
+    from threeds_mcp.files.ftpput import BytesSource, _Put
 
     with ModelFtpd(card()) as fake:
         conn = open_to(fake)
-        put_state = _Put(conn, Env(fake).put_env, X, NEW)
+        put_state = _Put(conn, Env(fake).put_env, X, BytesSource(NEW))
         put_state.existed, put_state.old_size = True, len(OLDB)
         some = Entry("x", False, 5)
         assert put_state.state({X: some, TEMP: some, OLD: some}) == "stranger"

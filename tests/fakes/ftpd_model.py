@@ -27,6 +27,7 @@ Switches (all keyword arguments):
                           command after ``REST`` resets the position
 ``swap_on_connect``       ``{n: {path: bytes}}``: those files hold other bytes from the n-th connection on
 ``fail_at=[(verb, code[, match])]`` each answers ``<code> <text>`` once, with no effect
+``full_at=n``             the card takes n bytes of a ``STOR``: the file is left that long and the answer is 426
 ``lose_tail``             a ``STOR`` ends with ``226`` but its last 256 KiB (or all of a smaller file) never reaches the file
 ``refuse_reconnect``      the second and every later connection is closed on accept
 ``late_command=(verb, delay_s[, match])`` once: the command is received, answered with nothing, and takes effect ``delay_s`` later
@@ -232,6 +233,10 @@ class _Session:
             self.end_data(orderly=True)
             return
         self.xfer.received += chunk
+        if self.server.full_at is not None and len(self.xfer.received) >= self.server.full_at:
+            del self.xfer.received[self.server.full_at:]
+            self.end_data(orderly=False)
+            return
         cut = self.server.cut_bytes
         if self.server.take_rule(self.server.cut_rule, "STOR", self.xfer.path, "data") and len(self.xfer.received) >= cut:
             self.cut_store(cut)
@@ -529,6 +534,7 @@ class ModelFtpd:
         on_command: Callable[[str, str], None] | None = None,
         rest: str | None = None,
         swap_on_connect: dict[int, dict[str, bytes]] | None = None,
+        full_at: int | None = None,
     ) -> None:
         self.files: dict[str, bytes] = dict(files or {})
         self.dirs: set[str] = {"/", *(dirs or set())}
@@ -544,6 +550,7 @@ class ModelFtpd:
         self.cut_bytes = cut_bytes
         self.fail_rules = [_Rule(*rule) for rule in fail_at]
         self.lose_tail = lose_tail
+        self.full_at = full_at
         self.refuse_reconnect = refuse_reconnect
         self.late_rule = _Rule(*late_command) if late_command else None
         self.v321 = v321
