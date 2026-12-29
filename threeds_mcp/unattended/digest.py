@@ -3,7 +3,8 @@
 ``note_park`` leaves the one record of a park that lasts: ``parked.json`` is removed when the park ends. ``digest-sent.json``
 holds the last day that was said and the second its span ended; the keeper decides when (``Keeper.look_at_digest``). ``collect`` only reads
 and changes nothing. A source that cannot be read gives ``None`` (not known), never 0; a missing file is 0. The text names only
-console ids, counts, code words, proof row names and the days the policy has left: never an app, a title id, a path, an
+whether full control is on and until when, console ids, counts, code words (the common ones in plain words), proof row
+names and the days the policy has left: never an app, a title id, a path, an
 address or a latch's words.
 """
 
@@ -36,6 +37,18 @@ MAX_TEXT = 600
 CUT_MARK = " ..."  # ends a text that was cut
 MAX_CODES = 3
 OTHERS = "others"  # an empty or unknown code, and every code after the first ``MAX_CODES``
+# The common code words as a person says them; a code that is not here is said as it is.
+REFUSAL_WORDS = {
+    "needs_human": "needed you", "parked": "console parked", "busy": "console busy", "latch_set": "waiting for your unlock",
+    "policy_refused": "not allowed by the rules", "switched_off": "switched off by you", "asked": "waiting for your yes",
+    "time_over": "time was over", "app_not_listed": "app not in the rules",
+}
+PARK_WORDS = {
+    "app_open": "an app was open", "console_silent": "no answer from the console", "debugger_stopped": "debugger stopped",
+    "boot_paused": "link not started after a restart", "recover_failed": "recovery check failed",
+    "recover_cap": "paused until midnight", "latched_wait": "a result is unclear",
+    "module_update_open": "a module update is not settled", "park_file_unreadable": "park file unreadable",
+}
 _REASON_CODES = frozenset(reason.value for reason in Reason)
 _STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # The side log drops its older half when it is full: a file of this size may have been cut (``run.transcript``).
@@ -243,8 +256,8 @@ def _number(count: int | None, one: str, many: str) -> str:
     return f"{many} not known" if count is None else f"{count} {one if count == 1 else many}"
 
 
-def _coded(found: Mapping[str, int] | None, one: str, many: str) -> str:
-    """``14 refusals (needs_human 9, parked 5)``: the most frequent codes first, then ``others``."""
+def _coded(found: Mapping[str, int] | None, one: str, many: str, words: Mapping[str, str]) -> str:
+    """``14 refusals (needed you 9, console parked 5)``: the most frequent codes first, then ``others``."""
     if not found:
         return _number(None if found is None else 0, one, many)
     total = sum(found.values())
@@ -253,27 +266,45 @@ def _coded(found: Mapping[str, int] | None, one: str, many: str) -> str:
     rest = total - sum(number for _, number in parts)
     if rest:
         parts.append((OTHERS, rest))
-    codes = parts[0][0] if total == 1 else ", ".join(f"{code} {number}" for code, number in parts)
+    said = [(words.get(code, code), number) for code, number in parts]
+    codes = said[0][0] if total == 1 else ", ".join(f"{code} {number}" for code, number in said)
     return f"{_number(total, one, many)} ({codes})"
 
 
 def _console(counts: Counts) -> str:
     """One console's part. A park that stands comes first: it may have begun before the span."""
-    return f"parked now ({counts.parked}), {_counted(counts)}" if counts.parked else _counted(counts)
+    if not counts.parked:
+        return _counted(counts)
+    return f"parked now ({PARK_WORDS.get(counts.parked, counts.parked)}), {_counted(counts)}"
 
 
 def _counted(counts: Counts) -> str:
     if (counts.recoveries, counts.answers, counts.parks, counts.refusals) == (0, 0, {}, {}):
         return "nothing"
-    return ", ".join((_number(counts.recoveries, "recovery", "recoveries"), _coded(counts.parks, "park", "parks"),
-                      _number(counts.answers, "policy answer", "policy answers"), _coded(counts.refusals, "refusal", "refusals")))
+    return ", ".join((_number(counts.recoveries, "recovery", "recoveries"), _coded(counts.parks, "park", "parks", PARK_WORDS),
+                      _number(counts.answers, "question answered by the rules", "questions answered by the rules"),
+                      _coded(counts.refusals, "refusal", "refusals", REFUSAL_WORDS)))
 
 
-def text(day: date, per_console: Mapping[str, Counts], policy: pol.Policy, builds: Mapping[str, int | None]) -> str:
-    """The message of ``day``: a part per console, then the policy's end when it is near and the proof rows that passed
+def _full_control(policy: pol.Policy, ends: float | None, now: float) -> str:
+    """Whether full control is on and until when; ``ends`` is the end time set on the switches page, if any."""
+    if not policy.full_control:
+        return "full control is off"
+    if ends is not None:
+        if ends <= now:
+            return "full control is off: the end time you set has passed"
+        moment = datetime.fromtimestamp(ends)
+        if moment.date() <= policy.expires:
+            return f"full control is on until {moment.day} {moment:%B %H:%M}"
+    return f"full control is on until the end of {policy.expires.day} {policy.expires:%B}"
+
+
+def text(day: date, per_console: Mapping[str, Counts], policy: pol.Policy, builds: Mapping[str, int | None], *,
+         ends: float | None = None, now: float = 0.0) -> str:  # fmt: skip
+    """The message of ``day``: whether full control is on (at ``now``, with the set end time ``ends``), a part per console, then the policy's end when it is near and the proof rows that passed
     on another build than ``builds`` names (an unknown build says nothing). At most ``MAX_TEXT`` characters; a longer text is
     cut between two words and ends with ``CUT_MARK``."""
-    parts = [f"{ident}: {_console(counts)}" for ident, counts in per_console.items()]
+    parts = [_full_control(policy, ends, now), *(f"{ident}: {_console(counts)}" for ident, counts in per_console.items())]
     if pol.warns(policy, day):
         days = pol.days_left(policy, day)
         parts.append("policy ends today" if days == 0 else f"policy ends in {_number(days, 'day', 'days')}")
@@ -283,7 +314,7 @@ def text(day: date, per_console: Mapping[str, Counts], policy: pol.Policy, build
             continue
         other = pol.proofs_on_other_build(policy, build)
         if other:
-            parts.append(f"proof rows of another build on {ident}: {', '.join(other)}")
+            parts.append(f"on {ident}, tests passed on another module build (repeat them): {', '.join(other)}")
     message = f"3ds-mcp daily: {'; '.join(parts)}"
     if len(message) <= MAX_TEXT:
         return message
