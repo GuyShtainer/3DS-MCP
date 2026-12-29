@@ -1368,6 +1368,7 @@ class FtpPutJob(_FtpJob):
     def _head(self) -> str:
         """The first line: the caller's words and everything that was left out."""
         words = [self.first_line.rstrip(".")] if self.first_line else []
+        words.append("free space not checked")
         if self._other_words:
             words.append("a new copy: the words differ from the unfinished one")
         if self.saves:

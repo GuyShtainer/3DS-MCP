@@ -122,14 +122,15 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
     async def n3ds_tree_put(session: GateSession, local: str, path: str, hash_list: str = "", route: str = "auto",
                             replace: str = "no", verify: str = "full") -> ToolResult:
         """Copy a host folder, or one file, into a folder on the SD card as a background job. local: on the Mac (the put allowlist
-        applies; no links, special files or multiply linked files). path: the card folder it goes into, for example /3ds/demo; it
+        applies; an absolute path or one starting with ~; no links, special files or multiply linked files). path: the card folder it goes into, for example /3ds/demo; it
         and the folders below it are made if missing. route: auto (the link when it answers, else FTP), link (needs the pairing and
         a granted folder) or ftp (ftpd open on the console; files up to 4 GiB). replace, for a file the card already has with other
         content: no (default; nothing is sent), skip (leave it) or yes. verify, over FTP: full (every file is read back) or size; the
         link always checks. hash_list: optional host file of 'sha1  relative path' lines (sha1sum format); the copy is refused if
         the source does not match it. Returns a job id at once; poll n3ds_job_status. Files already on the card are skipped and the
-        same call made again resumes a copy that paused or was cancelled. Refused up front for a bad name, low space or a low
-        battery. Over the link also: input or the debugger armed; a save of an app is not changed while that app runs; the job ends
+        same call made again resumes a copy that paused or was cancelled. Refused up front for a bad name or a low battery, and
+        over the link for low space (over FTP free space is not checked: a full card ends the job card_full, its unfinished copy
+        removed and the file on the card untouched). Over the link also: input or the debugger armed; a save of an app is not changed while that app runs; the job ends
         with a read-back proof of every file and writes tree-report.json to the run folder when a run is open. Over FTP saves,
         closed places and the card tag are left out and counted in the job's first line, and outside /3ds and /3ds-mcp files are
         only added."""
@@ -157,6 +158,8 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
                 return decision.refusal
             over_ftp = False
         target = link_files.path(path)
+        if not Path(local).expanduser().is_absolute():
+            return refused(Reason.BAD_ARGUMENT, "local: give an absolute path (or one starting with ~)")
         try:
             real = check_local_source(local, run_folder=run_folder(), sources=put_sources())
             listed = None
