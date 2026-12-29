@@ -148,3 +148,90 @@ def test_t11_a_listener_that_turned_silent_gets_one_look_and_no_command(tmp_path
     assert (snap["state"], snap["code"]) == ("paused", "silent"), snap
     assert time_left < 60  # one look, not ten minutes of tries
     assert on_disk(target) == {}  # the part of this run is not kept
+
+
+THREE = {"/d/a.bin": b"a" * 5000, "/d/b.sav": b"b" * 5000, "/d/c.bin": b"c" * 5000}
+
+
+def paused_after_two(fake: ModelFtpd, tmp_path):
+    """The first call: ``a.bin`` and ``b.sav`` come, then ftpd is gone at ``c.bin``."""
+    fake.on_command = lambda verb, arg: (verb, arg) == ("RETR", "/d/c.bin") and setattr(fake, "silent", True)
+    job, target, _ = get(fake, "/d", tmp_path)
+    assert (job.state, job.files_done) == ("paused", 2), job.snapshot()
+    fake.on_command, fake.silent = None, False
+    return target
+
+
+def again(fake: ModelFtpd, tmp_path):
+    asked: list = []
+    target = tmp_path / "got"
+    job = ftpjob.FtpGetJob("ftp-2", "n1", "/d", target, rules(fake), records=tmp_path / "state",
+                           check_target=lambda paths: asked.extend(paths))
+    job.run()
+    return job, asked
+
+
+def fetched(fake: ModelFtpd) -> list[str]:
+    return [line.removeprefix("RETR ") for line in fake.commands if line.startswith("RETR ")]
+
+
+def test_the_same_call_goes_on_and_a_save_comes_again_beside_its_copy(tmp_path):
+    with ModelFtpd(dict(THREE), cut_at=("RETR", "before", "/d/c.bin")) as fake:
+        target = paused_after_two(fake, tmp_path)
+        assert ftpjob.resume_target(tmp_path / "state", "n1", "sdmc:/d") == target.resolve()
+        fake.commands.clear()
+        job, asked = again(fake, tmp_path)
+        assert fetched(fake) == ["/d/b.sav", "/d/c.bin"]  # a.bin is not read a second time
+    snap = job.snapshot()
+    assert snap["state"] == "done", snap
+    assert (snap["files_done"], snap["files_total"], snap["skipped"]) == (3, 3, 1)
+    assert snap["message"].startswith("2 of 3 files copied") and "1 already there from before" in snap["message"]
+    assert on_disk(target) == {"a.bin": b"a" * 5000, "b.sav": b"b" * 5000, "b (2).sav": b"b" * 5000, "c.bin": b"c" * 5000}
+    assert target / "a.bin" not in asked and target / "b (2).sav" in asked
+    assert ftpjob.resume_target(tmp_path / "state", "n1", "/d") is None  # a whole copy keeps no list
+
+
+def test_a_name_the_download_did_not_make_is_still_refused(tmp_path):
+    with ModelFtpd(dict(THREE), cut_at=("RETR", "before", "/d/c.bin")) as fake:
+        target = paused_after_two(fake, tmp_path)
+        (target / "c.bin").write_bytes(b"mine")
+        fake.commands.clear()
+        job, _ = again(fake, tmp_path)
+        assert fetched(fake) == []
+    assert (job.state, job.code) == ("failed", "exists"), job.snapshot()
+    assert (target / "c.bin").read_bytes() == b"mine"
+    assert ftpjob.resume_target(tmp_path / "state", "n1", "/d") == target.resolve()  # the list stays for a next try
+
+
+def test_a_copy_changed_on_the_mac_is_fetched_again_and_never_written_over(tmp_path):
+    with ModelFtpd(dict(THREE), cut_at=("RETR", "before", "/d/c.bin")) as fake:
+        target = paused_after_two(fake, tmp_path)
+        (target / "a.bin").write_bytes(b"z" * 5000)  # the same size
+        fake.commands.clear()
+        job, _ = again(fake, tmp_path)
+        assert "/d/a.bin" in fetched(fake)
+    assert job.state == "done" and job.skipped == 0, job.snapshot()
+    assert (target / "a.bin").read_bytes() == b"z" * 5000
+    assert (target / "a (2).bin").read_bytes() == b"a" * 5000
+
+
+def test_a_cancel_in_the_middle_of_a_file_leaves_no_final_name_and_keeps_the_list(tmp_path, monkeypatch):
+    job = None
+
+    class CancelMidFile(Clock):
+        def now(self) -> float:
+            if job is not None and 1 < job.cur_bytes < len(BIG):  # past a.bin, inside big.bin
+                job.cancel()
+            return super().now()
+
+    monkeypatch.setattr(ftpjob, "CLOCK", CancelMidFile())
+    with ModelFtpd({"/d/a.bin": b"a", "/d/big.bin": BIG}) as fake:
+        target = tmp_path / "got"
+        job = ftpjob.FtpGetJob("ftp-1", "n1", "/d", target, rules(fake), records=tmp_path / "state",
+                               check_target=lambda paths: None)
+        job.run()
+    assert (job.state, job.code) == ("cancelled", "cancelled"), job.snapshot()
+    assert 0 < job.sent < len(BIG)
+    assert on_disk(target) == {"a.bin": b"a"}  # no big.bin, and no part of it
+    assert [line["card"] for line in listed(job)["files"]] == ["/d/a.bin"]
+    assert ftpjob.resume_target(tmp_path / "state", "n1", "/d") == target.resolve()

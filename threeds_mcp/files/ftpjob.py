@@ -5,7 +5,9 @@ policy, no gate and no route.
 
 A download (:class:`FtpGetJob`) is one walk of the card, a plan of the Mac's names, two checks (free space, the caller's
 ``check_target``) and then one file at a time into a part name, which is renamed once its length and the card's size agree.
-It never overwrites a file on the Mac. A drop is not a result: the job tries every ``RETRY_S`` for ``PAUSE_S`` and goes on,
+It never overwrites a file on the Mac. Each finished file goes into the console's done list (``ftprecord``), so the same call
+goes on with a paused or cancelled download: a file is left out only when the card's size and the Mac's copy (size and
+SHA-256) still match the list and it is not a save. A drop is not a result: the job tries every ``RETRY_S`` for ``PAUSE_S`` and goes on,
 by ``REST`` where that is safe (never a save, never a file up to ``RESUME_MIN``); after that it is ``paused``. A silent
 listener, another program's greeting or our own app push ends it ``paused`` after one look. No name from the card goes into
 a message, a snapshot or a log: the names are in the list file beside the copy. The uploads are stubs.
@@ -29,6 +31,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from threeds_mcp.files.ftpconn import LOCAL, STOPPED, Done, Fault, FtpConn, Result
+from threeds_mcp.files.ftprecord import DoneList, drop_done, read_done, write_done
 from threeds_mcp.files.treejob import LATCH_POLL_S, PAUSE_S, TERMINAL, TreePlan
 from threeds_mcp.link.client import SYSTEM_CLOCK
 
@@ -285,6 +288,25 @@ class _Item:
     card: str
     size: int
     rel: str
+    kept: dict[str, Any] | None = None  # the done list's line: this file is not fetched again
+
+
+def _card_path(path: str) -> str:
+    return "/" + path.removeprefix("sdmc:").strip("/")
+
+
+def _words(path: str, target: Path) -> dict[str, str]:
+    """What makes a download the same one again."""
+    return {"kind": "get", "path": path, "target": str(target.resolve())}
+
+
+def resume_target(records: Path, console_id: str, path: str) -> Path | None:
+    """The folder an unfinished download of ``path`` was going into, or None: the caller who named none passes it again."""
+    done = read_done(records, console_id)
+    if done is None or done.words.get("kind") != "get" or done.words.get("path") != _card_path(path):
+        return None
+    target = done.words.get("target")
+    return Path(target) if target else None
 
 
 def _join(folder: str, name: str) -> str:
@@ -313,12 +335,29 @@ def _mac_name(raw: str, taken: set[str]) -> str:
         suffix = f" ({number})"
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, stop: Callable[[], bool] = lambda: False) -> str | None:
+    """The file's digest, or None when ``stop`` said so (asked at each piece)."""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while piece := handle.read(HASH_CHUNK):
+            if stop():
+                return None
             digest.update(piece)
     return digest.hexdigest()
+
+
+def _free_name(target: Path, rel: str, taken: set[str]) -> str:
+    """``rel`` with a number, in the same folder, that nothing on the Mac and no other file of this job has."""
+    folder, name = os.path.split(rel)
+    stem, ext = os.path.splitext(name)
+    number = 2
+    while True:
+        candidate = os.path.join(folder, f"{stem} ({number}){ext}")
+        folded = unicodedata.normalize("NFD", candidate).casefold()
+        if folded not in taken and not os.path.lexists(target / candidate):
+            taken.add(folded)
+            return candidate
+        number += 1
 
 
 def _let_sleep(awake: subprocess.Popen[bytes] | None) -> None:
@@ -353,14 +392,16 @@ class FtpGetJob(_FtpJob):
     ``target/<its name>``. ``path`` is the card path as ftpd names it (``/a/b``; ``sdmc:/a/b`` is taken too). The job hands
     ``check_target`` every path it may write (files, part files, the list file) before it writes anything.
     ``rules.may_copy`` gets the folder (``/`` for the root) and the raw name; ``rules.is_save`` the whole card path.
-    """
 
-    RESUME_WORDS = "call again; a new call starts the copy again"
+    The same ``path`` and ``target`` as an unfinished download go on with it: only names that download made may be there
+    already, and ``check_target`` gets only what is still to be written. A file that has to come again and whose name is
+    taken by its own earlier copy gets a free name.
+    """
 
     def __init__(self, job_id: str, console_id: str, path: str, target: Path, rules: JobRules, *, records: Path,
                  check_target: Callable[[Sequence[Path]], str | None], on_end: Callable[[], None] | None = None) -> None:
         super().__init__(job_id, console_id, rules, records, on_end)
-        self.path = "/" + path.removeprefix("sdmc:").strip("/")
+        self.path = _card_path(path)
         self.target = Path(target)
         self.check_target = check_target
         self.private = self.unlisted = self.joined = 0
@@ -371,6 +412,9 @@ class FtpGetJob(_FtpJob):
         self._renamed: list[dict[str, str]] = []
         self._copied: list[dict[str, Any]] = []
         self._failed: list[dict[str, str]] = []
+        self._done: dict[str, dict[str, Any]] = {}  # the done list's lines, by card path
+        self._ours = False  # the console's done list is this download's: it goes when the copy is whole
+        self._other_words = False
 
     def snapshot(self) -> dict[str, Any]:
         snap = super().snapshot()
@@ -390,7 +434,7 @@ class FtpGetJob(_FtpJob):
                 if not self._make_folder(folder):
                     return
             for item in self._items:
-                if not self._copy(item):
+                if item.kept is None and not self._copy(item):
                     return
             self._end_of_copy()
 
@@ -488,18 +532,21 @@ class FtpGetJob(_FtpJob):
             free_at = free_at.parent
         if not free_at.is_dir():
             return self._finish("failed", "target_is_file", "the target on the Mac is a file, not a folder; nothing was copied")
+        if not self._go_on():
+            return False
+        fetch = [item for item in self._items if item.kept is None]
         free = shutil.disk_usage(free_at).free
-        need = self.bytes_total + FREE_MARGIN
+        need = sum(item.size for item in fetch) + FREE_MARGIN
         if free < need:
             return self._finish("failed", "disk_low", f"not enough room on the Mac: {free // (1 << 20)} MB free, "
                                 f"{need // (1 << 20)} MB needed; nothing was copied")
-        finals = [self.target / item.rel for item in self._items]
+        finals = [self.target / item.rel for item in fetch]
         number, name = 1, self.target / f"{LIST_NAME}.json"
         while os.path.lexists(name):
             number += 1
             name = self.target / f"{LIST_NAME}-{number}.json"
-        extra = [self._part(item) for item in self._items]
-        extra += [self._info(item) for item in self._items if self._resumable(item)]
+        extra = [self._part(item) for item in fetch]
+        extra += [self._info(item) for item in fetch if self._resumable(item)]
         if refusal := self.check_target([*finals, *extra, name]):
             return self._finish("failed", "target_refused", refusal)
         if there := sum(os.path.lexists(final) for final in finals):
@@ -507,6 +554,55 @@ class FtpGetJob(_FtpJob):
                                 "overwritten, so nothing was copied. Name another folder")
         self.list_file = name
         return True
+
+    def _go_on(self) -> bool:
+        """Mark what an unfinished download of the same words already has, and give a free name to what has to come
+        again beside its earlier copy. False: stopped while the Mac's copies were read."""
+        done = read_done(self.records, self.console_id)
+        if done is None:
+            return True
+        if done.words != _words(self.path, self.target):
+            self._other_words = True
+            return True
+        self._ours, self._done = True, {card: line for card, line in done.files.items() if isinstance(line, dict)}
+        made = {str(name) for line in self._done.values() for name in [line.get("mac"), *line.get("older", [])]}
+        taken = {unicodedata.normalize("NFD", item.rel).casefold() for item in self._items}
+        for item in self._items:
+            line = self._done.get(item.card)
+            if line is not None and self._still_there(item, line):
+                item.kept, item.rel = line, str(line["mac"])
+                with self._lock:
+                    self.files_done += 1
+                    self.skipped += 1
+                    self.bytes_done += item.size
+            elif self._halt():
+                return self._stopped()
+            elif item.rel in made and os.path.lexists(self.target / item.rel):
+                item.rel = _free_name(self.target, item.rel, taken)
+                self._renamed.append({"card": item.card, "mac": item.rel})
+        return True
+
+    def _still_there(self, item: _Item, line: dict[str, Any]) -> bool:
+        """True when the listed copy may stand for the card's file. A save never does: it can change and keep its size."""
+        if self.rules.is_save(item.card) or line.get("size") != item.size or line.get("tag") != self._tag:
+            return False
+        copy = self.target / str(line.get("mac", ""))
+        try:
+            if copy.is_symlink() or not copy.is_file() or copy.stat().st_size != item.size:
+                return False
+            return _sha256(copy, self._halt_piece) == line.get("sha256")
+        except OSError:
+            return False
+
+    def _record(self, item: _Item, digest: str, parts: int) -> None:
+        """Put the file into the done list before it gets its name, so a kill between the two cannot leave a file of ours
+        that the list does not know."""
+        before = self._done.get(item.card, {})
+        older = [*before.get("older", []), *([before["mac"]] if before.get("mac") not in (None, item.rel) else [])]
+        self._done[item.card] = {"mac": item.rel, "size": item.size, "sha256": digest, "parts": parts, "tag": self._tag,
+                                 "older": older}
+        write_done(self.records, self.console_id, DoneList(_words(self.path, self.target), self._done))
+        self._ours = True
 
     def _make_folder(self, rel: str) -> bool:
         """Make ``target/rel`` (and ``target``). A link in the way is not followed: it could lead out of what was checked."""
@@ -542,7 +638,10 @@ class FtpGetJob(_FtpJob):
                     os.fsync(out.fileno())
             if not parts:
                 return True
-            digest = _sha256(part)
+            digest = _sha256(part, self._halt_piece)
+            if digest is None:
+                return self._stopped()
+            self._record(item, digest, parts)
             _rename_new(part, self.target / item.rel)
         except FileExistsError:
             self._failed.append({"card": item.card, "why": "a file of that name appeared on the Mac"})
@@ -665,7 +764,11 @@ class FtpGetJob(_FtpJob):
     def _end_of_copy(self) -> None:
         said = self._left_out()
         text = f"{said}. " if said else ""
-        text += f"{self.files_done} of {self.files_total} files copied to the Mac, verified: length"
+        if self._other_words:
+            text += "a new copy: the words differ from the unfinished one. "
+        text += f"{self.files_done - self.skipped} of {self.files_total} files copied to the Mac, verified: length"
+        if self.skipped:
+            text += f"; {self.skipped} already there from before"
         if self.joined:
             several = max(line["parts"] for line in self._copied)
             text += f"; {self.joined} joined from {several} parts" if self.joined == 1 else \
@@ -675,12 +778,17 @@ class FtpGetJob(_FtpJob):
         self._finish("failed" if self._failed else "done", "incomplete" if self._failed else "", text)
 
     def _put_away(self) -> None:
-        """Write the list file beside the copy, at every end once the target was accepted."""
+        """Write the list file beside the copy, at every end once the target was accepted. A whole copy needs no done
+        list any more."""
+        if self._ours and self._verdict and self._verdict[0] == "done":
+            drop_done(self.records, self.console_id)
         if self.list_file is None:
             return
         if self._verdict and self._verdict[0] != "done" and (said := self._left_out()) and not self._verdict[2].startswith(said):
             self._verdict = (self._verdict[0], self._verdict[1], f"{said}. {self._verdict[2]}")
-        body = {"console": self.console_id, "card_path": self.path, "verified": "length", "files": self._copied,
+        before = [{"card": item.card, "mac": item.rel, "size": item.size, "sha256": item.kept["sha256"],
+                   "note": "from before"} for item in self._items if item.kept is not None]
+        body = {"console": self.console_id, "card_path": self.path, "verified": "length", "files": before + self._copied,
                 "renamed": self._renamed, "failed": self._failed, "private_left_out": self.private,
                 "unreadable_left_out": self.unlisted}
         try:
