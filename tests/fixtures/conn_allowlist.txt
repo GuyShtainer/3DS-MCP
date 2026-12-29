@@ -11,3 +11,16 @@ gdb/client:GdbClient.check 2  # a live session returns its cached check first (r
 gdb/client:GdbClient._kill 1  # moved from kill by K4b (8af19dde): a live session is handled at kill's entry; the identity compare is the no-session path
 gdb/client:GdbClient._release_session 1  # closes the ended session's slot; runs with no live session
 gdb/client:GdbClient._handover 1  # hands the stream to the session: the one place _conn is cleared for it
+# files/ftpjob: the FTP job's own connection to ftpd (an FtpConn), not the debugger's stream
+files/ftpjob:FtpGetJob._transfer 2  # the FTP job's FtpConn; no debugger
+files/ftpjob:FtpPutJob._clear_litter 1  # the FTP job's FtpConn; no debugger
+files/ftpjob:FtpPutJob._remove_copy 1  # the FTP job's FtpConn; no debugger
+files/ftpjob:FtpPutJob._sent 3  # the FTP job's FtpConn; no debugger
+files/ftpjob:_FileSource.read_back 1  # the FTP job's FtpConn; no debugger
+files/ftpjob:_FtpJob.__init__ 1  # the FTP job's FtpConn; no debugger
+files/ftpjob:_FtpJob._ask 1  # the FTP job's FtpConn; no debugger
+files/ftpjob:_FtpJob._connect 3  # the FTP job's FtpConn; no debugger
+files/ftpjob:_FtpJob._drop 3  # the FTP job's FtpConn; no debugger
+files/ftpjob:_FtpJob.run 2  # the FTP job's FtpConn; no debugger
+files/ftpjob:_JobPut.__init__ 2  # the FTP job's FtpConn; no debugger
+files/ftpjob:_JobPut._find_out 2  # the FTP job's FtpConn; no debugger

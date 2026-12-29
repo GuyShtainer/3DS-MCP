@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from threeds_mcp.server.latchfiles import check_console_id
+from threeds_mcp.server.latchfiles import FTP_OPEN_PREFIX as OPEN_PREFIX, check_console_id
 
-OPEN_PREFIX = "ftp-open-"
 DONE_PREFIX = "ftp-done-"
 SUFFIX = ".json"
 
@@ -43,10 +43,12 @@ class OpenStep:
 
 @dataclass(frozen=True)
 class DoneList:
-    """A job's ``words`` (the arguments that make it the same job again) and its finished ``files``, keyed by path."""
+    """A job's ``words`` (the arguments that make it the same job again) and its finished ``files``, keyed by path. ``temps``
+    are temporary names an upload made on the card and has not yet renamed, written before each file is made."""
 
     words: dict[str, str]
     files: dict[str, dict[str, Any]] = field(default_factory=dict)
+    temps: list[str] = field(default_factory=list)
 
 
 def _record(directory: Path, prefix: str, console_id: str) -> Path:
@@ -78,6 +80,23 @@ def clear_open(directory: Path, console_id: str) -> None:
     _record(directory, OPEN_PREFIX, console_id).unlink(missing_ok=True)
 
 
+def write_report(path: Path, body: dict[str, Any]) -> None:
+    """A job's report: the same private, whole-or-nothing write as the records."""
+    _write(path, body)
+
+
+def put_recorder(directory: Path, console_id: str, job_id: str = "put") -> Callable[[str, str, str], None]:
+    """``PutEnv.record`` for one console: ``(op, path, temp)`` is written, ``("", "", "")`` removes the record."""
+
+    def record(op: str, path: str, temp: str) -> None:
+        if op:
+            write_open(directory, console_id, OpenStep(console_id, os.getpid(), job_id, op, path, temp))
+        else:
+            clear_open(directory, console_id)
+
+    return record
+
+
 def write_done(directory: Path, console_id: str, done: DoneList) -> None:
     """Keep the done list; raises :class:`RecordError`."""
     _write(_record(directory, DONE_PREFIX, console_id), asdict(done))
@@ -87,7 +106,7 @@ def read_done(directory: Path, console_id: str) -> DoneList | None:
     """The done list of ``console_id``, or None when there is none or it cannot be read (then nothing counts as done)."""
     try:
         data = json.loads(_record(directory, DONE_PREFIX, console_id).read_text(encoding="utf-8"))
-        return DoneList(dict(data["words"]), dict(data["files"]))
+        return DoneList(dict(data["words"]), dict(data["files"]), list(data.get("temps", [])))
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
 

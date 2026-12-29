@@ -29,6 +29,7 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.install import scan
 from threeds_mcp.unattended import installs, seats
 from threeds_mcp.unattended import positions as pos
+from threeds_mcp.unattended.toolswitch import landing_path
 from tests.server_helpers import PRESS
 
 pytestmark = pytest.mark.anyio
@@ -460,3 +461,34 @@ async def test_a_chat_with_no_console_and_no_call_for_a_long_time_gives_up_its_p
     monkeypatch.setattr(app, "LOCK_IDLE_RELEASE_S", 0.0)
     await app.idle_release_tick(b.h.gate)
     assert seats.seats() == []
+
+
+# ---- the joins with the uploads over FTP -----------------------------------------
+
+
+def test_a_single_file_copied_into_a_save_folder_is_found(tmp_path, monkeypatch):
+    """Red when ``landing_path`` only walks folders, or reads ``~`` as a name."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "game.bin").write_bytes(b"x")
+    assert landing_path({"local": "~/game.bin", "path": "/3ds"}, ["/3ds/game.bin"]) == "/3ds/game.bin"
+    assert landing_path({"local": "~/game.bin", "path": "/3ds"}, ["/3ds/saves"]) is None
+
+
+async def test_the_forced_restart_of_a_reset_obeys_the_restart_switch():
+    """Red when ``reset_to`` calls the restart tool past its switch."""
+    ran: list[bool] = []
+
+    async def n3ds_reboot(session: object, force: bool) -> ToolResult:
+        ran.append(force)
+        return ok("ran")
+
+    specs = [ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, "test", play_budget([100]))]
+    deps = wiring._reset_deps(specs, None, None, None, None, None)  # noqa: SLF001
+    put(restart_open=pos.OFF)
+    token = switches.CURRENT.set(switches.begin("n3ds_reset_to", {}, "n1", unattended=False, policy=None, manifests=None))
+    try:
+        assert (await deps.reboot(None, True)).reason is Reason.SWITCHED_OFF and ran == []
+        await deps.reboot(None, False)
+        assert ran == [False]
+    finally:
+        switches.CURRENT.reset(token)

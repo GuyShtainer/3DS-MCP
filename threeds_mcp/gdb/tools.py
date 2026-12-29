@@ -423,7 +423,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if catch and radio_off is not None and radio_off():  # R1.8: wireless off cannot be caught
                 raise Refused(Reason.CATCH_WIRELESS_OFF, "crash catch off: wireless off; launch without catch, or wait for the radio")
             manifest = await check_launchable(client, arming, link_hooks, session, app)
-            if session.gdb_skipped:  # full control: no debugger at all (``launch_needs_no_debugger``)
+            if session is not None and session.gdb_skipped:  # full control: no debugger at all (``launch_needs_no_debugger``)
                 pid = await arming.launch_unwatched(session, manifest)
                 return ok(f"{manifest.process_name} running (read as the running title; no debugger)", **({"pid": pid} if pid else {}))
             proc = await arming.launch(session, manifest, catch=catch)

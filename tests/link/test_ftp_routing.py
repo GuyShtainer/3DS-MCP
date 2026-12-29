@@ -81,10 +81,14 @@ def test_t5_no_address_and_not_known_look_at_nothing():
     assert not ftp_standing(None, holds_key=False).look
 
 
-def test_t5_two_consoles_refuse_changes_and_note_reads():
+def test_t5_two_consoles_need_the_card_tag_and_note_reads():
     got = ftp_standing(stock("unreachable"), holds_key=False, consoles=2)
-    assert got.look and not got.changes and got.read_note == NOT_PROVEN_NOTE and "two or more" in got.why
-    assert ftp_standing(stock("unreachable"), holds_key=False, consoles=1).changes
+    assert got.look and got.needs_tag and got.read_note == NOT_PROVEN_NOTE
+    assert not ftp_standing(stock("unreachable"), holds_key=False, consoles=1).needs_tag
+    assert not ftp_standing(stock("bad_key"), holds_key=False, consoles=2).changes
+    assert ftp_standing(link_up(), holds_key=True, consoles=2).changes
+    stale = ftp_standing(link_up(), holds_key=True, consoles=2, link_fresh=False)
+    assert not stale.changes and not stale.needs_tag and "older than 30 s" in stale.why
 
 
 # T1 memory half and T5's "a no is remembered 10 s"

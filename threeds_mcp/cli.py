@@ -131,6 +131,9 @@ def _build_parser() -> argparse.ArgumentParser:
     revoke = gsub.add_parser("revoke", help="take back one folder, or all of them (a human step; the console is asked)")
     revoke.add_argument("folder", nargs="?", help="the folder, for example /data/mine")
     revoke.add_argument("--all", action="store_true", dest="all_folders", help="every granted folder")
+    tag = sub.add_parser("ftp-tag", help="with two or more consoles: write this console's card tag over FTP (a terminal only; a "
+                         "person says which console answers)")
+    tag.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     return parser
 
 
@@ -426,6 +429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _pair(args)
     if args.command == "grants":
         return _grants(args)
+    if args.command == "ftp-tag":
+        return _ftp_tag(args)
     if args.command == "doctor":
         return _doctor(args)
     if args.command == "guard" and args.unattended:  # before resolve_host: the keeper reads its consoles itself
@@ -667,6 +672,45 @@ def _doctor(args: argparse.Namespace) -> int:
     for result in results:
         print(result.line())
     return doctor.exit_code(results)
+
+
+def _ftp_tag(args: argparse.Namespace, *, isatty: Callable[[int], bool] = os.isatty, ask: Callable[[str], str] = input) -> int:
+    """`ftp-tag`: a person says which console answers at the configured address, and its card gets this Mac's tag for it."""
+    from threeds_mcp.files import cardtag
+    from threeds_mcp.files.ftpconn import Done, FtpConn
+    from threeds_mcp.files.ftpls import FTPD_PORT
+    from threeds_mcp.stress.fence import NoTty, require_tty
+
+    try:
+        require_tty(0, 1, isatty=isatty)
+    except NoTty:
+        print("3ds-mcp: ftp-tag needs a terminal: a person does it", file=sys.stderr)
+        return 2
+    try:
+        console_id = _scope(args)
+        host = resolve_host(args.host, console_id)
+    except ConfigError as exc:
+        print(f"3ds-mcp: {exc}", file=sys.stderr)
+        return 2
+    print("Turn ftpd on on that console. Its address is on its screen.")
+    if ask("Type the last number of the address shown there: ").strip() != host.rsplit(".", 1)[-1]:
+        print("3ds-mcp: that is not the address this console is set up with; nothing was sent", file=sys.stderr)
+        return 1
+    mine = console_id or ONE_CONSOLE_ID
+    opened = FtpConn.open(host, FTPD_PORT, console_id=mine)
+    if not isinstance(opened, Done):
+        print(f"3ds-mcp: ftpd could not be used: {opened.text}", file=sys.stderr)
+        return 1
+    others = [console_state_dir(other) for other in consoles.configured_ids() if other != mine]
+    try:
+        why = cardtag.write_by_person(opened.value, console_state_dir(mine), others)
+    finally:
+        opened.value.close()
+    if why is not None:
+        print(f"3ds-mcp: {why}", file=sys.stderr)
+        return 1
+    print("the card tag is on the card")
+    return 0
 
 
 def _grants(args: argparse.Namespace) -> int:

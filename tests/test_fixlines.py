@@ -61,9 +61,11 @@ NET_REASONS = frozenset({  # B5 N3b1: the net fixture tool's reasons (netfix.api
     "net_stop_unconfirmed", "net_not_own_build",
 })  # fmt: skip
 
+TREE_REASONS = frozenset({"battery_low"})  # the folder copy's own refusal for the battery rule
+
 
 def kit_reasons() -> set[str]:
-    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS - FTP_REASONS - AU_REASONS - UNATTENDED_REASONS - NET_REASONS
+    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS - FTP_REASONS - AU_REASONS - UNATTENDED_REASONS - NET_REASONS - TREE_REASONS
 
 
 def declared_reasons() -> set[str]:

@@ -27,6 +27,9 @@ Switches (all keyword arguments):
                           command after ``REST`` resets the position
 ``swap_on_connect``       ``{n: {path: bytes}}``: those files hold other bytes from the n-th connection on
 ``fail_at=[(verb, code[, match])]`` each answers ``<code> <text>`` once, with no effect
+``full_at=n``             the card takes n bytes of a ``STOR``: the file is left that long and the answer is 426
+                          "No space left on device"
+``stor_replies=(...)``    what each ``STOR`` in turn ends with instead of "226 OK" (None keeps it)
 ``lose_tail``             a ``STOR`` ends with ``226`` but its last 256 KiB (or all of a smaller file) never reaches the file
 ``refuse_reconnect``      the second and every later connection is closed on accept
 ``late_command=(verb, delay_s[, match])`` once: the command is received, answered with nothing, and takes effect ``delay_s`` later
@@ -58,6 +61,7 @@ BANNER = "220 Hello!"
 TAIL_BYTES = 256 * 1024
 REST_V321_MAX = 2**31 - 1  # v3.2.1 seeks with a signed 32-bit number
 REST_MODES = ("v321", "8cd5e109", "off", "350_then_450")
+FAKE_MTIME = "20261229120000"  # every file's ``Modify`` fact unless a test sets ``mtimes[path]``
 PATH_VERBS = frozenset({"MLST", "MLSD", "SIZE", "RETR", "STOR", "MKD", "RMD", "DELE", "RNFR", "RNTO"})
 
 Match = str | Callable[[str], bool] | None
@@ -183,10 +187,12 @@ class _Session:
             return
         if xfer.kind == "stor":
             self.server.finish_store(xfer, hold=xfer.cut)
+            said = self.server.stor_replies.pop(0) if self.server.stor_replies else None
             if self.ctl is not None and orderly:
-                self.reply("226 OK")
-            elif self.ctl is not None:
-                self.reply("426 Transfer aborted")
+                self.reply(said or "226 OK")
+            elif self.ctl is not None:  # ftpd's words: the card's (strerror) when it is full, else the link's
+                full = self.server.full_at is not None and len(xfer.received) >= self.server.full_at
+                self.reply(said or ("426 No space left on device" if full else "426 Connection broken during transfer"))
 
     # --- input ------------------------------------------------------------------------------------------------------
     def on_ctl(self) -> None:
@@ -232,6 +238,10 @@ class _Session:
             self.end_data(orderly=True)
             return
         self.xfer.received += chunk
+        if self.server.full_at is not None and len(self.xfer.received) >= self.server.full_at:
+            del self.xfer.received[self.server.full_at:]
+            self.end_data(orderly=False)
+            return
         cut = self.server.cut_bytes
         if self.server.take_rule(self.server.cut_rule, "STOR", self.xfer.path, "data") and len(self.xfer.received) >= cut:
             self.cut_store(cut)
@@ -326,7 +336,7 @@ class _Session:
         self.close_after_flush = True
 
     def do_feat(self, arg: str) -> None:
-        self.reply("211-Features\r\n MLST Type*;Size*;\r\n UTF8\r\n211 End")
+        self.reply("211-Features\r\n MLST Type*;Size*;Modify*;\r\n UTF8\r\n211 End")
 
     def do_type(self, arg: str) -> None:
         self.text_mode = arg.strip().upper().startswith("A")
@@ -529,8 +539,11 @@ class ModelFtpd:
         on_command: Callable[[str, str], None] | None = None,
         rest: str | None = None,
         swap_on_connect: dict[int, dict[str, bytes]] | None = None,
+        full_at: int | None = None,
+        stor_replies: tuple[str | None, ...] = (),
     ) -> None:
         self.files: dict[str, bytes] = dict(files or {})
+        self.mtimes: dict[str, str] = {}  # path -> ``Modify`` fact, for a test that changes a file without changing its size
         self.dirs: set[str] = {"/", *(dirs or set())}
         for path in self.files:  # every parent of a given file exists
             parent = path.rsplit("/", 1)[0]
@@ -544,6 +557,8 @@ class ModelFtpd:
         self.cut_bytes = cut_bytes
         self.fail_rules = [_Rule(*rule) for rule in fail_at]
         self.lose_tail = lose_tail
+        self.full_at = full_at
+        self.stor_replies = list(stor_replies)  # what each STOR in turn ends with instead of "226 OK"; None keeps it
         self.refuse_reconnect = refuse_reconnect
         self.late_rule = _Rule(*late_command) if late_command else None
         self.v321 = v321
@@ -622,7 +637,7 @@ class ModelFtpd:
     def facts(self, path: str, kind: str) -> str:
         if kind == "dir":
             return "Type=dir;"
-        return f"Type=file;Size={len(self.files[path])};"
+        return f"Type=file;Size={len(self.files[path])};Modify={self.mtimes.get(path, FAKE_MTIME)};"
 
     def move(self, source: str, target: str) -> None:
         if source in self.files:

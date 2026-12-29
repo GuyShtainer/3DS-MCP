@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ftplib
 import math
+import re
 import select
 import socket
 import time
@@ -32,7 +33,7 @@ from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 from threeds_mcp.config import ConfigError, read_ftp_login
-from threeds_mcp.files.paths import key
+from threeds_mcp.files.paths import key, strip_unprintable
 
 FTPD_PORT = 5000
 BANNER = "220 Hello!"
@@ -51,6 +52,12 @@ VERBS = frozenset({
 CHANGING = frozenset({"MKD", "RMD", "DELE", "RNFR", "RNTO"})
 CHANGES_NAMES = frozenset({"MKD", "RMD", "DELE", "RNTO"})  # a sent one may have been done; RNFR only names the source
 ABSENT_TEXT = "No such file or directory"
+# ftpd's two 426 texts that are about the data connection (master, ftpSession.cpp); every other 426 to STOR is the card's answer
+LINK_426 = ("Data connection failed", "Connection broken during transfer")
+ABORTED_426 = "Transfer aborted"  # the answer to an abort
+NO_SPACE = "No space left on device"  # strerror's words: only they say the card is full
+TITLE_WORD = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{16})(?![0-9A-Fa-f])")
+WORDS_MAX = 100
 
 # Fault kinds. ``unreachable``: no connection; ``silent``: connected, no banner (FBI's Receive screen); ``not_ftpd``: another
 # greeting or no MLST; ``login``: 430 or 530; ``lost``: the connection ended or an answer never came; ``error``: ftpd answered
@@ -114,6 +121,7 @@ class Entry:
     name: str
     is_dir: bool
     size: int | None = None
+    modify: str | None = field(default=None, compare=False)  # ftpd's ``Modify`` fact as sent (the card's time of the last write), None when it gives none
 
 
 @dataclass(frozen=True)
@@ -146,6 +154,7 @@ class Fault:
     code: int | None = None
     effect_unknown: bool = False
     size: int | None = field(default=None, compare=False)
+    words: str = field(default="", compare=False)  # ftpd's own words of a 426 that is not the link's, cleaned
 
 
 Result = Done[T] | Fault
@@ -171,6 +180,7 @@ class FtpConn:
         self._data: socket.socket | None = None
         self._replies: _Replies | None = None
         self.alive = True
+        self.last_fault: Fault | None = None  # what killed the connection
 
     def __repr__(self) -> str:
         return f"<FtpConn alive={self.alive} left={self.remaining():.1f}s>"
@@ -234,7 +244,7 @@ class FtpConn:
         fault = self._login(login)
         if fault is not None:
             return self._die(fault)
-        for verb, arg in (("FEAT", ""), ("TYPE", "I"), ("OPTS", "MLST type;size;")):
+        for verb, arg in (("FEAT", ""), ("TYPE", "I"), ("OPTS", "MLST type;size;modify;")):
             answer = self._command(verb, arg)
             if isinstance(answer, Fault):
                 return self._die(answer)
@@ -282,6 +292,7 @@ class FtpConn:
 
     # --- fault handling ----------------------------------------------------------------------------------------------
     def _die(self, fault: Fault) -> Fault:
+        self.last_fault = fault
         self.alive = False
         self._kill()
         return fault
@@ -331,7 +342,11 @@ class FtpConn:
         refusal = isinstance(exc, (ftplib.error_perm, ftplib.error_temp)) and _code(exc) is not None
         unknown = sent_change and not refusal
         if isinstance(exc, (ftplib.error_perm, ftplib.error_temp)):
-            return self._die(Fault("error", f"ftpd answered {_code(exc) or 'an error'} to {verb}", _code(exc), effect_unknown=unknown))
+            code, said = _code(exc), _tail(exc)[4:]
+            if code == 451 or (code == 426 and said in LINK_426):  # ftpd's data connection failed: a drop like any other
+                return self._die(Fault("lost", f"ftpd answered {code} to {verb}: the data connection broke", code, effect_unknown=unknown))
+            words = TITLE_WORD.sub("<id>", strip_unprintable(said))[:WORDS_MAX] if code == 426 else ""
+            return self._die(Fault("error", f"ftpd answered {code or 'an error'} to {verb}", code, effect_unknown=unknown, words=words))
         if isinstance(exc, UnicodeError):
             return self._die(Fault("error", "ftpd sent a name that is not valid text", effect_unknown=unknown))
         if isinstance(exc, ValueError):
@@ -351,6 +366,19 @@ class FtpConn:
         if self._replies is not None and self._replies.pending():  # a line nobody asked for must never be taken as the next answer (m1)
             return self._die(Fault("lost", "ftpd sent a reply that no command asked for; the connection was dropped"))
         return None
+
+    def _refusal_instead(self, exc: BaseException) -> BaseException:
+        """A send that broke: ftpd may have said why on the control connection (426: the card is full). Else ``exc``."""
+        if self._ftp.sock is None:
+            return exc
+        try:
+            self._ftp.sock.settimeout(2.0)
+            self._ftp.voidresp()
+        except (ftplib.error_perm, ftplib.error_temp) as refusal:
+            return refusal
+        except (ftplib.Error, OSError, EOFError, ValueError, UnicodeError):
+            pass
+        return exc
 
     def _command(self, verb: str, arg: str = "") -> Result[str]:
         """Send one verb of the fixed set and return the whole reply text."""
@@ -385,7 +413,7 @@ class FtpConn:
                     last = path.rstrip("/").rsplit("/", 1)[-1]
                     if entry.name and path != "/" and key(entry.name) not in (key(path), key(last)):  # m2: the answer must be about this name
                         return self._die(Fault("error", "ftpd answered MLST about another name than the one asked"))
-                    return Done(Entry(last, entry.is_dir, entry.size))
+                    return Done(Entry(last, entry.is_dir, entry.size, entry.modify))
         return self._die(Fault("error", "ftpd answered MLST with a line that is not understood"))
 
     def size(self, path: str) -> Result[int]:
@@ -538,7 +566,7 @@ class FtpConn:
                 sock.sendall(piece)
                 sent += len(piece)
         except (OSError, EOFError) as exc:
-            return self._failure("STOR", exc)
+            return self._failure("STOR", self._refusal_instead(exc))
         return self._finish_transfer(sock, "STOR", sent)
 
     # --- changing ----------------------------------------------------------------------------------------------------
@@ -650,4 +678,4 @@ def _parse_facts(line: str, *, with_name: bool) -> Entry | None:
     if kind in ("cdir", "pdir") or kind not in ("file", "dir"):
         return None
     size = facts.get("size")
-    return Entry(name, kind == "dir", int(size) if size is not None and size.isdigit() else None)
+    return Entry(name, kind == "dir", int(size) if size is not None and size.isdigit() else None, facts.get("modify"))

@@ -228,6 +228,16 @@ def check_local_folder(local: str, *, run_folder: Path | None = None, sources: I
     return real
 
 
+def check_local_source(local: str, *, run_folder: Path | None = None, sources: Iterable[str] = ()) -> str:
+    """``check_local_folder``, or for a file the same allowlist and denylist: the resolved path a copy to the card may read."""
+    if not isinstance(local, str) or not local or "\0" in local or not os.path.isfile(real := os.path.realpath(os.path.expanduser(local))):
+        return check_local_folder(local, run_folder=run_folder, sources=sources)
+    _check_name(real, _allowed_roots(run_folder, sources), run_folder)
+    if (why := denied_name(os.path.basename(real))) is not None:
+        raise _refuse(f"a copy does not read {why}")
+    return real
+
+
 def open_tree_file(root_real: str, path: str) -> tuple[int, os.stat_result]:
     """Open a regular file inside the checked folder ``root_real`` for a folder copy: no symbolic link, one hard link, the same
     inode as the check saw, and the OS's own name for the descriptor still inside the folder. The caller closes the descriptor.

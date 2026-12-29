@@ -21,7 +21,7 @@ from tests.link.waitclock import WaitClock
 from tests.server_helpers import CALIBRATED, Harness
 from threeds_mcp.config import state_dir
 from threeds_mcp.files import ftpput
-from threeds_mcp.files.ftpfence import GRANT_FIX, SAVE_FIX
+from threeds_mcp.files.ftpfence import SAVE_FIX
 from threeds_mcp.files.policy import Policy
 from threeds_mcp.files.tools import LinkFiles, build_file_tools, build_link_file_tools
 from threeds_mcp.link import client as link
@@ -200,7 +200,7 @@ async def test_t18_with_two_consoles_a_put_is_not_proven_and_a_read_is_ok_with_t
 
 
 # ---- T11: one wiring row per fence -----------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("path,word", [("/luma/mcp/x.bin", "folder"), ("/3ds-mcp/kit/req-1.txt", "kit"), ("/roms/game.3dsx", GRANT_FIX)])
+@pytest.mark.parametrize("path,word", [("/luma/mcp/x.bin", "folder"), ("/3ds-mcp/kit/req-1.txt", "kit"), ("/roms/luma/mcp/x.bin", "secret")])
 async def test_t11_each_fence_is_wired_before_any_command(rigs, path, word):
     with ModelFtpd({}, {"/3ds"}) as card:
         r = rigs(card.port)

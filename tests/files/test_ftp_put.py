@@ -13,7 +13,7 @@ import pytest
 from tests.fakes.ftpd_model import ModelFtpd
 from threeds_mcp.files import ftpput
 from threeds_mcp.files.ftpconn import Done, Fault, FtpConn
-from threeds_mcp.files.ftpfence import GRANT_FIX, change_fence
+from threeds_mcp.files.ftpfence import change_fence
 from threeds_mcp.files.ftpput import PutEnv, find_out, ftp_put
 from threeds_mcp.files.policy import Policy
 from threeds_mcp.files.tools import LinkFiles
@@ -137,12 +137,18 @@ def test_t11_a_fenced_path_is_refused_with_no_path_command(path):
         assert fake.path_commands() == [] and "STOR" not in fake.verbs
 
 
-def test_t11_a_granted_folder_says_that_only_the_link_can_check_it_and_names_no_tool():
+def test_t15_outside_the_two_folders_a_put_adds_a_new_file():
     with ModelFtpd({}, {"/roms"}) as fake:
         result = put(fake, path="/roms/game.3dsx")
-        assert result.cls is ResultClass.REFUSED and GRANT_FIX in result.text
-        assert "n3ds_grant_folder" not in result.text
-        assert fake.path_commands() == []
+        assert result.cls is ResultClass.OK, result.text
+        assert fake.files == {"/roms/game.3dsx": NEW}
+
+
+def test_t15_outside_the_two_folders_a_put_never_replaces_a_file():
+    with ModelFtpd({"/roms/game.3dsx": OLDB}, {"/roms"}) as fake:
+        result = put(fake, path="/roms/game.3dsx")
+        assert result.cls is ResultClass.REFUSED and 'route="link"' in result.text, result.text
+        assert fake.files == {"/roms/game.3dsx": OLDB} and "STOR" not in fake.verbs and "RNFR" not in fake.verbs
 
 
 def test_t11_every_name_of_a_put_goes_through_the_fence_before_any_command():
@@ -439,11 +445,11 @@ def test_a_stranger_found_by_the_finding_out_for_a_new_file_costs_only_the_copy(
 
 def test_the_stranger_row_is_recognised_by_its_looks():
     from threeds_mcp.files.ftpconn import Entry
-    from threeds_mcp.files.ftpput import _Put
+    from threeds_mcp.files.ftpput import BytesSource, _Put
 
     with ModelFtpd(card()) as fake:
         conn = open_to(fake)
-        put_state = _Put(conn, Env(fake).put_env, X, NEW)
+        put_state = _Put(conn, Env(fake).put_env, X, BytesSource(NEW))
         put_state.existed, put_state.old_size = True, len(OLDB)
         some = Entry("x", False, 5)
         assert put_state.state({X: some, TEMP: some, OLD: some}) == "stranger"

@@ -35,6 +35,7 @@ ONE_CONSOLE_ID = "n1"  # the one console's id until MULTI-CONSOLE's slots land (
 GUARD_LATCH_FILE = "latch.json"
 PENDING_LATCH_FILE = "latch-pending.json"
 LAST_LATCH_FILE = "last-latch.json"  # the serial of the last latch event; not a latch, a run reads it (``run/transcript``)
+FTP_OPEN_PREFIX = "ftp-open-"  # an FTP step begun and not settled (``files/ftprecord.py``); here so that the fence's CLI can see it
 
 
 LATCH_LOCK_FILE = "latch.lock"

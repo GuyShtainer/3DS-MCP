@@ -290,8 +290,8 @@ def test_t27_a_3dsx_may_be_renamed_and_the_half_way_put_is_repaired():
 
 
 # ---- T11: the fenced places, all three changes --------------------------------------------------------------------------------------------
-FENCED = ["/luma/mcp/x", "/3ds-mcp/probe/x", "/3ds-mcp/kit/req-1.txt", "/roms/new", "/3ds/boot.txt", "/3ds/app/log/x", "/3ds/boot.3dsx",
-          "/boot.3dsx", "/rootfile", "/3ds/app/save.dat", "/3ds/app/bak/x"]
+FENCED = ["/luma/mcp/x", "/3ds-mcp/probe/x", "/3ds-mcp/kit/req-1.txt", "/nintendo 3ds/new", "/3ds/boot.txt", "/3ds/app/log/x", "/3ds/boot.3dsx",
+          "/boot.3dsx", "/3ds/app/save.dat", "/3ds/app/bak/x"]
 
 
 @pytest.mark.parametrize("path", FENCED)

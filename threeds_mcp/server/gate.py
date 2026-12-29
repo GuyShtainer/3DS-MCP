@@ -884,6 +884,9 @@ class Gate:
         self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
         self.recovered_catches: list[str] = []  # the latch texts written at start from stale catch records (for the status line)
         self.recover_catch_records()
+        self.ftp_left: list[str] = []  # uploads an earlier server left half sent (for the status)
+        self.recover_ftp_records()
+        self.add_latch_listener(self._drop_put_record)
 
     def recover_catch_records(self) -> None:
         """Before any tool is served (KIT-PLAN R1.13): for each catch record whose server pid is dead, latch UNKNOWN
@@ -906,6 +909,40 @@ class Gate:
             if record.armed_bits:
                 self.owed_arm_bits[record.console_id] = self.owed_arm_bits.get(record.console_id, 0) | record.armed_bits
             catchrecord.remove(record.console_id, self.directory)
+
+    def recover_ftp_records(self) -> None:
+        """Before any tool is served (FULL-FTP-PLAN 4.3): an FTP step an ended server left open. A rename (or a record nobody can
+        read) latches ``ftp_unsettled`` with the names to look at, and its record goes once the latch is on disk. A ``STOR``
+        touched no real name: it is a note in the status, and its record stays until the next put settles."""
+        from threeds_mcp.files import ftprecord  # noqa: PLC0415 - deferred: the files package imports this module
+        from threeds_mcp.files.ftpjob import TITLE_ID  # noqa: PLC0415
+        from threeds_mcp.files.paths import strip_unprintable  # noqa: PLC0415
+
+        holder = None if self._lock.unheld() else self._lock.holder()
+        for step in ftprecord.stale_at_start(self.directory, holder.pid if holder is not None else None):
+            path, temp = (TITLE_ID.sub("<id>", strip_unprintable(name)) for name in (step.path, step.temp))
+            if step.op == "stor":
+                self.ftp_left.append(f"an upload over FTP was cut while its bytes were sent: {temp} may be left on the card beside "
+                                     f"{path}, which was not touched")
+                continue
+            what = f"the server ended during a change over FTP of {path}" if path else "the record of a change over FTP cannot be read"
+            if temp:
+                what += f" (the new bytes may be at {temp}, the old file at {path}.mcp-ftp-old)"
+            reason = Reason.FTP_UNSETTLED
+            text = f"{reason.value}: {what}; look at the card. {with_fix_line(reason, '', ResultClass.UNKNOWN)}"
+            self._invalidate_context()
+            self._write_pending(None, text)
+            self._note_run_latch(text)
+            if self.memory_latch is None:  # a latch that lives only in memory: the record must latch the next start too
+                ftprecord.clear_open(self.directory, step.console_id)
+
+    def _drop_put_record(self, reason: str) -> None:
+        """A small put that ends UNKNOWN keeps its open record until the latch is written: then it goes, or a cleared latch
+        would come back at the next start. No folder copy runs beside an ``n3ds_put`` (the gate refuses it)."""
+        if reason.startswith("n3ds_put:") and self.memory_latch is None:
+            from threeds_mcp.files.ftprecord import clear_open  # noqa: PLC0415
+
+            clear_open(self.directory, self._console_id)
 
     @property
     def console_id(self) -> str:
@@ -969,20 +1006,22 @@ class Gate:
             return status.latches.get(self._console_id)
         return status.latch if self._console_id == ONE_CONSOLE_ID else None
 
-    def latch_from_thread(self, reason: str, *, cls: str = OTHER_CLASS) -> None:
+    def latch_from_thread(self, reason: str, *, cls: str = OTHER_CLASS) -> bool:
         """Latch for a background job's UNKNOWN, from the job's thread: what ``_ensure_latched`` does for a foreground UNKNOWN
         (the guard's durable latch with a short timeout, else the pending record, then the run's note and the context). It runs
-        on the server's event loop; with no loop to reach it writes the pending record and the run's note directly."""
+        on the server's event loop; with no loop to reach it writes the pending record and the run's note directly.
+        False: neither write worked and the latch lives in memory only, so the caller's own record must stay."""
         token = self._token
         if token is not None:
             try:
                 anyio.from_thread.run(functools.partial(self._latch_for_job, reason, cls=cls), token=token)
-                return
+                return self.memory_latch is None
             except Exception as exc:  # noqa: BLE001 - a stopped loop, a cancelled task, a guard error: the latch must still land
                 LOG.error("job latch could not go through the event loop: %r", exc)
         self._invalidate_context()
         self._write_pending(None, reason, cls=cls)
         self._note_run_latch(reason)
+        return self.memory_latch is None
 
     def peek_latch(self) -> str | None:
         """The on-disk latch reason (no network), an open module update included; used to name the latch on early refusals."""

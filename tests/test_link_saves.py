@@ -114,7 +114,7 @@ CHANGES = {
     "rm_folder": ("n3ds_rm", {"path": "/3ds/demo", "recursive": True}),
     "rename_from": ("n3ds_rename", {"source": SAVE, "target": "/3ds/demo/state.old"}),
     "rename_onto": ("n3ds_rename", {"source": README, "target": SAVE}),
-    "tree_put": ("n3ds_tree_put", {"local": "@folder", "path": "/3ds/demo"}),
+    "tree_put": ("n3ds_tree_put", {"local": "@folder", "path": "/3ds/demo", "replace": "yes"}),
     "put_backup": ("n3ds_put", {"local": "@source", "path": "/3ds/demo-backup/new.bin"}),
 }
 

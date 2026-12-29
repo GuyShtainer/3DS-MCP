@@ -53,7 +53,7 @@ from threeds_mcp.config import (
     state_dir,
 )
 from threeds_mcp.fence.proof import HookFence
-from threeds_mcp.files import SdFiles, build_file_tools
+from threeds_mcp.files import SdFiles, build_file_tools, cardtag
 from threeds_mcp.files.grants import GrantLog, build_grant_tools
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.link import lannet
@@ -253,12 +253,12 @@ class Wiring:
         """The latch reason as the folder-copy job reads it before each change; with no gate bound it fails closed."""
         return self._gates[0].latch_reason() if self._gates else "no gate is bound"
 
-    def job_latch(self, reason: str, *, cls: str = "other") -> None:
+    def job_latch(self, reason: str, *, cls: str = "other") -> bool | None:
         """A job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN), under the latch class ``cls``."""
         if not self._gates:  # no gate to route through: the guard's own pending record still holds the latch
             self.console.guard.latch_pending(self.console_id, reason, cls=cls)
-            return
-        self._gates[0].latch_from_thread(reason, cls=cls)
+            return None
+        return self._gates[0].latch_from_thread(reason, cls=cls)
 
     def _stop_net_on_latch(self, _reason: str) -> None:
         """The gate's latch listener: a helper thread stops the fixture; nothing here waits."""
@@ -477,7 +477,8 @@ def build_wiring(
         record_reader=run_record_reader(run),
     )  # fmt: skip
     link_files = LinkFiles(runner, files.policy, save_check=files.check_saves)  # the Mac's first wall and read list; grants widen the link wall only
-    ftp = _ftp_runner(host, console_id, routes, luma_version)  # FTP-F2a: this console's FTP road and its look at port 5000
+    link_files.tag_writer = cardtag.LinkTagWriter(where, lambda: len(consoles.configured_ids()))  # FULL-FTP-PLAN 4.6
+    ftp = _ftp_runner(host, console_id, routes, luma_version, where)  # FTP-F2a: this console's FTP road and its look at port 5000
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
     # read only after a ``hello``) and ``note_processes`` (every osdata read prunes hush entries of pids that are gone).
@@ -537,7 +538,7 @@ def build_wiring(
         *build_wait_value_tool(client, console.calibration, hush_check=service.check_hush),  # AT3
         *build_break_tools(client, debug, console.calibration, WatchBook(), effects),  # N8: one book per wiring (one client, so one per console)
         *probe_specs,
-        *build_file_tools(console, files, link_files=link_files, ftp=ftp),
+        *build_file_tools(console, files, link_files=link_files, ftp=ftp, records=where),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols, ftp=ftp),
         *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched,
                           on_unknown=functools.partial(wiring.job_latch, cls="link_write"), ftp=ftp, records=where, on_unknown_read=wiring.job_latch),
@@ -731,12 +732,17 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         args = {"local": local, "path": path}
         if save_wall is not None and (no := save_wall("n3ds_tree_put", args)) is not None:
             return no
-        return await fn["n3ds_tree_put"](session, local, path)
+        return await fn["n3ds_tree_put"](session, local, path, route="link", replace="yes")
 
     async def rm(session: Any, path: str, recursive: bool) -> ToolResult:
         if save_wall is not None and (no := save_wall("n3ds_rm", {"path": path, "recursive": recursive})) is not None:
             return no
         return await fn["n3ds_rm"](session, path, recursive)
+
+    async def reboot(session: Any, force: bool) -> ToolResult:
+        if force and (no := switches.require_current("restart_open")) is not None:  # the profile's forced restart
+            return refused(no.reason, no.text)
+        return await fn["n3ds_reboot"](session, force)
 
     def install_key(app: str) -> str:
         """S1: the title id (hex, from the manifest) and the console's address; the app's name when there is no title id."""
@@ -748,7 +754,7 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         end_catch=None if arming is None else (lambda session: end_catch_forced(client, arming, session)),
         catch_end_budget_s=lambda: 0.0 if calibration is None else catch_end_budget_s(calibration, link_hooks),
         is_running=is_running, install_key=install_key,
-        reboot=lambda session, force: fn["n3ds_reboot"](session, force),
+        reboot=reboot,
         install=lambda session, path, app, apps_closed: fn["n3ds_title_install"](session, path, app, apps_closed=apps_closed),
         tree_put=tree_put,
         wait_job=wait_job,
@@ -846,7 +852,7 @@ def _console_host() -> str | None:
         return None
 
 
-def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Callable[[], str]) -> FtpRunner:
+def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Callable[[], str], state: Path) -> FtpRunner:
     """The FTP road of one console (FTP-PLAN 3.4, 3.1, 4.7): host, the FTP port (``THREEDS_MCP_FTP_PORT`` on a loopback host), the look's
     memory, and the two words the table of 3.1 needs: whether this Mac holds a link key for the console, and how many consoles are
     configured. The login is read by the client from the console's settings (``login="config"``)."""
@@ -867,7 +873,11 @@ def _ftp_runner(host: str, console_id: str, routes: RouteTable, luma_version: Ca
         return (None if found is None else (found.route, found.code), bool(luma_version()))
 
     look = FtpLook(time.monotonic, answers=answers, pushing=lambda: push_open(host, port))
-    return FtpRunner(host, port, look, routes, holds_key=holds_key, consoles=lambda: len(consoles.configured_ids()), console_id=console_id)
+    def other_tags() -> list[Path]:
+        return [console_state_dir(other) for other in consoles.configured_ids() if other != console_id]
+
+    return FtpRunner(host, port, look, routes, holds_key=holds_key, consoles=lambda: len(consoles.configured_ids()), console_id=console_id,
+                     tag_dir=state, other_tag_dirs=other_tags)
 
 
 def _detector(host: str | None, console_id: str = ONE_CONSOLE_ID) -> Callable[[], Any] | None:

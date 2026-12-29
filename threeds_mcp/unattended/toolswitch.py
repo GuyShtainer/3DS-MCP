@@ -254,6 +254,11 @@ def landing_path(args: Mapping[str, Any], save_folders: Collection[str]) -> str 
     local = args.get("local")
     if not target or not below or not isinstance(local, str) or not local:
         return None
+    local = os.path.expanduser(local)  # as the tool itself reads it
+    if os.path.isfile(local):  # one file goes into the folder under its own name
+        landing = f"{target}/{os.path.basename(local)}"
+        folded = landing.casefold()
+        return landing if any(folded == s.casefold() or folded.startswith(s.casefold() + "/") for s in below) else None
     seen = 0
     for folder, _, files in os.walk(local):
         for name in files:

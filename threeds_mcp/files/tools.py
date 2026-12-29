@@ -38,7 +38,8 @@ from threeds_mcp.files.local import BULK_HINT, default_put_sources, read_local
 from threeds_mcp.files.paths import (  # noqa: F401 - TITLE_NAME stays importable from here
     TITLE_MASK, TITLE_NAME, basename, is_image_path, is_under, key, title_mask,
 )
-from threeds_mcp.files.policy import KIT_INBOX, KIT_STATE, Policy, grant_need, in_kit_tree, in_probe_tree, never_write, under_gm9_out, wall_allows
+from threeds_mcp.files.policy import (KIT_INBOX, KIT_STATE, Policy, grant_need, in_kit_tree, in_probe_tree, is_card_tag, never_write,
+                                      under_gm9_out, wall_allows)
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
@@ -274,6 +275,7 @@ class LinkFiles:
         # The Mac's first wall (PLAN 6.3): the same Policy the stock route uses, built WITHOUT grants (they widen the link wall only).
         self.policy = policy or Policy(lambda: [], lambda: [], lambda: [])
         self.errdisp_size: int | None = None  # the file's length at the last errf check (its mtime is always 0, so growth is the "newer")
+        self.tag_writer: Callable[..., link.Settled | None] | None = None  # ``cardtag.LinkTagWriter``: it rides on a change over the link
 
     @staticmethod
     def path(text: str) -> str:
@@ -308,12 +310,13 @@ class LinkFiles:
             return None  # the one extra file (KIT-PLAN K2): Rosalina's error log, exactly this name, never the folder or /luma/errdisp2.txt
         return link._refused("path_policy", f"the link reads only the policy read list, the folders list_scope in console.toml opens, and /luma/dumps; {path} is outside it")
 
-    def mac_refusal(self, op: str, path: str, path2: str | None, *, kit_own: bool = False) -> link.Settled | None:
+    def mac_refusal(self, op: str, path: str, path2: str | None, *, kit_own: bool = False, ftp_add: bool = False) -> link.Settled | None:
         """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree, the kit's folders and the protected evidence logs
         (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule.
 
         The kit's inbox and state folders (``in_kit_tree``) are STAT-only for every generic caller (FTP-F2a step 0). ``kit_own`` is for the
-        kit client's own put seam alone: it skips the two kit rules, and its caller has already matched the exact plugin or mod name."""
+        kit client's own put seam alone: it skips the two kit rules, and its caller has already matched the exact plugin or mod name.
+        ``ftp_add``: a new file or folder over FTP, which may also go where ``policy.ftp_add_opens`` says."""
         if op == "rename" and path2 is not None and is_image_path(f"sdmc:{path}") and not is_image_path(f"sdmc:{path2}"):
             # KF1: an image renamed to a plain name would dodge every image rule of the readers (the names, not the bytes, are checked)
             return link._refused("path_policy", f"the policy never allows renaming a game image or package ({path}) to a name that is not one; {IMAGE_FIX}")
@@ -327,7 +330,8 @@ class LinkFiles:
                 continue
             canon = f"sdmc:{one}"
             probe = f"{canon}/x" if op == "mkdir" else canon
-            if never_write(probe) or in_probe_tree(canon) or self.policy.is_protected_log(canon):
+            closed = never_write(probe) and not (ftp_add and ftp_rules.ftp_add_opens(canon))
+            if closed or in_probe_tree(canon) or is_card_tag(canon) or self.policy.is_protected_log(canon):
                 return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
             if not kit_own and (in_kit_tree(canon) or (op in ("rename", "delete", "write") and holds_kit_tree(canon))):
                 return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of the kit app, which generic tools may only stat")
@@ -357,6 +361,23 @@ class LinkFiles:
                 return link._refused("not_granted", f"{need.folder} is not an allowed folder. Ask the user; if they agree, call n3ds_grant_folder")
         return link._refused("path_policy", f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else ""))
 
+    def tagged(self, call: Callable[[link.Link, float], link.Settled]) -> Callable[[link.Link, float], link.Settled]:
+        """``call``, a change, followed by the card tag on the same link when the change went well (FULL-FTP-PLAN 4.6)."""
+        if self.tag_writer is None:
+            return call
+
+        def with_tag(lk: link.Link, budget_s: float) -> link.Settled:
+            t0 = lk.clock.now()
+            settled = call(lk, budget_s)
+            if settled.kind is link.ResultKind.OK:
+                left = max(budget_s - (lk.clock.now() - t0), 0.0)
+                unknown = self.tag_writer(FsOps(lk), left, lk.clock.now)  # type: ignore[misc]
+                if unknown is not None:
+                    return dataclasses.replace(unknown, message=f"the change was made, but the card tag write could not be proven: {unknown.message}")
+            return settled
+
+        return with_tag
+
     async def change(self, session: GateSession, tool: str, op: str, path: str, path2: str | None,
                      act: Callable[[FsOps, float], link.Settled], what: str, *, decision: Any = None) -> ToolResult:
         decision = decision or await self.runner.decide(tool, link_only=True)
@@ -365,8 +386,9 @@ class LinkFiles:
             refusal = self.wall(op, path, path2, self.runner.grants.folders)
             return refusal if refusal is not None else act(FsOps(lk), budget_s)
 
-        return await self.runner.run(session, tool, what, call, decision=decision, render_with=lambda settled: render(settled, what),
-                                     margin_s=FILE_MARGIN_S, effect=f"{what} may be under way on the console",
+        return await self.runner.run(session, tool, what, self.tagged(call), decision=decision,
+                                     render_with=lambda settled: render(settled, what), margin_s=FILE_MARGIN_S,
+                                     effect=f"{what} may be under way on the console",
                                      wrote=lambda: lastwrite.note_unknown(lastwrite.here(), lastwrite.FILE_SLOT, what))
 
 
@@ -844,7 +866,7 @@ def build_link_file_tools(
 
 def build_file_tools(
     console: Console, files: SdFiles, *, put_sources: Callable[[], Sequence[str]] = default_put_sources,
-    link_files: LinkFiles | None = None, ftp: FtpRunner | None = None,
+    link_files: LinkFiles | None = None, ftp: FtpRunner | None = None, records: Path | None = None,
 ) -> list[ToolSpec]:
     """Return the file tool specs, bound to ``console`` and the real ``files`` service. ``ftp`` is this console's FTP road
     (FTP-PLAN; ``n3ds_exists`` is its first user): None builds none, and ``route="ftp"`` is then REFUSED.
@@ -852,6 +874,7 @@ def build_file_tools(
     ``put_sources`` returns the host directories (besides the run folder) a put may read from; by default the
     ``put_sources`` list of ``console.toml``, read afresh on every call.
     """
+    own_id = current_console_id()  # the slot's id: the build runs inside ``using_console``
 
     def run_folder() -> Path | None:
         info = console.run.current()
@@ -861,7 +884,8 @@ def build_file_tools(
                         decision: Any, done: Callable[[link.Settled], ToolResult], *, effect: bool = False,
                         wrote: lastwrite.Wrote | None = None, look: Callable[[link.Link, float], None] | None = None) -> ToolResult:
         assert link_files is not None  # noqa: S101
-        return await link_files.runner.run(session, tool, what, call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S,
+        return await link_files.runner.run(session, tool, what, link_files.tagged(call) if effect else call, decision=decision,
+                                           render_with=done, margin_s=FILE_MARGIN_S,
                                            effect=f"{what} may be under way on the console" if effect else None, wrote=wrote, look=look)
 
     def _removes(what: str) -> Callable[[], None]:
@@ -1176,6 +1200,7 @@ def build_file_tools(
         on X (nothing is opened yet), the host file (twice 4 MiB, two passes), and only then the connection."""
         from threeds_mcp.files.ftpfence import change_fence, shown_path, shown_text  # noqa: PLC0415 - ftpfence imports this module
         from threeds_mcp.files.ftpput import FTP_PUT_CAP_BYTES, PutEnv, ftp_put  # noqa: PLC0415 - ftpput stays out of the module's import cycle
+        from threeds_mcp.files.ftprecord import put_recorder  # noqa: PLC0415
 
         target = link_files.path(path)  # type: ignore[union-attr]
         forced = requested == "ftp"
@@ -1197,6 +1222,7 @@ def build_file_tools(
                 fence=lambda op, one, other: change_fence(link_files, op, one, other),  # type: ignore[arg-type]
                 state_sent=marks.state_sent, effect=marks.effect,
                 show=lambda text, *paths: shown_text(link_files, text, *paths),  # type: ignore[arg-type]
+                record=put_recorder(records or state_dir(), own_id),
             )  # fmt: skip
             return ftp_put(conn, env, target, data)
 
@@ -1233,15 +1259,15 @@ def build_file_tools(
         cannot finish inside the budget is UNKNOWN and latches; the back-up path is in every Unknown text.
         Link route: at most 1 MiB, below /3ds-mcp, /3ds or a granted folder (never the probe tree or the evidence logs); the
         console checks the SHA-256 before it replaces the target.
-        FTP route (ftpd open on the console; no debugger needed): at most 4 MiB. The bytes go to a temporary name beside the target
+        FTP route (ftpd open on the console; no debugger needed): at most 4 MiB. Outside /3ds and /3ds-mcp it only ADDS a file (a
+        name that is there is REFUSED). The bytes go to a temporary name beside the target
         (`<name>.mcp-ftp-<six hex>`), are read back and compared (length and SHA-256), and only then replace the old file: the old file is
         renamed to `<name>.mcp-ftp-old`, the new one renamed into place, checked, and the old copy deleted. OK only when every step
         answered. A cut ends FAILED with the state named, or UNKNOWN (latched) when it cannot be found out. A leftover `.mcp-ftp-old`
         beside a target means an earlier put stopped half way: the next put is REFUSED until you look (it holds the old file; rename it
         back with `n3ds_rename` or delete it with `n3ds_rm`). Over FTP these are REFUSED: a save (a path with a segment `saves` or
         `extdata`, a name ending `.sav`, `.srm`, `.dsv` or `.sav.<anything>`, or a manifest's save; use `route="stock"` with the app
-        closed) and a folder that only a grant opens (a grant can only be checked over the link). With two consoles configured no change
-        goes over FTP. A cut can leave a temporary copy `<name>.mcp-ftp-<six hex>`: find these with `n3ds_ls` and delete them with
+        closed). With two consoles configured a change over FTP needs the link's answer or the card tag (`3ds-mcp ftp-tag`). A cut can leave a temporary copy `<name>.mcp-ftp-<six hex>`: find these with `n3ds_ls` and delete them with
         `n3ds_rm`. With ftpd open, auto uses FTP and not the stock road. ftpd has no password by default: the first reply says so."""
         try:
             requested = check_requested(route)

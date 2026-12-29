@@ -5,7 +5,12 @@ that file without a word. So a put never writes the target (X) itself:
 
 1. look at X and at the old-copy name (Old); 2. ``STOR`` the bytes to a temporary name (Temp) beside X; 3. read Temp back and compare
 its length and SHA-256 with the Mac's; 4. rename X to Old (when X existed) and look that X is gone; 5. rename Temp to X; 6. look that
-X is a file of the right size; 7. delete Old. The old file is at X or at Old at every moment until step 6 has seen the new one.
+X is a file of the right size; 7. delete Old.
+
+The new bytes come from a :class:`Source`: bytes in memory for :func:`ftp_put`; the upload job (``ftpjob``) gives a file on
+the Mac and overrides what a job does differently. Before each ``STOR`` and each rename the step goes to ``PutEnv.record``
+(FULL-FTP-PLAN 3.4): when it cannot be written, the step is not begun. A result other than UNKNOWN clears the record; after an
+UNKNOWN the caller clears it once its latch is written. The old file is at X or at Old at every moment until step 6 has seen the new one.
 
 Every changing command that fails or is cut ends in :func:`find_out`: a hard close, ONE new connection, a look at every name, a wait,
 a second look. Only two equal looks that are a row of the caller's table are believed; anything else is UNKNOWN (reason
@@ -21,14 +26,16 @@ import secrets
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from threeds_mcp.files.ftpconn import Absent, Done, Entry, Fault, FtpConn, Result
-from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused, unknown
+from threeds_mcp.files.policy import ftp_in_main
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 
 FTP_PUT_CAP_BYTES = 4 * 1024 * 1024  # a put over FTP moves at most this much
 TEMP_MARK = ".mcp-ftp-"  # Temp is X + TEMP_MARK + 6 random hex characters
 OLD_SUFFIX = ".mcp-ftp-old"  # Old is X + OLD_SUFFIX
+NO_RECORD = "the record of the step could not be written on the Mac, so it was not begun"
 SWAP_MIN_LEFT_S = 12.0  # step 3b: fewer seconds left than this: the swap is not begun
 LOOK_GAP_S = 1.0  # finding out: at least this long between the two looks
 
@@ -43,7 +50,8 @@ class PutEnv:
     ``fence(op, path, path2)`` is the change fence (a refusal or None); ``state_sent`` and ``effect(text)`` are the gate marks
     (before the first command that may change the card; just before a command that changes a real name); ``show(text, *paths)``
     masks title ids; ``left()`` is the seconds the call has left (None: the connection's own); ``pause(s)`` waits; ``token()`` gives
-    Temp its six hex characters."""
+    Temp its six hex characters; ``record(op, path, temp)`` keeps the open step (``stor`` or ``rename``) on disk and raises
+    ``OSError`` when it cannot, ``record("", "", "")`` removes it (``ftprecord.put_recorder``)."""
 
     reopen: Callable[[float], Result[FtpConn]]
     fence: Callable[[str, str, str | None], ToolResult | None]
@@ -53,6 +61,37 @@ class PutEnv:
     left: Callable[[], float] | None = None
     pause: Callable[[float], None] = time.sleep
     token: Callable[[], str] = lambda: secrets.token_hex(3)
+    record: Callable[[str, str, str], None] | None = None
+
+
+class Source(Protocol):
+    """The new content of one put: its length, its SHA-256 and the two ways it meets the card."""
+
+    size: int
+    digest: str
+
+    def store(self, conn: FtpConn, path: str) -> Result[Any]:
+        """``STOR`` the content to ``path``."""
+
+    def read_back(self, conn: FtpConn, path: str) -> Result[tuple[int, str]]:
+        """What the card holds at ``path``: its length and SHA-256."""
+
+
+class BytesSource:
+    """Content that is in memory: the small put."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data, self.size = data, len(data)
+        self.digest = hashlib.sha256(data).hexdigest()
+
+    def store(self, conn: FtpConn, path: str) -> Result[Any]:
+        return conn.store(path, self.data)
+
+    def read_back(self, conn: FtpConn, path: str) -> Result[tuple[int, str]]:
+        read = conn.read_all(path, limit=self.size)
+        if isinstance(read, Fault):
+            return read
+        return Done((len(read.value), hashlib.sha256(read.value).hexdigest()))
 
 
 @dataclass(frozen=True)
@@ -122,12 +161,13 @@ def _reason(fault: Fault) -> Reason:
 class _Put:
     """One put: the names, the steps and the finding out. ``run`` is the only entry."""
 
-    def __init__(self, conn: FtpConn, env: PutEnv, path: str, data: bytes) -> None:
-        self.conn, self.env, self.data = conn, env, data
+    cap: int | None = FTP_PUT_CAP_BYTES  # None: no limit (a job)
+
+    def __init__(self, conn: FtpConn, env: PutEnv, path: str, source: Source) -> None:
+        self.conn, self.env, self.source = conn, env, source
         self.x = path
         self.temp = f"{path}{TEMP_MARK}{env.token()}"
         self.old = f"{path}{OLD_SUFFIX}"
-        self.digest = hashlib.sha256(data).hexdigest()
         self.existed = False
         self.old_size: int | None = None
 
@@ -152,16 +192,32 @@ class _Put:
         return self.unsettled(f"{why}; the state of {self.x} cannot be proven. The new bytes may be at {self.temp}, the old file at {self.old} "
                               f"or at {self.x}; look at the card and settle it by hand")
 
+    # --- the record --------------------------------------------------------------------------------------------------
+    def note(self, op: str) -> bool:
+        """The open step goes to disk before it is begun; False: it could not, so it must not be begun."""
+        if self.env.record is None:
+            return True
+        try:
+            self.env.record(op, self.x, self.temp)
+        except OSError:
+            return False
+        return True
+
     # --- the fence ---------------------------------------------------------------------------------------------------
     def fenced(self) -> ToolResult | None:
-        """Every name through the fence before anything is sent: write X and Temp, rename X to Old and Temp to X, delete Old."""
-        checks = (("write", self.x, None), ("write", self.temp, None), ("rename", self.x, self.old), ("rename", self.temp, self.x),
-                  ("delete", self.old, None))
-        for op, one, other in checks:
-            refusal = self.env.fence(op, one, other)
-            if refusal is not None:
-                return dataclasses.replace(refusal, data={**refusal.data, **self._data()})
+        """Every name through the fence before anything is sent: write X and Temp, rename X to Old and Temp to X, delete Old. Outside
+        ``/3ds`` and ``/3ds-mcp`` only the two writes: there a put only adds, and ``step1_look`` asks about a file that is there."""
+        checks = [("write", self.x, None), ("write", self.temp, None)]
+        if ftp_in_main(self.x):
+            checks += [("rename", self.x, self.old), ("rename", self.temp, self.x), ("delete", self.old, None)]
+        for check in checks:
+            if (refusal := self._ask(*check)) is not None:
+                return refusal
         return None
+
+    def _ask(self, op: str, one: str, other: str | None) -> ToolResult | None:
+        refusal = self.env.fence(op, one, other)
+        return None if refusal is None else dataclasses.replace(refusal, data={**refusal.data, **self._data()})
 
     # --- steps -------------------------------------------------------------------------------------------------------
     def step1_look(self) -> ToolResult | None:
@@ -179,26 +235,30 @@ class _Put:
             return self.refuse(Reason.BAD_ARGUMENT, f"an earlier put stopped half way; the old file is at {self.old}; rename it back with `n3ds_rename`")
         self.existed = x is not None
         self.old_size = None if x is None else x.size
+        if self.existed and not ftp_in_main(self.x):
+            return self._ask("replace", self.x, None)
         return None
 
     def step2_store(self) -> ToolResult | None:
+        if not self.note("stor"):
+            return self.fail(Reason.FTP_ERROR, f"{self.x} was not touched; {NO_RECORD}")
         self.env.state_sent()
-        stored = self.conn.store(self.temp, self.data)
+        stored = self.source.store(self.conn, self.temp)
         if isinstance(stored, Fault):  # the connection is dead and ftpd's old session may still write the tail: nothing is deleted
             return self.fail(_reason(stored), f"{self.x} was not touched; an unfinished copy may be at {self.temp} ({stored.text})")
         return None
 
     def step3_read_back(self) -> ToolResult | None:
-        size = len(self.data)
-        read = self.conn.read_all(self.temp, limit=size)
+        size = self.source.size
+        read = self.source.read_back(self.conn, self.temp)
         if isinstance(read, Fault):
             if self.conn.alive:  # too_big: the connection lives and Temp is longer than what was sent
                 return self._drop_temp(f"ftpd holds {read.size} bytes at the copy, not {size}")
             return self.fail(_reason(read), f"{self.x} was not touched; the copy at {self.temp} could not be read back ({read.text})")
-        got = read.value
-        if len(got) != size:
-            return self._drop_temp(f"ftpd holds {len(got)} bytes at the copy, not {size}")
-        if hashlib.sha256(got).hexdigest() != self.digest:
+        length, digest = read.value
+        if length != size:
+            return self._drop_temp(f"ftpd holds {length} bytes at the copy, not {size}")
+        if digest != self.source.digest:
             return self._drop_temp("the copy read back differs from the bytes sent")
         return None
 
@@ -234,6 +294,8 @@ class _Put:
         return None
 
     def step4_move_old(self) -> ToolResult | None:
+        if not self.note("rename"):
+            return self._drop_temp(NO_RECORD)
         self.env.effect(self.say(f"{self.x} may have been renamed to {self.old} over FTP"))
         moved = self.conn.rename_raw(self.x, self.old)
         return self.settle(f"renaming {self.x} to {self.old}", moved)
@@ -249,6 +311,8 @@ class _Put:
         return self._drop_temp(f"another program made {self.x} meanwhile")
 
     def step5_move_new(self) -> ToolResult | None:
+        if not self.note("rename"):
+            return self.way_back(self.conn) if self.existed else self._drop_temp(NO_RECORD)
         self.env.effect(self.say(f"{self.temp} may have been renamed to {self.x} over FTP"))
         moved = self.conn.rename_raw(self.temp, self.x)
         return self.settle(f"renaming {self.temp} to {self.x}", moved)
@@ -257,7 +321,7 @@ class _Put:
         seen = _look(self.conn, self.x)
         if isinstance(seen, Fault):
             return self.settle(f"looking at {self.x}", seen)
-        if _is_file(seen) and _size(seen) == len(self.data):
+        if _is_file(seen) and _size(seen) == self.source.size:
             return None
         return self.settle(f"{self.x} is not the new file after the rename", None)
 
@@ -278,7 +342,7 @@ class _Put:
         """The row of the table of known states that two equal looks match, or None. Where the old and the new size are equal, Temp
         and Old decide the row, never the size alone."""
         here, temp, old = looks[self.x], looks[self.temp], looks[self.old]
-        new_here = _is_file(here) and _size(here) == len(self.data)
+        new_here = _is_file(here) and _size(here) == self.source.size
         if self.existed:
             if _is_file(here) and _size(here) == self.old_size and _is_file(temp) and old is None:
                 return "untouched"
@@ -307,13 +371,16 @@ class _Put:
         """The end of a changing step or a look: None when it answered well (a ``Done``), else the finding out ends the put."""
         if isinstance(outcome, Done):
             return None
-        found = find_out(self.conn, self.env, (self.x, self.temp, self.old), self.rows())
+        found = self.find()
         if found is None:
             return self.lost_names(f"{what} did not finish and the finding out could not prove a known state")
         try:
             return self.answer(found)
         finally:
             found.conn.close()
+
+    def find(self) -> Found | None:
+        return find_out(self.conn, self.env, (self.x, self.temp, self.old), self.rows())
 
     def _remove_temp(self, conn: FtpConn) -> str:
         if conn.alive and isinstance(conn.delete(self.temp), Done):
@@ -345,6 +412,7 @@ class _Put:
         now = _look(conn, self.x)
         if now is not None:  # a Fault, or a file that came meanwhile: ftpd's rename would delete it, so nothing is sent
             return self.unsettled(f"{self.x} could not be shown missing just before the way back; {back}")
+        self.note("rename")  # written when it can be; putting the old file back does not wait for it
         moved = conn.rename_raw(self.old, self.x)
         if not isinstance(moved, Done):
             return self.unsettled(f"the way back did not finish; {back}")
@@ -355,8 +423,15 @@ class _Put:
 
     # --- the whole put -----------------------------------------------------------------------------------------------
     def run(self) -> ToolResult:
-        if len(self.data) > FTP_PUT_CAP_BYTES:
-            return self.refuse(Reason.BAD_ARGUMENT, f"{len(self.data)} bytes is over the limit of {FTP_PUT_CAP_BYTES} for a put over FTP")
+        result = self.steps()
+        if self.env.record is not None and result.cls is not ResultClass.UNKNOWN:
+            self.env.record("", "", "")  # settled; after an UNKNOWN it stays until the latch is written
+        return result
+
+    def steps(self) -> ToolResult:
+        size = self.source.size
+        if self.cap is not None and size > self.cap:
+            return self.refuse(Reason.BAD_ARGUMENT, f"{size} bytes is over the limit of {self.cap} for a put over FTP")
         if (refusal := self.fenced()) is not None:
             return refusal
         # step 1
@@ -389,8 +464,8 @@ class _Put:
         # step 7
         if self.existed and (end := self.step7_delete_old()) is not None:
             return end
-        return ok(self.say(f"{self.x}: {len(self.data)} bytes written and read back (SHA-256 {self.digest})"),
-                  **self._data(size=len(self.data), sha256=self.digest, replaced=self.existed))
+        return ok(self.say(f"{self.x}: {size} bytes written and read back (SHA-256 {self.source.digest})"),
+                  **self._data(size=size, sha256=self.source.digest, replaced=self.existed))
 
 
 def ftp_put(conn: FtpConn, env: PutEnv, path: str, data: bytes) -> ToolResult:
@@ -398,4 +473,4 @@ def ftp_put(conn: FtpConn, env: PutEnv, path: str, data: bytes) -> ToolResult:
     module text. Never raises for an FTP fault. OK carries ``path``, ``size``, ``sha256``, ``replaced`` and ``route="ftp"``; REFUSED
     means nothing was sent; FAILED names the state (X untouched, the old file back, the new file in place, ...); UNKNOWN
     (``ftp_unsettled``) names X, Temp and Old. The caller closes ``conn``."""
-    return _Put(conn, env, path, data).run()
+    return _Put(conn, env, path, BytesSource(data)).run()
