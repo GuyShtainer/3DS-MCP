@@ -8,6 +8,7 @@ a title id.
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from threeds_mcp.script import Step
+from threeds_mcp.unattended import positions as switches
 from threeds_mcp.unattended.park import read_park, status_summary
 from threeds_mcp.unattended.policy import (
     Policy,
@@ -89,11 +91,14 @@ class PolicyRules:
         combo: Callable[[str], str],
         sleep_clock: Callable[[], float],
         uid: int,
+        positions: Callable[[], switches.Positions] = switches.load,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         """``load()`` returns the installed policy and is read at every use; ``consoles()`` returns ``{id: host}`` of the
         enabled paired consoles; ``folder(id)`` is a console's state folder; ``read_mac(host)`` reads the router (slow);
         ``combo(id)`` is the menu combo text of that console's ``console.toml``; ``sleep_clock`` counts seconds and must
-        go on while the machine sleeps; ``uid`` is the only user that may connect."""
+        go on while the machine sleeps; ``uid`` is the only user that may connect; ``positions()`` returns the guard
+        app's switches and is read at every use; ``wall()`` is the time of day."""
         self._load = load
         self._consoles = consoles
         self._folder = folder
@@ -101,6 +106,8 @@ class PolicyRules:
         self._combo = combo
         self._sleep_clock = sleep_clock
         self._uid = uid
+        self._positions = positions
+        self._wall = wall
         self._gateways: dict[str, tuple[str, float]] = {}  # host -> (router address, when read); never shown
 
     def admit(self, peer: Peer | None, name: str) -> str:
@@ -143,7 +150,8 @@ class PolicyRules:
 
     def judge(self, console_id: str, host: str, *, play: bool = False) -> str:
         """The first rule that refuses, in this order: ``reachable`` (policy, covered, same host, private host, home
-        router), park, and with ``play`` the input switch. It reads files and never waits for the router."""
+        router), park, and with ``play`` the rules' input switch, the guard app's switches and its time (over by more
+        than ``GRACE_S``; a call that started in time may finish). It reads files and never waits for the router."""
         try:
             refused = self.reachable(console_id, host)
             if refused:
@@ -151,13 +159,45 @@ class PolicyRules:
             park = read_park(self._folder(console_id))
             if park is not None:
                 return f"parked: {park.reason}: {park.hand_step}"
-            if play and not allows(self._load(), console_id, "input"):
+            if not play:
+                return ""
+            if not allows(self._load(), console_id, "input"):
                 return "switched_off: the policy does not allow input"
-            return ""
+            positions = self._positions()
+            return self._switch_refusal(positions, console_id) or self._time_refusal(positions)
         except PolicyError as exc:
             return _refusal(exc)
         except Exception as exc:  # noqa: BLE001 - the contract: an inner error refuses
             return _rules_error(exc)
+
+    def switches_refusal(self, console_id: str) -> str:
+        """Why the guard app's switches refuse input on this console now, "" when they do not; the time is not looked at.
+        An inner error is a refusal."""
+        try:
+            return self._switch_refusal(self._positions(), console_id)
+        except PolicyError as exc:
+            return _refusal(exc)
+        except Exception as exc:  # noqa: BLE001 - the contract: an inner error refuses
+            return _rules_error(exc)
+
+    def _switch_refusal(self, positions: switches.Positions, console_id: str) -> str:
+        """No file is refused only under full control (without it, as before there were switches); a broken one always."""
+        policy = self._load()
+        if positions.state == switches.MISSING:
+            return "switches_unset: The guard app's switches are not set yet." if policy.full_control else ""
+        if positions.state == switches.BROKEN:
+            return "switches_unset: The guard app's switches cannot be read."
+        if switches.level(positions, policy, console_id, "press", True) == switches.OFF:
+            return f'switched_off: the guard app\'s switch "{switches.SWITCHES["press"].label}" is off'
+        return ""
+
+    def _time_refusal(self, positions: switches.Positions) -> str:
+        """Refused only when the time was closed ``GRACE_S`` ago too."""
+        if positions.state != switches.SET:
+            return ""
+        now = self._wall()
+        said = switches.time_says(positions, now, 0)
+        return f"time_over: {said}" if said and switches.time_says(positions, now - switches.GRACE_S, 0) else ""
 
     def refresh_gateway(self) -> None:
         """Read the router of every console's host and keep it; a failed read forgets that host's. The only call that

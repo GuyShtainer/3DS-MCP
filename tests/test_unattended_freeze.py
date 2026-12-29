@@ -5,6 +5,7 @@ Fakes only: ``Parts`` with a clock that only its ``sleep`` moves, a list of STAT
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +24,7 @@ from threeds_mcp.server import radiorecord, releaserecord
 from threeds_mcp.server.latchfiles import write_pending
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.unattended import freeze
+from threeds_mcp.unattended import positions as switches
 from threeds_mcp.unattended.park import HAND_STEPS
 from threeds_mcp.unattended.policy import PolicyError
 
@@ -145,6 +147,22 @@ def test_f2b_each_part_of_the_yes_missing_parks_app_open(folder, policy, console
 def test_f2c_the_debugger_service_on_or_unknown_parks(folder, arm):
     """Red when the byte is not read."""
     parked(Fake(folder, status(title=LISTED, arm=arm)), "debugger_stopped")
+
+
+@pytest.mark.parametrize(("full_control", "click", "forced"), [
+    (True, None, False), (True, "ask", False), (True, "on", True), (True, "broken", False), (False, "off", False),
+], ids=["not-set", "ask", "on", "broken", "off-without-full-control"])
+def test_the_switch_for_restarting_with_an_app_open_must_be_on(folder, full_control, click, forced):
+    """Red when a forced restart is sent though Guy's switch is not On. No file without full control is F2a above."""
+    if click is not None:
+        switches.save(switches.Positions(levels={} if click == "broken" else {"restart_open": click}))
+    if click == "broken":
+        (state_dir() / switches.POSITIONS_FILE).write_text("{")
+    fake = Fake(folder, status(title=LISTED), policy=replace(YES, full_control=full_control))
+    if forced:
+        assert fake.run().kind == "restarted" and fake.reboots == [(True, True)]
+    else:
+        parked(fake, "app_open")
 
 
 def test_a_module_update_that_is_open_parks_before_any_restart(folder):
