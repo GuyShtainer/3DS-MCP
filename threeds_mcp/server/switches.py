@@ -206,6 +206,11 @@ def name_call(state: CallSwitches) -> None:
     state.call = pos.call_id(seats.chat_id(), state.console_id, state.tool, state.args, _sent(state.tool, state.args))
 
 
+def _once(state: CallSwitches) -> bool:
+    """True for a call that changes a save through the kit app: each one is asked for itself, no grant of an hour covers it."""
+    return state.tool == "n3ds_kit_save" and "saves" in state.keys
+
+
 def waits(state: CallSwitches, keys: Iterable[str], positions: pos.Positions | None = None) -> tuple[str, ...]:
     """Those of ``keys`` that stand at Ask me and that neither a yes of this call nor a grant covers."""
     positions = positions or pos.load()
@@ -214,7 +219,7 @@ def waits(state: CallSwitches, keys: Iterable[str], positions: pos.Positions | N
     now = time.time()
     return tuple(
         key for key in keys
-        if key not in state.covered and not pos.granted(positions, seats.chat_id(), key, state.console_id, now)
+        if key not in state.covered and (_once(state) or not pos.granted(positions, seats.chat_id(), key, state.console_id, now))
         and pos.level(positions, state.policy, state.console_id, key, state.unattended) == pos.ASK)
 
 
@@ -241,7 +246,8 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
         state.covered.update(state.keys if not extra else need)
         return None
     try:
-        said = pos.file_ask(seats.chat_id(), seats.opened(), state.console_id, state.tool, need, call, askwords.says(state.tool, state.args))
+        said = pos.file_ask(seats.chat_id(), seats.opened(), state.console_id, state.tool, need, call, askwords.says(state.tool, state.args),
+                            once=_once(state))
     except (OSError, ValueError) as exc:
         return Refusal(Reason.STATE_DIR_UNUSABLE, f"the question could not be written ({type(exc).__name__})")
     words = {"asked": AGAIN, "answered_no": "Guy said no to this. Do not ask again; go on with other work.",

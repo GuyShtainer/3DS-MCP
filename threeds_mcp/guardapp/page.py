@@ -23,7 +23,8 @@ HAND_OVER = frozenset({"full_on", "full_off", "renew", "tests"})  # ids the app'
 NOT_COUNTED = "NOT COUNTED. That button does nothing now."
 WILL_FINISH = "A copy, stream or recording that runs will finish."
 MAX_ENDED = 100  # ended chats kept in the file
-ASK_TEXT = 300  # characters of a question's own words that are shown
+ASK_TEXT = 1200  # characters of a question's own words that are shown
+ASK_LINE = 200  # and of one line of them
 _LEVELS = (pos.OFF, pos.ASK, pos.ON)
 _LEVEL_WORDS = {pos.OFF: "Off", pos.ASK: "Ask me", pos.ON: "On"}
 _ORDER = {level: rank for rank, level in enumerate(_LEVELS)}
@@ -303,11 +304,13 @@ def _ask_row(ask: Mapping[str, Any]) -> Row:
     who = f"The chat opened at {_clock(opened)}" if isinstance(opened, int | float) else "A chat"
     lines = [f"{who} asks, for {name_of(clean_text(str(ask.get('console', ''))))}:"]
     lines += [pos.SWITCHES[key].label for key in keys] or ["Something this app does not know"]
-    detail = clean_text(str(ask.get("text", "")))
+    detail = str(ask.get("text", ""))
     if detail:
-        lines.append(detail if len(detail) <= ASK_TEXT else detail[:ASK_TEXT] + "...")
+        lines += [clean_text(line, ASK_LINE) for line in detail[:ASK_TEXT].split("\n")]
+        if len(detail) > ASK_TEXT:
+            lines.append("... and more that does not fit here.")
     buttons = [_button(f"ask:{nonce}:yes", "Yes", yes=True)]
-    if keys and all(pos.SWITCHES[key].hour for key in keys):
+    if keys and not ask.get("once") and all(pos.SWITCHES[key].hour for key in keys):
         buttons.append(_button(f"ask:{nonce}:hour", "Yes for 1 hour", yes=True))
     buttons.append(_button(f"ask:{nonce}:no", "No"))
     return _row("ask", "\n".join(lines), buttons)

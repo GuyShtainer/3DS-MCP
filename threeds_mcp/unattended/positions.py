@@ -131,6 +131,9 @@ def _touches_save(tool: str, args: Mapping[str, Any], save_folders: Collection[s
                for target in targets for folder in folders)
 
 
+_KIT_COPIES = ("out", "ext_out")  # the n3ds_kit_save ops that only read
+
+
 def keys_of(tool: str, args: Mapping[str, Any], save_folders: Collection[str], unattended: bool) -> tuple[str, ...]:
     """The switches one call of ``tool`` needs, the main one first; () for a free tool. A tool name not in ``TOOL_KEY``
     is a ``KeyError``.
@@ -157,6 +160,10 @@ def keys_of(tool: str, args: Mapping[str, Any], save_folders: Collection[str], u
         keys.append("restart_open")
     elif tool == "n3ds_title_delete" and args.get("app_has_saves"):
         keys.append("saves")
+    elif tool == "n3ds_kit_save" and args.get("op") not in _KIT_COPIES:
+        keys.append("saves")  # in, wipe and ext_in change a save
+    elif tool == "n3ds_kit_status" and args.get("undo_all"):
+        keys += ["open", "press"]  # it closes running apps first, as n3ds_kill does
     if _touches_save(tool, args, save_folders):
         keys.append("saves")
     return tuple(keys)
@@ -459,8 +466,9 @@ def _answered(positions: Positions, ask: Mapping[str, Any], now: float) -> bool:
     return ask["nonce"] in positions.yes or positions.no.get(ask["call"], -math.inf) >= ask["filed"]
 
 
-def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[str], call: str, text: str) -> str:
-    """Put a question for Guy. Returns ``asked`` (a card waits, new or already there), ``answered_no`` (he said no to this
+def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[str], call: str, text: str,
+             *, once: bool = False) -> str:
+    """``once``: the question offers no "Yes for 1 hour". Put a question for Guy. Returns ``asked`` (a card waits, new or already there), ``answered_no`` (he said no to this
     call less than ``NO_S`` ago) or ``full`` (this chat has ``MAX_ASKS_CHAT`` waiting, or all have ``MAX_ASKS``).
     Raises ``OSError`` when it cannot be written."""
     positions, now = load(), time.time()
@@ -481,7 +489,7 @@ def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[s
     nonce = secrets.token_hex(8)
     replace_file(_asks_dir() / f"{nonce}.json", {
         "v": 1, "nonce": nonce, "call": call, "chat": chat, "opened": opened, "pid": os.getpid(), "console": console,
-        "tool": tool, "keys": list(keys), "text": text[:MAX_TEXT], "filed": now})
+        "tool": tool, "keys": list(keys), "text": text[:MAX_TEXT], "filed": now, **({"once": True} if once else {})})
     return "asked"
 
 

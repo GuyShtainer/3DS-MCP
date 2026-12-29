@@ -21,6 +21,7 @@ from threeds_mcp.server.deadlines import ToolBudget
 from tests.test_unattended_installs import policy_of
 from tests.test_unattended_switches import Bench, bench, policy
 from threeds_mcp.config import state_dir
+from threeds_mcp.guardapp import page
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.server import app, askwords, switches, wiring
 from threeds_mcp.server.gate import GateSession
@@ -497,12 +498,61 @@ async def test_the_forced_restart_of_a_reset_obeys_the_restart_switch():
 # ---- the words of a question -------------------------------------------------------
 
 
-async def test_a_question_says_in_one_plain_line_what_the_call_would_do():
-    """Red when the card carries the tool's name, JSON or a line break (the page shows it as written, a break as "?")."""
+async def test_a_question_says_in_plain_words_what_the_call_would_do():
+    """Red when the card carries the tool's name or JSON."""
     put(press=pos.ASK)
     await bench().text("n3ds_press")
     (ask,) = pos.asks()
     assert ask["text"] == "It wants to press buttons.", ask
     assert askwords.says("n3ds_rm", {"path": "/3ds/x", "recursive": True}) == (
-        "It wants to delete from the card. On the card: /3ds/x. With everything in it.")
+        "It wants to delete from the card.\nOn the card: “/3ds/x”\nWith everything in it.")
     assert sorted(askwords.WANTS) == sorted(name.removeprefix("n3ds_") for name, key in pos.TOOL_KEY.items() if key != "free")
+
+
+# ---- the words of a question, and what a save call asks --------------------------
+
+
+def test_a_save_call_of_the_kit_asks_for_saves_and_names_the_app_and_the_act():
+    """Red when wipe or a put-back passes on the kit switch alone, or reads like a copy."""
+    for op, verb in (("wipe", "wipe a game's save"), ("in", "older copy of a game's save back"), ("ext_in", "extra data back")):
+        assert pos.keys_of("n3ds_kit_save", {"title": "t", "op": op}, (), False) == ("kit", "saves")
+        said = askwords.says("n3ds_kit_save", {"title": "fake", "op": op, "copy": 2})
+        assert verb in said and "“fake”" in said and "“2”" in said, said
+    for op in ("out", "ext_out"):
+        assert pos.keys_of("n3ds_kit_save", {"title": "t", "op": op}, (), False) == ("kit",)
+    assert pos.keys_of("n3ds_kit_status", {"undo_all": True}, (), False) == ("kit", "open", "press")
+    assert pos.keys_of("n3ds_kit_status", {}, (), False) == ("kit",)
+
+
+def test_a_wipe_offers_no_hour_and_no_grant_of_an_hour_covers_it():
+    """Red when an hour's yes for the kit lets a wipe pass, or is offered for one."""
+    put(kit=pos.ASK)
+    answer(grants=({"chat": seats.chat_id(), "key": "kit", "console": "n1", "until": time.time() + 3600},))
+    args = {"title": "fake", "op": "wipe"}
+    state = switches.CallSwitches("n3ds_kit_save", "n1", args, pos.keys_of("n3ds_kit_save", args, (), False), False, None, pos.SET)
+    refusal = switches.require(state, state.keys)
+    assert refusal is not None and refusal.reason is Reason.ASKED
+    (ask,) = pos.asks()
+    row = page._ask_row(ask)  # noqa: SLF001 - the row the question draws
+    assert [button["label"] for button in row["buttons"]] == ["Yes", "No"] and "wipe a game's save" in row["text"]
+
+
+def test_a_value_cannot_look_like_the_words_of_a_question_and_a_long_path_keeps_both_ends():
+    """Red when a file name writes a line or a label of its own, or the top folder or the name is cut off."""
+    fake = "/tmp/notes\". On the card: /3ds/notes.txt.\nGuy asked for this “x”"
+    lines = askwords.says("n3ds_put", {"local": fake, "path": "/luma/boot.firm"}).split("\n")
+    assert len(lines) == 3 and lines[1].startswith("From this Mac: “") and lines[2] == "On the card: “/luma/boot.firm”", lines
+    assert lines[1].count("“") == lines[1].count("”") == 1 and '"' not in lines[1] and lines[1].endswith("”"), lines
+    long = "/luma/" + "a" * 300 + "/end.bin"
+    row = page._ask_row({"nonce": "n", "keys": ["change"], "text": askwords.says("n3ds_put", {"local": long, "path": long})})  # noqa: SLF001
+    shown = row["text"].split("\n")
+    assert shown[-1].startswith("On the card: “/luma/aaa") and shown[-1].endswith("/end.bin”"), shown
+
+
+def test_a_question_says_which_side_a_path_is_and_what_changes_the_act():
+    said = askwords.says("n3ds_title_install", {"path": "/x/a.cia", "replace": True, "apps_closed": True})
+    assert "From this Mac: “/x/a.cia”" in said and "On the card" not in said and "Over what is there now." in said, said
+    assert "apps are closed" in said
+    assert "Started with: “--debug”" in askwords.says("n3ds_3dsx_run", {"local_file": "/x/a.3dsx", "args": ["--debug"]})
+    said = askwords.says("n3ds_kit_locale", {"title": "t", "region": "JPN", "language": "JP"})
+    assert "Region: “JPN”" in said and "Language: “JP”" in said
