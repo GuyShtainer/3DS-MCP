@@ -132,6 +132,11 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "PMDBG_RunQueuedProcess": _IPC, "PMAPP_TerminateTitle": _IPC, "PMDBG_DebugNextApplicationByForce": _IPC,
     "RecursiveLock_Init": (64, "libctru, a few stores (estimate, as RecursiveLock_Lock)"),
     "svcControlService": _SVC, "svcInvalidateProcessDataCache": _SVC,
+    # CLOCK_SET: plat_clock_get and Luma's ntpSetTimeDate. Disassembled from the pinned libctru.a (2026-12-29): each of
+    # these pushes at most r4-r6 plus lr and has no `sub sp`, so the _INIT and _IPC bounds are far above them.
+    "ptmSysmInit": _INIT, "ptmSysmExit": _INIT, "ptmSetsInit": _INIT, "ptmSetsExit": _INIT, "cfguInit": _INIT, "cfguExit": _INIT,
+    "PTMSYSM_GetRtcTime": _IPC, "PTMSYSM_SetRtcTime": _IPC, "PTMSYSM_SetUserTime": _IPC, "PTMSETS_SetSystemTime": _IPC,
+    "CFG_SetConfigInfoBlk4": _IPC, "CFG_UpdateConfigSavegame": _IPC,
 }
 
 # A caller that makes an indirect call, with why that is accepted. The callee is not a graph edge, so its own stack
