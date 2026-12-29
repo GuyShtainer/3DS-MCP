@@ -61,6 +61,7 @@ _NAMED = (
     ("title", "App number"), ("copy", "Copy number"), ("file", "File"), ("name", "Name"), ("folder", "Folder"),
     ("folders", "Folders"), ("profile", "Starting point"), ("buttons", "Buttons"), ("args", "Started with"),
     ("region", "Region"), ("language", "Language"), ("seconds", "Seconds"), ("minutes", "Minutes"),
+    ("build", "Build"), ("digits", "The build's check digits"),
 )
 # The same argument means another thing in these tools.
 _LABELS = {("title_install", "path"): "From this Mac", ("rename", "target"): "To"}
