@@ -11,6 +11,7 @@ import json
 import os
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +27,7 @@ from threeds_mcp.cli import main
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.server import radiorecord
+from threeds_mcp.server import radiorecord, wiring
 from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, read_entries
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import housekeeping, jobs, maint, restartbound
@@ -759,3 +760,21 @@ def test_s3_a_stop_ends_the_child_and_nothing_is_unparked(keeps):
     assert keeps.end() == 0
     assert "terminate" in keeps.events and keeps.children[0].done.is_set()
     assert read_park(folder).reason == "debugger_stopped"
+
+
+def test_m17_a_switch_off_that_failed_stays_owed_though_the_server_emptied_the_lock(keeps, monkeypatch):
+    """Red when the emptied lock is read as "it switched off itself" after a switch-off that failed."""
+    keeps.build()
+    keeps.lock()
+    keeps.look()
+    routes = SimpleNamespace(note_status=lambda status: None, forget_recent=lambda: None)
+    lk = SimpleNamespace(clock=SimpleNamespace(now=lambda: 0.0), set_limit=lambda end: None, close=lambda: None, last_status=None)
+    server = SimpleNamespace(runner=SimpleNamespace(open_link=lambda: lk, routes=routes, arm_carried=None), console_id="n1")
+    failed = SimpleNamespace(code="timeout", message="no answer", kind=link.ResultKind.FAILED)
+    monkeypatch.setattr(wiring, "release_link_armed_bits", lambda *a, **k: (failed, 0))
+    monkeypatch.setattr(wiring, "console_state_dir", keeps.world.folder)
+    assert "not done" in wiring.Wiring.shutdown_disarm(server)
+    keeps.lock(None)
+    for _ in range(20):
+        keeps.look(60)
+    assert keeps.started and keeps.started[0].job == "disarm"

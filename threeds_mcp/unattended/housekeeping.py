@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from threeds_mcp.config import DISARM_FAILED_FILE
 from threeds_mcp.server.gate import module_update_latch
 from threeds_mcp.server.machinelock import LOCK_FILE, MachineLock
 from threeds_mcp.unattended import maint
@@ -133,6 +134,9 @@ class Housekeeping:
         elif not record and state.record and not state.keeper_job:  # a server ended and said so: it switched off itself
             state.armed = False
         state.record, state.keeper_job = record, False
+        if (folder / DISARM_FAILED_FILE).exists():  # that server said it could not: the switch-off is still owed
+            state.armed, state.since, state.tries = True, now, 0
+            (folder / DISARM_FAILED_FILE).unlink(missing_ok=True)
         if playing:
             state.since = now
         if not state.armed:

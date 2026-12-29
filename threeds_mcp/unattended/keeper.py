@@ -116,6 +116,14 @@ def udp_sender(host: str) -> Sender:
     return make_udp_sender(host, ir_port(host))
 
 
+def _file_mark(path: os.PathLike[str]) -> tuple[int, int, int] | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
 def sleep_seconds() -> float:
     """Seconds that go on while the machine sleeps (Linux: BOOTTIME; macOS: MONOTONIC_RAW)."""
     return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC_RAW))
@@ -429,11 +437,7 @@ class Keeper:
             play = member._play  # noqa: SLF001 - one read; abort_play acts only if it is still this one
             if play is None:
                 continue
-            try:
-                info = os.lstat(state_dir() / switches.POSITIONS_FILE)
-                mark = (info.st_ino, info.st_mtime_ns, info.st_size)
-            except OSError:
-                mark = None
+            mark = tuple(_file_mark(state_dir() / name) for name in (switches.POSITIONS_FILE, switches.SAID_FILE))
             judged = self._switches_judged.get(member.console_id)
             if judged is not None and judged[0] is play and judged[1] == mark:
                 continue

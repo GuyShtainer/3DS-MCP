@@ -60,6 +60,9 @@ def profiles_dir() -> Path:
     return config_dir() / "profiles"
 
 
+DISARM_FAILED_FILE = "disarm-failed"  # in a console's folder: a server left and its switch-off did not happen
+
+
 def state_dir() -> Path:
     """Return the state directory (``THREEDS_MCP_STATE_DIR`` or the default)."""
     value = os.environ.get(ENV_STATE_DIR)
