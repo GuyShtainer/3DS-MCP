@@ -21,7 +21,7 @@ from pathlib import Path
 
 from threeds_mcp import config
 from threeds_mcp.config import ConfigError, ONE_CONSOLE_ID
-from threeds_mcp.files.ftprecord import OPEN_PREFIX, SUFFIX
+from threeds_mcp.server.latchfiles import FTP_OPEN_PREFIX
 from threeds_mcp.server.latchlog import HISTORY_FILE
 from threeds_mcp.server.results import Reason
 
@@ -170,7 +170,7 @@ def _record_state(path: Path, console_id: str | None) -> StateRecord:
         if not isinstance(count, int) or isinstance(count, bool):
             return StateRecord(console_id, name, True, UNREADABLE)
         return StateRecord(console_id, name, count > 0, f"{count} unresolved UNKNOWN call(s)" if count > 0 else "")
-    if name.startswith(OPEN_PREFIX):  # an FTP step left open: a cut upload touched no real name, anything else latches
+    if name.startswith(FTP_OPEN_PREFIX):  # an FTP step left open: a cut upload touched no real name, anything else latches
         return StateRecord(console_id, name, data.get("op") != "stor", f"an FTP step was left open ({name})" if data.get("op") != "stor" else "")
     reason = data.get("reason")
     return StateRecord(console_id, name, True, str(reason) if reason else f"{name} present")
@@ -187,7 +187,7 @@ def scan_state() -> list[StateRecord]:
     except OSError:
         pass
     for console_id, folder in folders:
-        for name in (*STATE_RECORDS, f"{OPEN_PREFIX}{console_id}{SUFFIX}"):
+        for name in (*STATE_RECORDS, f"{FTP_OPEN_PREFIX}{console_id}.json"):
             path = folder / name
             if path.is_file() or path.is_symlink():
                 found.append(_record_state(path, console_id))
@@ -213,4 +213,4 @@ JUDGED_RECORDS = ("release-pending.json", "radio-off.json")
 def enable_blocked_by(console_id: str, *, judged: bool = True) -> list[StateRecord]:
     """The latched records that stop ``console_id`` from being enabled until a human clears them. ``judged=False`` leaves out the records
     a running slot judges itself (``JUDGED_RECORDS``): the call-time check of an enabled slot uses that."""
-    return [r for r in scan_state() if r.latched and r.console_id == console_id and (judged or not (r.name in JUDGED_RECORDS or r.name.startswith(OPEN_PREFIX)))]
+    return [r for r in scan_state() if r.latched and r.console_id == console_id and (judged or not (r.name in JUDGED_RECORDS or r.name.startswith(FTP_OPEN_PREFIX)))]

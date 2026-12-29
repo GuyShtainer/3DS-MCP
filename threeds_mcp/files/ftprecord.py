@@ -19,9 +19,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from threeds_mcp.server.latchfiles import check_console_id
+from threeds_mcp.server.latchfiles import FTP_OPEN_PREFIX as OPEN_PREFIX, check_console_id
 
-OPEN_PREFIX = "ftp-open-"
 DONE_PREFIX = "ftp-done-"
 SUFFIX = ".json"
 

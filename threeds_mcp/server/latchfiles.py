@@ -34,6 +34,7 @@ from threeds_mcp.server.latchlog import append_event
 ONE_CONSOLE_ID = "n1"  # the one console's id until MULTI-CONSOLE's slots land (KIT-PLAN R1.14)
 GUARD_LATCH_FILE = "latch.json"
 PENDING_LATCH_FILE = "latch-pending.json"
+FTP_OPEN_PREFIX = "ftp-open-"  # an FTP step begun and not settled (``files/ftprecord.py``); here so that the fence's CLI can see it
 
 
 LATCH_LOCK_FILE = "latch.lock"
