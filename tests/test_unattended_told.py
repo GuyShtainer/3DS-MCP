@@ -13,16 +13,18 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from threeds_mcp.config import guard_socket_path
+from threeds_mcp.config import guard_socket_path, state_dir
 from threeds_mcp.ir import NEUTRAL_PACKET
 from threeds_mcp.unattended import keeper as keeper_module
 from threeds_mcp.unattended import notify, windowlock
+from threeds_mcp.unattended import positions as switches
 from threeds_mcp.unattended.keeper import Keeper
 from threeds_mcp.unattended.park import clear_park, read_park, save_park, write_park
 from threeds_mcp.unattended.policy import PolicyError
@@ -379,3 +381,40 @@ def test_a_second_latch_is_told_though_the_first_ones_mark_was_lost(tmp_path, mo
     clear_park(folder)
     write_park(folder, "latched_wait", clock=lambda: 2000.0)
     assert notify.notify_once(folder, "n1", [PHONE], run=sends) and len(sends.phone) == 2
+
+
+# ---- a question of a chat ---------------------------------------------------------
+def test_one_message_for_questions_until_the_app_was_opened_and_none_at_night(told):
+    """Red when every question sends a message, when none is sent after the owner looked, when one is sent in the quiet
+    hours, or when what the chat wrote goes to the phone."""
+    keeper, seen = told.build(), state_dir() / switches.ASKS_DIR / switches.SEEN_FILE
+    now = datetime.now()
+
+    def hours(start, end):
+        span = replace(told.world.policy.quiet_hours, start=(now + timedelta(hours=start)).time(),
+                       end=(now + timedelta(hours=end)).time())  # fmt: skip
+        told.world.policy = replace(told.world.policy, quiet_hours=span)
+
+    def ask(call):
+        assert switches.file_ask("c1", time.time(), "n1", "n3ds_press", ["press"], call, "a chat's words") == "asked"
+
+    def look():
+        told.world.clock.advance(keeper_module.ASK_LOOK_S)
+        keeper.look_at_asks()
+        if keeper._ask_telling is not None:
+            keeper._ask_telling.join(10)
+        return told.sends.phone
+
+    hours(-1, 1)
+    ask("one")
+    assert look() == []  # the quiet hours
+    hours(2, 3)
+    assert look() == [keeper_module.ASK_TEXT]
+    ask("two")
+    assert look() == [keeper_module.ASK_TEXT]
+    time.sleep(0.02)
+    seen.touch()
+    assert look() == [keeper_module.ASK_TEXT]  # nothing filed since the owner looked
+    time.sleep(0.02)
+    ask("three")
+    assert look() == [keeper_module.ASK_TEXT] * 2

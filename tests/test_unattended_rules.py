@@ -9,9 +9,10 @@ from datetime import date, timedelta
 
 import pytest
 
-from threeds_mcp.config import ConfigError
+from threeds_mcp.config import ConfigError, state_dir
 from threeds_mcp.script import Step
 from threeds_mcp.unattended import policy as pol
+from threeds_mcp.unattended import positions as switches
 from threeds_mcp.unattended.park import write_park
 from threeds_mcp.unattended.rules import Peer, PolicyRules
 from tests.test_guard_engine import FakeClock
@@ -224,3 +225,46 @@ def test_k19_reachable_looks_at_neither_the_park_nor_the_input_switch(world):
     world.policy = replace(world.policy, tools={**world.policy.tools, "input": False})
     assert world.rules.reachable("n1", HOSTS["n1"]) == ""
     assert world.judge(play=True) == f"parked: app_open: {record.hand_step}"
+
+
+# ------------------------------------------------------------------------------------------ the guard app's switches
+def _under_full_control(world):
+    world.policy = replace(world.policy, full_control=True)
+
+
+def test_no_switch_file_refuses_a_play_only_under_full_control(world):
+    """Red when full control runs before Guy has set the switches, or when rules without it start to need them."""
+    assert world.judge(play=True) == ""
+    _under_full_control(world)
+    assert world.judge(play=True) == "switches_unset: The guard app's switches are not set yet."
+    assert world.judge() == ""
+
+
+def test_a_broken_switch_file_refuses_a_play(world):
+    """Red when a file that cannot be read is taken as the start values."""
+    switches.save(switches.Positions())
+    (state_dir() / switches.POSITIONS_FILE).write_text("{")
+    assert world.judge(play=True) == "switches_unset: The guard app's switches cannot be read."
+    assert world.judge() == "" and world.rules.switches_refusal("n1") != ""
+
+
+def test_press_off_refuses_a_play_and_nothing_else(world):
+    """Red when the app's "Press buttons and touch" at Off does not reach the keeper."""
+    _under_full_control(world)
+    switches.save(switches.Positions(levels={"press": switches.ASK}))
+    assert world.judge(play=True) == ""
+    switches.save(switches.Positions(levels={"press": switches.OFF}))
+    said = 'switched_off: the guard app\'s switch "Press buttons and touch" is off'
+    assert world.judge(play=True) == said == world.rules.switches_refusal("n1")
+    assert world.judge() == ""
+
+
+def test_a_play_is_refused_only_when_the_time_is_over_by_the_grace(world):
+    """Red when a call that started in time is cut off at once, or plays for ever after the end."""
+    end = 1_800_000_000.0
+    switches.save(switches.Positions(levels={"press": switches.ON}, until=int(end)))
+    world.rules._wall = lambda: end + switches.GRACE_S - 1
+    assert world.judge(play=True) == "" == world.rules.switches_refusal("n1")
+    world.rules._wall = lambda: end + switches.GRACE_S
+    assert world.judge(play=True).startswith("time_over: The time ended at ")
+    assert world.judge() == "" == world.rules.switches_refusal("n1")

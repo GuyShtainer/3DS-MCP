@@ -1,6 +1,7 @@
 """What may be done with a stuck console, and one restart done right (UNATTENDED-PLAN revision 4, 4.1 and 4.2).
 
-``read_records`` reads the console's folder, ``decide`` is pure and names one step, ``restart_console`` carries the steps out.
+``read_records`` reads the console's folder, ``decide`` names one step (it writes nothing; of the outside it reads only the
+guard app's switches, before a forced restart), ``restart_console`` carries the steps out.
 Nothing here clears a latch or writes a park: a park's reason (``park.HAND_STEPS``) is returned to the caller.
 
 The restart note (``restart-note.json``) says a restart was sent and the console has not been seen since. A console that waits
@@ -29,6 +30,7 @@ from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, 
 from threeds_mcp.server.linkrun import default_link_factory
 from threeds_mcp.server.results import Reason
 from threeds_mcp.unattended import policy as unattended_policy
+from threeds_mcp.unattended import positions as switches
 
 NOTE_FILE = "restart-note.json"
 PAUSED_AFTER_S = 180.0  # a restart this long ago with no answer: the console waits for A (its boot marker lives up to 120 s)
@@ -145,7 +147,8 @@ def read_records(directory: Path, console_id: str, *, needed: bool, now: float) 
 
 
 def decide(facts: Facts, policy: unattended_policy.Policy | None, console_id: str, now: float) -> Step:
-    """The one next step; the first rule that fits wins. ``policy`` None (none that holds) allows no forced restart."""
+    """The one next step; the first rule that fits wins. ``policy`` None (none that holds) allows no forced restart, and
+    neither does the guard app's switch for restarting with an app open when it is not On."""
     if not facts.needed:
         return Step("none")
     if facts.stopped:
@@ -186,7 +189,16 @@ def _may_force(policy: unattended_policy.Policy | None, console_id: str, title: 
     if policy is None or title is None:
         return False
     listed = any(f"{title:016X}" in app.title_ids for app in policy.titles.values())
-    return listed and unattended_policy.allows(policy, console_id, "reboot_open_app")
+    return listed and unattended_policy.allows(policy, console_id, "reboot_open_app") and _restart_open_on(policy, console_id)
+
+
+def _restart_open_on(policy: unattended_policy.Policy, console_id: str) -> bool:
+    """The guard app's switch for restarting with an app open. No file: as before there were switches, unless the rules
+    give full control. A broken file: no."""
+    positions = switches.load()
+    if positions.state == switches.MISSING:
+        return not policy.full_control
+    return switches.level(positions, policy, console_id, "restart_open", True) == switches.ON
 
 
 # ------------------------------------------------------------------------------------------------------ carrying out

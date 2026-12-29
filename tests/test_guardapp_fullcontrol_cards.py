@@ -113,8 +113,8 @@ def test_turning_full_control_on_shows_what_is_given_up_then_installs_and_switch
     card = made.sheet
     text = "\n".join(card.lines)
     assert [button.id for button in card.buttons] == ["sign", "close"] and calls == []
-    order = ["Nobody looks before an app is installed", "Builds do not have to be committed", "waits for you",
-             "This goes on when you are away", "chats cannot change the save files", "Consoles: n3dsxl (n1)",
+    order = ["These rules are the widest limit", "Nobody looks before an app is installed", "Builds do not have to be committed", "waits for you",
+             "This goes on when you are away", "a chat may write the save files of", "Consoles: n3dsxl (n1)",
              "Runs until the end of 15 Apr", "Never sent:", "Test passed", "The whole file:", "full_control = true", "SHA-256:"]  # fmt: skip
     places = [text.index(piece) for piece in order]
     assert places == sorted(places), places

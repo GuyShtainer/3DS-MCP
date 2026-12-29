@@ -24,6 +24,7 @@ from threeds_mcp.hostdigest import host_digest
 from threeds_mcp.ir import NEUTRAL_PACKET, build_packet
 from threeds_mcp.script import Step
 from threeds_mcp.unattended import keeper as keeper_module
+from threeds_mcp.unattended import positions as switches
 from threeds_mcp.unattended.keeper import Keeper, KeeperParts, run_keeper
 from threeds_mcp.unattended.peer import read_peer
 from threeds_mcp.unattended.policy import PolicyError
@@ -383,3 +384,54 @@ def test_keep_awake_starts_caffeinate_on_a_mac_only(monkeypatch):
     KeeperParts().start_awake()
     quiet = subprocess.DEVNULL
     assert calls == [(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())], {"stdin": quiet, "stdout": quiet, "stderr": quiet})]
+
+
+# ---- the guard app's switches ---------------------------------------------------------
+def playing(harness, client, ms):
+    """Start a play of A on n1 on its own thread and wait for its first packet: ``(thread, replies)``."""
+    replies: list[dict] = []
+    thread = threading.Thread(target=lambda: replies.append(harness.play(client, "n1", ms=ms)))
+    thread.start()
+    ok = wait_until(lambda: A_PACKET in harness.rx["n1"].drain(0.02))
+    assert ok, (replies, harness.rx["n1"].packets[-3:], harness.log())
+    return thread, replies
+
+
+@pytest.mark.parametrize("cut", ["off", "chat_ended"])
+def test_off_and_the_end_of_a_chat_stop_a_play_at_once_and_latch_nothing(harness, monkeypatch, cut):
+    """Red when a play goes on after the guard app's Off or End, when the stop latches the console, or when an idle
+    console gets a packet."""
+    monkeypatch.setattr(keeper_module.seats, "seats", lambda: [{"chat": "c1", "pid": os.getpid()}])
+    harness.start()
+    client = hello(guard_socket_path())
+    harness.clear()
+    thread, replies = playing(harness, client, 2000)
+    since = time.monotonic()
+    if cut == "off":
+        switches.save(switches.Positions(levels={"press": switches.OFF}))
+    else:
+        switches.save(switches.Positions(levels={"press": switches.ON}, ended=("c1",)))
+    assert wait_until(lambda: NEUTRAL_PACKET in harness.rx["n1"].drain(0.02))
+    assert time.monotonic() - since < 0.3
+    thread.join(5)
+    assert replies[0]["ok"] is False and replies[0]["status"] == "aborted"
+    assert harness.rx["o3"].drain(0.1) == [] and not (harness.world.folder("n1") / "latch.json").exists()
+    switches.save(switches.Positions(levels={"press": switches.ON}))
+    assert harness.play(client, "n1")["status"] == "done"
+    assert harness.end() == 0
+    client.close()
+
+
+def test_a_play_goes_on_past_the_end_of_the_time_and_another_chats_end(harness, monkeypatch):
+    """Red when a change of the switches cuts off a call that started in time, or one chat's end stops another's play."""
+    monkeypatch.setattr(keeper_module.seats, "seats", lambda: [{"chat": "c2", "pid": os.getpid() + 1}])
+    harness.start()
+    client = hello(guard_socket_path())
+    harness.clear()
+    thread, replies = playing(harness, client, 600)
+    switches.save(switches.Positions(levels={"press": switches.ON}, until=int(time.time()) - 3600, ended=("c2",)))
+    thread.join(5)
+    assert replies[0]["status"] == "done"
+    assert harness.play(client, "n1")["error"].startswith("time_over: ")
+    assert harness.end() == 0
+    client.close()

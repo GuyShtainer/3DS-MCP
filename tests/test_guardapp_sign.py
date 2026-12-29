@@ -289,9 +289,37 @@ def test_full_writes_the_lines_of_full_control_and_keeps_every_other_field(good,
     assert after.pop("full_control") is True and after.pop("expires") == TODAY + timedelta(days=90)
     assert after.pop("latch") == {"mode": "recover", "max_recoveries_per_day": 6, "reboot_open_app": False}
     assert after.pop("proofs") == {"consoles": ["n1", "n2"], "rows": ROWS}
-    assert after == {key: value for key, value in before.items() if key not in ("expires", "latch", "proofs")}
+    kept = ("expires", "latch", "proofs", "tools", "titles")  # tools and titles are widened: the test below
+    assert after.pop("tools").keys() == before["tools"].keys() and after.pop("titles").keys() == before["titles"].keys()
+    assert after == {key: value for key, value in before.items() if key not in kept}
     with_fourth = sign.full(good, {**ROWS, "SN-B9": {"date": TODAY, "build": 7}}, 90, today=TODAY)
     assert tomllib.loads(with_fourth.data.decode())["latch"]["reboot_open_app"] is True
+
+
+@pytest.mark.parametrize("fourth", [False, True])
+def test_full_writes_the_widest_values_the_switches_can_be_moved_to(good, fourth):
+    """Red when a tool switch or an app line stays as the draft has it, or one that needs test rows is on without them."""
+    rows = {**ROWS, "SN-B9": {"date": TODAY, "build": 7}} if fourth else ROWS
+    out = sign.full(good, rows, 90, today=TODAY)
+    assert out.ok
+    policy = pol.parse_policy(out.data.decode(), today=TODAY)  # it loads
+    before = tomllib.loads(good.data.decode())
+    assert not all(before["tools"].values())  # the draft alone does not have them all
+    assert {key for key, on in policy.tools.items() if not on} == {"debugger_own", "wireless_off"}
+    assert all(title.install_uncommitted for title in policy.titles.values())
+    assert [title.chats_may_save for title in policy.titles.values()] == [bool(t.save_folder) for t in policy.titles.values()]
+    assert any(title.chats_may_save for title in policy.titles.values())
+    assert policy.latch.reboot_open_app is fourth
+    for name, title in tomllib.loads(out.data.decode())["titles"].items():
+        assert all(title[key] == value for key, value in before["titles"][name].items() if key in ("title_ids", "save_folder"))
+
+
+def test_full_turns_a_switch_with_rows_on_when_all_its_rows_passed(good):
+    """Red when the debugger or Wi-Fi off stays off with every row there."""
+    names = [*ROWS, *pol.REQUIRED_ROWS["debugger_own"], *pol.REQUIRED_ROWS["wireless_off"]]
+    out = sign.full(good, {name: {"date": TODAY, "build": 7} for name in names}, 90, today=TODAY)
+    policy = pol.parse_policy(out.data.decode(), today=TODAY)
+    assert policy.tools["debugger_own"] and policy.tools["wireless_off"]
 
 
 def test_full_refuses_more_than_90_days_and_a_draft_that_was_not_accepted(good):
