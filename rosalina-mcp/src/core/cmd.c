@@ -36,7 +36,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->delete_setting = 0xFFu;
     c->launch_setting = 0xFFu;
     c->auto_worker = 1;
-    c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT; /* PROTOCOL 7: bits 2 and 11, code that is always here */
+    c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT | CMD_CAP_CLOCK; /* PROTOCOL 7: bits 2, 11 and 19, code that is always here */
     c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
 #ifdef MCP_LAUNCH
     c->running_title = ~(uint64_t)0; /* not read until the worker's first cmd_title_poll */
@@ -54,6 +54,8 @@ const char *cmd_name(uint8_t type)
         return "NET_RELEASE";
     case CMD_T_REBOOT:
         return "REBOOT";
+    case CMD_T_CLOCK_SET:
+        return "CLOCK_SET";
 #ifdef MCP_RADIO
     case CMD_T_RADIO_OFF:
         return "RADIO_OFF";
@@ -110,6 +112,8 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
 #endif
     case CMD_T_REBOOT:
         return cmd_reboot(s, h, payload);
+    case CMD_T_CLOCK_SET:
+        return cmd_clock_set(s, h, payload);
     case CMD_T_SELF_REMOVE:
         return cmd_self_remove(s, h, payload);
     case CMD_T_SELFTEST:

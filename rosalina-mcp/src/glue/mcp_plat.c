@@ -21,6 +21,7 @@
 #include "rngfb.h"
 #include "netctl.h"
 #include "utils.h"
+#include "ntp.h"
 #include "pmdbgext.h"
 #include "session.h"
 #ifdef MCP_AUTO_UPDATE
@@ -431,6 +432,31 @@ uint32_t plat_clock_secs2000(void)
 {
     u64 s1900 = osGetTime() / 1000ull;
     return s1900 > SECS_1900_TO_2000 ? (uint32_t)(s1900 - SECS_1900_TO_2000) : 0u;
+}
+
+int plat_clock_get(uint64_t *user_ms, uint64_t *rtc_ms)
+{
+    u64 ms1900 = osGetTime();
+    s64 rtc = 0;
+    *user_ms = ms1900 > SECS_1900_TO_2000 * 1000ull ? ms1900 - SECS_1900_TO_2000 * 1000ull : 0u;
+    if (R_SUCCEEDED(ptmSysmInit())) {
+        if (R_FAILED(PTMSYSM_GetRtcTime(&rtc)) || rtc < 0) {
+            rtc = 0;
+        }
+        ptmSysmExit();
+    }
+    *rtc_ms = (uint64_t)rtc;
+    return PLAT_OK;
+}
+
+int plat_clock_set(uint64_t user_ms)
+{
+    Result r = ntpSetTimeDate(user_ms + SECS_1900_TO_2000 * 1000ull, svcGetSystemTick());
+    if (R_FAILED(r)) {
+        McpBoot_Log("clock_set_failed", (u32)r, true);
+        return PLAT_E_IO;
+    }
+    return PLAT_OK;
 }
 
 void plat_sleep_ms(uint32_t ms)

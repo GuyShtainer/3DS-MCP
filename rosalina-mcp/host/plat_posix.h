@@ -179,6 +179,13 @@ typedef struct {
     /* M1b-2 */
     uint64_t running_title;      /* plat_running_title: 0 = HOME */
     int running_title_fail;
+    /* CLOCK_SET: the user time is the base clock (now_ms under manual_time, else the Mac's) plus clock_off_ms */
+    int64_t clock_off_ms;
+    uint64_t clock_rtc_off_ms; /* the raw clock is the base plus this */
+    int clock_set_fail;
+    unsigned long clock_set_calls;
+    int clock_set_half;                  /* the set moves the clock, then returns PLAT_E_IO: user time set, system time not */
+    uint64_t title_starts_at_clock_get;  /* not 0: an application runs from the next plat_clock_get on */
     int stop_fail;               /* plat_stop_link returns PLAT_E_IO */
     unsigned long stop_calls;
     int reboot_fail;             /* plat_reboot returns PLAT_E_IO */

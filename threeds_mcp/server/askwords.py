@@ -39,7 +39,7 @@ WANTS: Mapping[str, str] = {
     "tree_put": "copy a folder from this Mac to the card", "grant_folder": "get leave to change folders on the card",
     "grant_revoke": "give that leave back", "probe_record": "record inside an app",
     "probe_record_get": "fetch an app's recording", "probe_ring": "read an app's last events",
-    "reboot": "restart the console", "app_front": "bring an app to the front", "wireless_off": "switch the Wi-Fi off for a while",
+    "reboot": "restart the console", "clock_set": "set the console's date and time (a game with timed events can notice the jump at its next start)", "app_front": "bring an app to the front", "wireless_off": "switch the Wi-Fi off for a while",
     "net_release": "change how long the Wi-Fi stays held", "read": "read the running app's memory",
     "peek": "read named values of a running app", "var": "read one value of the running app",
     "regs": "read the processor's registers", "threads": "list the app's threads", "backtrace": "see where the app is in its code",

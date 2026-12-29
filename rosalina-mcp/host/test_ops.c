@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/core/cmd_fs.h"
 #include "../src/core/fsseq.h"
 #include "plat_mem.h"
 #include "testmac.h"
@@ -872,6 +873,131 @@ __attribute__((noinline)) static void test_reboot_late_app(void)
     }
 }
 
+/* ---- CLOCK_SET ---------------------------------------------------------------------------------------------------- */
+
+static CmdFs g_fs;
+static uint8_t g_arena[64u * 1024u];
+
+#define CLOCK_ASKED 900000000000ull /* ms since 2000: 2028 */
+
+static int clock_cmd(int i, uint8_t seed, uint64_t ms, size_t n_args, int *closed)
+{
+    uint8_t id[16];
+    uint8_t pl[32];
+    uint8_t arg[8];
+    wr_u64(arg, ms);
+    mkid(id, seed);
+    return xchg(i, CMD_T_CLOCK_SET, pl, with_id(pl, id, arg, n_args), closed);
+}
+
+static void clock_world(int allow)
+{
+    world(1);
+    cmd_fs_init(&g_c, &g_fs, g_arena, sizeof g_arena, allow);
+    px.clock_off_ms = 5000000;
+    px.clock_rtc_off_ms = 123u;
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
+}
+
+__attribute__((noinline)) static void test_clock_set(void) /* inlined into main it grows main's frame past the PC's 1 MB stack under ASan */
+{
+    uint8_t id[16];
+    uint8_t pl[32];
+    uint8_t arg[8];
+    uint64_t before;
+    uint64_t waited;
+    int closed;
+    int n;
+    /* the good path, with the worker 700 ms late: the asked time moves on by the wait */
+    clock_world(1);
+    before = (uint64_t)px.now_ms + 5000000u;
+    wr_u64(arg, CLOCK_ASKED);
+    mkid(id, 1);
+    expect(send_only(0, CMD_T_CLOCK_SET, pl, with_id(pl, id, arg, 8u)) == 0, "CLOCK_SET accepted");
+    expect(collect(0, &closed) == 0, "nothing before the worker");
+    px.now_ms += 700u;
+    waited = 700u;
+    work();
+    n = collect(0, &closed);
+    expect(n == 1 && g_f[0].h.type == PT_OK && g_f[0].h.len == 24u, "OK with three times");
+    expect(n == 1 && rd_u64(g_f[0].p) == before + waited, "old: the time before the set");
+    expect(n == 1 && rd_u64(g_f[0].p + 8) == CLOCK_ASKED + waited + 200u, "new: read back 200 ms after asked + wait");
+    expect(n == 1 && rd_u64(g_f[0].p + 16) == (uint64_t)px.now_ms + 123u, "raw clock");
+    expect(px.clock_set_calls == 1u, "one set call");
+    expect(query_on(0, id) == JOP_DONE_OK, "journalled done ok");
+    /* an application runs: nothing is changed */
+    clock_world(1);
+    px.running_title = 0x0004000000123400ull;
+    n = clock_cmd(0, 2, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_RUNNING_TITLE && px.clock_set_calls == 0u, "an application runs: RUNNING_TITLE");
+    px.running_title = 0u;
+    px.running_title_fail = 1;
+    n = clock_cmd(0, 3, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_IO && px.clock_set_calls == 0u, "the title cannot be read: refused");
+    px.running_title_fail = 0;
+    px.clock_set_fail = 1;
+    n = clock_cmd(0, 4, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_IO && rd_u32(g_f[0].p + 2) == 2u, "the set call fails: IO, detail 2");
+    /* writes off */
+    clock_world(0);
+    n = clock_cmd(0, 1, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_PERM_OFF && px.clock_set_calls == 0u, "writes off: PERM_OFF");
+    /* at accept: a bulk job, a second CLOCK_SET, a time 100 years out, a short payload, the bulk role */
+    clock_world(1);
+    g_c.link.bulk_running = 1;
+    n = clock_cmd(0, 1, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && px.clock_set_calls == 0u, "a bulk job: BUSY");
+    g_c.link.bulk_running = 0;
+    n = clock_cmd(0, 2, 3155760000000ull, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_TOO_BIG && px.clock_set_calls == 0u, "100 years out: TOO_BIG");
+    n = clock_cmd(0, 3, CLOCK_ASKED, 7u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME && closed && px.clock_set_calls == 0u, "a short payload: BAD_FRAME");
+    clock_world(1);
+    g_c.pend[CMD_PEND_MAX - 1u].state = PEND_RUNNING;
+    g_c.pend[CMD_PEND_MAX - 1u].type = CMD_T_CLOCK_SET;
+    n = clock_cmd(0, 1, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY, "a second CLOCK_SET while one is on the way: BUSY");
+    world(1);
+    cmd_fs_init(&g_c, &g_fs, g_arena, sizeof g_arena, 1);
+    expect(open_role(1, MCP_ROLE_BULK) == 0, "bulk");
+    n = clock_cmd(1, 1, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_UNSUPPORTED && px.clock_set_calls == 0u, "CLOCK_SET on the bulk role: UNSUPPORTED");
+}
+
+/* apart from test_clock_set: one frame with both is past the PC's stack under ASan */
+__attribute__((noinline)) static void test_clock_set_races(void)
+{
+    uint8_t id[16];
+    uint8_t pl[32];
+    uint8_t arg[8];
+    uint64_t asked_of_base;
+    int closed;
+    int n;
+    /* a half done set: IO detail 2, and the clock has moved (the Mac reads STATUS after it) */
+    clock_world(1);
+    px.clock_set_half = 1;
+    asked_of_base = (uint64_t)px.now_ms + 5000000u;
+    n = clock_cmd(0, 5, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_IO && rd_u32(g_f[0].p + 2) == 2u, "a half done set: IO, detail 2");
+    expect((uint64_t)px.clock_off_ms + (uint64_t)px.now_ms != asked_of_base, "a half done set has moved the clock");
+    px.clock_set_half = 0;
+    /* something starts while the command waits: a bulk job, then an application between the read and the write */
+    clock_world(1);
+    wr_u64(arg, CLOCK_ASKED);
+    mkid(id, 1);
+    expect(send_only(0, CMD_T_CLOCK_SET, pl, with_id(pl, id, arg, 8u)) == 0, "CLOCK_SET accepted");
+    g_c.link.bulk_running = 1;
+    work();
+    n = collect(0, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && px.clock_set_calls == 0u, "a bulk job started while it waited: BUSY");
+    g_c.link.bulk_running = 0;
+    clock_world(1);
+    px.title_starts_at_clock_get = 0x0004000000123400ull;
+    n = clock_cmd(0, 1, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_RUNNING_TITLE && px.clock_set_calls == 0u, "an application started just before the set");
+    px.title_starts_at_clock_get = 0u;
+}
+
 static void test_reboot(void)
 {
     uint8_t id[16];
@@ -1182,6 +1308,8 @@ int main(void)
     test_progress_stalled_call_and_queued();
     test_reboot();
     test_reboot_late_app();
+    test_clock_set();
+    test_clock_set_races();
     test_drop_during_begin();
     test_net_release_dropped();
     test_self_remove_cuts();

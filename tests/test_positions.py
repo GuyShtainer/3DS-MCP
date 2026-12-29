@@ -50,10 +50,10 @@ def test_every_tool_has_one_switch_or_is_free():
 
 def test_the_start_values():
     assert {key: s.start for key, s in pos.SWITCHES.items() if s.start != "on"} == {
-        "room": "ask", "uncommitted": "ask", "saves": "ask", "restart_open": "ask", "wifi": "ask", "debugger": "ask",
-        "kit": "ask", "update": "off"}
-    assert len(pos.SWITCHES) == 15
-    assert {key for key, s in pos.SWITCHES.items() if not s.hour} == {"install", "uncommitted", "saves", "restart_open"}
+        "room": "ask", "uncommitted": "ask", "saves": "ask", "restart_open": "ask", "clock": "ask", "wifi": "ask",
+        "debugger": "ask", "kit": "ask", "update": "off"}
+    assert len(pos.SWITCHES) == 16
+    assert {key for key, s in pos.SWITCHES.items() if not s.hour} == {"install", "uncommitted", "saves", "restart_open", "clock"}
 
 
 @pytest.mark.parametrize(("tool", "args", "unattended", "keys"), [
@@ -101,14 +101,15 @@ def test_app_mode_allows_all_but_update_without_a_policy():
 def test_the_keeper_ceiling_follows_the_rules():
     plain = tops(policy())  # no full control, no title may save or install uncommitted
     assert plain == {"press": "on", "look": "on", "room": "on", "open": "on", "install": "on", "uncommitted": "off",
-                     "saves": "off", "read": "on", "change": "on", "restart": "off", "restart_open": "ask", "wifi": "on",
+                     "saves": "off", "read": "on", "change": "on", "restart": "off", "restart_open": "ask", "clock": "off",
+                     "wifi": "on",
                      "debugger": "on", "kit": "ask", "update": "off"}  # fmt: skip
     off = tops(policy(input=False, screens=False, room_mic=False, install_own=False, files_own=False,
                       wireless_off=False, debugger_own=False))  # fmt: skip
     assert [off[k] for k in ("press", "look", "room", "install", "read", "change")] == ["off"] * 6
     assert [off[k] for k in ("wifi", "debugger")] == ["ask"] * 2
     full = with_titles(dataclasses.replace(policy(), full_control=True), chats_may_save=True, install_uncommitted=True)
-    assert [tops(full)[k] for k in ("restart", "saves", "uncommitted", "update")] == ["on"] * 4
+    assert [tops(full)[k] for k in ("restart", "saves", "uncommitted", "update", "clock")] == ["on"] * 5
     assert tops(full, "n2")["update"] == "off"  # a console full control does not count for
     # a console without the proofs: the proven switches fall, saves does not
     assert [tops(full, "n2")[k] for k in ("restart", "wifi", "debugger", "restart_open", "saves")] == [

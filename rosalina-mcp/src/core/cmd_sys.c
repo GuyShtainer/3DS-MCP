@@ -322,6 +322,101 @@ static int bulk_is_running(const CmdCtx *c)
     return r;
 }
 
+#define CLOCK_MAX_MS 3155760000000ull /* 100 years after 2000: anything later is a broken Mac clock */
+#define CLOCK_SETTLE_MS 200u         /* before the read back */
+
+/* payload: op_id(16), u64 local time in ms since 2000. */
+int cmd_clock_set(Session *s, const ProtoHeader *h, const uint8_t *payload)
+{
+    CmdCtx *c;
+    uint64_t ms;
+    unsigned i;
+    int pending = 0;
+    if (s == NULL || h == NULL || s->cmd == NULL || payload == NULL) {
+        return 1;
+    }
+    c = s->cmd;
+    if (s->role != MCP_ROLE_CONTROL) {
+        return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
+    }
+    if (h->len != 24u) {
+        (void)session_err(s, MCP_E_BAD_FRAME, h->type);
+        return 1;
+    }
+    ms = rd_u64(payload + 16);
+    if (ms >= CLOCK_MAX_MS) {
+        return (session_err(s, MCP_E_TOO_BIG, 0u) != 0) ? 1 : 0;
+    }
+    plat_lock();
+    for (i = 0; i < CMD_PEND_MAX; i++) { /* a second one would overwrite the time the first still waits with */
+        pending |= (c->pend[i].state != PEND_FREE && c->pend[i].type == CMD_T_CLOCK_SET);
+    }
+    plat_unlock();
+    if (pending || bulk_is_running(c)) {
+        return (session_err(s, MCP_E_BUSY, 0u) != 0) ? 1 : 0;
+    }
+    c->clock_ms = ms; /* before the entry is queued: the worker may take it at once */
+    c->clock_at_ms = plat_now_ms();
+    return cmd_s_accept(s, h, payload, JOB_OTHER, 0u, 0u);
+}
+
+/* BUSY during a bulk job, RUNNING_TITLE while any application runs or is suspended (games read the clock and may punish
+ * or break on a jump). 1: the ERR is queued and nothing may be changed. */
+static int clock_refused(const CmdCtx *c, CmdPend *p)
+{
+    uint64_t tid = 0;
+    int rc;
+    if (bulk_is_running(c)) { /* the accept asked too; one may have started since */
+        cmd_pend_err(p, MCP_E_BUSY, 0u);
+        return 1;
+    }
+    rc = plat_running_title(&tid);
+    if (rc != PLAT_OK) {
+        cmd_pend_err(p, MCP_E_IO, (uint32_t)rc); /* never guess what runs */
+        return 1;
+    }
+    if (tid != 0u) {
+        cmd_pend_err(p, MCP_E_RUNNING_TITLE, 0u);
+        return 1;
+    }
+    return 0;
+}
+
+static void run_clock_set(CmdCtx *c, CmdPend *p)
+{
+    uint8_t out[24];
+    uint64_t old_ms = 0;
+    uint64_t new_ms = 0;
+    uint64_t rtc_ms = 0;
+    if (c->fs == NULL || !c->fs->allow_write) {
+        cmd_pend_err(p, MCP_E_PERM_OFF, 0u);
+        return;
+    }
+    if (clock_refused(c, p)) {
+        return;
+    }
+    if (plat_clock_get(&old_ms, &rtc_ms) != PLAT_OK) {
+        cmd_pend_err(p, MCP_E_IO, 1u); /* nothing changed */
+        return;
+    }
+    if (clock_refused(c, p)) { /* asked again next to the write: this narrows the gap, it cannot close it */
+        return;
+    }
+    if (plat_clock_set(c->clock_ms + (uint32_t)(plat_now_ms() - c->clock_at_ms)) != PLAT_OK) {
+        cmd_pend_err(p, MCP_E_IO, 2u);
+        return;
+    }
+    plat_sleep_ms(CLOCK_SETTLE_MS);
+    if (plat_clock_get(&new_ms, &rtc_ms) != PLAT_OK) {
+        cmd_pend_err(p, MCP_E_IO, 3u); /* set, but not proven */
+        return;
+    }
+    wr_u64(out, old_ms);
+    wr_u64(out + 8, new_ms);
+    wr_u64(out + 16, rtc_ms);
+    cmd_pend_ok(p, out, sizeof out);
+}
+
 /* The refusals that change nothing: BUSY during a bulk job (always), RUNNING_TITLE while an application runs unless force.
  * The accept (mcp_net) checks only the bulk job, which is memory (S2: no PM/FS lookup on mcp_net); the worker runs this
  * whole check when it takes the command. 0, or the ERR code (detail in *detail). */
@@ -636,6 +731,9 @@ int cmd_exec_sys(CmdCtx *c, CmdPend *p)
         return 0;
     case CMD_T_SELF_REMOVE:
         run_self_remove(c, p);
+        return 0;
+    case CMD_T_CLOCK_SET:
+        run_clock_set(c, p);
         return 0;
     case CMD_T_SELFTEST:
         start_fake_job(c, p);

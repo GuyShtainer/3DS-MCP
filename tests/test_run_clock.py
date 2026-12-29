@@ -263,3 +263,20 @@ def test_sample_list_is_capped(tmp_path):
         store.add_sample(world.sample())
         world.tick(1)
     assert store.sample_count() == ck.MAX_SAMPLES
+
+
+def test_forget_drops_the_model_so_three_new_samples_are_right_at_once(tmp_path):
+    """Red when samples from before a clock set still shape the estimate, here or after a reload."""
+    world = World()
+    store = world.store(tmp_path)
+    for _ in range(4):
+        store.add_sample(world.sample())
+        world.clock.advance(10)
+    store.forget()
+    assert store.sample_count() == 0 and world.store(tmp_path).sample_count() == 0
+    world.offset_ms += 3_600_000
+    for _ in range(3):
+        store.add_sample(world.sample(noise_ms=0.0))
+        world.clock.advance(10)
+    est = store.console_time()
+    assert est is not None and (est.utc - world.clock.wall()) * 1000.0 == pytest.approx(world.offset_ms, abs=50)

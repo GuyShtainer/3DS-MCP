@@ -211,6 +211,18 @@ class ClockStore:
             del self._samples[:-MAX_SAMPLES]
             self._save(now_wall)
 
+    def forget(self) -> None:
+        """Drop every sample, in memory and on disk: the console clock was set, so they describe the old one."""
+        with self._lock:
+            self._samples = []
+            self._pending = None
+            try:
+                self._path.unlink(missing_ok=True)
+                self.save_error = ""
+            except OSError as exc:
+                self.save_error = f"clock.json not removed: {exc}"
+                LOG.warning(self.save_error)
+
     def console_time(self) -> ConsoleTime | None:
         """The console clock estimate, or None when there is no trustworthy fit (see the module text)."""
         with self._lock:
