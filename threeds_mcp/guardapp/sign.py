@@ -19,6 +19,7 @@ import re
 import shlex
 import stat
 import subprocess
+import tempfile
 import threading
 import tomllib
 import unicodedata
@@ -34,7 +35,9 @@ from threeds_mcp.unattended import policycmd
 OSASCRIPT = "/usr/bin/osascript"
 OFF_OWNER = 0  # the uid and the flag the off file must have (tests: their own uid and the user's flag)
 OFF_FLAG = stat.SF_APPEND
-PROOF_CONSOLES = ("n1", "n2")  # GUI-SITTING-PLAN 1.1: the three tests are made on n1 and count for n2
+# GUI-SITTING-PLAN 1.1: the three tests are made on n1 and count for n2. o1 is here by the owner's word (2026-12-29: "just have
+# full control on it"), with no test made on it: it runs another module build, which the daily message and the doctor say.
+PROOF_CONSOLES = ("n1", "n2", "o1")
 FULL_RECOVERIES = 6
 _HIDDEN = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -50,7 +53,8 @@ OFF_DONE = "Full control is off."
 OFF_ALREADY = "Full control was already off."
 
 # The root scripts hold no double quote and no backslash, so each is an AppleScript text as it stands. Their arguments are
-# $1 the file in base64 and $2 its SHA-256; the folder is written in by ``apple_script``.
+# $1 the file in base64, $2 its SHA-256 and $3 the ticket of the click
+# (a file that Off and Quit remove: a password typed after that installs nothing); the folder is written in by ``apple_script``.
 _INSTALL = (
     "set -uf; IFS=; tmp=; "  # no splitting: the folder's name holds a space
     "no() { /bin/rm -f $tmp; echo 'not installed'; exit 1; }; "
@@ -59,11 +63,13 @@ _INSTALL = (
     "printf %s $1 | /usr/bin/base64 -D > $tmp || no; "
     "sum=$(/usr/bin/shasum -a 256 $tmp) || no; [ ${sum%% *}x = $2x ] || no; "
     "/usr/sbin/chown root:wheel $tmp || no; /bin/chmod 644 $tmp || no; "
+    "[ -f $3 ] || no; "
     # the old off file goes first: whatever fails from here on leaves no off file, so full control is off
     "if [ -e @OFF@ ]; then /usr/bin/chflags nosappnd @OFF@ || no; /bin/rm -f @OFF@ || no; fi; "
     "/bin/mv -f $tmp @DIR@/@POLICY@ || no; "
     "new=$(/usr/bin/mktemp @DIR@/.off.XXXXXX) && /usr/sbin/chown root:wheel $new && /bin/chmod 666 $new "
     "&& /bin/mv -f $new @OFF@ && /usr/bin/chflags sappnd @OFF@; "
+    "[ -f $3 ] || echo off >> @OFF@; "  # the ticket went while this ran: off again
     "echo installed"
 )
 _OFF = (
@@ -99,6 +105,7 @@ class PasswordWindow:
         self._lock = threading.Lock()
         self._process: subprocess.Popen[str] | None = None
         self._closed = False
+        self.ticket: Path | None = None
 
     @property
     def open(self) -> bool:
@@ -115,15 +122,38 @@ class PasswordWindow:
             out, err = process.communicate()
         finally:
             with self._lock:
-                self._process = None
+                if self._process is process:  # an Off may have opened its own window meanwhile
+                    self._process = None
         return process.returncode, out, err
 
-    def close(self) -> None:
-        """End the running ``osascript`` and start no other."""
+    def arm(self) -> None:
+        """A click on On or Renew: a new ticket, which the root script wants to see before it installs."""
         with self._lock:
-            self._closed = True
+            self._withdraw()
+            self.ticket = _new_ticket()
+
+    def end(self) -> None:
+        """Off: end the running ``osascript`` and withdraw the ticket, so its password installs nothing."""
+        with self._lock:
+            self._withdraw()
             if self._process is not None:
                 self._process.kill()
+
+    def close(self) -> None:
+        """``end``, and start no other."""
+        with self._lock:
+            self._closed = True
+        self.end()
+
+    def _withdraw(self) -> None:
+        if self.ticket is not None:
+            self.ticket.unlink(missing_ok=True)
+
+
+def _new_ticket() -> Path:
+    fd, name = tempfile.mkstemp(prefix="guardapp-sign-")
+    os.close(fd)
+    return Path(name)
 
 
 # --------------------------------------------------------------------------------------------------------- the script
@@ -136,16 +166,17 @@ def apple_script(body: str, folder: Path, *, admin: bool = True) -> str:
              .replace("@POLICY@", pol.POLICY_PATH.name))  # fmt: skip
     rights = " with administrator privileges" if admin else ""
     return ("on run argv\n"
-            f'do shell script "set -- " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) & "; " & '
+            f'do shell script "set -- " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) '
+            f'& " " & quoted form of (item 3 of argv) & "; " & '
             f'"{shell}"{rights}\n'
             "end run")
 
 
 def _run_script(run: Callable[[list[str]], tuple[int, str, str]], body: str, first: str, second: str,
-                done: str) -> Outcome | None:
+                ticket: str, done: str) -> Outcome | None:
     """None when the root step said ``done``; else how it ended."""
     try:
-        code, out, err = run([OSASCRIPT, "-e", apple_script(body, pol.POLICY_PATH.parent), first, second])
+        code, out, err = run([OSASCRIPT, "-e", apple_script(body, pol.POLICY_PATH.parent), first, second, ticket])
     except OSError:
         return Outcome(False, "root_failed", ROOT_FAILED)
     if code == 0 and out.strip() == done:
@@ -200,7 +231,7 @@ def _card_lines(found: policycmd.Review) -> tuple[str, ...]:
     return (*found.lines, "", "The whole file:", *found.data.decode("utf-8").split("\n"), f"SHA-256: {found.digest}")
 
 
-def check(path: Path, *, today: date | None = None, reader: Callable[[str], str] = pol.read_gateway_mac,
+def check(path: Path, *, today: date | None = None, reader: Callable[[str], str] = pol.read_gateway_record,
           registry: ManifestRegistry | None = None, git: Callable | None = None) -> Checked:
     """Judge the draft at ``path``. ``ok`` only when the card may have a Sign button."""
     today = today or date.today()
@@ -322,7 +353,15 @@ def install(checked: Checked, *, run: Callable[[list[str]], tuple[int, str, str]
     if not checked.ok or hashlib.sha256(checked.data).hexdigest() != checked.sha256:
         return Outcome(False, "refused", "Nothing was installed: the rules were not accepted.")
     payload = base64.b64encode(checked.data).decode("ascii")
-    ended = _run_script(run or PasswordWindow(), _INSTALL, payload, checked.sha256, "installed")
+    held = getattr(run, "ticket", None)  # the window's, made at the click
+    ticket = held or _new_ticket()
+    try:
+        if not ticket.exists():
+            return Outcome(False, "cancelled", NOTHING_CHANGED)
+        ended = _run_script(run or PasswordWindow(), _INSTALL, payload, checked.sha256, str(ticket), "installed")
+    finally:
+        if held is None:
+            ticket.unlink(missing_ok=True)
     if ended is not None:
         return ended
     try:
@@ -357,5 +396,5 @@ def off(*, run: Callable[[list[str]], tuple[int, str, str]] | None = None) -> Ou
                 return Outcome(True, "off", OFF_DONE)
         except OSError:
             pass  # ask for the password
-    ended = _run_script(run or PasswordWindow(), _OFF, "", "", "off")
+    ended = _run_script(run or PasswordWindow(), _OFF, "", "", "", "off")
     return ended or Outcome(True, "off", OFF_DONE)

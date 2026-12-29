@@ -20,7 +20,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -30,6 +30,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.unattended.policy import Policy, allows
 
 POSITIONS_FILE = "positions.json"
+SAID_FILE = "said.json"  # End and No while positions.json is damaged or not there: they must not write it
 ASKS_DIR = "asks"
 SEEN_FILE = "seen"  # in ASKS_DIR; the host touches it when Guy opened or clicked the app
 MAX_BYTES = 64 * 1024
@@ -73,7 +74,7 @@ SWITCHES: Mapping[str, Switch] = MappingProxyType({
     "wifi": Switch("Switch the console's Wi-Fi off for a while", "Console", ASK, True),
     "debugger": Switch("Look inside a running app (memory)", "Expert", ASK, True),
     "kit": Switch("Test helpers and mods", "Expert", ASK, True),
-    "update": Switch("Update Rosalina-MCP: only you, by hand", "Expert", OFF, True),
+    "update": Switch("Update Rosalina-MCP", "Expert", OFF, True),
 })
 
 
@@ -130,6 +131,9 @@ def _touches_save(tool: str, args: Mapping[str, Any], save_folders: Collection[s
                for target in targets for folder in folders)
 
 
+_KIT_COPIES = ("out", "ext_out")  # the n3ds_kit_save ops that only read
+
+
 def keys_of(tool: str, args: Mapping[str, Any], save_folders: Collection[str], unattended: bool) -> tuple[str, ...]:
     """The switches one call of ``tool`` needs, the main one first; () for a free tool. A tool name not in ``TOOL_KEY``
     is a ``KeyError``.
@@ -156,6 +160,10 @@ def keys_of(tool: str, args: Mapping[str, Any], save_folders: Collection[str], u
         keys.append("restart_open")
     elif tool == "n3ds_title_delete" and args.get("app_has_saves"):
         keys.append("saves")
+    elif tool == "n3ds_kit_save" and args.get("op") not in _KIT_COPIES:
+        keys.append("saves")  # in, wipe and ext_in change a save
+    elif tool == "n3ds_kit_status" and args.get("undo_all"):
+        keys += ["open", "press"]  # it closes running apps first, as n3ds_kill does
     if _touches_save(tool, args, save_folders):
         keys.append("saves")
     return tuple(keys)
@@ -282,8 +290,36 @@ def _parse(data: Mapping[str, Any]) -> Positions:
 
 
 def load() -> Positions:
-    """``positions.json``. Never raises: ``state`` is ``set``, ``missing`` (the start values) or ``broken`` (a link, another
+    """With what ``said.json`` adds (a damaged one is a damaged switches file). ``positions.json``. Never raises: ``state`` is ``set``, ``missing`` (the start values) or ``broken`` (a link, another
     owner, too large or not understood; the other fields are the start values and a caller refuses)."""
+    found = _load_positions()
+    try:
+        ended, no = _said()
+    except (OSError, ValueError, RecursionError):
+        return Positions(state=BROKEN)
+    if not ended and not no:
+        return found
+    return replace(found, ended=(*found.ended, *(c for c in ended if c not in found.ended)), no={**found.no, **no})
+
+
+def _said() -> tuple[tuple[str, ...], dict[str, float]]:
+    data = read_object(state_dir() / SAID_FILE)
+    if data is None:
+        return (), {}
+    return _texts(data.get("ended")), _times(data.get("no"))
+
+
+def say(ended: Sequence[str], no: Mapping[str, float]) -> None:
+    """Keep ``ended`` and ``no`` beside a positions file that is not to be written (the app's host only). Raises ``OSError``
+    or ``ValueError``."""
+    try:
+        old_ended, old_no = _said()
+    except (OSError, ValueError, RecursionError):
+        old_ended, old_no = (), {}
+    replace_file(state_dir() / SAID_FILE, {"ended": list(dict.fromkeys((*old_ended, *ended))), "no": {**old_no, **no}})
+
+
+def _load_positions() -> Positions:
     try:
         data = read_object(state_dir() / POSITIONS_FILE)
         return Positions(state=MISSING) if data is None else _parse(data)
@@ -298,12 +334,14 @@ def save(positions: Positions) -> None:
         "daily": None if positions.daily is None else list(positions.daily), "chats": positions.chats,
         "ended": list(positions.ended), "saves": list(positions.saves), "yes": dict(positions.yes),
         "no": dict(positions.no), "grants": [dict(g) for g in positions.grants]})
+    (state_dir() / SAID_FILE).unlink(missing_ok=True)  # the caller built ``positions`` from ``load``, which holds it
 
 
 # ------------------------------------------------------------------------------------------------ ceiling and level
 # The rules' tool switch behind each switch whose "no" means Off.
 _RULE_TOOL = MappingProxyType({"press": "input", "look": "screens", "room": "room_mic", "install": "install_own",
-                               "read": "files_own", "change": "files_own", "restart": "full_control"})
+                               "read": "files_own", "change": "files_own", "restart": "full_control",
+                               "update": "full_control"})
 # A switch that stays at Ask me until the rules have it with its proof rows.
 _PROVEN = MappingProxyType({"restart_open": "reboot_open_app", "wifi": "wireless_off", "debugger": "debugger_own"})
 _NOT_BY_RULES = "the signed rules do not allow it"
@@ -316,8 +354,8 @@ def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> 
     allows; None is Off. An unknown ``key`` is a ``KeyError``.
     """
     SWITCHES[key]  # noqa: B018 - an unknown key fails here
-    if key == "update":
-        return OFF, "only you can update, by hand"
+    if key == "update" and not unattended:
+        return OFF, "a chat can update only under full control"
     if not unattended:
         return ON, ""
     if policy is None:
@@ -429,8 +467,9 @@ def _answered(positions: Positions, ask: Mapping[str, Any], now: float) -> bool:
     return ask["nonce"] in positions.yes or positions.no.get(ask["call"], -math.inf) >= ask["filed"]
 
 
-def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[str], call: str, text: str) -> str:
-    """Put a question for Guy. Returns ``asked`` (a card waits, new or already there), ``answered_no`` (he said no to this
+def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[str], call: str, text: str,
+             *, once: bool = False) -> str:
+    """``once``: the question offers no "Yes for 1 hour". Put a question for Guy. Returns ``asked`` (a card waits, new or already there), ``answered_no`` (he said no to this
     call less than ``NO_S`` ago) or ``full`` (this chat has ``MAX_ASKS_CHAT`` waiting, or all have ``MAX_ASKS``).
     Raises ``OSError`` when it cannot be written."""
     positions, now = load(), time.time()
@@ -451,7 +490,7 @@ def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[s
     nonce = secrets.token_hex(8)
     replace_file(_asks_dir() / f"{nonce}.json", {
         "v": 1, "nonce": nonce, "call": call, "chat": chat, "opened": opened, "pid": os.getpid(), "console": console,
-        "tool": tool, "keys": list(keys), "text": text[:MAX_TEXT], "filed": now})
+        "tool": tool, "keys": list(keys), "text": text[:MAX_TEXT], "filed": now, **({"once": True} if once else {})})
     return "asked"
 
 

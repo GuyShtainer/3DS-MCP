@@ -192,6 +192,20 @@ def _no_launchctl(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_rules(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads the Mac's installed rules or its off file, which any program may write: a test that clicked "Turn it
+    off" switched the owner's full control off (2026-12-29). Only ``test_unattended_policy`` keeps the real names, for a
+    file system it makes itself."""
+    if request.module.__name__.rpartition(".")[2] == "test_unattended_policy":
+        return
+    from threeds_mcp.unattended import policy
+
+    nowhere = Path("/var/empty/3ds-mcp-no-rules")
+    monkeypatch.setattr(policy, "POLICY_PATH", nowhere / policy.POLICY_PATH.name)
+    monkeypatch.setattr(policy, "OFF_PATH", nowhere / policy.OFF_PATH.name)
+
+
+@pytest.fixture(autouse=True)
 def _probe_tests_use_phase0_guards(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """The Phase 0 probe tests (tests/probe, not editable) build a guard and play with no hello.
 

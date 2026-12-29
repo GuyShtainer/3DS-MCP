@@ -330,6 +330,29 @@ def test_run_an_incomplete_entry_is_unreadable():
     assert error.code == "gateway_unreadable" and "is a VPN on?" in str(error)
 
 
+def record_run(shown: str):
+    """``route`` as above; ``scutil`` lists a tunnel's and the Wi-Fi's record and shows ``shown`` for the second."""
+    keys = [f"State:/Network/Service/{letter * 8}-0000-0000-0000-000000000000/IPv4" for letter in "AB"]
+    route = fake_run("", [])
+
+    def run(argv, **options):
+        if argv[0] != "/usr/sbin/scutil":
+            return route(argv, **options)
+        words = options["input"]
+        out = "\n".join(keys) if words.startswith("list ") else shown if keys[1] in words else "  InterfaceName : utun7\n"
+        return subprocess.CompletedProcess(argv, 0, stdout=out)
+
+    return run
+
+
+def test_run_the_network_record_names_the_router():
+    """Red when the record of another interface or another router address counts, or a missing one is not unreadable."""
+    good = f"  ARPResolvedHardwareAddress : {mac()}\n  ARPResolvedIPAddress : {address(1)}\n  InterfaceName : en7\n"
+    assert pol.read_gateway_record(address(23), run=record_run(good)) == mac()
+    for bad in (good.replace("en7", "en8"), good.replace(address(1), address(2)), good.replace(mac(), "none")):
+        assert refused(pol.read_gateway_record, address(23), run=record_run(bad)).code == "gateway_unreadable"
+
+
 # --- quiet hours, the text shown, the import
 def test_hours_wrap_midnight():
     """Red when the end minute counts."""

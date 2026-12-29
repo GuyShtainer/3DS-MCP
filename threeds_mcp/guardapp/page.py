@@ -23,7 +23,8 @@ HAND_OVER = frozenset({"full_on", "full_off", "renew", "tests"})  # ids the app'
 NOT_COUNTED = "NOT COUNTED. That button does nothing now."
 WILL_FINISH = "A copy, stream or recording that runs will finish."
 MAX_ENDED = 100  # ended chats kept in the file
-ASK_TEXT = 300  # characters of a question's own words that are shown
+ASK_TEXT = 1200  # characters of a question's own words that are shown
+ASK_LINE = 200  # and of one line of them
 _LEVELS = (pos.OFF, pos.ASK, pos.ON)
 _LEVEL_WORDS = {pos.OFF: "Off", pos.ASK: "Ask me", pos.ON: "On"}
 _ORDER = {level: rank for rank, level in enumerate(_LEVELS)}
@@ -108,8 +109,6 @@ def _and(words: Sequence[str]) -> str:
 
 def _level(positions: pos.Positions, key: str) -> str:
     """Where Guy's click stands; a key the file does not name counts as at most Ask me."""
-    if key == "update":
-        return pos.OFF
     click = positions.levels.get(key)
     return click if click is not None else min(pos.SWITCHES[key].start, pos.ASK, key=_ORDER.__getitem__)
 
@@ -303,11 +302,13 @@ def _ask_row(ask: Mapping[str, Any]) -> Row:
     who = f"The chat opened at {_clock(opened)}" if isinstance(opened, int | float) else "A chat"
     lines = [f"{who} asks, for {name_of(clean_text(str(ask.get('console', ''))))}:"]
     lines += [pos.SWITCHES[key].label for key in keys] or ["Something this app does not know"]
-    detail = clean_text(str(ask.get("text", "")))
+    detail = str(ask.get("text", ""))
     if detail:
-        lines.append(detail if len(detail) <= ASK_TEXT else detail[:ASK_TEXT] + "...")
+        lines += [clean_text(line, ASK_LINE) for line in detail[:ASK_TEXT].split("\n")]
+        if len(detail) > ASK_TEXT:
+            lines.append("... and more that does not fit here.")
     buttons = [_button(f"ask:{nonce}:yes", "Yes", yes=True)]
-    if keys and all(pos.SWITCHES[key].hour for key in keys):
+    if keys and not ask.get("once") and all(pos.SWITCHES[key].hour for key in keys):
         buttons.append(_button(f"ask:{nonce}:hour", "Yes for 1 hour", yes=True))
     buttons.append(_button(f"ask:{nonce}:no", "No"))
     return _row("ask", "\n".join(lines), buttons)
@@ -324,13 +325,15 @@ def _switch_rows(state: State, key: str) -> list[Row]:
     level = _level(state.positions, key)
     buttons = []
     for choice in _LEVELS:
-        buttons.append(_button(f"sw:{key}:{choice}", _LEVEL_WORDS[choice], off=key == "update" and choice != pos.OFF,
+        buttons.append(_button(f"sw:{key}:{choice}", _LEVEL_WORDS[choice], off=key == "update" and choice != pos.OFF and not state.full,
                                picked=not state.stopped and choice == level,
                                yes=state.stopped or _ORDER[choice] > _ORDER[level]))
     note, more = "", []
     if key == "press":
         note = "When On, a chat can also press Save in a game."
-    if state.full and state.policy is not None and level != pos.OFF and key != "update":
+    if key == "update":
+        note = "A chat cannot do this yet: the tool still refuses." if state.full else "Only with full control."
+    elif state.full and state.policy is not None and level != pos.OFF:
         top = _top(state, key)
         if key in _PROOF_NOTES and top != pos.ON:
             note = _PROOF_NOTES[key]
@@ -348,6 +351,11 @@ def _switch_rows(state: State, key: str) -> list[Row]:
 
 # ------------------------------------------------------------------------------------------------ the page
 def _full_row(state: State) -> Row:
+    if state.positions.state == pos.BROKEN:  # the big On is the one button that writes a new settings file
+        if state.full:  # already in the rules: nothing to install, only the settings to write
+            return _row("big", "Full control is ON", [_button("fresh", "Turn it on", yes=True), _button("full_off", "Turn it off")])
+        ident = "full_on" if state.offer_on else "fresh"
+        return _row("big", "Full control is OFF", [_button(ident, "Turn it on", yes=True)])
     if state.full:
         renew = [_button("renew", "Renew", yes=True)] if state.renew_due else []
         return _row("big", "Full control is ON", [*renew, _button("full_off", "Turn it off")])
@@ -359,8 +367,9 @@ def _full_row(state: State) -> Row:
 def _file_rows(state: State) -> list[Row]:
     rows = []
     if state.positions.state == pos.BROKEN:
-        rows.append(_row("alert", "The switches file is damaged, so chats are stopped. Click a switch to start again "
-                                  "from the usual settings."))
+        first = "turns full control on and writes" if state.offer_on and not state.full else "writes"
+        rows.append(_row("alert", "The settings file is damaged, so chats are stopped. End and No still work. "
+                                  f"Turn it on {first} new settings: the usual ones. What you chose before is lost."))
     elif state.positions.state == pos.MISSING:
         rows.append(_row("alert", "The switches are not set yet, so chats are stopped. Click a switch to set them.")
                     if state.full else _row("text", "These switches count from your first click."))
@@ -385,7 +394,15 @@ def rows(state: State) -> list[Row]:
             group = switch.group
             page.append(_row("head", group))
         page += _switch_rows(state, key)
+    if state.positions.state == pos.BROKEN:
+        for row in page:
+            row["buttons"] = [b if _works_damaged(b["id"]) else {**b, "off": True, "yes": False} for b in row["buttons"]]
     return page
+
+
+def _works_damaged(ident: str) -> bool:
+    """The buttons that work with a damaged file: the big On and Off, the tests, and the two that only take away."""
+    return ident in ("fresh", "full_on", "full_off", "tests") or ident.startswith("end:") or ident.endswith(":no")
 
 
 def headline(state: State) -> tuple[str, str, bool]:
@@ -413,8 +430,9 @@ def takes_over(shown: str, top: tuple[str, str, bool]) -> bool:
 
 # ------------------------------------------------------------------------------------------------ clicks
 def base_positions(positions: pos.Positions) -> pos.Positions:
-    """What a change starts from: the file, or the start values when it is missing or damaged."""
-    return positions if positions.state == pos.SET else pos.Positions()
+    """What a change starts from: the file, or the start values when it is missing or damaged. Ended chats and refusals
+    stay."""
+    return positions if positions.state == pos.SET else pos.Positions(ended=positions.ended, no=positions.no)
 
 
 def _answer(state: State, base: pos.Positions, nonce: str, word: str) -> Click:
@@ -437,6 +455,8 @@ def click(state: State, button: str) -> Click:
         return Click(False, NOT_COUNTED)
     base = base_positions(state.positions)
     word, _, rest = button.partition(":")
+    if word == "fresh":
+        return Click(True, "New settings are written.", base)
     if word == "sw":
         key, level = rest.split(":")
         new = replace(base, levels={**base.levels, key: level})

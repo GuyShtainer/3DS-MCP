@@ -343,7 +343,30 @@ async def test_b6_one_whole_copy_a_day_and_the_last_seven_kept(tmp_path, card):
     assert lk.lists == reads  # the same day: nothing is read again
     for later in range(16, 23):
         await open_app(tmp_path, lk, day=later)
-    assert sorted(p.name for p in day.parent.iterdir()) == [f"2027-01-{d}" for d in range(16, 23)]
+    assert sorted(p.name for p in day.parent.iterdir()) == [f"2027-01-{d}" for d in range(15, 23)]  # and the oldest
+
+
+def test_b6_no_empty_or_unchanged_copy_pushes_a_good_one_out(tmp_path):
+    """Red when seven later days that hold nothing, or the same again, delete the last good save."""
+    def made(day: int, data: bytes) -> str:
+        folder = tmp_path / f"2027-01-{day:02d}"
+        folder.mkdir()
+        if data:
+            (folder / "main.sav").write_bytes(data)
+        return folder.name
+
+    good = [made(1, b"first"), made(2, b"second"), made(3, b"third")]
+    for day in range(4, 14):
+        made(day, b"third")  # unchanged
+    for day in range(14, 24):
+        made(day, b"")  # gone from the card
+    daily_save._prune(tmp_path, tmp_path / "2027-01-23")  # noqa: SLF001
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert set(good) <= set(left) and left[-7:] == [f"2027-01-{d}" for d in range(17, 24)] and len(left) == 10, left
+    ahead = [made(day, b"d%d" % day) for day in range(24, 32)]  # dates the Mac's clock left ahead
+    daily_save._prune(tmp_path, tmp_path / good[1])  # noqa: SLF001 - today's copy, older by name
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert good[0] in left and good[1] in left and ahead[-1] in left, left
 
 
 @pytest.mark.parametrize("broken", ["sdmc:/3ds/app1/save", "sdmc:/3ds/app1/save/sub/b.bin"], ids=["no-folder", "a-file"])

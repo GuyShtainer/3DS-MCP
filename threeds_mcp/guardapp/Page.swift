@@ -265,7 +265,7 @@ final class PagePane: NSView {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .legacy
-        scroll.autohidesScrollers = true
+        scroll.autohidesScrollers = false
         scroll.documentView = list
         addSubview(scroll)
     }

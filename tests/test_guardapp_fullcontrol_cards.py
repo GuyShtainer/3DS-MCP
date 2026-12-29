@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import os
 import re
+import dataclasses
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from tests.test_guardapp_sign import LoaderFs, ROWS, good, real_osascript, rules, two_consoles  # noqa: F401 - fixtures
 from tests.test_unattended_oneway import bench
 from tests.test_unattended_policy import TODAY
-from threeds_mcp.guardapp import cards, flows, pages, proofs, sign
+from threeds_mcp.guardapp import cards, flows, fulltext, pages, proofs, sign
 from threeds_mcp.script import Step
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended.switch import Result
@@ -96,6 +98,12 @@ def test_full_on_is_offered_only_when_it_can_be_done(installed, rows, offered):
     assert made.offer_on is offered and "full_on" not in ids(made)  # it stands on the switches page
 
 
+def test_full_on_is_offered_again_after_an_off():
+    """Red when an Off, which leaves the rules refused, also takes the way back on away."""
+    made, _, _ = make(installed=(False, False), only_off=lambda: True)
+    assert made.offer_on
+
+
 @pytest.mark.parametrize(("days", "offered"), [(14, True), (0, True), (-3, True), (15, False)])
 def test_renew_stands_from_14_days_before_the_end(days, offered):
     """Red when Renew comes late, stays away after the end, or stands all the time."""
@@ -115,7 +123,7 @@ def test_turning_full_control_on_shows_what_is_given_up_then_installs_and_switch
     assert [button.id for button in card.buttons] == ["sign", "close"] and calls == []
     order = ["These rules are the widest limit", "Nobody looks before an app is installed", "Builds do not have to be committed", "waits for you",
              "This goes on when you are away", "a chat may write the save files of", "Consoles: n3dsxl (n1)",
-             "Runs until the end of 15 Apr", "Never sent:", "Test passed", "The whole file:", "full_control = true", "SHA-256:"]  # fmt: skip
+             "Runs until the end of 15 Apr", "Never sent while ", "Test passed", "The whole file:", "full_control = true", "SHA-256:"]  # fmt: skip
     places = [text.index(piece) for piece in order]
     assert places == sorted(places), places
     assert "Full control: yes" in text and "Runs until the end of 2027-04-15" in text and "Proof rows: 0" not in text  # not the draft's
@@ -139,6 +147,46 @@ def test_off_says_what_stays(good):
     made, _, _ = make(installed=(True, True))
     run(made, "full_off")
     assert made.sheet.body == flows.STAYS_ACCEPTED
+
+
+def test_m5_m6_off_stops_the_keeper_first_and_withdraws_the_click_that_waits(good):
+    """Red when Off asks for a password before the keeper is told to stop, or an On that waits keeps its ticket."""
+    made, calls, _ = make(installed=(True, True), checked=good)
+
+    def turning_off(run=None):
+        calls.append(("off", run.ticket is not None and run.ticket.exists()))
+        return sign.Outcome(True, "off", "Off.")
+
+    made.parts = dataclasses.replace(made.parts, off=turning_off)
+    made.window.arm()
+    run(made, "full_off")
+    assert calls == [("switch", False), ("off", False)]
+
+
+def test_m8_a_stop_keeps_an_off_that_was_clicked_just_before():
+    """Red when a Stop in the same pass of the loop drops the Off."""
+    made, calls, _ = make(installed=(True, True))
+    assert made.act("full_off")[0]
+    made.stopped()
+    run_pending(made)
+    assert ("switch", False) in calls
+
+
+def run_pending(made) -> None:
+    made.tick()
+    assert until(lambda: (made.tick(), not made._busy)[1])  # noqa: SLF001 - the worker's end has no other sign
+
+
+def test_m18_m19_m23_the_card_says_only_what_is_true_of_copies_saves_and_who_goes_on():
+    """Red when a copy is promised that may not exist, an app with no known save folder is passed over, or the button does
+    not say that the chats go on."""
+    titles = {"known": SimpleNamespace(save_folder="/x", chats_may_save=False),
+              "unknown": SimpleNamespace(save_folder="", chats_may_save=False)}  # fmt: skip
+    policy = SimpleNamespace(titles=titles, latch=SimpleNamespace(reboot_open_app=False))
+    text = "\n".join([*fulltext._given_up(policy), *fulltext._saves(policy)])  # noqa: SLF001 - two parts of the card
+    assert "from today" not in text and "from each day" not in text and fulltext.COPIES in text
+    assert "does not know where unknown keeps its save" in text and "cannot change the save files" not in text
+    assert flows.GIVE_BACK.label == flows.GO_ON.label == "Let the chats go on"
 
 
 def test_the_tests_card_arms_ticks_from_a_worker_and_follows():

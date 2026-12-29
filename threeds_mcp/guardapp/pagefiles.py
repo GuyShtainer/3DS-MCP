@@ -105,7 +105,15 @@ class PageFiles:
         """Carry out a click on the page; the files are read anew for it."""
         state = self._state(app_holds)
         done = page.click(state, button)
-        if done.ok and done.positions is not None:
+        if done.ok and done.positions is not None and state.positions.state != pos.SET and button.partition(":")[0] != "fresh" \
+                and (done.ended or done.drop):  # End and No: they only take away, and write no settings
+            try:
+                pos.say(done.positions.ended, done.positions.no)
+                if done.drop:
+                    self._drop(done.drop)
+            except (OSError, ValueError):
+                return page.Click(False, NOT_SAVED)
+        elif done.ok and done.positions is not None:
             new = done.positions
             if state.positions.state != pos.SET:
                 new = replace(new, saves=self._save_folders())  # a new file takes them from the rules, as "On" does

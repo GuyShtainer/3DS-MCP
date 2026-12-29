@@ -119,7 +119,7 @@ def test_a1_the_root_text_installs_the_checked_bytes_and_nothing_else(tmp_path, 
     again = sign.install(good, run=real_osascript(seen), fs=Fs(), today=TODAY)  # over an off file with its flag
     assert again.ok and target.read_bytes() == good.data
     assert seen[0][2] == seen[1][2]  # the script is constant; only the two arguments differ
-    assert [len(argv) for argv in seen] == [5, 5] and "projects" not in seen[0][2]
+    assert [len(argv) for argv in seen] == [6, 6] and "projects" not in seen[0][2]
 
 
 @needs_mac
@@ -131,7 +131,7 @@ def test_a1_a_wrong_hash_changes_nothing(rules, good):
     run = real_osascript(seen)
 
     def one_digit_off(argv):
-        return run([*argv[:4], ("0" if argv[4][0] != "0" else "1") + argv[4][1:]])
+        return run([*argv[:4], ("0" if argv[4][0] != "0" else "1") + argv[4][1:], argv[5]])
 
     done = sign.install(good, run=one_digit_off, fs=Fs(), today=TODAY)
     assert (done.ok, done.code, done.text) == (False, "root_failed", sign.ROOT_FAILED)
@@ -221,6 +221,51 @@ def test_a3_closing_ends_the_child_and_starts_no_other():
     assert window(["/bin/echo", "never"])[1] == ""
 
 
+def test_m6_end_ends_the_child_and_a_later_window_still_opens():
+    """Red when Off cannot end a running password window, or cannot open its own after it."""
+    window = sign.PasswordWindow()
+    import threading
+
+    window.arm()
+    ticket = window.ticket
+    worker = threading.Thread(target=window, args=(["/bin/sleep", "60"],))
+    worker.start()
+    for _ in range(500):
+        if window.open:
+            break
+        worker.join(0.01)
+    window.end()
+    worker.join(10)
+    assert not worker.is_alive() and not ticket.exists()
+    assert window(["/bin/echo", "yes"])[1] == "yes\n"
+
+
+@needs_mac
+def test_m6_a_password_typed_after_off_installs_nothing(rules, good):
+    """Red when the root step of a withdrawn click still installs, or an Off during it leaves the new off file empty."""
+    window = sign.PasswordWindow()
+    window.arm()
+    real = real_osascript([])
+
+    def late(argv):
+        window.end()
+        return real(argv)
+
+    late.ticket = window.ticket
+    done = sign.install(good, run=late, fs=Fs(), today=TODAY)
+    assert not done.ok and not (rules / "unattended.toml").exists()
+
+    window.arm()
+
+    def during(argv):
+        script = argv[2].replace("new=$(", "/bin/rm $3; new=$(")  # Off lands after the check of the ticket
+        return real([*argv[:2], script, *argv[3:]])
+
+    during.ticket = window.ticket
+    sign.install(good, run=during, fs=Fs(), today=TODAY)
+    assert pol.OFF_PATH.read_bytes() == b"off\n"
+
+
 # ---------------------------------------------------------------------------------------------------------- the off file
 @needs_mac
 def test_off_adds_a_line_with_no_password_and_nothing_empties_it(rules, good):
@@ -288,7 +333,7 @@ def test_full_writes_the_lines_of_full_control_and_keeps_every_other_field(good,
     before, after = tomllib.loads(good.data.decode()), tomllib.loads(out.data.decode())
     assert after.pop("full_control") is True and after.pop("expires") == TODAY + timedelta(days=90)
     assert after.pop("latch") == {"mode": "recover", "max_recoveries_per_day": 6, "reboot_open_app": False}
-    assert after.pop("proofs") == {"consoles": ["n1", "n2"], "rows": ROWS}
+    assert after.pop("proofs") == {"consoles": ["n1", "n2", "o1"], "rows": ROWS}
     kept = ("expires", "latch", "proofs", "tools", "titles")  # tools and titles are widened: the test below
     assert after.pop("tools").keys() == before["tools"].keys() and after.pop("titles").keys() == before["titles"].keys()
     assert after == {key: value for key, value in before.items() if key not in kept}

@@ -27,6 +27,7 @@ from threeds_mcp.unattended import switch as switch_module
 from threeds_mcp.unattended.caller import Caller
 
 WAIT_KEEPER_S = 30.0
+TELL_FIRST_S = 1.5  # Off waits this long for the keeper to be told, before it goes on
 LOOK_AGAIN_S = 2.0  # how long what the files say (wanted, installed) is kept
 TEST_TICK_S = 0.5  # how often a running test reads the keeper
 FULL_DAYS = pol.MAX_TERM_DAYS
@@ -40,8 +41,8 @@ CLOSE = Button("close", "Close", place="second")
 SWITCH_ON = Button("switch_on", "Switch unattended mode on", True)
 TRY_AGAIN = Button("try_again", "Try again", True)
 SWITCH_OFF = Button("switch_off", "Switch it off")
-GIVE_BACK = Button("give_back", "Give back", True)
-GO_ON = Button("go_on", "Go on", True)
+GIVE_BACK = Button("give_back", "Let the chats go on", True)
+GO_ON = Button("go_on", "Let the chats go on", True)
 MORE = Button("more", "More", place="second")
 FULL_OFF = Button("full_off", "Turn full control off", place="alone")
 FULL_ON = Button("full_on", "Turn full control on", place="second")
@@ -73,6 +74,15 @@ def _installed_rules() -> tuple[bool, bool]:
     except OSError:
         full = False
     return loads, full
+
+
+def _only_off() -> bool:
+    """The installed rules are refused for one reason: full control was switched off."""
+    try:
+        pol.load_installed(today=date.today())
+    except pol.PolicyError as error:
+        return error.code == "full_control_off"
+    return False
 
 
 def _raw_rules() -> dict[str, Any]:
@@ -118,6 +128,7 @@ class FlowParts:
     off: Callable[..., sign.Outcome] = field(default_factory=lambda: sign.off)
     doctor: Callable[[], list[str]] = field(default_factory=lambda: _doctor_lines)
     installed: Callable[[], tuple[bool, bool]] = field(default_factory=lambda: _installed_rules)
+    only_off: Callable[[], bool] = _only_off
     draft: Callable[[], Path] = field(default_factory=lambda: draft_path)
     window: Callable[[], sign.PasswordWindow] = field(default_factory=lambda: sign.PasswordWindow)
     days_left: Callable[[], int | None] = field(default_factory=lambda: _days_left)
@@ -191,10 +202,12 @@ class Flows:
         if self._seen is None or now - self._seen[0] >= LOOK_AGAIN_S:
             self._seen = (now, self._wanted(), self.parts.installed())
             loads, full = self._seen[2]
-            rows = self.parts.rows() if loads and not full else {}
+            # After an Off the rules do not load, but On signs the whole file again: it may be offered then too.
+            can = not full and (loads or self.parts.only_off())
+            rows = self.parts.rows() if can else {}
             left = self._left = self.parts.days_left() if full else None
             self._policy = self.parts.policy() if full else None
-            self._offer = (FULL_ON,) if loads and not full and all(row in rows for row in NEEDED_ROWS) else ()
+            self._offer = (FULL_ON,) if can and all(row in rows for row in NEEDED_ROWS) else ()
             self._due = (RENEW,) if left is not None and left <= RENEW_DAYS else ()
         return self._seen[1], self._seen[2]
 
@@ -204,7 +217,7 @@ class Flows:
     # -- what the switches page shows --------------------------------------------------
     @property
     def offer_on(self) -> bool:
-        """"Turn it on" may be offered: the rules load, the three tests passed, full control is not on."""
+        """"Turn it on" may be offered: the rules load or were only switched off, the tests passed, full control is not on."""
         self._files()
         return bool(self._offer)
 
@@ -312,7 +325,8 @@ class Flows:
         self.cancel_tests()
         self._generation += 1
         self._busy, self._wait_until = "", None
-        self._pending = [self._take_after_stop]
+        # an Off that was clicked and not yet started stays, behind the Stop
+        self._pending = [self._take_after_stop, *(s for s in self._pending if s in (self._full_off, self._switch_off))]
 
     # -- the acts ----------------------------------------------------------------------
     def _pin(self, title: str, *, body: str = "", lines: tuple[str, ...] = (), buttons: tuple[Button, ...] = (),
@@ -455,6 +469,7 @@ class Flows:
         if checked is None or not checked.ok:
             return
         self._pin("The password window is open.", body=f"{sign.PASSWORD_HINT} Look for its window.")
+        self.window.arm()
 
         def job() -> Callable[[], None]:
             outcome = self.parts.install(checked, run=self.window)
@@ -533,25 +548,40 @@ class Flows:
     def _full_off(self) -> None:
         """Never waits for the worker: what an older one says no longer counts."""
         self.cancel_tests()
+        self.window.end()  # a running On or Renew password window: it installs nothing from here on
         self._generation += 1
         self._busy, self._wait_until, self._checked = "", None, None
         self._pin("Turning full control off.")
 
         def job() -> Callable[[], None]:
+            # The keeper is told to stop first, before any password window. A switch that does not return never holds Off.
+            failed: list[str] = []
+            telling = threading.Thread(target=self._tell_keeper_off, args=(failed,), name="guardapp-off-keeper", daemon=True)
+            telling.start()
+            telling.join(TELL_FIRST_S)
             outcome = self.parts.off(run=self.window)
-            result = self.parts.switch(False)
+            telling.join()
 
             def show() -> None:
                 self._seen = None
                 if not self._claimed():
                     self._claim(True)
-                lines = () if result.code == 0 else tuple(result.lines)
                 body = STAYS_ACCEPTED if outcome.ok else "Full control is STILL in the rules."
-                self._pin(outcome.text, body=body, lines=lines, buttons=(CLOSE,), tone="calm" if outcome.ok else "warn")
+                self._pin(outcome.text, body=body, lines=tuple(failed), buttons=(CLOSE,), tone="calm" if outcome.ok else "warn")
 
             return show
 
         self._work("off", job)
+
+    def _tell_keeper_off(self, failed: list[str]) -> None:
+        """Switch unattended mode off; what went wrong goes into ``failed``."""
+        try:
+            result = self.parts.switch(False)
+        except Exception as exc:  # Off goes on whatever the switch did
+            failed.append(f"Unattended mode was NOT switched off ({type(exc).__name__}).")
+            return
+        if result.code != 0:
+            failed.extend(result.lines)
 
     def _take_after_stop(self) -> None:
         if self._claimed() or self._claim(True):

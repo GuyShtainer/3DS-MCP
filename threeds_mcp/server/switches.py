@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import os
+import stat
 import time
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -23,9 +24,11 @@ from threeds_mcp.unattended.policy import Policy
 from threeds_mcp.unattended.toolswitch import Refusal, landing_path
 
 # The tools that send a file of this Mac, and the argument that names it: the file's content is part of "the same call".
-_SENT_FILE: Mapping[str, str] = {"n3ds_title_install": "path", "n3ds_put": "local", "n3ds_3dsx_run": "local_file"}
+_SENT_FILE: Mapping[str, str] = {"n3ds_title_install": "path", "n3ds_put": "local", "n3ds_3dsx_run": "local_file",
+                                  "n3ds_plugin_run": "local_3gx"}
 _OWN_CARD = frozenset({"n3ds_manifest_accept"})  # in app mode it shows a card of its own: the switch does not ask twice
-MAX_LISTED = 20000  # files of a folder that are named in "the same call"
+MAX_LISTED = 20000  # files of a folder that "the same call" can hold; more cannot be asked about
+UNHELD = "What this call would send cannot be read, or is more than can be checked, so no yes could hold it. Nothing is asked."
 NOT_SET = "The guard app's switches are not set yet."
 AGAIN = "Guy sees a card for this now. Make the same call again after the yes."
 
@@ -173,37 +176,53 @@ def _off(state: CallSwitches, positions: pos.Positions, keys: Iterable[str]) -> 
 
 # ------------------------------------------------------------------------------------------------ Ask me
 def _digest(path: str) -> str:
-    try:
-        with open(path, "rb") as handle:
-            return hashlib.file_digest(handle, "sha256").hexdigest()
-    except OSError:
-        return "unreadable"
+    """The SHA-256 of the file a tool would read for ``path``. Raises ``OSError`` when it is no readable file."""
+    path = os.path.expanduser(path)
+    if not stat.S_ISREG(os.stat(path).st_mode):  # also: a pipe would block
+        raise OSError("not a file")
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _cannot(error: OSError) -> None:
+    raise error
 
 
 def _sent(tool: str, args: Mapping[str, Any]) -> object:
-    """What a sent file adds to the name of "the same call". Blocking."""
+    """What the files sent add to the name of "the same call". Raises ``OSError`` when it cannot be held. Blocking."""
     if (name := _SENT_FILE.get(tool)) is not None:
-        return _digest(str(args.get(name, "")))
+        return _digest(str(args[name])) if args.get(name) else None
+    if tool == "n3ds_mod_run" and isinstance(files := args.get("files"), Mapping):
+        return sorted((str(rel), _digest(str(source))) for rel, source in files.items())
     if tool != "n3ds_tree_put":
         return None
-    listed: list[tuple[str, int, int]] = []
-    root = str(args.get("local", ""))
-    for folder, _, files in os.walk(root):
+    root = os.path.expanduser(str(args.get("local", "")))
+    if not os.path.isdir(root):
+        return _digest(root)
+    listed: list[tuple[str, int, int, int]] = []
+    for folder, _, files in os.walk(root, onerror=_cannot):
         for name in files:
             full = os.path.join(folder, name)
-            try:
-                info = os.lstat(full)
-            except OSError:
-                continue
-            listed.append((os.path.relpath(full, root), info.st_size, info.st_mtime_ns))
+            info = os.lstat(full)  # the change time too: no program can set it back
+            listed.append((os.path.relpath(full, root), info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         if len(listed) > MAX_LISTED:
-            break
+            raise OSError("too many files")
     return sorted(listed)
 
 
 def name_call(state: CallSwitches) -> None:
     """Set ``state.call``, the name of "the same call". Blocking (it reads a sent file)."""
-    state.call = pos.call_id(seats.chat_id(), state.console_id, state.tool, state.args, _sent(state.tool, state.args))
+    try:
+        sent = _sent(state.tool, state.args)
+    except (OSError, ValueError):
+        state.call = ""  # ``require`` refuses: a yes would hold nothing
+        return
+    state.call = pos.call_id(seats.chat_id(), state.console_id, state.tool, state.args, sent)
+
+
+def _once(state: CallSwitches) -> bool:
+    """True for a call that changes a save through the kit app: each one is asked for itself, no grant of an hour covers it."""
+    return state.tool == "n3ds_kit_save" and "saves" in state.keys
 
 
 def waits(state: CallSwitches, keys: Iterable[str], positions: pos.Positions | None = None) -> tuple[str, ...]:
@@ -214,7 +233,7 @@ def waits(state: CallSwitches, keys: Iterable[str], positions: pos.Positions | N
     now = time.time()
     return tuple(
         key for key in keys
-        if key not in state.covered and not pos.granted(positions, seats.chat_id(), key, state.console_id, now)
+        if key not in state.covered and (_once(state) or not pos.granted(positions, seats.chat_id(), key, state.console_id, now))
         and pos.level(positions, state.policy, state.console_id, key, state.unattended) == pos.ASK)
 
 
@@ -231,9 +250,12 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
         return refusal
     need = waits(state, keys, positions)
     if not need:
+        state.covered.update(keys)  # let in by On or by a grant: a change in the middle asks nothing of this call
         return None
     if not state.call:
         name_call(state)
+    if not state.call:
+        return Refusal(Reason.BAD_ARGUMENT, UNHELD)
     call = pos.call_id(state.call, state.console_id, state.tool, {"extra": sorted(need)}) if extra else state.call
     nonce = pos.take_yes(call)
     if nonce is not None:
@@ -241,7 +263,8 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
         state.covered.update(state.keys if not extra else need)
         return None
     try:
-        said = pos.file_ask(seats.chat_id(), seats.opened(), state.console_id, state.tool, need, call, askwords.says(state.tool, state.args))
+        said = pos.file_ask(seats.chat_id(), seats.opened(), state.console_id, state.tool, need, call, askwords.says(state.tool, state.args),
+                            once=_once(state))
     except (OSError, ValueError) as exc:
         return Refusal(Reason.STATE_DIR_UNUSABLE, f"the question could not be written ({type(exc).__name__})")
     words = {"asked": AGAIN, "answered_no": "Guy said no to this. Do not ask again; go on with other work.",
@@ -253,7 +276,7 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
 def require_in_call(state: CallSwitches, key: str) -> Refusal | None:
     """``require`` for what a running call comes to: Off refuses; a call that got a yes is not asked again."""
     positions = pos.load()
-    if positions.state == pos.SET and state.covered:
+    if positions.state == pos.SET and key in state.covered:
         return _off(state, positions, (key,))
     return require(state, (key,), extra=True)
 

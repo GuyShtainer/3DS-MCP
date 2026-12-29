@@ -1,7 +1,7 @@
 """Full control's daily copy of a save folder (GUI-SITTING-PLAN 1.5), taken before a chat's first open of the app that day.
 
 With nobody at the console a chat may break a save. So the first open in a day of a listed app with a named save folder
-copies that folder to ``rosalina-mcp/out/save-copies/<console>/<app>/<day>/`` (git-ignored, the last ``KEEP_DAYS`` days),
+copies that folder to ``rosalina-mcp/out/save-copies/<console>/<app>/<day>/`` (git-ignored; ``_prune`` says which days stay),
 and the app is then neither opened nor pressed into. It asks nothing and is no tool. The link's launch route and the look
 before a press call it (``LinkHooks.keep_copy``).
 """
@@ -136,10 +136,32 @@ async def _copy_folder(session: GateSession, one: LinkCall, folder: str, day_fol
             shutil.rmtree(part, ignore_errors=True)
 
 
-def _prune(app_folder: Path) -> None:
+def _content(day: Path) -> tuple[tuple[str, str], ...]:
+    """The files of one day's copy and their hashes; () for a copy that holds no byte of save."""
+    files = [p for p in day.rglob("*") if p.is_file()]
+    if not any(p.stat().st_size for p in files):
+        return ()
+    return tuple(sorted((p.relative_to(day).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()) for p in files))
+
+
+def _prune(app_folder: Path, today: Path) -> None:
+    """Kept: the oldest copy that holds a save, the last ``KEEP_DAYS`` that hold one and differ from the one before, the
+    last ``KEEP_DAYS`` days and ``today``. So an empty or unchanged copy never pushes a good one out."""
     days = sorted(p for p in app_folder.iterdir() if p.is_dir() and _DAY.fullmatch(p.name))
-    for old in days[:-KEEP_DAYS]:
-        shutil.rmtree(old, ignore_errors=True)  # a copy that stays costs space only
+    good: list[Path] = []
+    last: tuple[tuple[str, str], ...] = ()
+    try:
+        for day in days:
+            found = _content(day)
+            if found and found != last:
+                good.append(day)
+                last = found
+    except OSError:
+        return  # what cannot be read is not judged, so nothing goes
+    kept = {*days[-KEEP_DAYS:], *good[-KEEP_DAYS:], *good[:1], today}
+    for old in days:
+        if old not in kept:
+            shutil.rmtree(old, ignore_errors=True)  # a copy that stays costs space only
     for marker in sorted(app_folder.glob("*" + NONE_SUFFIX))[:-KEEP_DAYS]:
         marker.unlink(missing_ok=True)
 
@@ -170,7 +192,7 @@ async def copy_before_open(session: GateSession, title_id_hex: str, one: LinkCal
         day_folder = app_folder / today().isoformat()
         if not day_folder.is_dir() and not day_folder.with_name(day_folder.name + NONE_SUFFIX).exists():
             await _copy_folder(session, one, title.save_folder.rstrip("/"), day_folder)
-            _prune(app_folder)
+            _prune(app_folder, day_folder)
 
 
 __all__ = ["KEEP_DAYS", "OUT_ROOT", "copy_before_open"]

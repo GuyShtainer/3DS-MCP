@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-SHOWN = 90  # characters of one argument; the page cuts the whole line at 300
+SHOWN = 90  # characters of one value
+HEAD = 34  # of which its first ones
 
 WANTS: Mapping[str, str] = {
     "press": "press buttons", "sequence": "press a series of buttons", "touch": "touch the bottom screen",
@@ -57,32 +58,52 @@ WANTS: Mapping[str, str] = {
 _NAMED = (
     ("local", "From this Mac"), ("local_file", "From this Mac"), ("local_3gx", "From this Mac"), ("files", "Files"),
     ("path", "On the card"), ("source", "From"), ("target", "What"), ("app", "App"), ("title_id", "App number"),
-    ("file", "File"), ("name", "Name"), ("folder", "Folder"), ("folders", "Folders"), ("profile", "Starting point"),
-    ("buttons", "Buttons"), ("seconds", "Seconds"), ("minutes", "Minutes"),
+    ("title", "App number"), ("copy", "Copy number"), ("file", "File"), ("name", "Name"), ("folder", "Folder"),
+    ("folders", "Folders"), ("profile", "Starting point"), ("buttons", "Buttons"), ("args", "Started with"),
+    ("region", "Region"), ("language", "Language"), ("seconds", "Seconds"), ("minutes", "Minutes"),
 )
+# The same argument means another thing in these tools.
+_LABELS = {("title_install", "path"): "From this Mac", ("rename", "target"): "To"}
 _FLAGS = (("force", "Even while a game is open"), ("recursive", "With everything in it"), ("also_ticket", "Its ticket too"),
-          ("all", "All of them"))
+          ("all", "All of them"), ("replace", "Over what is there now"), ("apps_closed", "It says the apps are closed"),
+          ("clear", "Take the region and language setting away"))
+_SAVE_OPS = {
+    "out": "make a copy of a game's save", "in": "put an older copy of a game's save back (the save now is replaced)",
+    "wipe": "wipe a game's save", "ext_out": "make a copy of a game's extra data",
+    "ext_in": "put an older copy of a game's extra data back (the data now is replaced)",
+}
+_QUOTES = str.maketrans("", "", '"“”„‟«»＂❝❞〝〞')
 
 
-def _short(value: object) -> str:
+def _value(value: object) -> str:
+    """A value a chat or a file name gave: on one line, in quotes it cannot close; a long one keeps start and end."""
     if isinstance(value, list | tuple):
-        value = ", ".join(str(item) for item in value)
-    text = " ".join(str(value).split())
-    return text if len(text) <= SHOWN else "..." + text[-SHOWN:]  # the end of a path says more than its start
+        return ", ".join(_value(item) for item in value[:8]) + (f" and {len(value) - 8} more" if len(value) > 8 else "")
+    text = "".join(c if c.isprintable() else " " for c in str(value))
+    text = " ".join(text.translate(_QUOTES).split())
+    if len(text) > SHOWN:
+        text = f"{text[:HEAD]} … {text[HEAD + 3 - SHOWN:]}"
+    return f"“{text}”"
+
+
+def _wants(short: str, args: Mapping[str, Any]) -> str:
+    if short == "kit_save":
+        return _SAVE_OPS.get(str(args.get("op")), "do something to a game's save")
+    if short == "kit_status" and args.get("undo_all"):
+        return "close running apps and undo what the test helpers changed"
+    return WANTS.get(short) or "do something this app has no words for"
 
 
 def says(tool: str, args: Mapping[str, Any]) -> str:
-    """``It wants to copy a file from this Mac to the card. From this Mac: ... On the card: ...``"""
+    """``It wants to copy a file from this Mac to the card.`` and one line for each thing the call names."""
     short = tool.removeprefix("n3ds_")
-    parts = [f"It wants to {WANTS.get(short) or 'do something this app has no words for'}."]
+    lines = [f"It wants to {_wants(short, args)}."]
     for name, label in _NAMED:
         value = args.get(name)
-        if name == "target" and short == "rename":
-            label = "To"
         if value not in (None, "", [], ()):
-            parts.append(f"{label}: {_short(value)}.")
-    parts += [f"{label}." for name, label in _FLAGS if args.get(name) is True]
-    return " ".join(parts)
+            lines.append(f"{_LABELS.get((short, name), label)}: {_value(value)}")
+    lines += [f"{label}." for name, label in _FLAGS if args.get(name) is True]
+    return "\n".join(lines)
 
 
 __all__ = ["WANTS", "says"]
