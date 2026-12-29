@@ -65,7 +65,13 @@ def test_g2_pack_with_the_auto_debug_set_is_accepted_and_named_debug_auto_pack(e
     assert plain.returncode == 0 and "NAME=debug-auto " in plain.stdout, plain.stderr
 
 
-@pytest.mark.parametrize("other", [["--debug=old"], ["--debug=full"], ["--debug=auto", "--stock"]])
+# MODULE-NEXT C1 (T6): the second set the option accepts is "launch-auto"; `launch` alone is refused
+def test_t6_pack_with_the_launch_auto_set_is_accepted_and_named_debug_launch_auto_pack(env, tmp_path):
+    done = names(env, make_tree(tmp_path / "t"), "--pack", "--debug=launch-auto")
+    assert done.returncode == 0 and "NAME=debug-launch-auto-pack SET=launch-auto PACK=1" in done.stdout, done.stderr
+
+
+@pytest.mark.parametrize("other", [["--debug=launch"], ["--debug=old"], ["--debug=full"], ["--debug=auto", "--stock"]])
 def test_g2_pack_with_any_other_debug_set_is_still_refused(env, tmp_path, other):
     done = names(env, make_tree(tmp_path / "t"), "--pack", *other)
     assert done.returncode != 0 and "--pack is for a plain release build only" in done.stderr, done.stderr

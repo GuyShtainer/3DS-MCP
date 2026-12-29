@@ -14,8 +14,8 @@
 #        MCP_DEFINES=-DMCP_DEBUG plus one -D per switch of the set; read by patch P1)
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
 #        --measure-launch (size only: release + MCP_LAUNCH, named release-launch, never the install pair)
-#        --pack (release or --debug=auto only, size only: the linked file's .code is repacked by the repack tool before the size
-#               check; named release-pack, or debug-auto-pack, never the install pair; OFF in every normal build until a console has booted it;
+#        --pack (release, --debug=auto or --debug=launch-auto only, size only: the linked file's .code is repacked by the repack tool before the size
+#               check; named release-pack, or debug-<set>-pack, never the install pair; OFF in every normal build until a console has booted it;
 #               like --measure-launch it deletes an existing out/rosalina.cxi and MANIFEST.json and makes no new install pair)
 #        --measure-nocheats (size only: release + MCP_NO_CHEATS, named release-nocheats, never the install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
@@ -55,13 +55,15 @@ SET_launch="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH"                      # L
 SET_launch_close="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH MCP_APP_CLOSE"                                 # CLOSE-SWITCH: the launch set + the old close, for a sitting that tries it (never a release, in no default set)
 SET_auto="$SET_release MCP_AUTO_UPDATE MCP_NO_CHEATS"                  # AU3a: the auto-update sitting's debug set = release + both switches (never a release, never in RELEASE_OK)
 SET_old="$SET_release MCP_OLD3DS_OK"                                   # the Old consoles set (MULTI-CONSOLE 5.1): never a release, never in RELEASE_OK
+# MODULE-NEXT-PLAN 1, 7: the New consoles' set = `launch` less MCP_RADIO, plus auto-update and the cheat cut; packed only fits (never a release)
+SET_launch_auto="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH MCP_AUTO_UPDATE MCP_NO_CHEATS"
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"             # the only switches a release build may hold
 # MCP_LAUNCH is in no release: RELEASE_OK stays as it is until Guy picks G1 (LAUNCH-FIX-PLAN 10). `--measure-launch` builds release + MCP_LAUNCH
 # only to record its size (out/*-release-launch.*; never copied to the install pair). `--measure-nocheats` does the same for
 # release + MCP_NO_CHEATS (CHEAT-OUT: patch P15 leaves Luma's cheat menu out). MCP_NO_CHEATS is in no release either, and a release
 # holds it exactly when it holds MCP_AUTO_UPDATE (NEEDS both ways, check_release_members).
 TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_PROBE_SETSENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_OLD3DS_OK"
-KNOWN_SETS="h1c h1b h1b-sense h1b-setsense h1c-nonet h1c-net full old launch launch-close auto"
+KNOWN_SETS="h1c h1b h1b-sense h1b-setsense h1c-nonet h1c-net full old launch launch-close auto launch-auto"
 SETS="h1c h1b full old"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
 NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_PROBE_SETSENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST MCP_AUTO_UPDATE:MCP_NO_CHEATS MCP_APP_CLOSE:MCP_LAUNCH"
 
@@ -116,8 +118,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 MODE=patched; [ "$STOCK" = 1 ] && MODE=stock
-# AU3a: --pack also goes with --debug=auto (the sitting build does not fit without it), never with another debug set
-[ "$PACK" = 0 ] || { [ "$STOCK" = 0 ] && [ "$MEASURE" = 0 ] && [ "$DRILL" = 0 ] && { [ "$DEBUG" = 0 ] || [ "$SETNAME" = auto ]; } || die "--pack is for a plain release build only (or --debug=auto)"; }
+# AU3a: --pack also goes with --debug=auto and launch-auto (they do not fit without it), never with another debug set
+[ "$PACK" = 0 ] || { [ "$STOCK" = 0 ] && [ "$MEASURE" = 0 ] && [ "$DRILL" = 0 ] && { [ "$DEBUG" = 0 ] || [ "$SETNAME" = auto ] || [ "$SETNAME" = launch-auto ]; } || die "--pack is for a plain release build only (or --debug=auto or launch-auto)"; }
 [ "$DEBUG" = 0 ] || check_set "$SETNAME"
 # SET = what the stamp and the manifest call this build; MEMBERS = the -D switches it compiles with (patched builds only)
 MEMBERS=""
