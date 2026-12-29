@@ -23,6 +23,10 @@ def saved():
     return console_state_dir("n1") / STORE_FOLDER / "wireless.png"
 
 
+def waiting():
+    return console_state_dir("n1") / pages.PENDING_FOLDER / "wireless.png"
+
+
 def silent(console_id: str):
     raise LinkError("silent")
 
@@ -33,16 +37,22 @@ def busy(console_id: str):
     raise error
 
 
-def test_good_then_again_then_replaced() -> None:
+def test_a_picture_is_used_only_after_its_yes() -> None:
     first = pages.save("n1", connect=FakeLink(picture(10)), wall=lambda: 5.0)
-    assert (first.ok, first.code, first.picture, first.at) == (True, "saved", saved(), 5.0)
+    assert (first.ok, first.code, first.picture, first.at) == (True, "saved", waiting(), 5.0)
+    assert not saved().exists()
+    assert pages.keep("n1") and not waiting().exists() and not pages.keep("n1")
     kept = saved().read_bytes()
     second = pages.save("n1", connect=FakeLink(picture(90)))
     assert (second.code, second.picture) == ("exists", saved()) and saved().read_bytes() == kept
-    assert pages.save("n1", replace=True, connect=FakeLink(picture(90))).ok and saved().read_bytes() != kept
-    card = pages.view("n1", first)
+    again = pages.save("n1", replace=True, connect=FakeLink(picture(90)))
+    assert again.picture == waiting() and saved().read_bytes() == kept  # the old one stays in use
+    assert pages.drop("n1", True) and not waiting().exists() and saved().read_bytes() == kept
+    card = pages.view("n1", second)
     assert card["picture"] == str(saved()) and "n3dsxl" in card["title"]
-    assert [(b.id, b.yes) for b in card["buttons"]] == [("page_ok", False), ("save_again", True)]
+    assert [(b.id, b.label, b.yes) for b in card["buttons"]] == [
+        ("page_ok", "Yes, it is", True), ("save_again", "Save again", True), ("page_no", "No, delete it", True)]  # fmt: skip
+    assert pages.drop("n1", False) and not saved().exists() and not pages.drop("n1", False)
 
 
 @pytest.mark.parametrize(
@@ -70,7 +80,9 @@ def test_a_held_console_is_busy_and_not_asked() -> None:
 
 def test_the_hold_is_let_go_and_the_texts_differ() -> None:
     texts = {pages.save("n1", connect=c).text for c in (silent, busy, FakeLink(picture(10), torn=True),
-                                                        FakeLink(picture(10)), FakeLink(picture(10)))}  # fmt: skip
+                                                        FakeLink(picture(10)))}  # fmt: skip
+    assert pages.keep("n1")
+    texts.add(pages.save("n1", connect=FakeLink(picture(10))).text)
     assert len(texts) == 5
     assert MachineLock(console_state_dir("n1")).acquire() is None
 

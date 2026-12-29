@@ -21,7 +21,7 @@ private let maxLineBytes = 1 << 20
 private let yesIDs: Set<String> = ["allow_120", "allow_30", "give_120", "let_ask", "yes", "again", "unlock",
                                    "take_over", "restart", "sign", "switch_on", "try_again", "give_back",
                                    "go_on", "renew", "test_front", "test_kill", "test_wifi",
-                                   "test_restart", "proof_yes", "save_again", "page_n1", "page_n2", "page_o1"]  // wait for blue whatever the line says
+                                   "test_restart", "proof_yes", "save_again", "page_ok", "page_no", "page_n1", "page_n2", "page_o1"]  // wait for blue whatever the line says
 private let width: CGFloat = 640
 
 // MARK: the lines of the host

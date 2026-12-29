@@ -217,7 +217,7 @@ def test_stop_off_and_quit_cancel_a_running_test(how):
 
 def test_a_wireless_page_is_saved_shown_and_saved_again():
     """Red when the card shows no picture, or Save again does not replace."""
-    made, calls, _ = make()
+    made, calls, _ = make(keep_page=lambda console: True)
     assert made.act("save_page")[0] and [b.id for b in made.sheet.buttons] == ["page_n1", "page_n2", "page_o1", "close"]
     run(made, "page_n1")
     assert made.sheet.picture == "/nowhere/wireless.png" and calls == [("page", "n1", False)]
@@ -229,7 +229,7 @@ def test_a_wireless_page_is_saved_shown_and_saved_again():
 def test_j3_every_acting_button_is_a_yes_button_on_both_sides():
     """J3. Red when a button that gives, signs, tests or restarts can be clicked at once."""
     plain = {"close", "more", "not_now", "no", "leave", "not_yet", "cancel", "proof_no", "check_rules", "switch_off", "tests",
-             "save_page", "full_on", "full_off", "page_ok"}  # fmt: skip
+             "save_page", "full_on", "full_off"}  # fmt: skip
     found = {b.id: b for module in (cards, flows) for b in vars(module).values() if isinstance(b, cards.Button)}
     tests = CardTests()
     for phase in ("idle", "asking"):
