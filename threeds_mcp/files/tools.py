@@ -860,7 +860,7 @@ def build_link_file_tools(
 
 def build_file_tools(
     console: Console, files: SdFiles, *, put_sources: Callable[[], Sequence[str]] = default_put_sources,
-    link_files: LinkFiles | None = None, ftp: FtpRunner | None = None,
+    link_files: LinkFiles | None = None, ftp: FtpRunner | None = None, records: Path | None = None,
 ) -> list[ToolSpec]:
     """Return the file tool specs, bound to ``console`` and the real ``files`` service. ``ftp`` is this console's FTP road
     (FTP-PLAN; ``n3ds_exists`` is its first user): None builds none, and ``route="ftp"`` is then REFUSED.
@@ -868,6 +868,7 @@ def build_file_tools(
     ``put_sources`` returns the host directories (besides the run folder) a put may read from; by default the
     ``put_sources`` list of ``console.toml``, read afresh on every call.
     """
+    own_id = current_console_id()  # the slot's id: the build runs inside ``using_console``
 
     def run_folder() -> Path | None:
         info = console.run.current()
@@ -1175,6 +1176,7 @@ def build_file_tools(
         on X (nothing is opened yet), the host file (twice 4 MiB, two passes), and only then the connection."""
         from threeds_mcp.files.ftpfence import change_fence, shown_path, shown_text  # noqa: PLC0415 - ftpfence imports this module
         from threeds_mcp.files.ftpput import FTP_PUT_CAP_BYTES, PutEnv, ftp_put  # noqa: PLC0415 - ftpput stays out of the module's import cycle
+        from threeds_mcp.files.ftprecord import put_recorder  # noqa: PLC0415
 
         target = link_files.path(path)  # type: ignore[union-attr]
         forced = requested == "ftp"
@@ -1196,6 +1198,7 @@ def build_file_tools(
                 fence=lambda op, one, other: change_fence(link_files, op, one, other),  # type: ignore[arg-type]
                 state_sent=marks.state_sent, effect=marks.effect,
                 show=lambda text, *paths: shown_text(link_files, text, *paths),  # type: ignore[arg-type]
+                record=put_recorder(records or state_dir(), own_id),
             )  # fmt: skip
             return ftp_put(conn, env, target, data)
 

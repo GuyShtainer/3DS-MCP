@@ -99,6 +99,7 @@ def build_small_tools(
         run = console.run.current()
         data = {
             "latch": {"set": latch is not None, "reason": latch, "guard": guard_latch, "record": record},
+            **({"ftp_left": list(gate.ftp_left)} if gate.ftp_left else {}),
             "fence": console.fence.hint(),
             "lock": None if holder is None else {k: v for k, v in dataclasses.asdict(holder).items() if k != "last_used_wall"},
             "guard": {

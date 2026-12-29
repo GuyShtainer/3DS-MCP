@@ -831,6 +831,9 @@ class Gate:
         self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
         self.recovered_catches: list[str] = []  # the latch texts written at start from stale catch records (for the status line)
         self.recover_catch_records()
+        self.ftp_left: list[str] = []  # uploads an earlier server left half sent (for the status)
+        self.recover_ftp_records()
+        self.add_latch_listener(self._drop_put_record)
 
     def recover_catch_records(self) -> None:
         """Before any tool is served (KIT-PLAN R1.13): for each catch record whose server pid is dead, latch UNKNOWN
@@ -853,6 +856,40 @@ class Gate:
             if record.armed_bits:
                 self.owed_arm_bits[record.console_id] = self.owed_arm_bits.get(record.console_id, 0) | record.armed_bits
             catchrecord.remove(record.console_id, self.directory)
+
+    def recover_ftp_records(self) -> None:
+        """Before any tool is served (FULL-FTP-PLAN 4.3): an FTP step an ended server left open. A rename (or a record nobody can
+        read) latches ``ftp_unsettled`` with the names to look at, and its record goes once the latch is on disk. A ``STOR``
+        touched no real name: it is a note in the status, and its record stays until the next put settles."""
+        from threeds_mcp.files import ftprecord  # noqa: PLC0415 - deferred: the files package imports this module
+        from threeds_mcp.files.ftpjob import TITLE_ID  # noqa: PLC0415
+        from threeds_mcp.files.paths import strip_unprintable  # noqa: PLC0415
+
+        holder = None if self._lock.unheld() else self._lock.holder()
+        for step in ftprecord.stale_at_start(self.directory, holder.pid if holder is not None else None):
+            path, temp = (TITLE_ID.sub("<id>", strip_unprintable(name)) for name in (step.path, step.temp))
+            if step.op == "stor":
+                self.ftp_left.append(f"an upload over FTP was cut while its bytes were sent: {temp} may be left on the card beside "
+                                     f"{path}, which was not touched")
+                continue
+            what = f"the server ended during a change over FTP of {path}" if path else "the record of a change over FTP cannot be read"
+            if temp:
+                what += f" (the new bytes may be at {temp}, the old file at {path}.mcp-ftp-old)"
+            reason = Reason.FTP_UNSETTLED
+            text = f"{reason.value}: {what}; look at the card. {with_fix_line(reason, '', ResultClass.UNKNOWN)}"
+            self._invalidate_context()
+            self._write_pending(None, text)
+            self._note_run_latch(text)
+            if self.memory_latch is None:  # a latch that lives only in memory: the record must latch the next start too
+                ftprecord.clear_open(self.directory, step.console_id)
+
+    def _drop_put_record(self, reason: str) -> None:
+        """A small put that ends UNKNOWN keeps its open record until the latch is written: then it goes, or a cleared latch
+        would come back at the next start. No folder copy runs beside an ``n3ds_put`` (the gate refuses it)."""
+        if reason.startswith("n3ds_put:") and self.memory_latch is None:
+            from threeds_mcp.files.ftprecord import clear_open  # noqa: PLC0415
+
+            clear_open(self.directory, self._console_id)
 
     @property
     def console_id(self) -> str:
