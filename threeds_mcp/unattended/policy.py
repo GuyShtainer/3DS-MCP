@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import subprocess
+import time as clocks
 import tomllib
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -370,7 +371,16 @@ class _RealFs:
 REAL_FS = _RealFs()
 
 
-def _check_owned(fs: _RealFs, path: Path, *, folder: bool) -> None:
+CLOCK_SLACK_S = 600  # how far the clock may lie behind a file's last write
+
+
+def clock_behind(written: float | None, now: float) -> bool:
+    """True when ``now`` is more than ``CLOCK_SLACK_S`` earlier than ``written``, a file's last write (None: no file). Then
+    the clock was set back, and every time it says is too early."""
+    return written is not None and now < written - CLOCK_SLACK_S
+
+
+def _check_owned(fs: _RealFs, path: Path, *, folder: bool) -> os.stat_result:
     """Refuse ``path`` unless it is no link, root's, and not writable by group or others."""
     what = "a folder above the policy file" if folder else "the policy file"
     try:
@@ -387,6 +397,7 @@ def _check_owned(fs: _RealFs, path: Path, *, folder: bool) -> None:
         raise PolicyError("folder_writable" if folder else "writable", f"{what}: must not be writable by group or others")
     if not folder and not stat.S_ISREG(info.st_mode):
         raise PolicyError("unreadable", f"{what}: is not a plain file")
+    return info
 
 
 def _check_term(policy: Policy, today: date) -> None:
@@ -416,9 +427,12 @@ def load_installed(*, today: date, fs: _RealFs = REAL_FS) -> Policy:
 
 def load_installed_with_bytes(*, today: date, fs: _RealFs = REAL_FS) -> tuple[Policy, bytes]:
     """``load_installed`` with the bytes that were judged."""
-    _check_owned(fs, POLICY_PATH, folder=False)
+    written = getattr(_check_owned(fs, POLICY_PATH, folder=False), "st_mtime", None)
     for above in POLICY_PATH.parents:
         _check_owned(fs, above, folder=True)
+    if clock_behind(written, clocks.time()):  # before the file's days are judged: a clock set back stretches them
+        raise PolicyError("clock_behind", "the Mac's clock is more than 10 minutes behind the last write of the signed rules "
+                                          "file: set the clock right")
     try:
         data = fs.read_bytes(POLICY_PATH)
         text = data.decode("utf-8")

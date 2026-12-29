@@ -270,6 +270,8 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
     words = {"asked": AGAIN, "answered_no": "Guy said no to this. Do not ask again; go on with other work.",
              "full": "Too many questions wait already. Go on with other work."}[said]
     labels = ", ".join(f'"{pos.SWITCHES[key].label}"' for key in need)
+    if pos.clock_behind(positions.written, time.time()):  # why a switch that is On asks
+        words = f"{pos.CLOCK_BEHIND} {words}"
     return Refusal(Reason.ASKED, f"{labels} is on Ask me. {words}")
 
 

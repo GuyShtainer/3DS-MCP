@@ -27,7 +27,7 @@ from types import MappingProxyType
 from typing import Any
 
 from threeds_mcp.config import state_dir
-from threeds_mcp.unattended.policy import Policy, allows
+from threeds_mcp.unattended.policy import Policy, allows, clock_behind
 
 POSITIONS_FILE = "positions.json"
 SAID_FILE = "said.json"  # End and No while positions.json is damaged or not there: they must not write it
@@ -46,6 +46,8 @@ OFF, ASK, ON = "off", "ask", "on"
 _ORDER = {OFF: 0, ASK: 1, ON: 2}
 FREE = "free"
 SET, MISSING, BROKEN = "set", "missing", "broken"
+CLOCK_BEHIND = ("The Mac's clock is more than 10 minutes behind the last write of the switches file. "
+                "Set the clock right.")
 
 
 @dataclass(frozen=True)
@@ -233,7 +235,7 @@ class Positions:
     ``until``: end time, None = the end of the rules. ``daily``: ``("08:00", "23:00")``, None = all day; may cross
     midnight; equal ends = all day. ``chats``: 0 = no limit. ``ended``: chats Guy ended. ``saves``: the rules' save
     folders, copied at each On. ``yes``: ask nonce -> time the yes ends. ``no``: call id -> time the no was said.
-    ``grants``: ``{"chat", "key", "console", "until"}``.
+    ``grants``: ``{"chat", "key", "console", "until"}``. ``written``: when the file was last written (not held in it).
     """
 
     levels: Mapping[str, str] = field(default_factory=_start_levels)
@@ -246,6 +248,7 @@ class Positions:
     no: Mapping[str, float] = field(default_factory=dict)
     grants: tuple[Mapping[str, Any], ...] = ()
     state: str = SET
+    written: float | None = field(default=None, compare=False)
 
 
 _HOUR = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
@@ -321,8 +324,9 @@ def say(ended: Sequence[str], no: Mapping[str, float]) -> None:
 
 def _load_positions() -> Positions:
     try:
-        data = read_object(state_dir() / POSITIONS_FILE)
-        return Positions(state=MISSING) if data is None else _parse(data)
+        path = state_dir() / POSITIONS_FILE
+        data = read_object(path)
+        return Positions(state=MISSING) if data is None else replace(_parse(data), written=os.lstat(path).st_mtime)
     except (OSError, ValueError, RecursionError):
         return Positions(state=BROKEN)
 
@@ -377,7 +381,8 @@ def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> 
 
 def level(positions: Positions, policy: Policy | None, console: str, key: str, unattended: bool) -> str:
     """``off``, ``ask`` or ``on``: the lower of ``ceiling`` and Guy's click. A key missing in the file counts as at most Ask
-    me; a broken file is Off. In app mode ``debugger`` on Ask me is On: Guy's minutes are the yes."""
+    me; a broken file is Off. In app mode ``debugger`` on Ask me is On: Guy's minutes are the yes. With the clock set back nothing
+    is On."""
     top = ceiling(policy, console, key, unattended)[0]
     if positions.state == BROKEN:
         return OFF
@@ -385,6 +390,8 @@ def level(positions: Positions, policy: Policy | None, console: str, key: str, u
     if click is None:
         click = min(SWITCHES[key].start, ASK, key=_ORDER.__getitem__)
     lower = min(top, click, key=_ORDER.__getitem__)
+    if clock_behind(positions.written, time.time()):
+        return min(lower, ASK, key=_ORDER.__getitem__)
     return ON if key == "debugger" and not unattended and lower == ASK else lower
 
 
@@ -402,11 +409,14 @@ def _window(daily: tuple[str, str] | None) -> tuple[int, int] | None:
 
 def time_says(positions: Positions, now: float, budget_s: float) -> str:
     """"" when a call starting at ``now`` that may take ``budget_s`` seconds is in time, else the sentence that refuses
-    it: the end has passed, the daily hours are closed, or its deadline lies more than ``GRACE_S`` after the end.
+    it: the clock is behind the file's last write, the end has passed, the daily hours are closed, or its deadline lies
+    more than ``GRACE_S`` after the end.
 
     Neither the mode nor ``state`` is looked at: app mode has no time. A keeper that wants "over by more than GRACE_S"
     refuses only when this refuses both ``now`` and ``now - GRACE_S`` with a budget of 0.
     """
+    if clock_behind(positions.written, now):
+        return CLOCK_BEHIND
     moment = datetime.fromtimestamp(now)
     until = positions.until
     if until is not None and now >= until:
@@ -439,8 +449,9 @@ def call_id(chat: str, console: str, tool: str, args: Mapping[str, Any], files: 
 
 
 def granted(positions: Positions, chat: str, key: str, console: str, now: float) -> bool:
-    """True when a "Yes for 1 hour" of this chat, switch and console still runs and the switch offers one."""
-    return SWITCHES[key].hour and any(
+    """True when a "Yes for 1 hour" of this chat, switch and console still runs and the switch offers one. None runs while
+    the clock is set back."""
+    return SWITCHES[key].hour and not clock_behind(positions.written, now) and any(
         g["chat"] == chat and g["key"] == key and g["console"] == console and now < g["until"] for g in positions.grants)
 
 

@@ -153,6 +153,8 @@ class PageFiles:
         try:
             pos.drop_dead_asks(self._wall())
             now = pos.load()
+            if pos.clock_behind(now.written, self._wall()):
+                return  # a write would take today's wrong time as the last write, and nobody asked for one
             if now.state == pos.SET and page.prune(now, self._wall())[0] != now:
                 self._save(now)
         except (OSError, ValueError) as exc:
