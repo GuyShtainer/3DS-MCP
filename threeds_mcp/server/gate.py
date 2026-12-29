@@ -513,7 +513,7 @@ class GateSession:
                     raise Refused(Reason.POLICY_REFUSED, why or "the guard did not admit this server")
                 raise Refused(Reason.GUARD_NOT_BOUND, f"click \"Allow 2 hours\" in the guard app, or press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
-        self._gate._after_new_hello()  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
+        self._gate._after_new_hello(status.unattended)  # noqa: SLF001 - here, not at the hello: another console's gate may have said it
         self.unattended = status.unattended
         if status.unattended:  # a keeper grants no minutes: no lease to check, and ``lease_left_s`` stays None
             return status
@@ -610,12 +610,10 @@ class GateSession:
 
     async def _prove_menu(self, names: Sequence[str], origin: Origin, lease_required_s: float | None) -> MenuProof | None:
         """For a ``tool`` input under a deferred menu on the link route: ask for the proof, and on ``closed`` settle the menu.
-        None when nothing is asked. Raises ``Unknown`` (the ARM's outcome is unproven) or ``Refused`` (the ARM itself started
+        None when nothing is asked. A keeper's play asks as a window's does: the proof is the console's own answer. Raises ``Unknown`` (the ARM's outcome is unproven) or ``Refused`` (the ARM itself started
         input, so a health check is owed and nothing is sent in this call)."""
         context, arm_link = self._gate.console.context, self._gate.arm_link
         if origin != "tool" or not names or arm_link is None or context.menu().state != "deferred":
-            return None
-        if await self.is_unattended():  # with nobody at the guard a deferred menu stays refused, as before, until the owner says otherwise
             return None
         proof = await arm_link.prove_menu_closed(self)
         if proof.kind == "unknown":
@@ -1246,12 +1244,13 @@ class Gate:
         self._lock_generation = generation
         return None
 
-    def _after_new_hello(self) -> None:
+    def _after_new_hello(self, unattended: bool) -> None:
         """Run with the status bound, before the call's one-way check. A hello since this gate last looked means the guard took
         this server anew: a keeper came back, so a person may have been at the window (and pressed HOME): what this server saw
-        on the console no longer counts, the screen context neither (``last_mode``, which ``_after_new_lock`` trusts, may still
-        have been that of the person's window there; here it is fresh). The first hello drops no context. A guard without a
-        count (a stand-in) counts as 0."""
+        on the console no longer counts. Under a keeper that came back the screen context goes too (``last_mode``, which
+        ``_after_new_lock`` trusts, may still have been that of the person's window there; here it is fresh); the first hello
+        drops no context. Under any keeper a menu settled as closed while a person watched goes as well: the next press asks the
+        console (``_prove_menu``). A guard without a count (a stand-in) counts as 0."""
         count = getattr(self.console.guard, "hello_count", 0)
         if count == self._hello_count:
             return
@@ -1259,8 +1258,12 @@ class Gate:
         self._hello_count = count
         if self.oneway is not None:
             self.oneway.forget()
-        if came_back and self._keeper():
-            self._invalidate_context()
+        if not unattended:
+            return
+        if came_back:
+            self.console.context.invalidate()
+        if self.console.context.menu().state == "closed":
+            self.console.context.defer("a keeper took this server anew: what a person saw of the menu no longer counts")
 
     async def _guarded(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.

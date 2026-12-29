@@ -265,7 +265,7 @@ async def sampled(monkeypatch, tmp_path, *, paired: bool = True, hush_check=None
 
 async def test_reads_and_pictures_during_the_hold_are_answered_with_files_and_hashes(isolated_env, monkeypatch, tmp_path):
     async with sampled(monkeypatch, tmp_path) as s:
-        s.script(seconds=0.9)
+        s.script(seconds=0.6)  # ends well before the last sample, so which timer fires first never decides
         text, data = await s.data([{"ms": 0, "read": READ}, {"ms": 250, "shot": "top"}, {"ms": 300, "read": READ},
                                    {"ms": 900, "shot": "bottom"}])  # fmt: skip
         assert text.startswith("OK"), text

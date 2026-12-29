@@ -415,11 +415,11 @@ async def test_h1_a_new_hello_drops_the_context_under_a_keeper_only(isolated_env
     """Red when the call is missing, or when the first hello drops too."""
     b = Bench(isolated_env)
     dropped: list[int] = []
-    monkeypatch.setattr(b.gate, "_invalidate_context", lambda: dropped.append(b.guard.hello_count))
+    monkeypatch.setattr(b.gate.console.context, "invalidate", lambda: dropped.append(b.guard.hello_count))
 
     def hello(count: int, mode: str = "unattended") -> None:
         b.guard.hello_count, b.guard.last_mode = count, mode
-        b.gate._after_new_hello()  # noqa: SLF001 - what the wiring calls with the status bound
+        b.gate._after_new_hello(mode == "unattended")  # noqa: SLF001 - what the wiring calls with the status bound
 
     hello(1)
     assert dropped == []  # the first hello of a server drops nothing

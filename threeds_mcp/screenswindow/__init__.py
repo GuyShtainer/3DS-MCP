@@ -1,9 +1,9 @@
-"""``3ds-mcp screens [start|stop] [--console ID]``: the Mac window that shows both console screens, live (mcp-358).
+"""``3ds-mcp screens [start|stop] [--console ID]``: the Mac window that shows both screens of every console, live (mcp-358).
 
 The program is built from the packaged ``Screens.swift`` into ``<state>/screens-window/`` (again only when the source
 changed) and started on its own, so it outlives the terminal. It reads the pictures ``link/livefiles.py`` writes and
 sends nothing to a console. Beside it ``start`` runs one feed process per console (``screenswindow/feed.py``) that keeps
-the console's stream on while the window is open. ``stop`` ends every copy of both.
+the console's stream on while the window is open: every enabled console, or only the one that is named. ``stop`` ends every copy of both.
 """
 
 from __future__ import annotations
@@ -110,8 +110,9 @@ def build(parts: Parts) -> None:
     stamp.write_text(sha, encoding="ascii")
 
 
-def main(command: str = "start", parts: Parts | None = None, console_id: str = ONE_CONSOLE_ID) -> int:
-    """``start``, ``stop`` or ``feed``. 0: done; 1: not, and the printed line says why."""
+def main(command: str = "start", parts: Parts | None = None, console_id: str | None = None) -> int:
+    """``start``, ``stop`` or ``feed``; ``console_id`` None is every enabled console (for ``feed`` the first one). 0: done;
+    1: not, and the printed line says why."""
     parts = Parts() if parts is None else parts
 
     def say(line: str) -> None:
@@ -121,6 +122,7 @@ def main(command: str = "start", parts: Parts | None = None, console_id: str = O
         say(NOT_MACOS)
         return 1
     if command == "feed":
+        console_id = console_id or ONE_CONSOLE_ID
         if console_id not in consoles.audit().slots:  # a disabled or doubled console is never contacted
             say(NO_LIVE.format(id=console_id))
             return 1
@@ -141,12 +143,15 @@ def main(command: str = "start", parts: Parts | None = None, console_id: str = O
             parts.popen([str(app_exe()), str(state_dir())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
             say(OPENED)
-        if console_id not in consoles.audit().slots:  # a disabled or doubled console is never contacted
-            say(NO_LIVE.format(id=console_id))
-        else:
-            if console_id not in feeds(parts).values():
-                start_feed(parts, console_id)
-            say(LIVE.format(id=console_id))
+        enabled = consoles.audit().slots
+        fed = set(feeds(parts).values())
+        for ident in [console_id] if console_id else list(enabled) or [ONE_CONSOLE_ID]:
+            if ident not in enabled:  # a disabled or doubled console is never contacted
+                say(NO_LIVE.format(id=ident))
+                continue
+            if ident not in fed:
+                start_feed(parts, ident)
+            say(LIVE.format(id=ident))
     except ProcessLookupError:
         say(CLOSED)  # it ended by itself between the look and the signal
     except (OSError, subprocess.SubprocessError) as exc:

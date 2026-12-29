@@ -236,6 +236,8 @@ class Reason(str, Enum):
     FIRST_SETUP_MISSING = "first_setup_missing"  # REFUSED: a first set-up step was never done by a person
     ONE_WAY_SCREEN = "one_way_screen"  # REFUSED: the next input would reach a screen with no safe way back
     LOOK_FIRST = "look_first"  # REFUSED: the screen must be looked at before more input
+    APP_NOT_LISTED = "app_not_listed"  # under a keeper: an app the policy does not list is running; only HOME is sent
+    NEVER_KEYS = "never_keys"
     NOT_PROVEN_YET = "not_proven_yet"  # REFUSED: the action is not yet proven safe without a person
     SWITCHED_OFF = "switched_off"  # REFUSED: the policy switches this kind of action off
     QUIET_HOURS = "quiet_hours"  # REFUSED: not done during the policy's quiet hours

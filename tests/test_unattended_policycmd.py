@@ -182,6 +182,14 @@ def test_an_app_with_no_accepted_manifest_is_said_so_with_the_real_registry(tmp_
     assert "App fake-app: no accepted manifest; not scanned" in out.getvalue()
 
 
+def test_each_other_listed_console_says_what_it_misses(tmp_path):
+    """Red when only the first console's manifests are looked at, or a console that is not set up is passed over."""
+    code, out = run_check(tmp_path, edit('consoles = "every-paired"', 'consoles = ["n1", "o3", "n2"]'), apps=registry(fake_app=tmp_path / "none"))
+    assert code == 0 and "App fake-app: manifest accepted" in out
+    assert "Console o3: no accepted manifest for fake-app" in out and "Console n2: not set up on this Mac yet" in out
+    assert "Console n1:" not in out
+
+
 def unreadable(host: str) -> str:
     raise pol.PolicyError("gateway_unreadable", "cannot read the home router; is a VPN on?")
 

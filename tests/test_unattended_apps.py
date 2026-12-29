@@ -125,7 +125,7 @@ NOT_THE_LISTED = "the accepted app file of this name is not the title the policy
         ({"fake-app": TITLE_ID.lower()}, None),
         ({"fake-app": OTHER_ID}, NOT_THE_LISTED),
         ({"fake-app": ""}, NOT_THE_LISTED),
-        ({}, "not in the policy"),
+        ({}, "no accepted app file of this name on this console"),
     ],
     ids=["the listed id", "in lower case", "another id", "no title id", "no accepted app file"],
 )

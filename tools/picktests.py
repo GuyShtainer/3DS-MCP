@@ -9,9 +9,12 @@ file that names a changed one (a fixture, a schema, a C source) runs whole.
   tools/picktests.py --from LANE  on main after a merge: take the lane's record first, so only what the join itself
                                   changed runs again
   tools/picktests.py --list       what would run, nothing is run
+Any Python may start it: one without testmon hands over to the repo's .venv/bin/python (in a lane, the main checkout's).
 Not seen, name it in the plan and test it by hand: code reached only in another process, timing, the console itself.
 """
 import argparse
+import importlib.util
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -39,6 +42,18 @@ def named_by_tests(changed: list[str], root: pathlib.Path) -> list[str]:
                   if any(n in t.read_text(encoding="utf-8") for n in names))
 
 
+def use_repo_python(home: pathlib.Path) -> None:
+    """Start again with the repo's own Python when this one has no testmon; leave with 2 when that one cannot do it."""
+    if importlib.util.find_spec("testmon") is not None:
+        return
+    venv = home / ".venv"
+    python = venv / "bin" / "python"
+    if python.exists() and pathlib.Path(sys.prefix).resolve() != venv.resolve():  # never twice
+        os.execv(python, [str(python), str(pathlib.Path(__file__).resolve()), *sys.argv[1:]])
+    print(f"this Python has no testmon: run it with .venv/bin/python of {home.name}, with pytest-testmon installed there")
+    sys.exit(2)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--from", dest="lane", type=pathlib.Path)
@@ -47,6 +62,7 @@ def main() -> int:
     a = ap.parse_args()
     root = pathlib.Path(git("rev-parse", "--show-toplevel"))
     home = pathlib.Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+    use_repo_python(home)
     db = root / DB
     source = (a.lane / DB) if a.lane else (home / DB)
     if (a.lane or not db.exists()) and source.resolve() != db.resolve():

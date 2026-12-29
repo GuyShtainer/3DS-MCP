@@ -62,7 +62,7 @@ def test_stop_with_none_open_and_another_system(isolated_env):
 def test_the_command_reaches_the_module(monkeypatch, argv, action):
     seen = []
     monkeypatch.setattr(screenswindow, "main", lambda command, console_id: seen.append((command, console_id)) or 0)
-    assert cli.main(argv) == 0 and seen == [(action, "n1")]
+    assert cli.main(argv) == 0 and seen == [(action, None)]
 
 
 # ---- the real program -----------------------------------------------------------------------------------------------

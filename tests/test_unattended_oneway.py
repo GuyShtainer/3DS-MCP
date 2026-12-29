@@ -33,7 +33,7 @@ from threeds_mcp.script import Step
 from threeds_mcp.server import gate as gate_module
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher
-from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, ServerIdentity
+from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, MenuProof, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.together import together_spec
@@ -84,6 +84,9 @@ class FakeConsole:
 
     async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome:
         return ArmOutcome("none")
+
+    async def prove_menu_closed(self, session: GateSession) -> MenuProof:
+        return MenuProof("closed")
 
     async def look(self, session: GateSession, wants_picture):
         self.looks += 1
@@ -243,11 +246,169 @@ async def test_w2e_one_protected_hold_per_call(script, said):
         assert reply.startswith("OK") and b.plays == 1, reply
 
 
-async def test_other_buttons_need_no_look():
-    """Red when every press looks."""
+async def test_other_buttons_need_no_picture():
+    """Red when every press takes a picture."""
     b = bench()
     assert (await b.press([Step(("DOWN",), 100), Step(ms=200), Step(("B",), 100)])).startswith("OK")
-    assert (b.plays, b.console.looks) == (1, 0)
+    assert (b.plays, b.console.looks, b.console.pictures) == (1, 1, 0)
+
+
+# ---- apps the policy does not list ------------------------------------------------------------------------------------------------
+
+DOWN = [Step(("DOWN",), 100)]
+CIRCLE = [Step(ms=100, cpad=(1.0, 0.0))]
+CSTICK = [Step(ms=100, cstick=(0.0, 1.0))]
+HOLD_B = [Step(("B",), 2000), Step(("B",), 2000)]
+HOME_AND_DOWN = [*HOME, Step(ms=200), *DOWN]
+EVERY_INPUT = [TOUCH, SWIPE, PRESS_A, TWO_A, DOWN, CIRCLE, CSTICK, HOLD_B, HOME_AND_DOWN]
+EVERY_NAME = ["touch", "swipe", "A", "two A", "d-pad", "circle", "c-stick", "hold", "HOME then d-pad"]
+
+
+@pytest.mark.parametrize("script", EVERY_INPUT, ids=EVERY_NAME)
+async def test_an_app_the_policy_does_not_list_gets_no_input(script):
+    """Red when the list is not asked for that kind of input."""
+    b = bench()
+    b.console.title = UNLISTED
+    await b.show()
+    reply = await b.press(script)
+    assert reply.startswith("REFUSED app_not_listed") and "only HOME is sent" in reply, reply
+    assert (b.plays, b.console.pictures) == (0, 0) and f"{UNLISTED:016X}" not in reply.upper(), reply
+
+
+@pytest.mark.parametrize("title", [LISTED, 0], ids=["a listed app", "the HOME menu"])
+async def test_a_listed_app_and_home_get_input(title):
+    """Red when the rule refuses a listed app, or HOME."""
+    b = bench()
+    b.console.title = title
+    assert (await b.press(DOWN)).startswith("OK")
+    await b.show()
+    reply = await b.press()
+    assert reply.startswith("OK") and b.plays == 2, reply
+
+
+async def test_home_leaves_any_app_and_the_suspended_one_stays_walled():
+    """The console keeps naming a suspended app. Red when HOME itself is refused, or when HOME lifts the rule."""
+    b = bench()
+    b.console.title = UNLISTED
+    assert (await b.press(HOME)).startswith("OK") and (b.plays, b.console.looks) == (1, 0)
+    b.now[0] += 7
+    await b.show()
+    for script in (TOUCH, DOWN):
+        reply = await b.press(script)
+        assert reply.startswith("REFUSED app_not_listed") and b.plays == 1, reply
+
+
+@pytest.mark.parametrize("how", ["gone", "not said"])
+async def test_a_title_that_cannot_be_read_refuses_nothing_new(how):
+    """As before the rule: other buttons go out, and a touch needs its look. Red when unknown counts as unlisted."""
+    b = bench()
+    if how == "gone":
+        b.console.gone = True
+    else:
+        b.console.title = None
+    assert (await b.press(DOWN)).startswith("OK") and b.plays == 1
+    reply = await b.press(TOUCH)
+    assert look_first(reply) and b.plays == 1, reply
+
+
+async def test_with_a_person_at_the_window_an_unlisted_app_gets_input():
+    """Red when the rule reaches a window."""
+    b = bench(FakeGuard())
+    b.console.title = UNLISTED
+    assert (await b.press(DOWN)).startswith("OK") and (await b.press(TOUCH)).startswith("OK")
+    assert (b.plays, b.console.looks) == (2, 0)
+
+
+async def test_with_no_readable_policy_other_buttons_stop_in_an_app():
+    """Red when a list that cannot be read lets the press through."""
+
+    def gone() -> pol.Policy:
+        raise pol.PolicyError("expired", "expires: that day has passed")
+
+    b = bench(load=gone)
+    b.console.title = LISTED
+    reply = await b.press(DOWN)
+    assert reply.startswith("REFUSED policy_refused") and b.plays == 0, reply
+    b.console.title = 0
+    assert (await b.press(DOWN)).startswith("OK") and b.plays == 1
+
+
+# ---- key combinations that are never sent ---------------------------------------------------------------------------------------
+
+OTHER = 0x000400000F3DE702
+COMBO = ("UP", "SELECT", "B")
+EXACT = [Step(COMBO, 100)]
+ONE_MORE = [Step((*COMBO, "L"), 100)]
+TWO_STEPS = [Step(("UP", "SELECT"), 100), Step(("B",), 100)]
+BY_CIRCLE = [Step(("SELECT", "B"), 100, cpad=(0.0, 1.0))]
+B_ALONE = [Step(("B",), 100)]
+APART = [Step(("UP", "SELECT"), 100), Step(ms=50), Step(("B",), 100)]
+NEVER_TEXT = "holds UP+SELECT+B, which the policy says is never sent"
+
+
+def guarded(title: int | None = LISTED, *, gone: bool = False) -> Bench:
+    """A bench whose listed app never gets UP+SELECT+B; a second listed app has no such row."""
+    with_row = pol.Title((f"{LISTED:016X}",), "", (), ("UP+SELECT+B",))
+    plain_app = pol.Title((f"{OTHER:016X}",), "", ())
+    b = bench(load=lambda: SimpleNamespace(titles={"app": with_row, "other": plain_app}))
+    b.console.title, b.console.gone = title, gone
+    return b
+
+
+@pytest.mark.parametrize("script", [EXACT, ONE_MORE, TWO_STEPS, BY_CIRCLE], ids=["exact", "one key more", "over two steps", "circle"])
+async def test_a_never_sent_combination_is_refused_whole(script):
+    """Red when that way of holding the keys gets through."""
+    b = guarded()
+    reply = await b.press(script)
+    assert reply.startswith("REFUSED never_keys") and NEVER_TEXT in reply and b.plays == 0, reply
+
+
+@pytest.mark.parametrize("script", [B_ALONE, APART, DOWN], ids=["B alone", "let go first", "another key"])
+async def test_part_of_a_combination_is_sent(script):
+    """Red when a subset, or keys never down together, is refused."""
+    b = guarded()
+    reply = await b.press(script)
+    assert reply.startswith("OK") and b.plays == 1, reply
+
+
+@pytest.mark.parametrize("title", [OTHER, 0], ids=["another listed app", "the HOME menu"])
+async def test_the_combination_belongs_to_its_own_app(title):
+    """Red when one app's row reaches another app, or HOME."""
+    b = guarded(title)
+    assert (await b.press(EXACT)).startswith("OK") and b.plays == 1
+
+
+@pytest.mark.parametrize("how", ["gone", "not said", "just after HOME", "just after a launch"])
+async def test_with_a_title_that_cannot_be_trusted_every_apps_combinations_count(how):
+    """Red when an unread or possibly old title lets the combination through."""
+    b = guarded(None if how == "not said" else 0, gone=how == "gone")
+    if how == "just after HOME":
+        assert (await b.press(HOME)).startswith("OK")
+    if how == "just after a launch":
+        b.oneway.note_launch()
+    plays = b.plays
+    reply = await b.press(EXACT)
+    assert reply.startswith("REFUSED never_keys") and NEVER_TEXT in reply and b.plays == plays, reply
+    assert (await b.press(B_ALONE)).startswith("OK") and b.plays == plays + 1
+
+
+async def test_a_combination_that_cannot_be_looked_up_is_not_sent():
+    """Red when a policy that cannot be read lets keys through while the title is unknown."""
+
+    def gone() -> pol.Policy:
+        raise pol.PolicyError("expired", "expires: that day has passed")
+
+    b = bench(load=gone)
+    b.console.title = None
+    reply = await b.press(EXACT)
+    assert reply.startswith("REFUSED policy_refused") and b.plays == 0, reply
+
+
+async def test_with_a_person_at_the_window_the_combination_is_sent():
+    """Red when the rule reaches a window."""
+    b = bench(FakeGuard(), load=lambda: SimpleNamespace(titles={"app": pol.Title((f"{LISTED:016X}",), "", (), ("UP+SELECT+B",))}))
+    b.console.title = LISTED
+    assert (await b.press(EXACT)).startswith("OK") and b.plays == 1
 
 
 async def arrive(b: Bench) -> None:
@@ -297,7 +458,7 @@ async def test_an_app_this_server_launched_is_in_front(from_home, title, plays):
     assert (await b.h.text("n3ds_launch")).startswith("OK")
     b.console.title = title
     reply = await b.press()
-    assert reply.startswith("OK") if plays else look_first(reply), reply
+    assert reply.startswith("OK" if plays else "REFUSED app_not_listed"), reply
 
 
 async def test_a_launch_inside_a_step_counts_too():

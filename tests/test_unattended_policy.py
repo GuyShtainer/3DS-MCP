@@ -395,6 +395,33 @@ def test_text_nothing_private_is_said(monkeypatch):
     assert "Scan finds allowed: 2 (service cfg:s, service ptm:sysm)" in said
 
 
+NEVER = 'never_keys = ["up+SELECT + B", "DOWN+X+Y"]\n'
+
+
+def with_never(line: str = NEVER) -> str:
+    return edit("scan_ok =", line + "scan_ok =", FIXTURE)
+
+
+def test_never_keys_are_read_and_printed():
+    """Red when the key is not read, or the printout leaves the combinations out."""
+    assert [title.never_keys for title in parse().titles.values()] == [()]
+    assert [title.never_keys for title in parse(with_never()).titles.values()] == [("UP+SELECT+B", "DOWN+X+Y")]
+    assert "Key combinations never sent: 0" in pol.describe(parse())
+    assert "Key combinations never sent: 2 (DOWN+X+Y, UP+SELECT+B)" in pol.describe(parse(with_never()))
+
+
+@pytest.mark.parametrize(("value", "said"), [
+    ('["UP+SELEKT"]', "'SELEKT' is not a button name"),
+    ('[""]', "empty or malformed"),
+    ('["UP++B"]', "empty or malformed"),
+    ('"UP+B"', "must be a list of texts"),
+], ids=["unknown name", "empty", "empty part", "not a list"])
+def test_never_keys_that_cannot_be_meant_refuse_the_file(value, said):
+    """Red when a combination that would never match is taken."""
+    error = refused(parse, with_never(f"never_keys = {value}\n"))
+    assert error.code == "bad_value" and str(error).startswith("titles.<app>.never_keys: ") and said in str(error)
+
+
 def test_import_is_light():
     """Red when the module imports ``threeds_mcp.consoles``."""
     code = ("import sys, threeds_mcp.unattended.policy\n"
