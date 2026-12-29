@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,23 @@ def write_open(directory: Path, console_id: str, step: OpenStep) -> None:
 def clear_open(directory: Path, console_id: str) -> None:
     """The step has settled, or its latch is written. A missing record is fine."""
     _record(directory, OPEN_PREFIX, console_id).unlink(missing_ok=True)
+
+
+def write_report(path: Path, body: dict[str, Any]) -> None:
+    """A job's report: the same private, whole-or-nothing write as the records."""
+    _write(path, body)
+
+
+def put_recorder(directory: Path, console_id: str, job_id: str = "put") -> Callable[[str, str, str], None]:
+    """``PutEnv.record`` for one console: ``(op, path, temp)`` is written, ``("", "", "")`` removes the record."""
+
+    def record(op: str, path: str, temp: str) -> None:
+        if op:
+            write_open(directory, console_id, OpenStep(console_id, os.getpid(), job_id, op, path, temp))
+        else:
+            clear_open(directory, console_id)
+
+    return record
 
 
 def write_done(directory: Path, console_id: str, done: DoneList) -> None:

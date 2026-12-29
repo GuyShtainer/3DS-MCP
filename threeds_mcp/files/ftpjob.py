@@ -10,7 +10,13 @@ goes on with a paused or cancelled download: a file is left out only when the ca
 SHA-256) still match the list and it is not a save. A drop is not a result: the job tries every ``RETRY_S`` for ``PAUSE_S`` and goes on,
 by ``REST`` where that is safe (never a save, never a file up to ``RESUME_MIN``); after that it is ``paused``. A silent
 listener, another program's greeting or our own app push ends it ``paused`` after one look. No name from the card goes into
-a message, a snapshot or a log: the names are in the list file beside the copy. The uploads are stubs.
+a message, a snapshot or a log: the names are in the list file beside the copy.
+
+An upload (:class:`FtpPutJob`) looks at everything on the card first, then sends one file at a time with the safe put of
+``ftpput`` (temporary name, check, swap). ``rules.prove`` runs on every new connection before a change, ``rules.may_change``
+before each file and folder. The same words go on by the done list. After a drop during a rename the job finds out what
+happened before anything else; when it cannot, the console is latched (``rules.on_unknown``). A temporary file whose
+``STOR`` was dropped is not touched for ``LITTER_WAIT_S``, because ftpd's old session may still write it.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -30,10 +37,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from threeds_mcp.files.ftpconn import LOCAL, STOPPED, Done, Fault, FtpConn, Result
-from threeds_mcp.files.ftprecord import DoneList, drop_done, read_done, write_done
-from threeds_mcp.files.treejob import LATCH_POLL_S, PAUSE_S, TERMINAL, TreePlan
+from threeds_mcp.files.ftpconn import ABORTED_426, LOCAL, NO_SPACE, STOPPED, Absent, Done, Fault, FtpConn, Result
+from threeds_mcp.files.ftpput import LOOK_GAP_S, Found, PutEnv, _look_all, _Put
+from threeds_mcp.files.ftprecord import DoneList, drop_done, put_recorder, read_done, write_done, write_report
+from threeds_mcp.files.local import Refused, open_tree_file
+from threeds_mcp.files.treejob import LATCH_POLL_S, PAUSE_S, TERMINAL, TreeFile, TreePlan, names_of
 from threeds_mcp.link.client import SYSTEM_CLOCK
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult
 
 LOG = logging.getLogger(__name__)
 CLOCK: Any = SYSTEM_CLOCK  # a job takes it when it is made; a test puts a fake one here
@@ -45,6 +55,10 @@ FREE_MARGIN = 64 * 1024 * 1024
 MAX_STALLS = 10  # drops in a row with nothing gained
 MAX_TRIES = 50  # transfers of one file
 HASH_CHUNK = 64 * 1024
+LITTER_WAIT_S = 90.0  # a temporary file whose STOR was dropped is left alone this long
+CARD_FULL = "card_full"
+CARD_REFUSED = "card_refused"  # a write ftpd could not make, for another or an unknown reason
+TITLE_ID = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{16})(?![0-9A-Fa-f])")
 NAME_BYTES = 200  # of a name on the Mac: it leaves room for the part name's prefix
 PART_PREFIX = ".mcp-part-"
 INFO_PREFIX = ".mcp-info-"
@@ -231,11 +245,15 @@ class _FtpJob:
                 if isinstance(opened, Done):
                     conn = opened.value
                     tag = self.rules.tag(conn)
+                    refusal = self._greet(conn) if conn.alive and (not self._greeted or tag == self._tag) else None
                     if conn.alive:
                         if self._greeted and tag != self._tag:
                             conn.close()
                             return self._finish("paused", "other_card", "paused: another card answered at this address. "
                                                 f"Put the console back, then {self.RESUME_WORDS}")
+                        if refusal is not None:
+                            conn.close()
+                            return self._finish("failed", "ftp_not_proven", f"{refusal}; nothing more was sent")
                         self._conn, self._tag, self._dropped, self._greeted = conn, tag, False, True
                         return True
                 elif opened.kind in PAUSE_KINDS:
@@ -255,6 +273,10 @@ class _FtpJob:
                 if self.paused_since is not None:
                     self.paused_total += self.clock.now() - self.paused_since
                     self.paused_since, self.phase = None, self._phase_before
+
+    def _greet(self, conn: FtpConn) -> str | None:
+        """Asked on every new connection before it is used; a text refuses it."""
+        return None
 
     def _sleep(self, seconds: float) -> bool:
         """Wait in ticks. False when the job was cancelled or latched meanwhile."""
@@ -805,9 +827,527 @@ class FtpGetJob(_FtpJob):
                 self._verdict = (self._verdict[0], self._verdict[1], f"{self._verdict[2]} (the list file could not be written)")
 
 
+@dataclass
+class _Send:
+    """One file of an upload: what the scan measured, where it goes, and what became of it."""
+
+    item: TreeFile
+    card: str
+    line: dict[str, Any]
+
+
+class _FileSource:
+    """A file of the Mac as the safe put's new content. ``job`` counts the bytes and can stop between two pieces."""
+
+    def __init__(self, job: FtpPutJob, fd: int, send: _Send) -> None:
+        self.job, self.fd, self.card = job, fd, send.card
+        self.size, self.digest = send.item.size, send.item.sha256
+        self.put: _JobPut | None = None
+        self.stored = False  # ftpd may hold some or all of the copy
+        self.card_size: int | None = None  # set when the card holds less than was sent
+
+    def store(self, conn: FtpConn, path: str) -> Result[Any]:
+        job, offset = self.job, 0
+
+        def give(count: int) -> bytes:
+            nonlocal offset
+            piece = os.pread(self.fd, min(count, self.size - offset), offset)
+            offset += len(piece)
+            with job._lock:
+                job.cur_bytes = offset
+                job.sent += len(piece)
+            return piece
+
+        self.stored = True
+        return conn.store_from(path, give, stop=job._halt_piece)
+
+    def read_back(self, conn: FtpConn, path: str) -> Result[tuple[int, str]]:
+        """The card's copy, read whole. A drop is waited out; a big file that is no save goes on by ``REST``. With
+        ``verify="size"`` a new file is only asked its size."""
+        job, put = self.job, self.put
+        assert put is not None
+        if job.verify == "size" and not put.existed:
+            found = conn.stat(path)
+            if isinstance(found, Fault):
+                return found
+            size = found.value.size or 0 if isinstance(found, Done) else 0
+            self._short(size)
+            return Done((size, self.digest))
+        resumable = self.size > RESUME_MIN and not job.rules.is_save(self.card)
+        digest, have, stalls, from_zero = hashlib.sha256(), 0, 0, False
+
+        def sink(piece: bytes) -> None:
+            nonlocal have
+            digest.update(piece)
+            have += len(piece)
+
+        while True:
+            before = have
+            got = put.conn.fetch(path, sink, start=have, stop=job._halt_piece)
+            if isinstance(got, Done):
+                found = put.conn.stat(path)
+                if not isinstance(found, Fault):
+                    size = found.value.size or 0 if isinstance(found, Done) else 0
+                    if have == size or size != self.size:
+                        self._short(size)
+                        return Done((size if size != self.size else have, digest.hexdigest()))
+                    got = Fault("short", "ftpd sent less than the card holds")
+                else:
+                    got = found
+            if got.kind == "error" and before and not from_zero:
+                from_zero = True  # REST refused: once from the start
+            elif got.kind not in DROP_KINDS:
+                return got
+            stalls = 0 if have > before else stalls + 1
+            if stalls >= MAX_STALLS:
+                return got
+            if got.kind in DROP_KINDS:
+                job._drop()
+            if from_zero or not resumable:
+                digest, have = hashlib.sha256(), 0
+            if not job._connect():
+                return got
+            put.conn = job._conn  # type: ignore[assignment]
+
+    def _short(self, size: int) -> None:
+        if size < self.size:
+            self.card_size = size
+
+
+class _JobPut(_Put):
+    """The safe put as a job does it: no size limit and no call time; the job's rules instead of the fence; the finding out
+    waits for the console; no change is begun after a cancel or a latch, but a swap that has moved the old file is finished."""
+
+    cap = None
+
+    def __init__(self, job: FtpPutJob, send: _Send, source: _FileSource) -> None:
+        env = PutEnv(reopen=lambda total_s: Fault("config", "the job reopens by itself"), fence=lambda *a: None,
+                     state_sent=lambda: None, effect=lambda text: None, show=lambda text, *names: text,
+                     pause=job.clock.sleep, record=job.record)
+        assert job._conn is not None
+        super().__init__(job._conn, env, send.card, source)
+        source.put = self
+        self.job = job
+        self.row = ""  # what the finding out saw
+        self.left_out = ""  # why nothing was sent, when the words or the rules say so
+
+    def fenced(self) -> ToolResult | None:
+        return None
+
+    def step1_look(self) -> ToolResult | None:
+        if (ended := super().step1_look()) is not None:
+            return ended
+        if self.existed and self.job.replace != "yes":
+            self.left_out = "there"
+            return self.refuse(Reason.BAD_ARGUMENT, f"{self.x} appeared on the card; it was not touched")
+        asks = [("write", self.x, self.existed)]
+        if self.existed:
+            asks += [("rename", self.x, True), ("delete", self.old, True)]
+        for op, path, exists in asks:
+            if refusal := self.job.rules.may_change(op, path, exists):
+                self.left_out = refusal
+                return self.refuse(Reason.BAD_ARGUMENT, refusal)
+        return None
+
+    def step2_store(self) -> ToolResult | None:
+        if self.job._halt():
+            return self.fail(Reason.FTP_ERROR, f"{self.x} was not touched; the job was stopped")
+        return super().step2_store()
+
+    def step3b_time(self) -> ToolResult | None:
+        return None
+
+    def step4_move_old(self) -> ToolResult | None:
+        if self.job._halt():
+            return self._drop_temp("the job was stopped")
+        return super().step4_move_old()
+
+    def _drop_temp(self, why: str, conn: FtpConn | None = None) -> ToolResult:
+        if self.job._latch_reason:  # latched: nothing more is changed
+            return self.fail(Reason.FTP_ERROR, f"{self.x} was not touched; {why}; the copy is at {self.temp}")
+        return super()._drop_temp(why, conn)
+
+    def find(self) -> Found | None:
+        """As ``ftpput.find_out``, but the console is waited for (``_connect``: up to ``PAUSE_S``, proven again)."""
+        job = self.job
+        fault = self.conn.last_fault
+        self.conn.hard_close()
+        if fault is not None and fault.kind in DROP_KINDS:
+            job._drop()
+        job._conn = None
+        names = (self.x, self.temp, self.old)
+        for _ in range(MAX_STALLS):
+            if not job._connect():
+                return None
+            conn = job._conn
+            assert conn is not None
+            first = _look_all(conn, names)
+            if first is not None:
+                job.clock.sleep(LOOK_GAP_S)
+                second = _look_all(conn, names)
+                if second == first:
+                    return next((Found(row, first, conn) for row, test in self.rows() if test(first)), None)
+                if second is not None:
+                    return None
+            job._drop()
+        return None
+
+    def answer(self, found: Found) -> ToolResult:
+        self.row = found.row
+        return super().answer(found)
+
+
 class FtpPutJob(_FtpJob):
-    """``plan`` from the Mac into ``sd_folder`` on the card."""
+    """``plan`` from the Mac into ``sd_folder`` on the card.
+
+    ``replace`` (a file is there already): ``"no"`` sends nothing at all, ``"skip"`` leaves those files, ``"yes"`` swaps each
+    one, its old copy kept until the new one is checked. ``verify``: ``"full"`` reads every file back; ``"size"`` asks only
+    the size of a new file (a replaced one is always read back). Saves are never sent. ``first_line`` starts the message.
+
+    The same words (folder on the card, folder on the Mac, ``replace``, ``verify``) go on with a paused or cancelled upload:
+    a finished file is left out while its source and the card's size still match the done list. Other words are a new job.
+    """
 
     def __init__(self, job_id: str, console_id: str, plan: TreePlan, sd_folder: str, rules: JobRules, *, records: Path,
                  replace: str, verify: str, first_line: str, on_end: Callable[[], None] | None = None) -> None:
-        raise NotImplementedError("FULL-FTP lane A")
+        if replace not in ("no", "skip", "yes") or verify not in ("full", "size"):
+            raise ValueError("replace is no, skip or yes; verify is full or size")
+        super().__init__(job_id, console_id, rules, records, on_end)
+        self.plan, self.sd_folder, self.replace, self.verify = plan, _card_path(sd_folder), replace, verify
+        self.first_line = first_line
+        self.record = put_recorder(records, console_id, job_id)
+        self.files_total, self.bytes_total = len(plan.files), plan.total_bytes
+        self.report = records / f"ftp-report-{job_id}.json"
+        self.saves = self.refused = self.left = self.left_other = self.replaced = 0
+        self._sends = [_Send(item, _join(self.sd_folder, item.rel),
+                             {"path": item.rel, "size": item.size, "sha256": item.sha256, "status": "pending"}) for item in plan.files]
+        self._there: set[str] = set()  # rel: settled before anything was sent
+        self._missing: list[str] = []  # folders to make, parents first
+        self._blocked: list[str] = []  # folders the rules did not let the job make
+        self._done: dict[str, dict[str, Any]] = {}
+        self._ours = self._other_words = False
+        self._why_refused = ""
+        self._litter: list[tuple[str, float]] = []  # temporary files of a dropped STOR, with the time of the drop
+        self._leftovers: list[str] = []  # names on the card that are left for a human
+
+    def snapshot(self) -> dict[str, Any]:
+        snap = super().snapshot()
+        snap.update(sd_folder=self.sd_folder, verified="read back" if self.verify == "full" else "size",
+                    saves_left_out=self.saves, refused=self.refused, left=self.left, failed=self._failed_count(),
+                    leftovers=len(self._leftovers), list_file=str(self.report))
+        return snap
+
+    def _greet(self, conn: FtpConn) -> str | None:
+        return self.rules.prove(conn)
+
+    def _words_now(self) -> dict[str, str]:
+        return {"kind": "put", "folder": self.sd_folder, "root": self.plan.root, "replace": self.replace, "verify": self.verify}
+
+    def _failed_count(self) -> int:
+        return sum(send.line["status"] == "failed" for send in self._sends)
+
+    # ---- the run
+    def _work(self) -> None:
+        try:
+            self._upload()
+        except Exception as exc:  # noqa: BLE001 - with a change out, any error is an unproven change
+            if not self.in_flight:
+                raise
+            self._unknown(self.in_flight, f"unexpected {type(exc).__name__}")
+
+    def _upload(self) -> None:
+        with self._lock:
+            self.phase = "check"
+        if not (self._survey() and self._make_folders()):
+            return
+        with self._lock:
+            self.phase = "files"
+        for send in self._sends:
+            if send.item.rel not in self._there and not self._send(send):
+                break
+        self._clear_litter()
+        self._end_of_put()
+
+    def _settle(self, send: _Send, status: str, why: str = "") -> None:
+        """``send`` is not sent."""
+        with self._lock:
+            self._there.add(send.item.rel)
+            send.line["status"] = status
+            if why:
+                send.line["why"] = why
+            if status in ("kept", "left"):
+                self.files_done += 1
+                self.skipped += 1
+                self.bytes_done += send.item.size
+
+    def _refuse(self, send: _Send, why: str) -> None:
+        self.refused += 1
+        self._why_refused = self._why_refused or why
+        self._settle(send, "refused", why)
+
+    def _leave(self, send: _Send, size: int) -> None:
+        self.left += 1
+        self.left_other += size != send.item.size
+        self._settle(send, "left")
+
+    def _survey(self) -> bool:
+        """Everything that can be known before the first change: the done list, the folders, every file."""
+        if not self._connect():
+            return False
+        done = read_done(self.records, self.console_id)
+        if done is not None:
+            if done.words == self._words_now():
+                self._ours, self._done = True, {rel: line for rel, line in done.files.items() if isinstance(line, dict)}
+            else:
+                self._other_words = True
+        parts = [part for part in self.sd_folder.split("/") if part]
+        above = ["/" + "/".join(parts[: i + 1]) for i in range(len(parts))]
+        for folder in (*above, *(_join(self.sd_folder, rel) for rel in self.plan.folders)):
+            found = self._ask(lambda conn, folder=folder: conn.stat(folder))
+            if found is None:
+                return False
+            if isinstance(found, Absent):
+                self._missing.append(folder)
+            elif isinstance(found, Fault):
+                return self._finish("failed", found.kind, f"the folders on the card could not be looked at: {found.text}")
+            elif not found.value.is_dir:
+                return self._finish("failed", "is_file", "a file is on the card where a folder is needed; nothing was sent")
+        conflicts: list[str] = []
+        for send in self._sends:
+            if self.rules.is_save(send.card):
+                self.saves += 1
+                self._settle(send, "save")
+                continue
+            found = self._ask(lambda conn, send=send: conn.stat(send.card))
+            if found is None:
+                return False
+            if isinstance(found, Absent):
+                continue
+            if isinstance(found, Fault):
+                return self._finish("failed", found.kind, f"a file on the card could not be looked at: {found.text}")
+            if found.value.is_dir:
+                return self._finish("failed", "is_dir", "a folder is on the card where a file is to go; nothing was sent")
+            line = self._done.get(send.item.rel)
+            if line is not None and (line.get("sha256"), line.get("size"), line.get("tag")) == (
+                    send.item.sha256, send.item.size, self._tag) and found.value.size == send.item.size:
+                self._settle(send, "kept")
+            elif self.replace == "skip":
+                self._leave(send, found.value.size or 0)
+            elif self.replace == "no":
+                conflicts.append(send.item.rel)
+        if conflicts:
+            return self._finish("failed", "exists", f"the card has files of those names, nothing was sent "
+                                f'({TITLE_ID.sub("<id>", names_of(conflicts))}); say replace="yes" or replace="skip"')
+        return True
+
+    def _make_folders(self) -> bool:
+        for folder in self._missing:
+            if self._halt():
+                return self._stopped()
+            if any(folder.startswith(blocked + "/") for blocked in self._blocked):
+                continue
+            if refusal := self.rules.may_change("mkdir", folder, False):
+                if not folder.startswith(_join(self.sd_folder, "")):  # the target itself: nothing can go in
+                    return self._finish("failed", "refused", f"refused: {TITLE_ID.sub('<id>', refusal)}; nothing was sent")
+                self._blocked.append(folder)
+                self._why_refused = self._why_refused or refusal
+                continue
+
+            def make(conn: FtpConn, folder: str = folder) -> Any:
+                found = conn.stat(folder)
+                return conn.mkdir(folder) if isinstance(found, Absent) else found
+
+            made = self._ask(make)
+            if made is None:
+                return False
+            if isinstance(made, Fault):
+                return self._finish("failed", made.kind, f"a folder could not be made on the card: {made.text}")
+        for send in self._sends:
+            if send.item.rel not in self._there and any(send.card.startswith(blocked + "/") for blocked in self._blocked):
+                self._refuse(send, self._why_refused)
+        return True
+
+    # ---- one file
+    def _send(self, send: _Send) -> bool:
+        """Send one file, again after a drop. True: go on with the next. False: the job ends."""
+        stalls = 0
+        with self._lock:
+            self.cur_bytes = 0
+        while True:
+            if self._halt():
+                return self._stopped()
+            if self.rules.pushing():
+                return self._finish("paused", "push_open", f"paused: an app push to this console is open. When it has ended, {self.RESUME_WORDS}")
+            if not self._connect():
+                return False
+            try:
+                fd, info = open_tree_file(self.plan.root, send.item.src)
+            except Refused as exc:
+                return self._finish("failed", "source_refused", f"a source file cannot be read: {exc}")
+            try:
+                item = send.item
+                if (info.st_size, info.st_mtime_ns) != (item.size, item.mtime_ns) or (
+                        (item.dev, item.ino) != (0, 0) and (info.st_dev, info.st_ino) != (item.dev, item.ino)):
+                    return self._finish("failed", "source_changed", "a source file changed after the scan")
+                source = _FileSource(self, fd, send)
+                put = _JobPut(self, send, source)
+                self.in_flight = send.card
+                result = put.run()
+            finally:
+                os.close(fd)
+                with self._lock:
+                    self.cur_bytes = 0
+            if result.cls is ResultClass.UNKNOWN:
+                return self._unknown(send.card, result.text)
+            self.in_flight = ""
+            fault = put.conn.last_fault
+            dropped = fault is not None and fault.kind in DROP_KINDS
+            if result.cls is ResultClass.OK or put.row in ("new_in_place", "new_old_gone", "new_old_kept"):
+                return self._sent(send, put)
+            if put.left_out == "there":
+                if self.replace == "skip":
+                    self._leave(send, put.old_size or 0)
+                else:
+                    self._fail(send, result.text)
+                return True
+            if put.left_out:
+                self._refuse(send, put.left_out)
+                return True
+            if fault is not None and fault.code == 426 and fault.kind == "error" and fault.words != ABORTED_426:
+                return self._card_refused(send, put.temp, fault.words)
+            if source.card_size is not None:
+                return self._full(send, None if result.text.endswith("the copy was removed") else put.temp)
+            if self._verdict is not None:  # the job was stopped or paused inside the put
+                if source.stored:
+                    self._leftovers.append(put.temp)
+                return False
+            if self._halt():
+                if source.stored:
+                    self._leftovers.append(put.temp)
+                return self._stopped()
+            if not dropped:
+                self._fail(send, result.text)
+                return True
+            if source.stored and not put.row:
+                self._litter.append((put.temp, self.clock.now()))
+            stalls += 1
+            if not put.row:
+                self._drop()
+            if stalls >= MAX_STALLS:
+                return self._finish("paused", "link_lost", f"paused: the connection to ftpd dropped {MAX_STALLS} times in a row; {self.RESUME_WORDS}")
+
+    def _fail(self, send: _Send, why: str) -> None:
+        with self._lock:
+            send.line.update(status="failed", why=why)
+
+    def _sent(self, send: _Send, put: _JobPut) -> bool:
+        """The new file is on the card and checked."""
+        size_only = self.verify == "size" and not put.existed
+        with self._lock:
+            send.line["status"] = "replaced" if put.existed else "written"
+            send.line["checked"] = "size" if size_only else "read back"
+            if put.row == "new_old_kept":
+                send.line["old_copy"] = put.old
+                self._leftovers.append(put.old)
+            self.replaced += put.existed
+            self.files_done += 1
+            self.bytes_done += send.item.size
+        self._done[send.item.rel] = {"sha256": send.item.sha256, "size": send.item.size, "tag": self._tag}
+        write_done(self.records, self.console_id, DoneList(self._words_now(), self._done))
+        self._ours = True
+        return True
+
+    def _remove_copy(self, send: _Send, temp: str | None) -> None:
+        self._fail(send, "the card could not take the file")
+        if temp is not None:
+            gone = not self._halt() and self._connect() and isinstance(self._conn.delete(temp), Done)  # type: ignore[union-attr]
+            if not gone:
+                self._leftovers.append(temp)
+
+    def _full(self, send: _Send, temp: str | None) -> bool:
+        """The card holds less than was sent: the copy goes, on a live connection, and the job ends."""
+        self._remove_copy(send, temp)
+        return self._finish("failed", CARD_FULL, f"the card did not take a whole file: it is full, or the transfer was broken off. "
+                            f"{self.files_done} of {self.files_total} files are there; the file on the card was not touched")
+
+    def _card_refused(self, send: _Send, temp: str, words: str) -> bool:
+        """ftpd could not write to the card. Only strerror's no-space words say it is full."""
+        full = words == NO_SPACE
+        self._remove_copy(send, temp)
+        why = "the card is full" if full else "perhaps the card is full"
+        return self._finish("failed", CARD_FULL if full else CARD_REFUSED,
+                            f"the card refused the write (ftpd: {words or 'no words'}); {why}. "
+                            f"{self.files_done} of {self.files_total} files are there; the file on the card was not touched")
+
+    # ---- after the files
+    def _clear_litter(self) -> None:
+        """Delete the temporary files of dropped transfers, each only ``LITTER_WAIT_S`` after its drop and after two equal
+        looks. A job that is stopped or has lost the console only names them."""
+        for temp, dropped_at in self._litter:
+            if self._verdict is not None or not self._sleep(dropped_at + LITTER_WAIT_S - self.clock.now()) or not self._connect():
+                self._leftovers.append(temp)
+                continue
+            conn = self._conn
+            assert conn is not None
+            first = conn.stat(temp)
+            if isinstance(first, Absent):
+                continue
+            self.clock.sleep(LOOK_GAP_S)
+            second = conn.stat(temp) if isinstance(first, Done) else first
+            if not (isinstance(second, Done) and second == first and not second.value.is_dir
+                    and self.rules.may_change("delete", temp, True) is None and isinstance(conn.delete(temp), Done)):
+                self._leftovers.append(temp)
+
+    def _unknown(self, card: str, why: str) -> bool:
+        """A change that cannot be proven: the latch first, then the open record goes, then the job's last word."""
+        self.latching = True
+        try:
+            self.rules.on_unknown(f"FTP upload {self.job_id}: {why}")
+            self.record("", "", "")  # not reached when the latch failed: the next start finds the record
+        finally:
+            self.in_flight = ""
+            self._verdict = ("unknown", "ftp_unsettled", "a change on the card could not be proven, so the console is latched. "
+                             f"{self.files_done} of {self.files_total} files are there; the report file and the latch name the file")
+        return False
+
+    def _head(self) -> str:
+        """The first line: the caller's words and everything that was left out."""
+        words = [self.first_line.rstrip(".")] if self.first_line else []
+        if self._other_words:
+            words.append("a new copy: the words differ from the unfinished one")
+        if self.saves:
+            words.append(f"{self.saves} saves were not sent")
+        if self.refused:
+            words.append(f"{self.refused} files were not sent, the rules refuse them ({TITLE_ID.sub('<id>', self._why_refused)})")
+        if self.left:
+            words.append(f"{self.left} files already on the card were left as they are ({self.left_other} of another size)")
+        if self.verify == "size":
+            words.append("size only, content not checked")
+        return "; ".join(words)
+
+    def _end_of_put(self) -> None:
+        sent = [send for send in self._sends if send.line["status"] in ("written", "replaced")]
+        read = sum(send.line["checked"] == "read back" for send in sent)
+        kept = sum(send.line["status"] == "kept" for send in self._sends)
+        text = f"{len(sent)} of {self.files_total} files sent, {self.replaced} of them replaced; {read} checked by reading back"
+        if len(sent) - read:
+            text += f", {len(sent) - read} by size only"
+        if kept:
+            text += f", {kept} already there from before"
+        if self._leftovers:
+            text += f"; {len(self._leftovers)} temporary or old files are left on the card (named in the report file)"
+        failed_count = self._failed_count()
+        if failed_count:
+            self._finish("failed", "files_failed", f"{failed_count} files failed (named in the report file). {text}")
+        else:
+            self._finish("done", "", text)
+
+    def _put_away(self) -> None:
+        state, code, message = self._verdict or ("failed", "internal", "the job ended without a result")
+        if head := self._head():
+            message = f"{head}.\n{message}"
+        self._verdict = (state, code, message)
+        if state == "done" and self._ours:
+            drop_done(self.records, self.console_id)
+        write_report(self.report, {"job_id": self.job_id, "state": state, "code": code, "message": message, "sd_folder": self.sd_folder,
+                                   "lines": [send.line for send in self._sends], "leftovers": self._leftovers})
