@@ -310,6 +310,8 @@ def parse_policy(text: str, *, today: date, draft: bool = False) -> Policy:
     notify = _texts(top["notify_command"], "notify_command")
     _require(not notify or PurePosixPath(notify[0]).is_absolute(), "notify_command", "the program must be an absolute path")
     _require(isinstance(top["titles"], dict), "titles", "must be a table")
+    _require(len({name.casefold() for name in top["titles"]}) == len(top["titles"]), "titles",
+             "two apps have names that differ only in capitals, so they would share one folder on the Mac: rename one")
     tools = _table(top["tools"], "tools", _TOOL_KEYS)
 
     policy = Policy(

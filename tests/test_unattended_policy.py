@@ -477,3 +477,13 @@ def test_a_clock_behind_the_signed_file_refuses_it():
 
     assert refused(pol.load_installed, today=TODAY, fs=Written(3600)).code == "clock_behind"
     assert pol.load_installed(today=TODAY, fs=Written(540))
+
+
+def test_two_apps_that_differ_only_in_capitals_are_refused():
+    """Red when such rules pass: the second app would get no save copy of its own and still be opened (m14)."""
+    block = FIXTURE[FIXTURE.index('[titles."fake-app"]'):]
+    block = block[:block.index("\n[", 1) + 1]
+    second = block.replace('"fake-app"', '"Fake-App"')
+    error = refused(parse, edit(block, block + second))
+    assert error.code == "bad_value" and str(error) == (
+        "titles: two apps have names that differ only in capitals, so they would share one folder on the Mac: rename one")
