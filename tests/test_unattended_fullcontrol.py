@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import stat
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,7 +16,10 @@ from tests.link.conftest import _no_real_build_folder, fake, fakeconsole  # noqa
 from tests.link.test_routing import anyio_backend  # noqa: F401 - fixture
 from tests.test_c10_scan import make_repo
 from tests.test_unattended_policy import FIXTURE, TODAY, edit, installed_text
+from threeds_mcp.server.results import Reason
+from threeds_mcp.standing.log import StandingLog
 from threeds_mcp.unattended import policy as pol
+from threeds_mcp.unattended.toolswitch import SwitchBoard
 
 pytestmark = pytest.mark.anyio
 
@@ -158,3 +162,51 @@ async def test_b4_a_nand_find_stays_refused(make, sent, monkeypatch):
     text = await t.install(t.build())
     assert refused(text, "c10_scan_hit") and "cannot be allowed" in text, text
     assert sent.calls == []
+
+
+# ---- B5: the person tools, and a chat's writes in a save folder -------------------------------------------------------------------
+def board(policy: pol.Policy, tmp_path) -> SwitchBoard:
+    return SwitchBoard(lambda: policy, lambda app: f"{TID:016X}", log_of=lambda console: StandingLog(tmp_path / "answers.log"))
+
+
+@pytest.mark.parametrize("tool", ["n3ds_app_front", "n3ds_reboot"])
+def test_b5_front_and_reboot_open_only_with_full_control(tmp_path, tool):
+    assert board(full_policy(), tmp_path).check("n1", tool, {}) is None
+    line = json.loads((tmp_path / "answers.log").read_text())
+    assert (line["grant"], line["tool"], line["slot"]) == ("full_control", tool, "n1")
+    for policy, console in ((policy_of(), "n1"), (full_policy(), "o1")):
+        assert board(policy, tmp_path).check(console, tool, {}).reason is Reason.NEEDS_HUMAN
+
+
+@pytest.mark.parametrize("tool", ["n3ds_module_update", "n3ds_kit_save", "n3ds_reset_to", "n3ds_3dsx_run"])
+def test_b5_the_other_person_tools_stay(tmp_path, tool):
+    assert board(full_policy(), tmp_path).check("n1", tool, {}).reason is Reason.NEEDS_HUMAN
+
+
+def test_b5_an_answer_that_cannot_be_logged_is_refused(tmp_path):
+    (tmp_path / "answers.log").mkdir()
+    assert board(full_policy(), tmp_path).check("n1", "n3ds_reboot", {}).reason is Reason.NEEDS_HUMAN
+
+
+def saving_policy(chats_may_save: bool) -> pol.Policy:
+    base = full_policy()
+    title = replace(base.titles["app1"], save_folder="sdmc:/3ds/app1/save", chats_may_save=chats_may_save)
+    return replace(base, titles={"app1": title})
+
+
+WRITES = [("n3ds_put", {"path": "sdmc:/3ds/APP1/save/main.sav"}), ("n3ds_mkdir", {"path": "sdmc:/3ds/app1/save/x/"}),
+          ("n3ds_tree_put", {"path": "sdmc:/3ds/app1/save"}), ("n3ds_rm", {"path": "sdmc:/3ds/app1", "recursive": True}),
+          ("n3ds_rename", {"source": "sdmc:/3ds/other", "target": "sdmc:/3ds/app1/save/main.sav"}),
+          ("n3ds_rename", {"source": "sdmc:/3ds", "target": "sdmc:/old"})]
+
+
+@pytest.mark.parametrize(("tool", "args"), WRITES)
+def test_b5_a_chat_writes_in_a_save_folder_only_with_its_line(tmp_path, tool, args):
+    assert board(saving_policy(False), tmp_path).check("n1", tool, args).reason is Reason.NEEDS_HUMAN
+    assert board(saving_policy(True), tmp_path).check("n1", tool, args) is None
+
+
+def test_b5_reads_and_writes_elsewhere_are_not_held(tmp_path):
+    held = board(saving_policy(False), tmp_path)
+    assert held.check("n1", "n3ds_get", {"path": "sdmc:/3ds/app1/save/main.sav"}) is None
+    assert held.check("n1", "n3ds_put", {"path": "sdmc:/3ds/app1/save2"}) is None
