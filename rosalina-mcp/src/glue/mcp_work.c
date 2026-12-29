@@ -436,6 +436,21 @@ static bool start_link(bool from_page)
     return true;
 }
 
+/* STATUS bytes 72 and 73, by ptm:u (other programs may hold it too). The core says when; never while the menu is open. */
+static void battery_poll(void)
+{
+    u8 level = 0u, charging = 0u;
+    bool ok = false;
+    if (!cmd_battery_due(&g_cmd))
+        return;
+    if (R_SUCCEEDED(ptmuInit()))
+    {
+        ok = R_SUCCEEDED(PTMU_GetBatteryLevel(&level)) && R_SUCCEEDED(PTMU_GetBatteryChargeState(&charging));
+        ptmuExit();
+    }
+    cmd_battery_store(&g_cmd, ok, level, charging);
+}
+
 /* S1: one round of the end of a link that left a job running. The job ends by itself (a file job sees no owner and stops) or, after
  * STOP_GRACE_MS, is cancelled: every handle closed, its journal sequence `cancel`. Then the arena is given and the worker rests. */
 static void stop_check(void)
@@ -538,6 +553,7 @@ void McpWork_ThreadMain(void)
             if (cmd_worker_step(&g_cmd) == 0)
                 break;
         }
+        battery_poll(); /* STATUS bytes 72 and 73: link start, then once a minute */
         SD_FREE_POLL(); /* STATUS byte 74: link start, every 5 s with no job, after each command */
         TITLE_POLL();   /* STATUS byte 94 (launch builds): the same beat; APP_LAUNCH reads it again at its end (APP_CLOSE, without MCP_APP_CLOSE, is refused and reads nothing) */
     }
