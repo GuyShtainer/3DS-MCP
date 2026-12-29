@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import stat
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -17,10 +19,13 @@ from tests.link.conftest import _no_real_build_folder, fake, fakeconsole  # noqa
 from tests.link.test_routing import anyio_backend  # noqa: F401 - fixture
 from tests.test_c10_scan import make_repo
 from tests.test_unattended_policy import FIXTURE, TODAY, edit, installed_text
+from threeds_mcp.install import daily_save, link_launch
+from threeds_mcp.link import client as link
+from threeds_mcp.link.frames import FsEntry
 from threeds_mcp.manifests import ManifestRegistry
 from threeds_mcp.manifests.accept import ACCEPTED_FILE
 from threeds_mcp.server.facade import ConfirmResult
-from threeds_mcp.server.results import Reason
+from threeds_mcp.server.results import Reason, Refused
 from threeds_mcp.standing.log import StandingLog
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended.toolswitch import SwitchBoard
@@ -267,3 +272,115 @@ async def test_b3_everything_else_waits_for_a_person(tmp_path, policy, text):
     registry, outcome = await accept(tmp_path, policy, text)
     assert not outcome.accepted and outcome.needs_human and registry.names() == [], outcome.reason
     assert not (tmp_path / "state" / ACCEPTED_FILE).exists()
+
+
+# ---- B6: the save copy before the day's first open -------------------------------------------------------------------------------
+class Card:
+    """A link whose card holds one save folder with a file and a sub-folder. ``broken`` names a path that cannot be read."""
+
+    def __init__(self, broken: str = "") -> None:
+        self.broken, self.lists, self.clock = broken, 0, SimpleNamespace(now=lambda: 0.0)
+
+
+class CardOps:
+    FILES = {"sdmc:/3ds/app1/save/main.sav": b"save-bytes", "sdmc:/3ds/app1/save/sub/b.bin": b"more"}
+
+    def __init__(self, lk: Card) -> None:
+        self.lk = lk
+
+    def list(self, path, budget_s=None, max_entries=None):
+        self.lk.lists += 1
+        entries = {"sdmc:/3ds/app1/save": [FsEntry("main.sav", 10, False, 0), FsEntry("sub", 0, True, 0)],
+                   "sdmc:/3ds/app1/save/sub": [FsEntry("b.bin", 4, False, 0)]}.get(path)  # fmt: skip
+        if entries is None or path == self.lk.broken:
+            return link.Settled(link.ResultKind.FAILED, "not_found", "test")
+        return link.Settled(link.ResultKind.OK, "ok", "test", value=entries)
+
+    def get(self, path, cap, budget_s=None):
+        if path == self.lk.broken:
+            return link.Settled(link.ResultKind.FAILED, "io", "test")
+        return link.Settled(link.ResultKind.OK, "ok", "test", value=self.FILES[path])
+
+
+class Session:
+    def __init__(self, unattended: bool = True) -> None:
+        self.unattended = unattended
+
+    async def is_unattended(self) -> bool:
+        return self.unattended
+
+    @asynccontextmanager
+    async def extra_time(self, limit_s):
+        yield
+
+
+@pytest.fixture
+def card(monkeypatch):
+    monkeypatch.setattr(daily_save, "FsOps", CardOps)
+    return Card
+
+
+def opener(lk: Card):
+    async def one(session, tool, bit, call, effect):
+        assert effect is None  # nothing on the console changes
+        return call(lk, 30.0)
+
+    return one
+
+
+async def open_app(tmp_path, lk, *, policy=None, day: int = 15, session=None) -> None:
+    await daily_save.copy_before_open(session or Session(), f"{TID:016X}", opener(lk), out_root=tmp_path,
+                                      load=lambda: policy or saving_policy(False), today=lambda: date(2027, 1, day))  # fmt: skip
+
+
+async def test_b6_one_whole_copy_a_day_and_the_last_seven_kept(tmp_path, card):
+    lk = card()
+    await open_app(tmp_path, lk)
+    day = tmp_path / "n1" / "app1" / "2027-01-15"
+    assert (day / "main.sav").read_bytes() == b"save-bytes" and (day / "sub" / "b.bin").read_bytes() == b"more"
+    reads = lk.lists
+    await open_app(tmp_path, lk)
+    assert lk.lists == reads  # the same day: nothing is read again
+    for later in range(16, 23):
+        await open_app(tmp_path, lk, day=later)
+    assert sorted(p.name for p in day.parent.iterdir()) == [f"2027-01-{d}" for d in range(16, 23)]
+
+
+@pytest.mark.parametrize("broken", ["sdmc:/3ds/app1/save", "sdmc:/3ds/app1/save/sub/b.bin"], ids=["no-folder", "a-file"])
+async def test_b6_a_copy_that_fails_refuses_the_open_and_leaves_nothing(tmp_path, card, broken):
+    with pytest.raises(Refused) as caught:
+        await open_app(tmp_path, card(broken))
+    assert caught.value.reason is Reason.POLICY_REFUSED
+    assert list((tmp_path / "n1" / "app1").iterdir()) == []
+
+
+async def test_b6_without_full_control_or_attended_nothing_is_read(tmp_path, card):
+    lk = card()
+    await open_app(tmp_path, lk, policy=policy_of())
+    await open_app(tmp_path, lk, session=Session(unattended=False))
+    assert lk.lists == 0 and list(tmp_path.iterdir()) == []
+
+
+async def test_b6_a_chat_that_may_save_needs_a_named_folder(tmp_path, card):
+    base = saving_policy(True)
+    policy = replace(base, titles={"app1": replace(base.titles["app1"], save_folder="")})
+    with pytest.raises(Refused):
+        await open_app(tmp_path, card(), policy=policy)
+
+
+async def test_b6_the_launch_hook_takes_the_copy_before_the_launch_frame(monkeypatch):
+    order: list[str] = []
+
+    async def copy(session, title_id_hex, one):
+        order.append("copy")
+        raise Refused(Reason.POLICY_REFUSED, "no copy")
+
+    monkeypatch.setattr(link_launch, "copy_before_open", copy)
+
+    class Runner:
+        async def decide(self, *args, **kw):
+            order.append("link")
+
+    with pytest.raises(Refused):
+        await link_launch.build_link_hooks(Runner()).launch_app(Session(), f"{TID:016X}", False)
+    assert order == ["copy"]
