@@ -93,6 +93,11 @@ def default_download_folder() -> Path:
     return base / "runs" / f"card-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
 
 
+def _kind(job: object) -> str:
+    """What a job of the registry is called; the FTP copies carry no kind of their own."""
+    return getattr(job, "kind", TreeJob.kind)
+
+
 def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs | None = None,
                      put_sources: Callable[[], Sequence[str]] = default_put_sources,
                      latched: Callable[[], str | None] | None = None,
@@ -139,7 +144,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
             return held
         if (running := registry.running()) is not None:
-            return refused(Reason.BUSY, f"{running.kind} {running.job_id} is still running; wait for it or call n3ds_job_cancel")
+            return refused(Reason.BUSY, f"{_kind(running)} {running.job_id} is still running; wait for it or call n3ds_job_cancel")
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -335,7 +340,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         if verify != "length":
             return refused(Reason.BAD_ARGUMENT, 'a copy from the card is checked by length only: verify="length"')
         if (running := registry.running()) is not None:
-            return refused(Reason.BUSY, f"{running.kind} {running.job_id} is still running; wait for it or call n3ds_job_cancel")
+            return refused(Reason.BUSY, f"{_kind(running)} {running.job_id} is still running; wait for it or call n3ds_job_cancel")
         if ftp is None:
             return refused(Reason.FTP_UNREACHABLE, "tree_get: FTP is not set up for this console (no address)")
         source = link_files.path(path)
@@ -393,9 +398,9 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         if job is None:
             return failed(Reason.BAD_ARGUMENT, f"no folder copy {job_id!r} in this server" if job_id else "no folder copy has run in this server")
         snap = job.snapshot()
-        if job.kind != TreeJob.kind:
+        if _kind(job) != TreeJob.kind:
             said = f" ({snap['message']})" if snap["message"] else ""
-            return ok(f"{job.kind} {snap['job_id']}: {snap['state']}, build {snap['build']}{said}", **snap)
+            return ok(f"{_kind(job)} {snap['job_id']}: {snap['state']}, build {snap['build']}{said}", **snap)
         return ok(f"folder copy {snap['job_id']}: {snap['state']}, {snap['files_done']} of {snap['files_total']} files"
                   + (f" ({snap['message']})" if snap["message"] else "") + (f". {snap['notice']}" if snap["notice"] else ""), **snap)
 
@@ -407,11 +412,11 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         if job is None:
             return failed(Reason.BAD_ARGUMENT, f"no folder copy {job_id!r} in this server" if job_id else "no folder copy has run in this server")
         if not job.active:
-            return ok(f"{job.kind} {job.job_id} had already ended ({job.state})", cancelled=False, state=job.state)
+            return ok(f"{_kind(job)} {job.job_id} had already ended ({job.state})", cancelled=False, state=job.state)
         if job.cancel() is False:  # a module update past its apply
-            return refused(Reason.BUSY, f"{job.kind} {job.job_id} is past the point where it can be stopped; wait for it")
-        if job.kind != TreeJob.kind:
-            return ok(f"{job.kind} {job.job_id} will not be applied; it ends after the step it is in", cancelled=True,
+            return refused(Reason.BUSY, f"{_kind(job)} {job.job_id} is past the point where it can be stopped; wait for it")
+        if _kind(job) != TreeJob.kind:
+            return ok(f"{_kind(job)} {job.job_id} will not be applied; it ends after the step it is in", cancelled=True,
                       state=job.snapshot()["state"])
         return ok(f"folder copy {job.job_id} will stop at the next piece", cancelled=True, state=job.snapshot()["state"])
 

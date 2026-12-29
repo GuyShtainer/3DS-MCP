@@ -5,7 +5,6 @@ tests/test_unattended_policy.py; the keeper's side is in tests/test_unattended_r
 from __future__ import annotations
 
 import ast
-import dataclasses
 import hashlib
 import io
 import json
