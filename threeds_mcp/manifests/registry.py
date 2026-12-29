@@ -14,9 +14,12 @@ import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+from threeds_mcp.config import current_console_id
+from threeds_mcp.files import paths
 from threeds_mcp.manifests import accept as _accept
 from threeds_mcp.manifests.accept import AcceptanceStore, AcceptOutcome, question_for
 from threeds_mcp.manifests.elf import MAX_ELF_BYTES, ElfError, ElfSymbols, parse_elf
@@ -33,6 +36,8 @@ from threeds_mcp.manifests.schema import (
 from threeds_mcp.server.answers import NOBODY, REASK_GAP_S, ReaskBook, is_human_no, is_human_yes, is_unattended
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.standing.log import StandingLog, make_line
+from threeds_mcp.unattended import policy as pol
 
 MAX_FILES_PER_DIR = 64
 ACCEPT_TOOL = "n3ds_manifest_accept"
@@ -50,6 +55,33 @@ class LoadEntry:
     status: str
     reason: str = ""
     model: ManifestModel | None = field(default=None, repr=False)
+
+
+_OWN_TREE = "sdmc:/3ds"  # where an app's files may lie for full control to accept its manifest, besides its save folder
+
+
+def _installed_policy() -> pol.Policy:
+    return pol.load_installed(today=date.today())
+
+
+def _within_rule(model: ManifestModel, title: pol.Title) -> bool:
+    """True for a manifest of the listed title whose every path lies below ``sdmc:/3ds`` or in the title's save folder.
+
+    Narrow on purpose: a loader host or a probe (its folder is outside both) is left for a person."""
+    if model.title_id.upper() not in title.title_ids or model.kind or model.probe:
+        return False
+    save = paths.key(title.save_folder.rstrip("/")) if title.save_folder else ""
+    named = (*model.writable, *model.saves, *model.logs, *model.backup, *model.optional_saves, *model.transient,
+             model.app_folder, model.probe_boot, model.net_address_file)
+    for path in filter(None, named):
+        try:
+            found = paths.key(paths.canonical(path, allow_trailing_slash=True))
+        except paths.PathError:
+            return False
+        below_own = found != paths.key(_OWN_TREE) and paths.is_under(found, paths.key(_OWN_TREE))
+        if not (below_own or (save and paths.is_under(found, save))):
+            return False
+    return True
 
 
 def default_recipes_dir() -> Path:
@@ -128,7 +160,9 @@ class ManifestRegistry:
     """Implements ``ManifestsFacade`` (``names``/``get``/``for_process``) over accepted manifests."""
 
     def __init__(self, state_dir: Path, *, recipes_dir: Path | None = None, elf_dirs: Sequence[Path] = (),
-                 clock: Callable[[], float] = time.monotonic) -> None:  # fmt: skip
+                 clock: Callable[[], float] = time.monotonic,
+                 load_policy: Callable[[], pol.Policy] = _installed_policy) -> None:  # fmt: skip
+        self._load_policy = load_policy
         self._state_dir = Path(state_dir)
         self._recipes_dir = recipes_dir
         self._elf_dirs = tuple(Path(d) for d in elf_dirs)
@@ -260,6 +294,8 @@ class ManifestRegistry:
             self._reasks.note_unanswered(key, self._clock())
             return AcceptOutcome(False, f"the guard did not answer: not a no; ask again in {int(REASK_GAP_S)} s")
         if is_unattended(answer):  # nobody was asked: no re-ask is spent and nothing is declined
+            if self._accept_by_rule(entry.model):
+                return self._recorded(name, entry.model, by="full control")
             return AcceptReply(False, f"{NOBODY}; it is accepted later at the window", needs_human=True)
         if not is_human_yes(answer):
             if is_human_no(answer):
@@ -271,8 +307,28 @@ class ManifestRegistry:
             return AcceptOutcome(
                 False, f"no answer at the guard ({answer.reason or 'none'}): not a no; ask again in {int(REASK_GAP_S)} s"
             )
+        return self._recorded(name, entry.model)
+
+    def _accept_by_rule(self, model: ManifestModel) -> bool:
+        """True when full control accepts ``model`` on this console and the line saying so is written."""
         try:
-            self._store.record(entry.model)  # the digest that was SHOWN, whatever the file says now
+            policy = self._load_policy()
+        except pol.PolicyError:
+            return False
+        console, title = current_console_id(), policy.titles.get(model.name)
+        if title is None or not pol.allows(policy, console, "full_control") or not _within_rule(model, title):
+            return False
+        try:
+            StandingLog(self._state_dir / "unattended-installs.log").append(make_line(
+                time=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), grant="full_control", klass="manifest_accept",
+                digest=model.widening_digest, tool=ACCEPT_TOOL, slot=console))
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _recorded(self, name: str, model: ManifestModel, by: str = "") -> AcceptOutcome:
+        try:
+            self._store.record(model, by=by)  # the digest that was judged, whatever the file says now
         except OSError:
             return AcceptOutcome(False, "could not write the acceptance record")
         self.reload()

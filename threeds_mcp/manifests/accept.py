@@ -155,8 +155,8 @@ class AcceptanceStore:
             and isinstance(entry.get("widening"), dict) and entry.get("answer") == "yes"
         }  # fmt: skip
 
-    def record(self, model: ManifestModel, answer: str = "yes") -> None:
-        """Record ``answer`` for ``model``'s current digests.
+    def record(self, model: ManifestModel, answer: str = "yes", by: str = "") -> None:
+        """Record ``answer`` for ``model``'s current digests; ``by`` names who answered when it was not the owner.
 
         Read-modify-write under an exclusive flock, so two servers cannot lose each other's entry; the file is
         replaced atomically with mode 0600.
@@ -175,6 +175,7 @@ class AcceptanceStore:
                 "widening": model.widening,
                 "answer": answer,
                 "accepted_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                **({"by": by} if by else {}),
             }
             self._write({"version": VERSION, "manifests": entries})
         finally:

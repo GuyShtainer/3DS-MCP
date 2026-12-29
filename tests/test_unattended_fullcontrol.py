@@ -11,11 +11,15 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.elfgen import elf
+from tests.fakes.guard import FakeGuard
 from tests.test_unattended_installs import TID, make, policy_of, refused, sent  # noqa: F401 - fixtures
 from tests.link.conftest import _no_real_build_folder, fake, fakeconsole  # noqa: F401 - fixtures of the real fake console
 from tests.link.test_routing import anyio_backend  # noqa: F401 - fixture
 from tests.test_c10_scan import make_repo
 from tests.test_unattended_policy import FIXTURE, TODAY, edit, installed_text
+from threeds_mcp.manifests import ManifestRegistry
+from threeds_mcp.manifests.accept import ACCEPTED_FILE
+from threeds_mcp.server.facade import ConfirmResult
 from threeds_mcp.server.results import Reason
 from threeds_mcp.standing.log import StandingLog
 from threeds_mcp.unattended import policy as pol
@@ -210,3 +214,56 @@ def test_b5_reads_and_writes_elsewhere_are_not_held(tmp_path):
     held = board(saving_policy(False), tmp_path)
     assert held.check("n1", "n3ds_get", {"path": "sdmc:/3ds/app1/save/main.sav"}) is None
     assert held.check("n1", "n3ds_put", {"path": "sdmc:/3ds/app1/save2"}) is None
+
+
+# ---- B3: a manifest accepted by rule ---------------------------------------------------------------------------------------------
+MANIFEST = """
+title_id = "000400000F3DE701"
+process_name = "MYAPP"
+writable = ["sdmc:/3ds/myapp/"]
+logs = ["sdmc:/3ds/myapp/log.txt"]
+symbols = ["g_frame"]
+[symbol.g_frame]
+address = "0x00121000"
+size = 4
+"""
+
+
+def keeper_policy(*, app: str = "myapp", title_id: str = "000400000F3DE701", full: bool = True) -> pol.Policy:
+    base = full_policy()
+    return replace(base, titles={app: pol.Title((title_id,), "", ())}, full_control=full)
+
+
+async def accept(tmp_path, policy: pol.Policy, text: str = MANIFEST):
+    folder = tmp_path / "state" / "manifests"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "myapp.toml").write_text(text)
+    registry = ManifestRegistry(tmp_path / "state", load_policy=lambda: policy)
+    guard = FakeGuard()
+
+    async def nobody(question, tool):
+        return ConfirmResult(False, "unattended")
+
+    guard.confirm = nobody
+    return registry, await registry.accept("myapp", guard)
+
+
+async def test_b3_a_listed_app_under_full_control_is_accepted_and_marked(tmp_path):
+    registry, outcome = await accept(tmp_path, keeper_policy())
+    assert outcome.accepted and registry.names() == ["myapp"], outcome.reason
+    record = json.loads((tmp_path / "state" / ACCEPTED_FILE).read_text())["manifests"]["myapp"]
+    assert record["by"] == "full control"
+    line = json.loads((tmp_path / "state" / "unattended-installs.log").read_text())
+    assert (line["class"], line["grant"]) == ("manifest_accept", "full_control")
+
+
+@pytest.mark.parametrize(("policy", "text"), [
+    (keeper_policy(title_id="000400000F3DE702"), MANIFEST),
+    (keeper_policy(app="other"), MANIFEST),
+    (keeper_policy(), MANIFEST.replace('writable = ["sdmc:/3ds/myapp/"]', 'writable = ["sdmc:/3ds-mcp/myapp/"]')),
+    (keeper_policy(full=False), MANIFEST),
+], ids=["other-id", "other-name", "path-outside", "no-full-control"])
+async def test_b3_everything_else_waits_for_a_person(tmp_path, policy, text):
+    registry, outcome = await accept(tmp_path, policy, text)
+    assert not outcome.accepted and outcome.needs_human and registry.names() == [], outcome.reason
+    assert not (tmp_path / "state" / ACCEPTED_FILE).exists()
