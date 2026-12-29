@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import dataclasses
 import time
 from pathlib import Path
 
@@ -139,6 +140,20 @@ def test_off_says_what_stays(good):
     made, _, _ = make(installed=(True, True))
     run(made, "full_off")
     assert made.sheet.body == flows.STAYS_ACCEPTED
+
+
+def test_m5_m6_off_stops_the_keeper_first_and_withdraws_the_click_that_waits(good):
+    """Red when Off asks for a password before the keeper is told to stop, or an On that waits keeps its ticket."""
+    made, calls, _ = make(installed=(True, True), checked=good)
+
+    def turning_off(run=None):
+        calls.append(("off", run.ticket is not None and run.ticket.exists()))
+        return sign.Outcome(True, "off", "Off.")
+
+    made.parts = dataclasses.replace(made.parts, off=turning_off)
+    made.window.arm()
+    run(made, "full_off")
+    assert calls == [("switch", False), ("off", False)]
 
 
 def test_the_tests_card_arms_ticks_from_a_worker_and_follows():
