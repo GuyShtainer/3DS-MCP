@@ -44,8 +44,10 @@ if str(REPO) not in sys.path:
 
 from tools.emu import shim  # noqa: E402 - after the path, so that the worktree's own code is what runs
 
-EMU_OUT = REPO / "rosalina-mcp" / "out" / "emu"
-DEFAULT_ROOT = EMU_OUT / "desk"
+# The emulator, the test app and the states are git-ignored: from a lane worktree they are those of the main checkout.
+_MAIN = REPO.parents[2] if REPO.parent.parts[-2:] == (".claude", "worktrees") else REPO
+EMU_OUT = _MAIN / "rosalina-mcp" / "out" / "emu"
+DEFAULT_ROOT = REPO / "rosalina-mcp" / "out" / "emu" / "desk"
 CLONE_PYTHON = EMU_OUT / "libazahar-py-1.13.0" / ".venv" / "bin" / "python"
 DEFAULT_APP = EMU_OUT / "testapp-3dsmcp" / "0MCPTEST.3dsx"
 DEFAULT_STATE = EMU_OUT / "states" / "booted"
@@ -344,7 +346,8 @@ class Desk:
 
         source = (["--state", entry["state"]] if "state" in entry else ["--app", entry["app"]] if "app" in entry else
                   ["--state", str(DEFAULT_STATE)] if DEFAULT_STATE.is_file() else ["--app", str(DEFAULT_APP)])
-        env = {**{k: v for k, v in os.environ.items() if not k.startswith("THREEDS_MCP_")},
+        other = ("LAZ_ROOT", "LAZ_HOST", "LAZ_CORE", "LAZ_MVK")  # they would swap the clone's own emulator for another
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("THREEDS_MCP_") and k not in other},
                "LAZ_SLOT_DIR": self.data["desk"]["slot_dir"], "LAZ_SLOT_TIMEOUT": str(SLOT_TIMEOUT_S),
                "TMPDIR": str(self.work), "PYTHONDONTWRITEBYTECODE": "1"}  # fmt: skip
         name = f"bridge-{console_id}"
@@ -395,6 +398,7 @@ class Desk:
             if why and bridges:
                 self.children[bridges[-1]].process.kill()
                 self.notes.append(f"ended {bridges[-1]}: {why}")
+                print(time.strftime("%H:%M:%S"), self.notes[-1], file=sys.stderr, flush=True)  # the run's desk.log
                 low_since, start = None, start + swapped
 
     async def watch_beats(self) -> None:

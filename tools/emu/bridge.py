@@ -257,10 +257,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             shared.set_state(layout.STATE_RUNNING if bridge.running else layout.STATE_ENDED)
             print("READY", flush=True)
             stats = run_paced(bridge, stop)
+            print(json.dumps(stats), file=sys.stderr, flush=True)  # before close: a slow one must not lose them
         finally:
             emu.timeout = CLOSE_TIMEOUT_S
             emu.close()
-    print(json.dumps(stats), file=sys.stderr, flush=True)
     return 0
 
 

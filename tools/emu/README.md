@@ -26,3 +26,8 @@ says no and why. It never clears a latch.
 
 **n1.** The product always makes a slot `n1` and takes its tool list from it, so a run writes files for `n1` too: a
 loopback host on closed ports. No call names it.
+
+**The whole chain** (T1.5, gate G1, one real headless emulator, about 90 s): `python -m pytest tests/emu/run_t1_5.py -s`.
+The emulator's clone, the test app and the states are git-ignored and are taken from the main checkout, also from a
+lane worktree; its pictures and `results.json` go to `rosalina-mcp/out/emu/runs/t15/` there. When the desk ends a copy
+under the memory rule (free memory, or swapping out), `status` and the run's `desk.log` say so.
