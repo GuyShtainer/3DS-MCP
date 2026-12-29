@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import dataclasses
 import time
+from datetime import datetime, timedelta
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ import anyio
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.link.detect import CAP_APP_FRONT, CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
+from threeds_mcp.link.detect import CAP_APP_FRONT, CAP_CLOCK_SET, CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server import moduleupdate, radiorecord, radioreport
 from threeds_mcp.server.gate import GateSession
@@ -64,6 +65,25 @@ _default_factory = default_link_factory  # the neutral step is wired in (PLAN 4.
 #: ``n3ds_group release`` (MULTI-CONSOLE 3.1, R2-B2) runs this tool body with a send bound B and its group id set here: the link then waits at most B
 #: for the reply (never the reconnect settle), the budget is B plus the link's margin, and the release record carries the gid. Unset: as always.
 RELEASE_GROUP: contextvars.ContextVar[tuple[float, str] | None] = contextvars.ContextVar("threeds_mcp_release_group", default=None)
+
+_EPOCH_2000_S = 946_684_800  # 2000-01-01 00:00 UTC in Unix seconds
+
+
+def mac_local_ms() -> int:
+    """Now as this Mac's local time in ms since 2000-01-01, the console's way of counting. The zone (summer time included) is
+    the Mac's own at this moment. Unix time has no leap seconds, so neither has this."""
+    now = time.time()
+    offset = datetime.fromtimestamp(now).astimezone().utcoffset() or timedelta()
+    return int((now - _EPOCH_2000_S + offset.total_seconds()) * 1000)
+
+
+def _clock_text(ms: int | None) -> str:
+    return "not read" if ms is None else (datetime(2000, 1, 1) + timedelta(milliseconds=ms)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _clock_facts(value: object) -> str:
+    sent, old, new, rtc = value  # type: ignore[misc]
+    return f"old {_clock_text(old)}, new {_clock_text(sent)}, read back {_clock_text(new)}, hardware clock {_clock_text(rtc)}"
 
 
 def _net_release_budget(arguments: Mapping[str, Any]) -> ToolBudget:
@@ -284,7 +304,8 @@ def build_link_tools(
     _LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}  # FAILED codes of a connection that never opened, went silent, or was closed by the console (N1)
 
     async def _link_command(session: GateSession, tool: str, bit: int, what: str, call: Callable[[link.Link, float], link.Settled], *,
-                            lost_after: bool = False, on_settled: Callable[[link.Settled], None] | None = None) -> ToolResult:
+                            lost_after: bool = False, on_settled: Callable[[link.Settled], None] | None = None,
+                            facts: Callable[[object], str] | None = None) -> ToolResult:
         """Route, open the link, run ``call`` and class the result by PLAN 9.3. ``lost_after``: the console is unreachable
         afterwards on purpose, so the next call detects again.
         The link's budget is the gate's time left in REAL seconds (less the margin and the thread-start delay), but the link
@@ -314,6 +335,8 @@ def build_link_tools(
             routes.mark_lost(f"{what}: the console may be unreachable")
         elif settled.kind is link.ResultKind.UNKNOWN or settled.code in _LOST_CODES:
             routes.mark_lost(f"{what}: the connection was lost")  # PLAN 9.2: detect again after every lost connection
+        if facts is not None and settled.value is not None:
+            what = f"{what} ({facts(settled.value)})"  # in the first line of OK, FAILED and UNKNOWN alike
         return settled_result(settled, what, route="link")
 
     async def n3ds_preflight(session: GateSession) -> ToolResult:
@@ -369,6 +392,16 @@ def build_link_tools(
             return held
         what = "quiet off" if seconds == 0 else f"quiet {seconds} s"
         return await _link_command(session, "n3ds_quiet", CAP_PAIRING_OPS, what, lambda lk, b: lk.quiet(seconds * 1000, b))
+
+    async def n3ds_clock_set(session: GateSession) -> ToolResult:
+        """Set the console's date and time to this Mac's local time, in the Mac's own time zone (link only). It does what the
+        Rosalina menu's NTP item does: the time HOME shows changes, the hardware clock does not. Refused while any app runs
+        (games keep time and may punish a jump), so close the game first. Reports the old time, the time sent and the time
+        read back. Afterwards call n3ds_clock_refresh again before anything that used the old clock. No restart is sent."""
+        def call(lk: link.Link, b: float) -> link.Settled:
+            return lk.clock_set(mac_local_ms, b)
+
+        return await _link_command(session, "n3ds_clock_set", CAP_CLOCK_SET, "set the clock", call, facts=_clock_facts)
 
     async def n3ds_net_release(session: GateSession, minutes: int) -> ToolResult:
         """Let go of the network for ``minutes`` (1 to 60) so local wireless (Download Play, StreetPass, a UDS app) can run;
@@ -581,6 +614,7 @@ def build_link_tools(
         ToolSpec("n3ds_module_update", n3ds_module_update, Kind.CONSOLE, n3ds_module_update.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_preflight", n3ds_preflight, Kind.CONSOLE, n3ds_preflight.__doc__ or "", PREFLIGHT_BUDGET),
         ToolSpec("n3ds_keep_awake", n3ds_keep_awake, Kind.CONSOLE, n3ds_keep_awake.__doc__ or "", TIMER_BUDGET),
+        ToolSpec("n3ds_clock_set", n3ds_clock_set, Kind.CONSOLE, n3ds_clock_set.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_quiet", n3ds_quiet, Kind.CONSOLE, n3ds_quiet.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_net_release", n3ds_net_release, Kind.CONSOLE, n3ds_net_release.__doc__ or "", _net_release_budget),
         ToolSpec("n3ds_wireless_off", n3ds_wireless_off, Kind.CONSOLE, n3ds_wireless_off.__doc__ or "", _wireless_off_budget),

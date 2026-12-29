@@ -49,7 +49,7 @@ TOOL_SWITCH: Mapping[str, str] = _table({
              "catch_log regs threads backtrace memmap var break watchpoint continue step_over_break",
     # ``app_front`` restarts the console like ``reboot``. ``reset_to`` reboots, installs, copies and deletes by calling those tools' bodies inside its own call, where no switch
     # is asked: a person, until each part passes the gate by itself.
-    PERSON: "3dsx_run net_release module_update app_front reboot reset_to plugin_run mod_run kit_status kit_save kit_locale",
+    PERSON: "3dsx_run net_release module_update app_front reboot clock_set reset_to plugin_run mod_run kit_status kit_save kit_locale",
 })  # fmt: skip
 
 # The tools that open an app or act in a named app's probe folder: it must be a manifest the policy lists. The console does not
@@ -61,7 +61,7 @@ APP_TOOLS = frozenset(f"n3ds_{name}" for name in (
 FIRST_SETUP_TOOLS = frozenset({"n3ds_title_install", "n3ds_title_delete"})
 
 # The person's tools that full control answers; freeze.py still decides whether a restart may happen.
-FULL_CONTROL_TOOLS = frozenset({"n3ds_app_front", "n3ds_reboot"})
+FULL_CONTROL_TOOLS = frozenset({"n3ds_app_front", "n3ds_reboot", "n3ds_clock_set"})
 # The file tools that change the card, and the arguments that name what they change.
 WRITE_TOOLS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "n3ds_put": ("path",), "n3ds_mkdir": ("path",), "n3ds_tree_put": ("path",), "n3ds_rm": ("path",),

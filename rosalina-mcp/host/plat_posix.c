@@ -803,6 +803,30 @@ uint32_t plat_clock_secs2000(void)
     return (uint32_t)((uint64_t)time(NULL) - 946684800u);
 }
 
+static uint64_t clock_base(void)
+{
+    return px.manual_time ? (uint64_t)px.now_ms : ((uint64_t)time(NULL) - 946684800u) * 1000u;
+}
+
+int plat_clock_get(uint64_t *user_ms, uint64_t *rtc_ms)
+{
+    plat_mem_nolock("plat_clock_get");
+    *user_ms = clock_base() + (uint64_t)px.clock_off_ms;
+    *rtc_ms = clock_base() + px.clock_rtc_off_ms;
+    return PLAT_OK;
+}
+
+int plat_clock_set(uint64_t user_ms)
+{
+    plat_mem_nolock("plat_clock_set");
+    px.clock_set_calls++;
+    if (px.clock_set_fail) {
+        return PLAT_E_IO;
+    }
+    px.clock_off_ms = (int64_t)(user_ms - clock_base());
+    return PLAT_OK;
+}
+
 void plat_sleep_ms(uint32_t ms)
 {
     plat_mem_nolock("plat_sleep_ms");

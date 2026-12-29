@@ -46,6 +46,7 @@ T_OP_QUERY = 0x16
 T_NET_RELEASE = 0x18
 T_RADIO_OFF = 0x1D  # WIRELESS-OFF.md 26.2: turn the Wi-Fi radio off for a time
 T_REBOOT = 0x19
+T_CLOCK_SET = 0x1F  # set the console's clock (PROTOCOL.md 4, capability bit 19)
 T_GRANT_ADD = 0x1A
 T_GRANT_REVOKE = 0x1B
 T_GRANT_LIST = 0x1C
@@ -565,6 +566,25 @@ def decode_progress(payload: bytes) -> Progress:
 def encode_reboot(op_id: bytes, force: bool = False) -> bytes:
     """REBOOT: op id, flags byte (bit 0 force)."""
     return encode_op_query(op_id) + bytes([REBOOT_FORCE if force else 0])
+
+
+CLOCK_MAX_MS = 3_155_760_000_000  # 100 years after 2000
+CLOCK_REPLY_LEN = 24
+
+
+def encode_clock_set(op_id: bytes, local_ms: int) -> bytes:
+    """CLOCK_SET: op id, ``u64`` local time in ms since 2000-01-01 (what HOME is to show)."""
+    if not 0 <= local_ms < CLOCK_MAX_MS:
+        raise FrameError("the time is outside 2000 to 2099")
+    return encode_op_query(op_id) + struct.pack("<Q", local_ms)
+
+
+def decode_clock_reply(payload: bytes) -> tuple[int, int, int]:
+    """CLOCK_SET OK reply: ``(time before, time read back, raw hardware clock or 0)``, ms since 2000."""
+    if len(payload) != CLOCK_REPLY_LEN:
+        raise FrameError(f"CLOCK_SET reply is {CLOCK_REPLY_LEN} bytes, got {len(payload)}")
+    old_ms, new_ms, rtc_ms = struct.unpack("<QQQ", payload)
+    return old_ms, new_ms, rtc_ms
 
 
 def encode_arm(op_id: bytes, bits: int) -> bytes:

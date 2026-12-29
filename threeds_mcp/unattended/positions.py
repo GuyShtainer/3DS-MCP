@@ -94,7 +94,7 @@ TOOL_KEY: Mapping[str, str] = _tools({
     "read": "exists ls get hash find tree_get save_copy crash_list crash_get grants title_list processes clock_refresh "
             "probe_status probe_counters probe_log probe_frame probe_hush",
     "change": "put mkdir rm rename tree_put grant_folder grant_revoke probe_record probe_record_get probe_ring",
-    "restart": "reboot app_front",
+    "restart": "reboot app_front clock_set",
     "wifi": "wireless_off net_release",
     "debugger": "read peek var regs threads backtrace memmap break watchpoint continue step_over_break wait_value "
                 "wait_for_global catch_attach catch_log hang_check probe_mem",

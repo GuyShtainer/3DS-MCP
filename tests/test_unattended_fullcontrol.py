@@ -178,8 +178,8 @@ def board(policy: pol.Policy, tmp_path) -> SwitchBoard:
     return SwitchBoard(lambda: policy, lambda app: f"{TID:016X}", log_of=lambda console: StandingLog(tmp_path / "answers.log"))
 
 
-@pytest.mark.parametrize("tool", ["n3ds_app_front", "n3ds_reboot"])
-def test_b5_front_and_reboot_open_only_with_full_control(tmp_path, tool):
+@pytest.mark.parametrize("tool", ["n3ds_app_front", "n3ds_reboot", "n3ds_clock_set"])
+def test_b5_front_reboot_and_clock_open_only_with_full_control(tmp_path, tool):
     assert board(full_policy(), tmp_path).check("n1", tool, {}) is None
     line = json.loads((tmp_path / "answers.log").read_text())
     assert (line["grant"], line["tool"], line["slot"]) == ("full_control", tool, "n1")
