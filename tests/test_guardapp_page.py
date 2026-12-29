@@ -66,13 +66,25 @@ def test_full_control_on_renew_and_off():
 
 
 def test_a_missing_file_under_full_control_and_a_damaged_one_pick_nothing_and_need_a_hand():
-    for state in (full_state(positions=pos.Positions(state=pos.MISSING)),
-                  full_state(positions=pos.Positions(state=pos.BROKEN))):
-        shown = buttons(state)
-        assert not picked(state)
-        assert shown["sw:press:off"]["yes"] and shown["chats:1"]["yes"] and shown["time:1h"]["yes"]
-        assert "chats are stopped" in words(state)
+    state = full_state(positions=pos.Positions(state=pos.MISSING))
+    shown = buttons(state)
+    assert not picked(state) and "chats are stopped" in words(state)
+    assert shown["sw:press:off"]["yes"] and shown["chats:1"]["yes"] and shown["time:1h"]["yes"]
     assert "count from your first click" in words(a_state(positions=pos.Positions(state=pos.MISSING)))
+
+
+def test_with_a_damaged_file_only_the_big_on_writes_and_end_and_no_still_work():
+    broken = pos.Positions(state=pos.BROKEN)
+    seat = {"chat": "c1", "since": NOW, "opened": NOW, "consoles": ["n1"]}
+    for changes, on in (({}, "fresh"), ({"offer_on": True}, "full_on"), ({"full": True, "renew_due": True}, "fresh")):
+        state = a_state(positions=broken, asks=[ask()], seats=[seat], **changes)
+        shown = buttons(state)
+        usable = {ident for ident, button in shown.items() if not button["off"]}
+        assert usable - {"full_off", "tests"} == {on, "end:c1", "ask:q1:no"}, usable
+        assert "damaged" in words(state) and "Turn it on" in words(state) and not picked(state)
+    state = a_state(positions=broken, seats=[seat], asks=[ask()])
+    assert page.click(state, "sw:press:off") == page.Click(False, page.NOT_COUNTED)
+    assert page.click(state, "fresh").positions == pos.Positions()
 
 
 def test_time_rows_say_the_end_and_shorter_is_free():
@@ -286,3 +298,25 @@ def test_the_first_click_under_full_control_takes_the_save_folders_from_the_rule
     files = PageFiles(flows, lambda: [], clock=time.monotonic, wall=time.time)
     assert files.click("sw:press:ask", False).ok
     assert pos.load().saves == ("/3ds/myapp/saves",) and pos.load().levels["press"] == "ask"
+
+
+def test_end_and_no_leave_a_damaged_settings_file_as_it_is(isolated_env):
+    path = state_dir() / pos.POSITIONS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{")
+    pos.say(("old",), {})
+    flows = SimpleNamespace(full_on=lambda: False, offer_on=False, renew_due=False, days=None, policy=None)
+    files = PageFiles(flows, lambda: (), clock=lambda: 0.0, wall=lambda: NOW)
+    nonce = "0123456789abcdef"
+    assert pos.file_ask("c1", NOW, "n1", "n3ds_press", ["press"], "call1", "It wants to press buttons.") == "asked"
+    (waiting,) = pos.asks()
+    assert files.click(f"ask:{waiting['nonce']}:no", True).ok
+    assert path.read_text() == "{" and pos.asks() == [] and "call1" in pos.load().no and pos.load().state == pos.BROKEN
+    path.unlink()  # End on a file that is gone writes no settings either
+    files._flows.full_on = lambda: True
+    real = page.click(full_state(positions=pos.load(), seats=[{"chat": "c2", "since": NOW, "consoles": ["n1"]}]), "end:c2")
+    assert real.ok
+    path.write_text("{")
+    assert files.click("fresh", True).ok
+    assert pos.load().state == pos.SET and "old" in pos.load().ended and "call1" in pos.load().no
+    assert not (state_dir() / pos.SAID_FILE).exists()

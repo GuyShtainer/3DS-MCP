@@ -20,7 +20,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -30,6 +30,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.unattended.policy import Policy, allows
 
 POSITIONS_FILE = "positions.json"
+SAID_FILE = "said.json"  # End and No while positions.json is damaged or not there: they must not write it
 ASKS_DIR = "asks"
 SEEN_FILE = "seen"  # in ASKS_DIR; the host touches it when Guy opened or clicked the app
 MAX_BYTES = 64 * 1024
@@ -282,8 +283,36 @@ def _parse(data: Mapping[str, Any]) -> Positions:
 
 
 def load() -> Positions:
-    """``positions.json``. Never raises: ``state`` is ``set``, ``missing`` (the start values) or ``broken`` (a link, another
+    """With what ``said.json`` adds (a damaged one is a damaged switches file). ``positions.json``. Never raises: ``state`` is ``set``, ``missing`` (the start values) or ``broken`` (a link, another
     owner, too large or not understood; the other fields are the start values and a caller refuses)."""
+    found = _load_positions()
+    try:
+        ended, no = _said()
+    except (OSError, ValueError, RecursionError):
+        return Positions(state=BROKEN)
+    if not ended and not no:
+        return found
+    return replace(found, ended=(*found.ended, *(c for c in ended if c not in found.ended)), no={**found.no, **no})
+
+
+def _said() -> tuple[tuple[str, ...], dict[str, float]]:
+    data = read_object(state_dir() / SAID_FILE)
+    if data is None:
+        return (), {}
+    return _texts(data.get("ended")), _times(data.get("no"))
+
+
+def say(ended: Sequence[str], no: Mapping[str, float]) -> None:
+    """Keep ``ended`` and ``no`` beside a positions file that is not to be written (the app's host only). Raises ``OSError``
+    or ``ValueError``."""
+    try:
+        old_ended, old_no = _said()
+    except (OSError, ValueError, RecursionError):
+        old_ended, old_no = (), {}
+    replace_file(state_dir() / SAID_FILE, {"ended": list(dict.fromkeys((*old_ended, *ended))), "no": {**old_no, **no}})
+
+
+def _load_positions() -> Positions:
     try:
         data = read_object(state_dir() / POSITIONS_FILE)
         return Positions(state=MISSING) if data is None else _parse(data)
@@ -298,6 +327,7 @@ def save(positions: Positions) -> None:
         "daily": None if positions.daily is None else list(positions.daily), "chats": positions.chats,
         "ended": list(positions.ended), "saves": list(positions.saves), "yes": dict(positions.yes),
         "no": dict(positions.no), "grants": [dict(g) for g in positions.grants]})
+    (state_dir() / SAID_FILE).unlink(missing_ok=True)  # the caller built ``positions`` from ``load``, which holds it
 
 
 # ------------------------------------------------------------------------------------------------ ceiling and level

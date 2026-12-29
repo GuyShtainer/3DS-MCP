@@ -348,6 +348,11 @@ def _switch_rows(state: State, key: str) -> list[Row]:
 
 # ------------------------------------------------------------------------------------------------ the page
 def _full_row(state: State) -> Row:
+    if state.positions.state == pos.BROKEN:  # the big On is the one button that writes a new settings file
+        if state.full:  # already in the rules: nothing to install, only the settings to write
+            return _row("big", "Full control is ON", [_button("fresh", "Turn it on", yes=True), _button("full_off", "Turn it off")])
+        ident = "full_on" if state.offer_on else "fresh"
+        return _row("big", "Full control is OFF", [_button(ident, "Turn it on", yes=True)])
     if state.full:
         renew = [_button("renew", "Renew", yes=True)] if state.renew_due else []
         return _row("big", "Full control is ON", [*renew, _button("full_off", "Turn it off")])
@@ -359,8 +364,9 @@ def _full_row(state: State) -> Row:
 def _file_rows(state: State) -> list[Row]:
     rows = []
     if state.positions.state == pos.BROKEN:
-        rows.append(_row("alert", "The switches file is damaged, so chats are stopped. Click a switch to start again "
-                                  "from the usual settings."))
+        first = "turns full control on and writes" if state.offer_on and not state.full else "writes"
+        rows.append(_row("alert", "The settings file is damaged, so chats are stopped. End and No still work. "
+                                  f"Turn it on {first} new settings: the usual ones. What you chose before is lost."))
     elif state.positions.state == pos.MISSING:
         rows.append(_row("alert", "The switches are not set yet, so chats are stopped. Click a switch to set them.")
                     if state.full else _row("text", "These switches count from your first click."))
@@ -385,7 +391,15 @@ def rows(state: State) -> list[Row]:
             group = switch.group
             page.append(_row("head", group))
         page += _switch_rows(state, key)
+    if state.positions.state == pos.BROKEN:
+        for row in page:
+            row["buttons"] = [b if _works_damaged(b["id"]) else {**b, "off": True, "yes": False} for b in row["buttons"]]
     return page
+
+
+def _works_damaged(ident: str) -> bool:
+    """The buttons that work with a damaged file: the big On and Off, the tests, and the two that only take away."""
+    return ident in ("fresh", "full_on", "full_off", "tests") or ident.startswith("end:") or ident.endswith(":no")
 
 
 def headline(state: State) -> tuple[str, str, bool]:
@@ -413,8 +427,9 @@ def takes_over(shown: str, top: tuple[str, str, bool]) -> bool:
 
 # ------------------------------------------------------------------------------------------------ clicks
 def base_positions(positions: pos.Positions) -> pos.Positions:
-    """What a change starts from: the file, or the start values when it is missing or damaged."""
-    return positions if positions.state == pos.SET else pos.Positions()
+    """What a change starts from: the file, or the start values when it is missing or damaged. Ended chats and refusals
+    stay."""
+    return positions if positions.state == pos.SET else pos.Positions(ended=positions.ended, no=positions.no)
 
 
 def _answer(state: State, base: pos.Positions, nonce: str, word: str) -> Click:
@@ -437,6 +452,8 @@ def click(state: State, button: str) -> Click:
         return Click(False, NOT_COUNTED)
     base = base_positions(state.positions)
     word, _, rest = button.partition(":")
+    if word == "fresh":
+        return Click(True, "New settings are written.", base)
     if word == "sw":
         key, level = rest.split(":")
         new = replace(base, levels={**base.levels, key: level})
