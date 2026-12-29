@@ -184,6 +184,8 @@ typedef struct {
     uint64_t clock_rtc_off_ms; /* the raw clock is the base plus this */
     int clock_set_fail;
     unsigned long clock_set_calls;
+    int clock_set_half;                  /* the set moves the clock, then returns PLAT_E_IO: user time set, system time not */
+    uint64_t title_starts_at_clock_get;  /* not 0: an application runs from the next plat_clock_get on */
     int stop_fail;               /* plat_stop_link returns PLAT_E_IO */
     unsigned long stop_calls;
     int reboot_fail;             /* plat_reboot returns PLAT_E_IO */

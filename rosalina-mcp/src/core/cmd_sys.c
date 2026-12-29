@@ -360,30 +360,46 @@ int cmd_clock_set(Session *s, const ProtoHeader *h, const uint8_t *payload)
     return cmd_s_accept(s, h, payload, JOB_OTHER, 0u, 0u);
 }
 
-/* Refused while any application runs or is suspended: games read the clock and may punish or break on a jump. */
-static void run_clock_set(CmdCtx *c, CmdPend *p)
+/* BUSY during a bulk job, RUNNING_TITLE while any application runs or is suspended (games read the clock and may punish
+ * or break on a jump). 1: the ERR is queued and nothing may be changed. */
+static int clock_refused(const CmdCtx *c, CmdPend *p)
 {
-    uint8_t out[24];
     uint64_t tid = 0;
-    uint64_t old_ms = 0;
-    uint64_t new_ms = 0;
-    uint64_t rtc_ms = 0;
     int rc;
-    if (c->fs == NULL || !c->fs->allow_write) {
-        cmd_pend_err(p, MCP_E_PERM_OFF, 0u);
-        return;
+    if (bulk_is_running(c)) { /* the accept asked too; one may have started since */
+        cmd_pend_err(p, MCP_E_BUSY, 0u);
+        return 1;
     }
     rc = plat_running_title(&tid);
     if (rc != PLAT_OK) {
         cmd_pend_err(p, MCP_E_IO, (uint32_t)rc); /* never guess what runs */
-        return;
+        return 1;
     }
     if (tid != 0u) {
         cmd_pend_err(p, MCP_E_RUNNING_TITLE, 0u);
+        return 1;
+    }
+    return 0;
+}
+
+static void run_clock_set(CmdCtx *c, CmdPend *p)
+{
+    uint8_t out[24];
+    uint64_t old_ms = 0;
+    uint64_t new_ms = 0;
+    uint64_t rtc_ms = 0;
+    if (c->fs == NULL || !c->fs->allow_write) {
+        cmd_pend_err(p, MCP_E_PERM_OFF, 0u);
+        return;
+    }
+    if (clock_refused(c, p)) {
         return;
     }
     if (plat_clock_get(&old_ms, &rtc_ms) != PLAT_OK) {
         cmd_pend_err(p, MCP_E_IO, 1u); /* nothing changed */
+        return;
+    }
+    if (clock_refused(c, p)) { /* asked again next to the write: this narrows the gap, it cannot close it */
         return;
     }
     if (plat_clock_set(c->clock_ms + (uint32_t)(plat_now_ms() - c->clock_at_ms)) != PLAT_OK) {

@@ -964,6 +964,40 @@ __attribute__((noinline)) static void test_clock_set(void) /* inlined into main 
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_UNSUPPORTED && px.clock_set_calls == 0u, "CLOCK_SET on the bulk role: UNSUPPORTED");
 }
 
+/* apart from test_clock_set: one frame with both is past the PC's stack under ASan */
+__attribute__((noinline)) static void test_clock_set_races(void)
+{
+    uint8_t id[16];
+    uint8_t pl[32];
+    uint8_t arg[8];
+    uint64_t asked_of_base;
+    int closed;
+    int n;
+    /* a half done set: IO detail 2, and the clock has moved (the Mac reads STATUS after it) */
+    clock_world(1);
+    px.clock_set_half = 1;
+    asked_of_base = (uint64_t)px.now_ms + 5000000u;
+    n = clock_cmd(0, 5, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_IO && rd_u32(g_f[0].p + 2) == 2u, "a half done set: IO, detail 2");
+    expect((uint64_t)px.clock_off_ms + (uint64_t)px.now_ms != asked_of_base, "a half done set has moved the clock");
+    px.clock_set_half = 0;
+    /* something starts while the command waits: a bulk job, then an application between the read and the write */
+    clock_world(1);
+    wr_u64(arg, CLOCK_ASKED);
+    mkid(id, 1);
+    expect(send_only(0, CMD_T_CLOCK_SET, pl, with_id(pl, id, arg, 8u)) == 0, "CLOCK_SET accepted");
+    g_c.link.bulk_running = 1;
+    work();
+    n = collect(0, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && px.clock_set_calls == 0u, "a bulk job started while it waited: BUSY");
+    g_c.link.bulk_running = 0;
+    clock_world(1);
+    px.title_starts_at_clock_get = 0x0004000000123400ull;
+    n = clock_cmd(0, 1, CLOCK_ASKED, 8u, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_RUNNING_TITLE && px.clock_set_calls == 0u, "an application started just before the set");
+    px.title_starts_at_clock_get = 0u;
+}
+
 static void test_reboot(void)
 {
     uint8_t id[16];
@@ -1275,6 +1309,7 @@ int main(void)
     test_reboot();
     test_reboot_late_app();
     test_clock_set();
+    test_clock_set_races();
     test_drop_during_begin();
     test_net_release_dropped();
     test_self_remove_cuts();

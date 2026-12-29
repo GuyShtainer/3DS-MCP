@@ -813,6 +813,9 @@ int plat_clock_get(uint64_t *user_ms, uint64_t *rtc_ms)
     plat_mem_nolock("plat_clock_get");
     *user_ms = clock_base() + (uint64_t)px.clock_off_ms;
     *rtc_ms = clock_base() + px.clock_rtc_off_ms;
+    if (px.title_starts_at_clock_get != 0u) {
+        px.running_title = px.title_starts_at_clock_get;
+    }
     return PLAT_OK;
 }
 
@@ -824,7 +827,7 @@ int plat_clock_set(uint64_t user_ms)
         return PLAT_E_IO;
     }
     px.clock_off_ms = (int64_t)(user_ms - clock_base());
-    return PLAT_OK;
+    return px.clock_set_half ? PLAT_E_IO : PLAT_OK;
 }
 
 void plat_sleep_ms(uint32_t ms)
