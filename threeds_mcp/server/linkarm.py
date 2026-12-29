@@ -31,6 +31,7 @@ from threeds_mcp.link import frames
 from threeds_mcp.link.armstate import started_by_link, with_low_memory
 from threeds_mcp.link.detect import CAP_ARM
 from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.screens.lookclock import LookClock, look_clock
 from threeds_mcp.server.gate import ArmOutcome, GateSession, Look, MenuProof
 from threeds_mcp.server.lastwrite import NOT_A_WRITE
 from threeds_mcp.server.linkrun import KEPT_STATUS_S, LinkRunner, quick_status
@@ -89,6 +90,27 @@ class ArmLink:
     def __init__(self, runner: LinkRunner) -> None:
         self._runner = runner
         self._latch_heard: weakref.WeakSet[object] = weakref.WeakSet()  # the gates whose latches close the kept connection
+        self._anchored: weakref.WeakSet[LookClock] = weakref.WeakSet()  # the look clocks that hold an anchor of this route
+        runner.routes.add_status_hook(self._saw_boot)
+        runner.routes.add_lost_hook(self._drop_anchors)
+
+    def _saw_boot(self, status: frames.Status) -> None:
+        for clock in self._anchored:
+            clock.saw_boot(status.boot_count)
+
+    def _drop_anchors(self) -> None:
+        for clock in self._anchored:
+            clock.drop_anchor()
+
+    def _timed_status(self, session: GateSession, client: link.LinkClient) -> frames.Status:
+        """STATUS, with the Mac's time around it: the look clock's anchor."""
+        mono = session.console.clock.mono
+        asked = mono()
+        status = client.status_info()
+        clock = look_clock(session.console.context)
+        clock.note_anchor(status.ticks, asked, mono() - asked, status.boot_count)
+        self._anchored.add(clock)
+        return status
 
     def _hear_latches(self, session: GateSession) -> None:
         gate = getattr(session, "_gate", None)
@@ -174,7 +196,7 @@ class ArmLink:
 
     async def delete_setting(self, session: GateSession) -> str | None:
         """What the console lets the Mac delete ("off", "own", "any"), from one STATUS read; None when it cannot be read."""
-        seen = await self._status(session, lambda c: c.status_info())
+        seen = await self._status(session, lambda c: self._timed_status(session, c))
         if seen is None or seen.kind is not link.ResultKind.OK:
             return None
         return seen.value.delete_setting  # type: ignore[union-attr]
@@ -190,7 +212,7 @@ class ArmLink:
             if old[0]:
                 client._io_timeout = KEPT_STATUS_S  # for the STATUS only: a picture keeps the usual silence time
             try:
-                title = client.status_info().running_title
+                title = self._timed_status(session, client).running_title
             finally:
                 client._io_timeout = usual
             if not wants_picture(title):
@@ -225,7 +247,7 @@ class ArmLink:
         link's handshake proves the key, so an authenticated STATUS on this slot's host is the proof of which console it is."""
         if self._runner.routes.recent_input_arm() is not None:
             return ArmOutcome("on")  # a STATUS a few seconds old already says input is on: no new connection for it
-        seen = await self._status(session, lambda c: c.status_info(), play=True,
+        seen = await self._status(session, lambda c: self._timed_status(session, c), play=True,
                                   keep=lambda s: s.value.input_arm == 0 or _more_to_ask(session))  # type: ignore[union-attr]
         if seen is None or seen.kind is not link.ResultKind.OK:
             if strict:

@@ -34,6 +34,7 @@ from threeds_mcp.script import (
     step_from_dict,
     ticks_for,
 )
+from threeds_mcp.screens.lookclock import inputs_seen, look_clock
 from threeds_mcp.server.deadlines import SHOT_GFRAME_DEADLINE_S, ToolBudget, input_budget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok
@@ -194,6 +195,8 @@ def input_specs(combo_source: ComboSource = configured_combo) -> list[ToolSpec]:
             touch_drag=touch_drag,
         )
         outcome = await session.play(script)
+        context = session.console.context
+        look_clock(context).note_press([ms / 1000.0 for ms in outcome.sent_ms], inputs_seen(context))  # also of a play that broke off
         if not outcome.ok:
             return failed(Reason.PLAY_FAILED, outcome.error)
         return ok(text)
