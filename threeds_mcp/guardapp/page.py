@@ -371,7 +371,8 @@ def _file_rows(state: State) -> list[Row]:
         rows.append(_row("alert", "The settings file is damaged, so chats are stopped. End and No still work. "
                                   f"Turn it on {first} new settings: the usual ones. What you chose before is lost."))
     elif state.positions.state == pos.MISSING:
-        rows.append(_row("alert", "The switches are not set yet, so chats are stopped. Click a switch to set them.")
+        rows.append(_row("alert", "The switches file is missing. Everything is as it was before you set switches. "
+                                  "Unattended chats stay stopped until you click a switch.")
                     if state.full else _row("text", "These switches count from your first click."))
     if state.changed_at is not None:
         rows.append(_row("alert", f"Changed outside this app at {_clock(state.changed_at)}."))

@@ -68,7 +68,8 @@ def test_full_control_on_renew_and_off():
 def test_a_missing_file_under_full_control_and_a_damaged_one_pick_nothing_and_need_a_hand():
     state = full_state(positions=pos.Positions(state=pos.MISSING))
     shown = buttons(state)
-    assert not picked(state) and "chats are stopped" in words(state)
+    assert not picked(state) and ("The switches file is missing. Everything is as it was before you set switches. "
+                                  "Unattended chats stay stopped until you click a switch.") in words(state)
     assert shown["sw:press:off"]["yes"] and shown["chats:1"]["yes"] and shown["time:1h"]["yes"]
     assert "count from your first click" in words(a_state(positions=pos.Positions(state=pos.MISSING)))
 
