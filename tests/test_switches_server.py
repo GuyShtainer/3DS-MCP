@@ -22,7 +22,7 @@ from tests.test_unattended_installs import policy_of
 from tests.test_unattended_switches import Bench, bench, policy
 from threeds_mcp.config import state_dir
 from threeds_mcp.input.tools import play_budget
-from threeds_mcp.server import app, switches, wiring
+from threeds_mcp.server import app, askwords, switches, wiring
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -492,3 +492,17 @@ async def test_the_forced_restart_of_a_reset_obeys_the_restart_switch():
         assert ran == [False]
     finally:
         switches.CURRENT.reset(token)
+
+
+# ---- the words of a question -------------------------------------------------------
+
+
+async def test_a_question_says_in_one_plain_line_what_the_call_would_do():
+    """Red when the card carries the tool's name, JSON or a line break (the page shows it as written, a break as "?")."""
+    put(press=pos.ASK)
+    await bench().text("n3ds_press")
+    (ask,) = pos.asks()
+    assert ask["text"] == "It wants to press buttons.", ask
+    assert askwords.says("n3ds_rm", {"path": "/3ds/x", "recursive": True}) == (
+        "It wants to delete from the card. On the card: /3ds/x. With everything in it.")
+    assert sorted(askwords.WANTS) == sorted(name.removeprefix("n3ds_") for name, key in pos.TOOL_KEY.items() if key != "free")

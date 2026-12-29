@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
-import json
 import os
 import time
 from collections.abc import Collection, Iterable, Mapping
@@ -16,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from threeds_mcp.server import askwords
 from threeds_mcp.server.results import Reason
 from threeds_mcp.unattended import positions as pos
 from threeds_mcp.unattended import seats
@@ -241,19 +241,13 @@ def require(state: CallSwitches, keys: Iterable[str], *, extra: bool = False) ->
         state.covered.update(state.keys if not extra else need)
         return None
     try:
-        said = pos.file_ask(seats.chat_id(), seats.opened(), state.console_id, state.tool, need, call, _card(state, need))
+        said = pos.file_ask(seats.chat_id(), seats.opened(), state.console_id, state.tool, need, call, askwords.says(state.tool, state.args))
     except (OSError, ValueError) as exc:
         return Refusal(Reason.STATE_DIR_UNUSABLE, f"the question could not be written ({type(exc).__name__})")
     words = {"asked": AGAIN, "answered_no": "Guy said no to this. Do not ask again; go on with other work.",
              "full": "Too many questions wait already. Go on with other work."}[said]
     labels = ", ".join(f'"{pos.SWITCHES[key].label}"' for key in need)
     return Refusal(Reason.ASKED, f"{labels} is on Ask me. {words}")
-
-
-def _card(state: CallSwitches, need: Iterable[str]) -> str:
-    args = json.dumps(dict(state.args), default=str, ensure_ascii=False)
-    labels = "; ".join(pos.SWITCHES[key].label for key in need)
-    return f"{labels}\n{state.tool} on {state.console_id}: {args[:600]}"
 
 
 def require_in_call(state: CallSwitches, key: str) -> Refusal | None:
