@@ -199,6 +199,11 @@ typedef struct CmdCtx {
     /* M1c-1: the SD free reading STATUS byte 74 sends (all ones = not read). Written by cmd_sd_free_poll (the worker),
      * read by cmd_status (mcp_net): both under plat_lock. The rest is the worker's bookkeeping for when to read again. */
     uint64_t sd_free;
+    /* STATUS bytes 72 and 73 as the last read gave them (0xFF = the read failed). Written by cmd_battery_store (the worker),
+     * read by cmd_status (mcp_net): both under plat_lock. bat_read: 0 until the first read. */
+    uint32_t bat_ms; /* plat_now_ms() of the last read */
+    uint8_t bat[2];
+    uint8_t bat_read;
     uint32_t sd_read_ms;   /* plat_now_ms() of the last reading */
     /* The stored free memory (cmd_mem_tick, STATUS), by PLAT_REGION_*; written by mcp_net, read by the menu
      * page too (cmd_mem_shown). mem_have: bit i set once read. */
@@ -312,7 +317,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * 72 and 73 as nr until the M2 glue fills them, 74 and 82..93 from the core; bytes 94 and up are not sent yet. APPEND-ONLY: a
  * field keeps its offset for good, a new one goes after byte 119 with a plan note. "nr" = the "not read" value, which
  * the console sends for a reading it does not have, could not take, or cannot place in range. Whole table: 120 bytes. This build (M8b-2 fix) sends all 120: the fields no slice fills yet (94..107, 110..113, 118) hold their "not read" value.
- *  72 u8  battery percent 0..100           nr 0xFF                M2 glue (mcu)
+ *  72 u8  battery percent, at least        nr 0xFF                M2 glue (ptm:u)
  *  73 u8  charging 0 no, 1 yes             nr 0xFF                M2 glue (ptm)
  *  74 u64 SD free bytes                    nr all ones            M1c-1 (plat_fs_free_space, by mcp_work)
  *  82 u32 quiet ms left (0 off)            nr 0xFFFFFFFF          M1c-1 (LinkState)
@@ -441,6 +446,13 @@ void cmd_session_gone(Session *s);
 /* Worker side. One step: a post step, or the running job's tick, or the oldest queued command. Returns 1 when it did
  * something (call again), 0 when idle or waiting for the clock. Never blocks. */
 int cmd_worker_step(CmdCtx *c);
+/* The battery (MODULE-NEXT-PLAN 6 and 7). The worker alone calls both. cmd_battery_due: 1 when a read is to be made now (the
+ * first pass, then once a minute; never while the menu is open). cmd_battery_store: what ptm:u answered; level is its 0 to 5,
+ * stored as the lowest percent of that band. ok 0 = the read failed: both bytes are 0xFF. */
+#define CMD_BATTERY_EVERY_MS 60000u
+#define CMD_BATTERY_OLD_MS 180000u /* a reading older than this is not sent */
+int cmd_battery_due(const CmdCtx *c);
+void cmd_battery_store(CmdCtx *c, int ok, uint8_t level, uint8_t charging);
 /* M2-2 S1: after the link ended (a stop, a release, low memory) the worker keeps stepping while cmd_work_busy; when the job will
  * not end by itself, cmd_work_cancel closes every handle, journals `cancel` and clears the job. */
 int cmd_work_busy(CmdCtx *c);

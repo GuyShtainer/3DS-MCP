@@ -179,12 +179,36 @@ void cmd_mem_tick(CmdCtx *c, uint32_t now_ms)
     mem_renew(c, PLAT_REGION_SYSTEM, now_ms);
 }
 
+int cmd_battery_due(const CmdCtx *c)
+{
+    if (c == NULL || plat_menu_is_open()) {
+        return 0;
+    }
+    return c->bat_read == 0u || (uint32_t)(plat_now_ms() - c->bat_ms) >= CMD_BATTERY_EVERY_MS;
+}
+
+void cmd_battery_store(CmdCtx *c, int ok, uint8_t level, uint8_t charging)
+{
+    static const uint8_t at_least[6] = { 0u, 1u, 6u, 11u, 31u, 61u }; /* MODULE-NEXT-PLAN 7: ptm:u's levels as percent */
+    uint32_t now = plat_now_ms();
+    if (c == NULL) {
+        return;
+    }
+    plat_lock();
+    c->bat[0] = (ok && level < sizeof at_least) ? at_least[level] : 0xFFu;
+    c->bat[1] = ok ? (uint8_t)(charging != 0u) : 0xFFu;
+    c->bat_ms = now;
+    c->bat_read = 1u;
+    plat_unlock();
+}
+
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
     uint8_t out[CMD_STATUS_LEN];
     const CmdCtx *c;
     CmdJob job;
     uint64_t sd_free;
+    uint8_t bat[2] = { 0xFFu, 0xFFu };
 #ifdef MCP_LAUNCH
     uint64_t run_title;
 #endif
@@ -214,6 +238,10 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
     job = c->job;
     sd_free = c->sd_free;
+    if (c->bat_read != 0u && (uint32_t)(now - c->bat_ms) <= CMD_BATTERY_OLD_MS) {
+        bat[0] = c->bat[0];
+        bat[1] = c->bat[1];
+    }
 #ifdef MCP_LAUNCH
     run_title = c->running_title;
 #endif
@@ -249,8 +277,8 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     }
     out[69] = plat_random_source();
     wr_u16(out + 70, c->last_error);
-    out[72] = 0xFFu; /* battery and charging: the M2 glue fills them; until then "not read" */
-    out[73] = 0xFFu;
+    out[72] = bat[0];
+    out[73] = bat[1];
     wr_u64(out + 74, sd_free);
     wr_u32(out + 82, tm[0]);
     wr_u32(out + 86, tm[1]);

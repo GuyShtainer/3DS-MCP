@@ -189,6 +189,18 @@ def test_g1_an_auto_set_without_the_cheat_cut_is_refused_naming_both_switches(en
     assert done.returncode != 0 and "MCP_AUTO_UPDATE" in done.stderr and "MCP_NO_CHEATS" in done.stderr, done.stderr
 
 
+# MODULE-NEXT C1 (T6): the set the New consoles get
+def test_t6_launch_auto_holds_its_six_switches_and_is_no_release_member(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    script = 'set -eu; set -- lib; . "$0"; check_set launch-auto; printf "%s" "$(set_members launch-auto)"'
+    done = subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["MCP_LOSSLESS", "MCP_TITLES", "MCP_ARM", "MCP_LAUNCH", "MCP_AUTO_UPDATE", "MCP_NO_CHEATS"]
+    assert "launch-auto" in table_value("KNOWN_SETS").split() and "launch-auto" not in table_value("SETS").split()
+    assert not {"MCP_LAUNCH", "MCP_AUTO_UPDATE", "MCP_NO_CHEATS"} & set(table_value("RELEASE_OK").split())
+
+
 # AU3b G32: an auto set refuses to build while the early file stands and its frozen.list line says pending (half built, AU3b2 opens it)
 def early_lock(env, tmp_path, *, file_there: bool, pending: bool, members: str = "MCP_AUTO_UPDATE MCP_NO_CHEATS"):
     from tests.rosalina.test_build_number import make_tree

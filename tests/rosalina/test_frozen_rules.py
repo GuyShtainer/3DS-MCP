@@ -409,3 +409,39 @@ def test_no_hook_that_runs_on_a_main_thread_calls_a_trial_function(name):
     src = (REPO / "rosalina-mcp/src/glue" / name).read_text()
     src = re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.S)
     assert not re.search(r"\b(?:trial_[a-z_]+|TrialFs_[A-Za-z]+|McpTrial_[A-Za-z]+)\s*\(", src)
+
+
+# MODULE-NEXT C3 (T5): the hooks of the dark screens. The patch is frozen-key material, the bodies are empty.
+def _added_and_context(patch, path):
+    """The patched side (context and added lines, stripped of the marker) of the file `path` in a unified diff."""
+    part = patch[patch.index(f"+++ b/{path}"):]
+    part = part.split("diff --git ")[0]
+    return "\n".join(ln[1:] for ln in part.splitlines()[1:] if ln.startswith((" ", "+")))
+
+
+def test_t5_the_hooks_stand_first_and_last_in_menu_enter_and_in_the_three_notifications():
+    import re
+    rm = REPO / "rosalina-mcp"
+    assert "P16-lights-hooks.patch" in (rm / "patches/series").read_text().split()
+    patch = (rm / "patches/P16-lights-hooks.patch").read_text()
+    menu = _added_and_context(patch, "sysmodules/rosalina/source/menu.c")
+    body = menu[menu.index("void menuEnter(void)\n{"):]
+    lines = [ln.split("//")[0].strip() for ln in body[:body.index("\n}\n")].splitlines()[2:]]
+    lines = [ln for ln in lines if ln]
+    assert lines[0] == "McpLights_MenuFirst();" and lines[-1] == "McpLights_MenuLast();"
+    assert lines[-2] == "Draw_Unlock();"  # so the release is after svcKernelSetState, which stands inside the lock
+    main = _added_and_context(patch, "sysmodules/rosalina/source/main.c")
+    opened = r"handleShellOpened\(\);\n\s*McpLights_ShellOpen\(\);[^\n]*\n\s*menuShouldExit = false;\n\s*\} else \{\n\s*// Shell closed"
+    assert re.search(opened, main)  # the lid-open branch (0x213), not the closed one
+    assert sorted(re.findall(r"\{ (0x[0-9A-F]+),\s+McpLights_Button\s+\}", main)) == ["0x202", "0x204"]
+    added = [ln for ln in patch.splitlines() if ln.startswith("+") and "McpLights_" in ln and not ln.startswith("+void ")]
+    assert len(added) == 5  # menuEnter twice, lid open once, two table rows: no sixth place
+
+
+def test_t5_the_hook_bodies_are_empty():
+    import re
+    src = (REPO / "rosalina-mcp/src/glue/mcp_lights.c").read_text()
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.S)
+    bodies = re.findall(r"^void (McpLights_\w+)\([^)]*\)\n\{(.*?)^\}", code, flags=re.M | re.S)
+    assert [name for name, _ in bodies] == ["McpLights_MenuFirst", "McpLights_MenuLast", "McpLights_Button", "McpLights_ShellOpen"]
+    assert all(body.strip() in ("", "(void)notificationId;") for _, body in bodies), bodies

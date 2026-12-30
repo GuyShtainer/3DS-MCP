@@ -1,0 +1,57 @@
+diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main.c
+--- a/sysmodules/rosalina/source/main.c
++++ b/sysmodules/rosalina/source/main.c
+@@ -174,6 +174,10 @@
+     ptmSysmExit();
+ }
+ 
++// Rosalina-MCP (patch P16): the hooks of the dark screens; their bodies (mcp/glue/mcp_lights.c) are empty for now
++void McpLights_ShellOpen(void);
++void McpLights_Button(u32 notificationId);
++
+ static void handleShellNotification(u32 notificationId)
+ {
+     // Quick dirty fix
+@@ -185,6 +189,7 @@
+         // Sequence goes like this: MCU fires notif. 0x200 on shell open
+         // and shell close, then NS demuxes it and fires 0x213 and 0x214.
+         handleShellOpened();
++        McpLights_ShellOpen(); // Rosalina-MCP (patch P16)
+         menuShouldExit = false;
+     } else {
+         // Shell closed
+@@ -272,6 +277,8 @@
+ #ifdef MCP_SELFTEST_RADIO
+     { 0x206,                        McpPlat_Note206                         },
+ #endif
++    { 0x202,                        McpLights_Button                        }, // Rosalina-MCP (patch P16): POWER
++    { 0x204,                        McpLights_Button                        }, // Rosalina-MCP (patch P16): HOME
+     { 0x000, NULL },
+ };
+ 
+diff --git a/sysmodules/rosalina/source/menu.c b/sysmodules/rosalina/source/menu.c
+--- a/sysmodules/rosalina/source/menu.c
++++ b/sysmodules/rosalina/source/menu.c
+@@ -407,9 +407,14 @@
+ {
+     return menuRefCount > 0 || menuShownCount != 0;
+ }
++
++// Rosalina-MCP (patch P16): first and last thing of menuEnter; a light call must never meet a stopped system
++void McpLights_MenuFirst(void);
++void McpLights_MenuLast(void);
+ 
+ void menuEnter(void)
+ {
++    McpLights_MenuFirst(); // Rosalina-MCP (patch P16)
+     Draw_Lock();
+     if(!menuShouldExit && menuRefCount == 0)
+     {
+@@ -428,6 +433,7 @@
+             Draw_SetupFramebuffer();
+     }
+     Draw_Unlock();
++    McpLights_MenuLast(); // Rosalina-MCP (patch P16)
+ }
+ 
+ void menuLeave(void)

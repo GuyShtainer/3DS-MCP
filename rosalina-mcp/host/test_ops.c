@@ -655,6 +655,46 @@ static void test_status94(void)
 }
 
 /* No job runs while the worker is in one: the last reading stays (PROTOCOL.md 8.1 "Where the readings come from"). */
+/* MODULE-NEXT C2 (T1): bytes 72 and 73 carry the worker's last battery read, by ptm:u's level. */
+static int battery_is(uint8_t percent, uint8_t charging)
+{
+    const uint8_t *p = NULL;
+    return status94(&p) && p[72] == percent && p[73] == charging;
+}
+
+static void test_battery(void)
+{
+    world(1);
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "C2: control");
+    expect(battery_is(0xFFu, 0xFFu), "C2: bytes 72 and 73 are not read before the first read");
+    px.menu_open = 1;
+    expect(cmd_battery_due(&g_c) == 0, "C2: no read while the menu is open");
+    px.menu_open = 0;
+    expect(cmd_battery_due(&g_c) == 1, "C2: the first read is due at once");
+    cmd_battery_store(&g_c, 1, 0u, 0u);
+    expect(battery_is(0u, 0u), "C2: level 0 is 0 percent");
+    cmd_battery_store(&g_c, 1, 4u, 1u);
+    expect(battery_is(31u, 1u), "C2: level 4 is at least 31 percent, charging");
+    cmd_battery_store(&g_c, 1, 5u, 2u);
+    expect(battery_is(61u, 1u), "C2: level 5 is at least 61 percent; the charging byte is 0 or 1");
+    cmd_battery_store(&g_c, 1, 6u, 0u);
+    expect(battery_is(0xFFu, 0u), "C2: a level outside 0 to 5 is not read, the charging byte still is");
+    cmd_battery_store(&g_c, 0, 5u, 1u);
+    expect(battery_is(0xFFu, 0xFFu), "C2: a failed read gives 0xFF in both");
+    cmd_battery_store(&g_c, 1, 5u, 0u);
+    px.now_ms += CMD_BATTERY_EVERY_MS - 1u;
+    expect(cmd_battery_due(&g_c) == 0, "C2: not due again within a minute");
+    px.now_ms += 1u;
+    expect(cmd_battery_due(&g_c) == 1, "C2: due after a minute");
+    px.menu_open = 1;
+    expect(cmd_battery_due(&g_c) == 0, "C2: due, but the menu is open");
+    px.now_ms += CMD_BATTERY_OLD_MS - CMD_BATTERY_EVERY_MS;
+    expect(battery_is(61u, 0u), "C2: a reading 3 minutes old is still sent");
+    px.now_ms += 1u;
+    expect(battery_is(0xFFu, 0xFFu), "C2: a reading older than 3 minutes is not sent");
+    px.menu_open = 0;
+}
+
 static void test_status94_job_keeps_reading(void)
 {
     const uint8_t *p = NULL;
@@ -1301,6 +1341,7 @@ int main(void)
     test_no_journal_refused();
     test_vectors_m1b();
     test_status94();
+    test_battery();
     test_status94_job_keeps_reading();
     test_queued_never_runs();
     test_one_at_a_time();
