@@ -237,6 +237,7 @@ TABLE = {
     ("server/ftprun.py", "FtpMarks.effect", "mark_effect_pending"): UNKNOWN,
     ("server/linkarm.py", "ArmLink._link_call", "run"): NO_WRITE,
     ("server/linkrun.py", "LinkRunner.run.work", "mark_effect_pending"): NOTED,
+    ("server/linktools.py", "build_link_tools.n3ds_power_off.before_send", "mark_effect_pending"): NO_WRITE,  # writes no card file or title
     ("server/linktools.py", "build_link_tools.n3ds_wireless_off.run", "mark_effect_pending"): NO_WRITE,
 }
 

@@ -275,7 +275,7 @@ def build_link_tools(
         decision = await routes.resolve("auto", bit=CAP_POWER_OFF, link_only=True, tool="n3ds_power_off")
         if decision.refusal is not None:
             if decision.refusal.reason is Reason.LINK_UNSUPPORTED:
-                return refused(Reason.LINK_UNSUPPORTED, "this module cannot switch the console off; it needs a newer module")
+                return refused(Reason.LINK_UNSUPPORTED, link.NO_POWER_OFF)
             return decision.refusal
         if (link_target or link.default_link_target)() is None:
             return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
@@ -292,14 +292,17 @@ def build_link_tools(
         def look() -> link.Settled:
             with factory(target) as lk:
                 lk.set_limit(lk.clock.now() + poweroff.PROBE_BUDGET_S)
-                settled = lk.read_only(frames.ROLE_CONTROL, lambda client: client.status_info())
+                settled = lk.read_only(frames.ROLE_CONTROL, lambda client: (client.status_info(), client.hello))
                 routes.note_status(lk.last_status)
                 return settled
 
         settled = await anyio.to_thread.run_sync(look)
         if settled.kind is not link.ResultKind.OK:
             return settled_result(settled, "power off", route="link")
-        return poweroff.cannot(settled.value)
+        status, hello = settled.value
+        if not link.can_power_off(hello):  # the live HELLO, not the cached look: no card for a module that lacks it
+            return refused(Reason.LINK_UNSUPPORTED, link.NO_POWER_OFF)
+        return poweroff.cannot(status)
 
     async def n3ds_power_off(session: GateSession) -> ToolResult:
         """Switch the console fully off (Rosalina-MCP link only). Only a person at the console can switch it on again, so the user is asked first,
@@ -373,7 +376,7 @@ def build_link_tools(
                     if heard.op_state is frames.OpState.DONE_ERROR:
                         code = frames.error_name(heard.op_code).lower()
                     return _power_result(failed(Reason.LINK_ERROR, f"Not switched off: the console did not do it ({code}). The console is still on.",
-                                                code=code), code)  # fmt: skip
+                                                code=code), code, listened=True)  # fmt: skip
                 return unknown(Reason.LINK_UNSETTLED, f"{line}; {console_id} still answers", code="still_on")
             said = await poweroff.ask_off(session, console_id, out.op_id.hex())  # the effect stays pending until the answer is in
             session.clear_effect_pending()
@@ -393,12 +396,14 @@ def build_link_tools(
                 watch.end()
             raise
 
-    def _power_result(result: ToolResult, code: str) -> ToolResult:
-        """The module's refusals in their own words (POWER-OFF-PLAN 3)."""
+    def _power_result(result: ToolResult, code: str, *, listened: bool = False) -> ToolResult:
+        """The module's refusals in their own words (POWER-OFF-PLAN 3). ``listened``: the module said OK first and ended the op with
+        an error, where ``io`` means it could not stop its link (PROTOCOL, REBOOT)."""
         words = {
             "running_title": f"an app is open on {console_id} and may hold unsaved data. Save and close it, then call again.",
             "busy": f"a file or install job is running on {console_id}.",
-            "io": f"{console_id} could not tell whether an app is open.",
+            "io": (f"{console_id} could not stop its link before switching off." if listened
+                   else f"{console_id} could not tell whether an app is open."),
         }.get(code)
         if words is None or result.cls is not ResultClass.FAILED:
             return result

@@ -22,6 +22,7 @@ from threeds_mcp import consoles
 from threeds_mcp.config import using_console
 from threeds_mcp.run.transcript import RecordError, RunRefused
 from threeds_mcp.server import groupfiles
+from threeds_mcp.server.latchfiles import POWER_FILE
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused
 
 if TYPE_CHECKING:
@@ -98,6 +99,8 @@ class GroupRuns:
                 got = await watch.judge(self._latcher(cid))  # S1: latch this id now; a return settles the record; a console still away refuses; a late one is UNKNOWN
                 if got is not None:
                     return got if got.cls is ResultClass.UNKNOWN else refused(Reason.RELEASED, f"{cid} is away on a release; nothing was opened")
+            if (slot.gate.directory / POWER_FILE).exists():  # not a lock pin: the record has no end, any call on the console judges it
+                return refused(Reason.POWERED_OFF, f"{cid} was sent a power off; a person switches it on, then one call on it judges that; nothing was opened")
             pinned = slot.gate.pin()
             if pinned is not None and pinned[0] == "group_open":
                 return refused(Reason.GROUP_OPEN, pinned[1])

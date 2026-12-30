@@ -27,7 +27,8 @@ from threeds_mcp.server.latchlog import HISTORY_FILE
 from threeds_mcp.server.results import Reason
 
 STATE_RECORDS = ("latch.json", "latch-pending.json", "unknown-pending.json", "release-pending.json", "radio-off.json",
-                 "radio-off.json.bad", "power-off.json", HISTORY_FILE, LAST_WRITE_FILE)
+                 "radio-off.json.bad", "power-off.json",
+                 "power-off.json.bad", HISTORY_FILE, LAST_WRITE_FILE)
 LEDGER_RECORD = "unknown-pending.json"
 GROUPS_FOLDER = "groups"
 UNREADABLE = "state file unreadable"

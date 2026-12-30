@@ -238,6 +238,30 @@ def test_a_pending_entry_replaced_after_the_list_asks_again(guard):
     assert cleared is False and fresh == guard.engine.latch_snapshot() and fresh != shown
 
 
+@pytest.mark.parametrize("way", ["c_key", "card"])
+def test_a_persons_clear_of_a_power_latch_removes_the_power_off_record(guard, way):
+    """Red: a console whose link is broken after a power off stays refused for good."""
+    kept = [guard.engine.state / name for name in ("power-off.json", "power-off.json.bad")]
+    guard.engine.state.mkdir(parents=True, exist_ok=True)
+    for path in kept:
+        path.write_text("{}")
+    guard.engine.set_latch("A", "power")
+    if way == "c_key":
+        press_c_y(guard.engine)
+    else:
+        assert guard.engine.clear_if_unchanged(guard.engine.latch_snapshot())[0] is True
+    assert guard.engine.latch_state() == (False, "") and not any(path.exists() for path in kept)
+
+
+def test_the_clear_of_another_latch_keeps_the_power_off_record(guard):
+    record_file = guard.engine.state / "power-off.json"
+    record_file.parent.mkdir(parents=True, exist_ok=True)
+    record_file.write_text("{}")
+    guard.engine.set_latch("A", "input")
+    guard.engine.clear_latch()
+    assert guard.engine.latch_state() == (False, "") and record_file.exists()
+
+
 # ---- R7, M1 to M4: the machine's clear -----------------------------------------------
 
 

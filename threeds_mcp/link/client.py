@@ -58,6 +58,7 @@ RECONNECT_S = 30.0  # no reconnect within this long: UNKNOWN
 RECONNECT_FOLDER_COPY_S = 600.0  # inside a folder-copy job
 RECONNECT_REBOOT_S = 120.0
 CAP_POWER_OFF_BIT = 1 << 21
+NO_POWER_OFF = "this module cannot switch the console off; it needs a newer module"
 POWER_LISTEN_S = 60.0  # how long a console switched off is listened for (POWER-OFF-PLAN 3 step 7)
 POWER_STOP_S = 10.0  # before this a ``done ok`` from the same boot may be a console still on its way down
 RUNNING_WAIT_MAX_S = 3600.0  # a `started` op whose job still runs is waited for, at most this long
@@ -987,6 +988,11 @@ class RadioFacts:
     back_after_s: float
 
 
+def can_power_off(hello: "frames.Hello | None") -> bool:
+    """Whether the module that answered with ``hello`` can switch off; no HELLO is no."""
+    return hello is not None and bool(hello.caps & CAP_POWER_OFF_BIT)
+
+
 @dataclass(frozen=True)
 class PowerSent:
     """A power off that went out: ``reply_lost`` when no OK came back."""
@@ -1858,9 +1864,8 @@ class Link:
             return _refused("no_budget", "the power off was not sent: the tool's time is used up")
         budget_end = None if budget_s is None else self.clock.now() + budget_s
         try:
-            hello = self.client().hello
-            if hello is not None and not hello.caps & CAP_POWER_OFF_BIT:  # an older module would read flags 2 as a restart
-                return _refused("unsupported", "this module cannot switch the console off; it needs a newer module")
+            if not can_power_off(self.client().hello):  # an older module would read flags 2 as a restart
+                return _refused("unsupported", NO_POWER_OFF)
             op_id = self.new_op_id(fresh=True)
             pre = self._last_status
             assert pre is not None
@@ -1873,6 +1878,8 @@ class Link:
                 return no
             self._run_neutral_step()
             client = self.client()
+            if not can_power_off(client.hello):  # the neutral step may have cost the connection: this one sends
+                return _refused("unsupported", NO_POWER_OFF)
         except LinkError as exc:
             return settle_connect_error(exc)
         except FrameError as exc:

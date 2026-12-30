@@ -1,8 +1,8 @@
 """A console switched off on purpose: its record, the gate's check of it, and the question "is it off?" (POWER-OFF-PLAN 3, 5, 6).
 
 Off, asleep and out of Wi-Fi look the same from the Mac, so only a person says a console is off. ``power-off.json`` in the console's
-state folder keeps what was sent; it has no time limit, and only the tool and the gate's check remove it. Only stdlib at import time
-(the keeper reads the record).
+state folder keeps what was sent; it has no time limit. The tool, the gate's check and a person's clear of its latch remove it. The
+link and the guard are imported where they are used (the keeper imports this module to read the record).
 """
 
 from __future__ import annotations
@@ -17,14 +17,15 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from threeds_mcp.server.latchfiles import POWER_FILE
 from threeds_mcp.server.results import Reason, ToolResult, refused, unknown
 from threeds_mcp.unattended import positions as pos
 
-POWER_FILE = "power-off.json"
 SENDING, SENT, SEEN = "sending", "sent", "seen"  # may be off; sent, off not proven; a person saw it off
 _STATES = (SENDING, SENT, SEEN)
 _MAX_BYTES = 4096
 SAME_BOOT_S = 60.0  # the same boot count this long after the send: it never went off
+SENDING_MAX_S = 600.0  # no call lasts this long: an older ``sending`` record was abandoned, whoever has its pid now
 ASK_OFF_S = 120.0  # how long the second question waits
 ASK_POLL_S = 1.0  # how often the keeper's card is looked at
 PROBE_BUDGET_S = 15.0
@@ -216,11 +217,15 @@ class PowerWatch:
                 return None
             return refused(Reason.POWERED_OFF, f"{self.console_id} was sent a power off at {hhmm(record.wall)}, under a minute ago, and "
                                                "still answers; call again in a minute")  # fmt: skip
-        if record is None or (record.state == SENDING and (record.pid == os.getpid() or not self._alive(record.pid))):
+        if record is None or (record.state == SENDING and (record.pid == os.getpid() or self._abandoned(record))):
             return self._unproven(record)
         how = "a person saw it off" if record.state == SEEN else "not proven"
-        return refused(Reason.POWERED_OFF, f"{self.console_id} was switched off on purpose at {hhmm(record.wall)} ({how}) and does not "
-                                           "answer. A person must switch it on.")  # fmt: skip
+        return refused(Reason.POWERED_OFF, f"{self.console_id} was switched off on purpose at {hhmm(record.wall)} ({how}) and gave no "
+                                           "signed answer. A person must switch it on.")  # fmt: skip
+
+    def _abandoned(self, record: PowerRecord) -> bool:
+        """A ``sending`` record nobody will finish: its server is gone, or it is older than any call."""
+        return not self._alive(record.pid) or self._wall() - record.wall >= SENDING_MAX_S
 
     def _unproven(self, record: PowerRecord | None) -> ToolResult:
         text = sent_line(self.console_id, self._wall() if record is None else record.wall)
@@ -241,7 +246,7 @@ class PowerWatch:
         """A ``sending`` record a dead server left (or a damaged one): the console answers and the record goes, or it is latched.
         A living server's record is left alone."""
         record, damaged = self.look()
-        if not damaged and (record is None or record.state != SENDING or self._alive(record.pid)):
+        if not damaged and (record is None or record.state != SENDING or not self._abandoned(record)):
             return
         status = await self._probe(PROBE_BUDGET_S)
         if status is not None:

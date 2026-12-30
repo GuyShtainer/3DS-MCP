@@ -47,6 +47,7 @@ CATCH_STOPPED = "catch_lost_stopped"  # a lost catch with the app standing still
 OTHER_CLASS = "other"  # anything not named: the strictest check a machine has
 NET_FIX_CLASS = "network_fix"  # the network fixture on this Mac; no check is built, so a person clears it
 POWER_CLASS = "power"  # a console sent a power off and not seen off: only a person clears it, no check exists
+POWER_FILE = "power-off.json"  # what was sent (``poweroff``); a person's clear of a ``power`` latch removes it
 CLASSES = ("input", "link_write", "install", "network_fix", CATCH_STOPPED, "catch_lost", "wireless", "group", "module_update",
            POWER_CLASS, OTHER_CLASS)
 

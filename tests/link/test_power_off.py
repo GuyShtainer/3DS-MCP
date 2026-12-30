@@ -4,6 +4,7 @@ import dataclasses
 import json
 import struct
 import time
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -15,12 +16,15 @@ from tests.link.waitclock import WaitClock
 from tests.test_switches_server import put
 from tests.test_unattended_switches import bench, policy
 from threeds_mcp.config import state_dir
+from threeds_mcp.server.app import idle_release_tick
 from threeds_mcp.server.facade import ConfirmResult
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.detect import CAP_POWER_OFF
-from threeds_mcp.server import linktools, poweroff
+from threeds_mcp.server import lastwrite, linktools, poweroff
 from threeds_mcp.server.linktools import build_link_tools
+from threeds_mcp.server.machinelock import MachineLock
+from threeds_mcp.server.results import Reason, refused
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.unattended import positions as pos
 from threeds_mcp.unattended import seats
@@ -41,11 +45,12 @@ def quick(monkeypatch):
 class Unit:
     """A console that answers STATUS, takes the power off, and is silent afterwards (unless a test says otherwise)."""
 
-    def __init__(self, *, status=None, reply="ok", after=None, op=frames.OpState.DONE_OK, boot_after=5) -> None:
+    def __init__(self, *, status=None, reply="ok", after=None, op=frames.OpState.DONE_OK, boot_after=5,
+                 op_code=frames.ErrorCode.RUNNING_TITLE) -> None:
         self.sent: list[bytes] = []
         self.records: list[str] = []  # the record's state when the frame arrived
         self.status = status or (lambda: status_payload(boot=5, tail={"running_title": 0}))
-        self.reply, self.after, self.op, self.boot_after = reply, after, op, boot_after
+        self.reply, self.after, self.op, self.boot_after, self.op_code = reply, after, op, boot_after, op_code
 
     def scenario(self, conn: Conn) -> None:
         if self.sent and self.after is None:
@@ -67,7 +72,7 @@ class Unit:
             c.ok(status_payload(boot=self.boot_after, tail={"running_title": 0}) if self.sent else self.status())
 
         def query(c, f):
-            extra = struct.pack("<H", int(frames.ErrorCode.RUNNING_TITLE)) if self.op is frames.OpState.DONE_ERROR else b""
+            extra = struct.pack("<H", int(self.op_code)) if self.op is frames.OpState.DONE_ERROR else b""
             c.ok(bytes([int(self.op)]) + extra)
 
         conn.serve({frames.T_REBOOT: reboot, frames.T_STATUS: status, frames.T_OP_QUERY: query})
@@ -108,15 +113,25 @@ def window(make, unit: Unit, *said, caps: int = CAPS):
     return rig, answers(guard, *(said or (YES, YES))), classes(guard)
 
 
-async def test_b1_two_yes_is_ok_one_frame_and_the_record_is_on_disk_first(make, isolated_env):
+async def test_b1_two_yes_is_ok_one_frame_and_the_record_is_on_disk_first(make, isolated_env, monkeypatch):
     unit = Unit()
     rig, asked, latched = window(make, unit)
+    lastwrite.note_put(state_dir(), "/3ds-mcp/a.bin", "0" * 64, 1)
+    before = lastwrite.read(state_dir())
     text = await rig.text("n3ds_power_off")
     assert text.startswith("OK") and "person_saw_off" in text, text
+    assert lastwrite.read(state_dir()) == before  # a power off writes nothing: the last write stays noted as it was
     assert len(unit.sent) == 1 and len(unit.sent[0]) == 17 and unit.sent[0][16] == 2
     assert unit.records == ["sending"]  # red: the record is written after the send
     assert poweroff.read_record(state_dir()).state == "seen"
     assert len(asked) == 2 and asked[1].startswith("SECOND QUESTION") and not latched
+    gate = rig.rig.harness.gate
+    assert gate.lock.held
+    monkeypatch.setattr(gate.lock, "_last_used", gate.lock._last_used - 24 * 3600)  # noqa: SLF001 - the chat is idle
+    await idle_release_tick(gate)
+    other = MachineLock(state_dir())  # red: the record pins the lock, so no other chat ever gets the console
+    assert other.acquire() is None
+    other.release()
 
 
 @pytest.mark.parametrize(("second", "code"), [((None, "timeout"), "off_unproven"), ((False, "no"), "person_says_on")])
@@ -157,6 +172,8 @@ REFUSALS = {
     "stream": ({"tail": {"stream": 1}}, CAPS, "REFUSED", "a stream runs"),
     "trial": ({"trial": {"trial_state": 1}}, CAPS | 1 << 16, "REFUSED", "on trial"),
     "group": ({}, CAPS, "REFUSED", "n3ds_run_end"),
+    "catch": ({}, CAPS, "REFUSED", "n3ds_catch_end"),
+    "own_job": ({}, CAPS, "REFUSED", "of this server is running"),
 }
 
 
@@ -166,12 +183,81 @@ async def test_b5_every_refusal_comes_before_the_card(make, isolated_env, monkey
     payload, caps, word, text_part = REFUSALS[why]
     if why == "group":
         monkeypatch.setattr(linktools.groupfiles, "groups_of", lambda console_id: ["g"])
+    if why == "catch":
+        monkeypatch.setattr(linktools, "catch_guard", lambda client: refused(Reason.CATCH_LIVE, "a catch runs"))
+    if why == "own_job":
+        real = linktools.build_link_tools
+        jobs = SimpleNamespace(running=lambda: "j1")
+        monkeypatch.setattr("tests.link.test_routing.build_link_tools", lambda routes, **kw: real(routes, **{**kw, "jobs": jobs}))
     put()  # the switches file is there: the owner's yes is a card
     unit = Unit(status=lambda: status_payload(boot=5, **payload))
     rig, asked, _ = window(make, unit, caps=caps)
     text = await rig.text("n3ds_power_off")
     assert text.startswith("REFUSED") and text_part in text, text
     assert not pos.asks() and not asked and not unit.sent and poweroff.read_record(state_dir()) is None
+
+
+@pytest.mark.parametrize(("reply", "op", "words"), [
+    ("ok", frames.OpState.DONE_ERROR, "could not stop its link before switching off"),
+    (frames.ErrorCode.IO, frames.OpState.DONE_OK, "could not tell whether an app is open"),
+], ids=["after-the-ok", "instead-of-the-ok"])
+async def test_io_says_what_failed(make, isolated_env, reply, op, words):
+    """Red: an app is looked for that is not there, after the stop path failed."""
+    unit = Unit(reply=reply, after="answers", op=op, op_code=frames.ErrorCode.IO)
+    rig, _, latched = window(make, unit, YES)
+    text = await rig.text("n3ds_power_off")
+    assert text.startswith("FAILED") and words in text and "still on" in text, text
+    assert not latched and poweroff.read_record(state_dir()) is None
+
+
+async def test_a_module_that_lost_the_call_is_refused_before_the_card(make, isolated_env):
+    """Red: the cached look decides, so the person is asked about a power off that cannot be sent."""
+    put()
+    unit = Unit()
+    rig = rig_for(make(unit.scenario, caps=CAPS_ALL), state_dir(), det(caps=CAPS))  # an older module than the look remembers
+    text = await rig.text("n3ds_power_off")
+    assert text.startswith("REFUSED") and "needs a newer module" in text, text
+    assert not pos.asks() and not unit.sent and poweroff.read_record(state_dir()) is None
+
+
+@pytest.mark.parametrize("why", ["downgraded", "no_hello"])
+async def test_the_connection_that_sends_must_show_the_capability(make, isolated_env, monkeypatch, why):
+    """Red: only the first connection's HELLO is read, or a missing one passes."""
+    unit = Unit()
+    console = make(unit.scenario, caps=CAPS)
+    rig = rig_for(console, state_dir(), det(caps=CAPS))
+    answers(rig.rig.guard, YES, YES)
+    real = link.Link._run_neutral_step
+
+    def step(self) -> None:
+        real(self)
+        if why == "downgraded":
+            console.caps = CAPS_ALL
+            self.close()
+        else:
+            self.client().hello = None
+
+    monkeypatch.setattr(link.Link, "_run_neutral_step", step)
+    text = await rig.text("n3ds_power_off")
+    assert "needs a newer module" in text, text
+    assert not unit.sent and poweroff.read_record(state_dir()) is None
+
+
+async def test_the_console_is_this_calls_alone_while_the_second_question_is_open(make, isolated_env):
+    """Red: the lock is let go while nobody knows yet whether the console is off."""
+    unit = Unit()
+    rig = rig_for(make(unit.scenario, caps=CAPS), state_dir(), det(caps=CAPS))
+    seen: list[bool] = []
+
+    async def confirm(question, tool, timeout_s=None):
+        if question.startswith("SECOND"):
+            await idle_release_tick(rig.rig.harness.gate)
+            seen.append(MachineLock(state_dir()).acquire() is not None)
+        return ConfirmResult(True, "")
+
+    rig.rig.guard.confirm = confirm
+    assert (await rig.text("n3ds_power_off")).startswith("OK")
+    assert seen == [True]
 
 
 async def test_b6_an_app_the_status_did_not_show_is_refused_by_the_module_in_plain_words(make, isolated_env):

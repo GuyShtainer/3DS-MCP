@@ -901,11 +901,12 @@ __attribute__((noinline)) static void test_reboot_late_app(void)
     int closed;
     int n;
     /* OPEN-APP L3: an application opened, or a title that cannot be read, after the OK: nothing is stopped or restarted */
-    for (int unread = 0; unread < 2; unread++) {
+    for (int k = 0; k < 3; k++) { /* an application opened before a restart, before a power off; an unreadable title */
+        const int unread = k == 2;
         world(1);
         expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
         mkid(id, 9);
-        fl = unread ? 0 : REBOOT_OFF; /* an opened application stops a power off too */
+        fl = k == 1 ? REBOOT_OFF : 0; /* an opened application stops a power off too */
         expect(send_only(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u)) == 0, "late app: accepted");
         work();
         px.running_title = unread ? 0u : 0x0004000000123400ull;

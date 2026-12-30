@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -26,6 +28,7 @@ from threeds_mcp.rosalina.ledger import LEDGER_FILE, BuildRow, LedgerStore
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.runcli.fence import RecipeRunnerFence
 from threeds_mcp.runcli.select import select
+from threeds_mcp.server import poweroff
 from threeds_mcp.server.facade import GuardStatus
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.deadlines import ToolBudget
@@ -369,3 +372,28 @@ async def test_an_open_module_update_is_refused_before_any_hello_and_nothing_is_
     assert (got.code, got.cause) == (3, "latch") and "--settle" in got.text and str(state_dir()) not in got.text
     assert world.guard.ops == ["guard:status"] and world.log.count("detector") == 0 and world.guard.hellos == []
     assert record.read_bytes() == before
+
+
+# ---- a console that was sent a power off
+@pytest.mark.parametrize(("state", "pid", "boot", "want"), [
+    ("seen", 1, 8, None),
+    ("seen", 1, None, (4, "pin")),
+    ("sending", 2**22 + 1, None, (3, "latch")),
+], ids=["back-on", "still-off", "unfinished-send"])
+async def test_a_power_off_record_is_judged_not_only_refused(world, monkeypatch, state, pid, boot, want):
+    """Red: a console switched on again is refused with nothing the user can end."""
+
+    async def probe(budget_s: float):
+        return None if boot is None else SimpleNamespace(boot_count=boot)
+
+    monkeypatch.setattr("threeds_mcp.server.wiring.build_power_watch",
+                        lambda cid, directory, routes, **kw: poweroff.PowerWatch(cid, directory, probe, alive=lambda p: False))
+    poweroff.write_record(state_dir(), poweroff.PowerRecord("0" * 32, 7, time.time() - 100, pid, state))
+    if want is None:
+        got = await world.start(clock=play_guy(world.guard, 30))
+        await got.close()
+        assert poweroff.read_record(state_dir()) is None
+        return
+    got = await refusal(world)
+    assert (got.code, got.cause) == want and world.guard.hellos == []
+    assert poweroff.read_record(state_dir()).state == ("seen" if state == "seen" else "sent")

@@ -33,8 +33,8 @@ from threeds_mcp.runcli import lease
 from threeds_mcp.runcli.fence import RecipeRunnerFence
 from threeds_mcp.server.facade import GUARD_PROTOCOL
 from threeds_mcp.server.gate import ServerIdentity, module_update_latch
-from threeds_mcp.server.latchfiles import read_latch
-from threeds_mcp.server.results import Refused
+from threeds_mcp.server.latchfiles import POWER_CLASS, read_latch
+from threeds_mcp.server.results import Reason, Refused, ResultClass
 from threeds_mcp.stress.fence import NoTty, require_tty
 
 LOG = logging.getLogger("threeds_mcp.runcli")
@@ -212,6 +212,22 @@ async def start_hardware(
     return started
 
 
+async def _judge_power(slot: Any, console_id: str, guard: Any) -> None:
+    """The gate's own check of a power off record: a console that is back loses it and the start goes on."""
+    watch = slot.gate.power
+    if watch is None:
+        return
+    with using_console(console_id):
+        gone = await watch.gate_check()
+        if gone is None:
+            return
+        if gone.cls is not ResultClass.UNKNOWN:
+            raise HwRefusal(4, "pin", "that console was sent a power off and is not back; a person switches it on, then start again")
+        await slot.gate.latch_from_task(console_id, Reason.LINK_UNSETTLED, gone.latch or gone.text, cls=POWER_CLASS)
+        watch.latched()
+    raise HwRefusal(3, "latch", f"a latch is set; {words.unlock(await _front(guard))}, then start again")
+
+
 async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mapping[str, str], console: str | None, take_over: bool,
                  bind_wait_s: float, guard: Any, clock: Any, say: Callable[[str], None],
                  on_root: Callable[[Path], None] | None = None) -> None:
@@ -242,6 +258,7 @@ async def _admit(started: HardwareStart, selected: Sequence[Any], inputs: Mappin
     if module_update_latch(slot.gate.directory):  # its reason may name a file, so it is not printed
         raise HwRefusal(3, "latch", "a module update is open or its record cannot be read; run `3ds-mcp rosalina update --settle`, "
                                     "then start again")
+    await _judge_power(slot, console_id, guard)
     text = lease.takeover_refusal(status, take_over)
     if text is not None:
         raise HwRefusal(4, "lease_other", text)

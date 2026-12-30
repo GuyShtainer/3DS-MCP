@@ -66,6 +66,8 @@ from threeds_mcp.hostdigest import digests_equal, host_digest
 from threeds_mcp.ir import neutral_packet, send_neutral_sequence
 from threeds_mcp.server.latchfiles import (
     OTHER_CLASS,
+    POWER_CLASS,
+    POWER_FILE,
     Entry,
     _write_entries,
     class_of,
@@ -544,8 +546,11 @@ class GuardEngine:
                     if strict and current != shown:
                         return False, current
                     taken = shown if shown is not None else current
-                    self._log_person_clear(taken)
+                    entries = self._log_person_clear(taken)
                     self._remove_shown(taken)
+                    if any(entry.cls == POWER_CLASS for entry in entries):  # the person has looked: the power off record goes too
+                        for name in (POWER_FILE, POWER_FILE + ".bad"):
+                            (self.state / name).unlink(missing_ok=True)
             except OSError as exc:
                 self._note(f"latch NOT cleared: {exc}")
                 return False, None
@@ -570,18 +575,19 @@ class GuardEngine:
         return {"t": self._wall(), "event": "clear", "by": by, "console": self.console_id,
                 "serials": [e.serial for e in entries], "classes": [e.cls for e in entries], "texts": [e.text for e in entries]}
 
-    def _log_person_clear(self, taken: tuple[str | None, list[Entry]]) -> None:
-        """The line for what a person's clear is about to take; the caller holds ``latch.lock``."""
+    def _log_person_clear(self, taken: tuple[str | None, list[Entry]]) -> list[Entry]:
+        """The line for what a person's clear is about to take, and those entries; the caller holds ``latch.lock``."""
         own: list[Entry] = []
         if taken[0] is not None and _record_reason(self.state / LATCH_FILE) == taken[0]:
             own = read_entries(self.state / LATCH_FILE) or []
         entries = own + [e for e in read_entries(self.state / PENDING_FILE) or [] if e in taken[1]]
         if not entries and not self._latched:
-            return
+            return entries
         try:
             append_event(self.state, self._clear_line("person", entries))
         except OSError as exc:
             self._note(f"clear not written to the latch history: {exc}")
+        return entries
 
     def clear_checked(self, serials: Collection[str], evidence: Mapping[str, object]) -> bool:
         """The machine's clear (UNATTENDED-PLAN 3.7): clear this console's latch when what is on disk is exactly what was checked;
