@@ -657,6 +657,9 @@ int plat_region_free(unsigned region, uint64_t *bytes)
         return PLAT_E_INVAL;
     }
     px.region_reads[region]++;
+    if (px.region_hook != NULL) {
+        px.region_hook();
+    }
     *bytes = px.free_bytes[region];
     return PLAT_OK;
 }
