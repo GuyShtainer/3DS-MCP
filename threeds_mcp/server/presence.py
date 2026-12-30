@@ -70,7 +70,7 @@ class Presence:
         elif self.on_network:
             first = "on the network now"
         else:
-            first = "no answer now (off, asleep or out of Wi-Fi)"
+            first = "no ping answer just now (busy, off, asleep or out of Wi-Fi)"
         module = self._module_words()
         return f"{first}, {module}" if module else first
 

@@ -671,3 +671,28 @@ async def test_the_limit_and_the_call_budget_end_together_after_a_slow_thread_st
     await runner_for(console, factory).run(session, "n3ds_put", "put", call, margin_s=0.0)  # type: ignore[arg-type]
     assert box["limit_left"] == pytest.approx(10.0 - 0.4), box  # without the fix the limit sits a whole 10 s past the call's start
     assert box["budget"] == pytest.approx(box["limit_left"]), box
+
+
+# ---- item 320, 2026-12-29 13:20: a 512 MB file's hash ended "deadline passed" ------------------------------------------------
+async def test_a_long_hash_ends_well_only_with_the_time_the_caller_asked_for(make, isolated_env):
+    """The console reads for 60 s and reports progress. The usual 30 s end FAILED and name the option; 300 s end OK."""
+
+    def long_hash(c, f):
+        for _ in range(12):
+            c.hold(5.0)
+            c.progress()
+        c.ok(bytes(32) + bytes(8))
+
+    console = make(lambda conn: conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)), frames.T_FS_HASH: long_hash}))
+    specs = build_link_file_tools(LinkFiles(runner_for(console)), SimpleNamespace(run=SimpleNamespace(current=lambda: None)))
+    spec = next(s for s in specs if s.name == "n3ds_hash")
+
+    async def ask(**more):
+        args = {"path": "/3ds-mcp/big.bin", "route": "link", **more}
+        return await spec.fn(SimpleNamespace(time_left_s=lambda: spec.budget_for(args).deadline_s), **args)
+
+    short, long = await ask(), await ask(timeout_s=300)
+    assert short.cls.value == "FAILED" and "larger `timeout_s`" in short.text, short
+    assert long.cls.value == "OK", long
+    with pytest.raises(ValueError, match="30 to 900"):
+        spec.budget_for({"timeout_s": 901})

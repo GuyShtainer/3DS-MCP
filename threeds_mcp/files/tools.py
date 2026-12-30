@@ -67,6 +67,7 @@ SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
 PREVIEW_CHARS = 2000
 RM_MIN_STEP_S = 3.0  # a recursive rm starts no delete with less than this left (about one settle window): the end is FAILED partial, not a latch
 LINK_BUDGET = ToolBudget.of(30.0)  # the link-only file tools: 24 s of work after the margin
+HASH_MAX_S = 900  # n3ds_hash's longest `timeout_s`; the console reports progress all the way and stops when the Mac goes
 SAVE_CHECK_ROOM_S = 20.0  # the running-app check of a save change on the link: the debugger check and one process list, at most 10 s each (rsp_timeout_s)
 LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vFile throughput)
 FTP_GET_CAP_BYTES = 4 * 1024 * 1024  # one get over FTP: the whole file, read into memory, then checked against ftpd's announced size
@@ -542,11 +543,12 @@ def build_link_file_tools(
 
         return await ftp.run(session, "hash", work, forced=requested == "ftp")  # type: ignore[union-attr]
 
-    async def n3ds_hash(session: GateSession, path: str, route: str = "auto") -> ToolResult:
+    async def n3ds_hash(session: GateSession, path: str, route: str = "auto", timeout_s: int = 30) -> ToolResult:
         """SHA-256 and size of an SD file (any readable path). Link route: computed by the console. FTP route (ftpd open on the
         console): the Mac reads the whole file, at most 8 MiB, checks its length against ftpd's size and hashes it; nothing is saved
         and `verified` says "length"; a larger file is REFUSED over FTP. `route`: auto (default: link,
-        then FTP), link or ftp; there is no stock route. The reply names its road."""
+        then FTP), link or ftp; there is no stock route. The reply names its road. `timeout_s` (30-900): raise it for a file of
+        hundreds of MB; the console is held that long."""
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -575,7 +577,8 @@ def build_link_file_tools(
             if settled.kind is link.ResultKind.OK:
                 digest, size = settled.value  # type: ignore[misc]
                 return ok(f"{target}: {size} bytes, SHA-256 {digest}", path=target, sha256=digest, size=size, route="link")
-            return render(settled, f"hash {target}")
+            more = f" (given {timeout_s} s; a big file needs a larger `timeout_s`, at most {HASH_MAX_S})" if settled.code == "link_lost" else ""
+            return render(settled, f"hash {target}{more}")
 
         return await runner.run(session, "n3ds_hash", f"hash {target}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
 
@@ -855,13 +858,21 @@ def build_link_file_tools(
                                 margin_s=FILE_MARGIN_S, effect="errf check may be restarting the console",
                                 wrote=lastwrite.NOT_A_WRITE)
 
-    budgets = {"n3ds_mkdir": LINK_BUDGET, "n3ds_rename": LINK_BUDGET, "n3ds_hash": LINK_BUDGET,
+    budgets = {"n3ds_mkdir": LINK_BUDGET, "n3ds_rename": LINK_BUDGET, "n3ds_hash": _hash_budget,
                "n3ds_crash_list": LINK_BUDGET, "n3ds_find": FIND_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
     kit_reasons = {"n3ds_crash_get": frozenset({Reason.CRASH_UNDECODABLE, Reason.ELF_MISMATCH, Reason.ELF_TOO_BIG}),
                    "n3ds_errf_check": frozenset({Reason.NEEDS_HUMAN})}
     return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()),
                      guard_free=by_ftp if fn is n3ds_hash else None)
             for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_find, n3ds_crash_get, n3ds_errf_check)]
+
+
+def _hash_budget(args: Mapping[str, Any]) -> ToolBudget:
+    """``n3ds_hash``: its own `timeout_s`, so only a call that asks for a long time needs a long lease."""
+    seconds = args.get("timeout_s", 30)
+    if not 30 <= seconds <= HASH_MAX_S:
+        raise ValueError(f"timeout_s must be 30 to {HASH_MAX_S} seconds")
+    return ToolBudget.of(float(seconds))
 
 
 def build_file_tools(

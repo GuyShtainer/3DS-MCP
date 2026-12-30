@@ -25,7 +25,7 @@ from threeds_mcp.server.wiring import _catch_status, build_wiring
 pytestmark = pytest.mark.anyio
 
 HOST, HOST_2 = "192.0.2.41", "192.0.2.42"
-OFF_WORDS = "no answer now (off, asleep or out of Wi-Fi)"
+OFF_WORDS = "no ping answer just now (busy, off, asleep or out of Wi-Fi)"
 
 
 class Ticker:
