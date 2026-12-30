@@ -94,6 +94,7 @@ def problems(kit: set[str], plan: set[str], lines: dict[Reason, str], declared: 
     return out
 
 
+@pytest.mark.notes
 def test_kit_reasons_match_plan():
     assert kit_reasons() <= plan_reasons(), sorted(kit_reasons() - plan_reasons())  # a subset, not equality (rev2)
 
@@ -108,6 +109,7 @@ def test_every_reason_has_fix_line():
         assert kinds and kinds <= {ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN}, reason
 
 
+@pytest.mark.notes
 def test_every_line_is_for_the_kinds_the_plan_table_names():
     """S5: a line is appended only for the kinds §2.0's Kind column gives the reason (UNKNOWN rows included).
 
@@ -205,6 +207,7 @@ PLAN_REASONS = frozenset({
 })
 
 
+@pytest.mark.notes
 def test_the_plan_table_lists_every_planned_reason():
     reasons = plan_reasons()
     assert {"catch_live", "kit_no_result", "mac_busy", "audio_busy", "human_no"} <= reasons

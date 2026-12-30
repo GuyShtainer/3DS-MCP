@@ -1,5 +1,7 @@
 # Quick start: a title with save data
 
+> Only for software you own or made yourself, on your own console. The save tools have not been tried on a real console yet.
+
 The link installs only a `.cia` with no save. A title with a save is put on the console by hand, then the kit app
 moves its save.
 

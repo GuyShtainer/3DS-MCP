@@ -207,6 +207,7 @@ def test_a_required_line_inside_another_line_does_not_count(tmp_path):
     assert any("C10 scan" in f for f in check_review_files(row(), tmp_path))
 
 
+@pytest.mark.notes
 def test_every_line_of_the_tracked_file_has_its_review_file():
     faults = check_review_files(parse_lines(HASHES_FILE.read_text(encoding="ascii")), REVIEWS_DIR)
     assert faults == [], faults

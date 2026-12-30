@@ -1,5 +1,7 @@
 # Quick start: a game mod (file replacement)
 
+> Only for software you own or made yourself, on your own console.
+
 A mod is a set of files the console's loader puts in place of the title's own for one run.
 
 1. Turn game patching on in Luma's settings, once, by hand ([hand-setup.md](hand-setup.md)). Without it: `game_patching_off`.

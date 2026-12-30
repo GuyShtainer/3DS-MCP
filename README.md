@@ -17,8 +17,8 @@ Version 0.1.0, not released yet. Early software, built for one person's consoles
 
 ## What works on a real console
 
-Measured on a New 3DS XL, a New 3DS and an Old 3DS running Luma3DS v13.4, **with the optional module installed**
-([STATUS.md](STATUS.md) has each feature with its date):
+Measured on a New 3DS XL, a New 3DS and an Old 3DS running Luma3DS v13.4, **with the optional module installed**. Not
+every item was tried on every console; [STATUS.md](STATUS.md) has each feature with its console and date:
 
 - button presses and screenshots over Wi-Fi, a live view, and two consoles driven in one call;
 - installing your own app over the link, listing titles, restarting the console, updating the module;
@@ -46,6 +46,7 @@ This drives a real console. Use a console and an SD card you can afford to have 
   stop a play at any time; `3ds-mcp stop` aborts it and sends a neutral input.
 - Unattended mode, where no person is at the guard, exists and is experimental. It runs only under a rules file that you
   write and install yourself.
+- Use it only with software you made or own. The guides on mods, plugins and save data are for titles you own.
 - The debugger is for your own apps. Breakpoints in another title are behind a separate switch that is off by default.
 
 No warranty (see [LICENSE](LICENSE)). You use it at your own risk.
@@ -130,6 +131,10 @@ stops all input until you have looked at the console and cleared it with `c` in 
 - The console programs are built with [devkitPro](https://devkitpro.org) and
   [libctru](https://github.com/devkitPro/libctru) (zlib licence).
 - The `app.rsf` files follow the community's usual packaging template for `makerom`.
+- `threeds_mcp/rosalina/repack.py` holds the test key that `makerom` publishes in its source
+  ([Project_CTR](https://github.com/3DSGuy/Project_CTR), MIT), used to pack the module ([NOTICE](threeds_mcp/rosalina/NOTICE.md)).
+- `kitapp/banner.bnr` was made with bannertool by Steveice10 (MIT; the original page is gone, a copy is
+  [here](https://github.com/diasurgical/bannertool)) and contains its banner template ([NOTICE](kitapp/NOTICE.md)).
 
 Protocols are reimplemented independently from the projects' public documentation and source. No code is copied beyond what is listed above; where that changes, the file
 carries the upstream notice.

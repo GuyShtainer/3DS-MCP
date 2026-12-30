@@ -369,9 +369,10 @@ def test_a_qr_picture_that_vanishes_is_failed_not_a_raw_error(tmp_path, monkeypa
     real_stat = Path.stat
 
     def stat(self, *a, **k):
+        found = real_stat(self, *a, **k)  # a file not there yet says so itself: up to Python 3.13 exists() asks here too
         if self.suffix == ".png":
             raise OSError("gone")
-        return real_stat(self, *a, **k)
+        return found
 
     monkeypatch.setattr(Path, "stat", stat)
     assert call(specs["n3ds_show_picture"], qr_text="x").cls is ResultClass.FAILED

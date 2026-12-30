@@ -1,5 +1,7 @@
 # Quick start: a 3GX plugin
 
+> Only for software you own or made yourself, on your own console.
+
 1. Build the `.3gx` and its build record ([build-record.md](build-record.md)); the tool refuses a file that is not a clean, committed build of a manifest project. A scan of the file names any reach beyond an ordinary plugin and then needs your yes at the guard window.
    The server sends it as given; it does not build it ([the-server-does-not-build.md](the-server-does-not-build.md)).
 2. Turn the plugin loader on in the Rosalina menu, once, by hand ([hand-setup.md](hand-setup.md)). Without it:

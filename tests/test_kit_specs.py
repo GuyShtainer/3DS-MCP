@@ -102,6 +102,7 @@ async def published_arguments(registry: Registry) -> dict[str, set[str]]:
     return {tool.name: set(tool.input_schema.get("properties", {})) for tool in await server.list_tools()}
 
 
+@pytest.mark.notes
 def test_the_parser_reads_the_plans_table():
     rows = plan_rows()
     # rev3 added six rows (K19's four, K20's two), all in group `all`, each taking console;
@@ -119,6 +120,7 @@ def test_the_parser_reads_the_plans_table():
     assert "34 new tools" in section(text, "### 5.4 ")
 
 
+@pytest.mark.notes
 async def test_kit_specs_match_plan():
     registry = wired(selection_for("all"))
     published = await published_arguments(registry)
@@ -127,6 +129,7 @@ async def test_kit_specs_match_plan():
     assert not found, found
 
 
+@pytest.mark.notes
 def test_every_built_kit_tool_has_a_group_entry():
     """A lane that builds a kit tool also adds its ``TOOL_GROUP`` entry (R12); a plan row with no entry is a step not merged."""
     for row in plan_rows():
@@ -138,6 +141,7 @@ def noop(*_args, **_kwargs):
     return None
 
 
+@pytest.mark.notes
 def test_the_check_fails_on_each_kind_of_difference():
     rows = [r for r in plan_rows() if r.tool in {"n3ds_break", "n3ds_run_diff", "n3ds_catch_log"}]
     groups = {"n3ds_break": "all", "n3ds_run_diff": "default", "n3ds_catch_log": "default"}
@@ -157,6 +161,7 @@ def test_the_check_fails_on_each_kind_of_difference():
     assert len(found) == 4 and re.search("requires_flag", " ".join(found)) and "group" in " ".join(found)
 
 
+@pytest.mark.notes
 def test_the_console_column_is_checked_only_once_screenshot_publishes_console():
     rows = [r for r in plan_rows() if r.tool in {"n3ds_break", "n3ds_run_diff"}]
     specs = {
