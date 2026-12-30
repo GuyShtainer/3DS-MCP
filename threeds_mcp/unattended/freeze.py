@@ -25,7 +25,7 @@ from pathlib import Path
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.server import radiorecord, releaserecord
+from threeds_mcp.server import poweroff, radiorecord, releaserecord
 from threeds_mcp.server.gate import module_update_latch
 from threeds_mcp.server.latchfiles import GUARD_LATCH_FILE, PENDING_LATCH_FILE, read_entries
 from threeds_mcp.server.linkrun import default_link_factory
@@ -37,6 +37,7 @@ NOTE_FILE = "restart-note.json"
 PAUSED_AFTER_S = 180.0  # a restart this long ago with no answer: the console waits for A (its boot marker lives up to 120 s)
 SILENT_S = 120.0  # silence with no note that is waited out before the one connect
 LOGIN_WAIT_S = 10.0  # after a connect that passes: the time for one more login
+POWER_SENDING_S = 600.0  # how long a power off still being sent counts as on purpose
 MIN_UPTIME_S = 130  # no restart sooner after a start than the boot marker lives
 CALL_CAP_S = 600.0
 _STOPPED = Reason.CATCH_LOST_STOPPED.value
@@ -131,7 +132,9 @@ def _stopped(directory: Path, console_id: str) -> bool:
 
 
 def _deliberate(directory: Path, now: float) -> bool:
-    """A damaged record of either kind is not "on purpose": better one park too many than a dead console nobody hears of."""
+    """A damaged record of any kind is not "on purpose": better one park too many than a dead console nobody hears of."""
+    if poweroff.on_purpose(directory, now, POWER_SENDING_S):  # switched off on purpose (POWER-OFF-PLAN 6)
+        return True
     if radiorecord.off_in_force(directory, lambda: now) and not os.path.lexists(radiorecord.bad_path(directory)):
         return True
     try:

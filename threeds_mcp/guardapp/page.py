@@ -301,7 +301,8 @@ def _ask_row(ask: Mapping[str, Any]) -> Row:
     opened = ask.get("opened")
     who = f"The chat opened at {_clock(opened)}" if isinstance(opened, int | float) else "A chat"
     lines = [f"{who} asks, for {name_of(clean_text(str(ask.get('console', ''))))}:"]
-    lines += [pos.SWITCHES[key].label for key in keys] or ["Something this app does not know"]
+    if not ask.get("proof"):  # a proof question ("is it off?") asks for no leave: no switch is named
+        lines += [pos.SWITCHES[key].label for key in keys] or ["Something this app does not know"]
     detail = str(ask.get("text", ""))
     if detail:
         lines += [clean_text(line, ASK_LINE) for line in detail[:ASK_TEXT].split("\n")]
@@ -438,11 +439,12 @@ def base_positions(positions: pos.Positions) -> pos.Positions:
 
 def _answer(state: State, base: pos.Positions, nonce: str, word: str) -> Click:
     ask = next(ask for ask in state.asks if ask["nonce"] == nonce)
+    told = "Thank you. The chat is told." if ask.get("proof") else ""
     if word == "no":
-        return Click(True, "No. The chat is told.", replace(base, no={**base.no, ask["call"]: state.now}), drop=nonce)
+        return Click(True, told or "No. The chat is told.", replace(base, no={**base.no, ask["call"]: state.now}), drop=nonce)
     new = replace(base, yes={**base.yes, nonce: state.now + pos.YES_S})
     if word == "yes":
-        return Click(True, "Yes, once. The chat can make that call now.", new)
+        return Click(True, told or "Yes, once. The chat can make that call now.", new)
     grants = [{"chat": str(ask.get("chat", "")), "key": key, "console": str(ask.get("console", "")),
                "until": state.now + _HOUR_S} for key in _keys(ask)]
     return Click(True, "Yes, for 1 hour.", replace(new, grants=(*base.grants, *grants)))

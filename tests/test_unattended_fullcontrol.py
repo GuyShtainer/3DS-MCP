@@ -187,7 +187,7 @@ def test_b5_front_and_reboot_open_only_with_full_control(tmp_path, tool):
         assert board(policy, tmp_path).check(console, tool, {}).reason is Reason.NEEDS_HUMAN
 
 
-@pytest.mark.parametrize("tool", ["n3ds_kit_save", "n3ds_reset_to", "n3ds_3dsx_run", "n3ds_clock_set"])
+@pytest.mark.parametrize("tool", ["n3ds_kit_save", "n3ds_reset_to", "n3ds_3dsx_run", "n3ds_clock_set", "n3ds_power_off"])
 def test_b5_the_other_person_tools_stay(tmp_path, tool):
     assert board(full_policy(), tmp_path).check("n1", tool, {}).reason is Reason.NEEDS_HUMAN
 

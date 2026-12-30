@@ -52,10 +52,10 @@ def test_every_tool_has_one_switch_or_is_free():
 
 def test_the_start_values():
     assert {key: s.start for key, s in pos.SWITCHES.items() if s.start != "on"} == {
-        "room": "ask", "uncommitted": "ask", "saves": "ask", "restart_open": "ask", "clock": "ask", "wifi": "ask",
+        "room": "ask", "uncommitted": "ask", "saves": "ask", "restart_open": "ask", "power_off": "ask", "clock": "ask", "wifi": "ask",
         "debugger": "ask", "kit": "ask", "update": "off"}
-    assert len(pos.SWITCHES) == 16
-    assert {key for key, s in pos.SWITCHES.items() if not s.hour} == {"install", "uncommitted", "saves", "restart_open", "clock", "update"}
+    assert len(pos.SWITCHES) == 17
+    assert {key for key, s in pos.SWITCHES.items() if not s.hour} == {"install", "uncommitted", "saves", "restart_open", "power_off", "clock", "update"}
 
 
 @pytest.mark.parametrize(("tool", "args", "unattended", "keys"), [
@@ -97,13 +97,13 @@ def tops(value, console="n1", unattended=True) -> dict[str, str]:
 
 
 def test_app_mode_allows_all_but_update_without_a_policy():
-    assert tops(None, unattended=False) == {key: "off" if key == "update" else "on" for key in pos.SWITCHES}
+    assert tops(None, unattended=False) == {key: {"update": "off", "power_off": "ask"}.get(key, "on") for key in pos.SWITCHES}
 
 
 def test_the_keeper_ceiling_follows_the_rules():
     plain = tops(policy())  # no full control, no title may save or install uncommitted
     assert plain == {"press": "on", "look": "on", "room": "on", "open": "on", "install": "on", "uncommitted": "off",
-                     "saves": "off", "read": "on", "change": "on", "restart": "off", "restart_open": "ask", "clock": "off",
+                     "saves": "off", "read": "on", "change": "on", "restart": "off", "restart_open": "ask", "power_off": "ask", "clock": "off",
                      "wifi": "on",
                      "debugger": "on", "kit": "ask", "update": "off"}  # fmt: skip
     off = tops(policy(input=False, screens=False, room_mic=False, install_own=False, files_own=False,
@@ -117,6 +117,15 @@ def test_the_keeper_ceiling_follows_the_rules():
     assert [tops(full, "n2")[k] for k in ("restart", "wifi", "debugger", "restart_open", "saves")] == [
         "off", "ask", "ask", "ask", "on"]
     assert pos.ceiling(None, "n1", "press", True)[0] == "off"
+
+
+def test_power_off_never_goes_above_ask_me():
+    """Red when On in the file, full control or a window's minutes lift it (POWER-OFF-PLAN 7)."""
+    value = put(levels={"power_off": "on"})
+    full = dataclasses.replace(policy(), full_control=True)
+    assert pos.level(value, None, "n1", "power_off", False) == "ask"
+    assert pos.level(value, policy(), "n1", "power_off", True) == "ask" and pos.level(value, full, "n1", "power_off", True) == "ask"
+    assert pos.level(value, None, "n1", "power_off", True) == "off"  # the keeper with no rules
 
 
 def test_level_is_the_lower_of_rules_and_click():

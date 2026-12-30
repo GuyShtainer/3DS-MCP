@@ -137,6 +137,9 @@ def build_small_tools(
         away = None if gate.release is None else gate.release.away_until()  # L5: a console away on a release; local state, no frame
         if away is not None:
             data["away_until"] = away
+        off = None if gate.power is None else gate.power.status_line()  # local state, no frame: it never says plain "off"
+        if off is not None:
+            data["power_off"] = off
         pinned = gate.pin()  # S4, R2-N8: the lock is held by an open group, a release or a wireless-off; "away" is the word for the last two
         if pinned is not None:
             data["pinned"] = pinned[1]

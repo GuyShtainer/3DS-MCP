@@ -73,6 +73,7 @@ SWITCHES: Mapping[str, Switch] = MappingProxyType({
     "change": Switch("Change files on the SD card", "Files", ON, True),
     "restart": Switch("Restart a console", "Console", ON, True),
     "restart_open": Switch("Restart it while a game is open (unsaved play is lost)", "Console", ASK, False),
+    "power_off": Switch("Switch a console fully off", "Console", ASK, False),  # never above Ask me
     "clock": Switch("Set a console's date and time", "Console", ASK, False),  # its own: a restart's yes never sets it
     "wifi": Switch("Switch the console's Wi-Fi off for a while", "Console", ASK, True),
     "debugger": Switch("Look inside a running app (memory)", "Expert", ASK, True),
@@ -99,6 +100,7 @@ TOOL_KEY: Mapping[str, str] = _tools({
             "probe_status probe_counters probe_log probe_frame probe_hush",
     "change": "put mkdir rm rename tree_put grant_folder grant_revoke probe_record probe_record_get probe_ring",
     "restart": "reboot app_front",
+    "power_off": "power_off",
     "clock": "clock_set",
     "wifi": "wireless_off net_release",
     "debugger": "read peek var regs threads backtrace memmap break watchpoint continue step_over_break wait_value "
@@ -365,6 +367,10 @@ def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> 
         return OFF, "a chat can update only under full control"
     if key == "update" and policy is not None:
         return (ON, "") if module_update_allowed(policy, console) else (OFF, _NOT_FOR_UPDATE)
+    if key == "power_off":  # POWER-OFF-PLAN 7: only a person switches it on again, so it never goes above Ask me
+        if unattended and policy is None:
+            return OFF, "the signed rules are not loaded"
+        return ASK, "each use needs your yes"
     if not unattended:
         return ON, ""
     if policy is None:
@@ -484,7 +490,7 @@ def _answered(positions: Positions, ask: Mapping[str, Any], now: float) -> bool:
 
 
 def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[str], call: str, text: str,
-             *, once: bool = False) -> str:
+             *, once: bool = False, proof: bool = False) -> str:
     """``once``: the question offers no "Yes for 1 hour". Put a question for Guy. Returns ``asked`` (a card waits, new or already there), ``answered_no`` (he said no to this
     call less than ``NO_S`` ago) or ``full`` (this chat has ``MAX_ASKS_CHAT`` waiting, or all have ``MAX_ASKS``).
     Raises ``OSError`` when it cannot be written."""
@@ -506,7 +512,7 @@ def file_ask(chat: str, opened: float, console: str, tool: str, keys: Sequence[s
     nonce = secrets.token_hex(8)
     replace_file(_asks_dir() / f"{nonce}.json", {
         "v": 1, "nonce": nonce, "call": call, "chat": chat, "opened": opened, "pid": os.getpid(), "console": console,
-        "tool": tool, "keys": list(keys), "text": text[:MAX_TEXT], "filed": now, **({"once": True} if once else {})})
+        "tool": tool, "keys": list(keys), "text": text[:MAX_TEXT], "filed": now, **({"once": True} if once else {}), **({"proof": True} if proof else {})})
     return "asked"
 
 
@@ -523,6 +529,14 @@ def take_yes(call: str) -> str | None:
                 continue
             return ask["nonce"]
     return None
+
+
+def drop_ask(call: str) -> None:
+    """Remove the question of ``call``, answered or not: a later answer to it means nothing."""
+    for suffix in (".json", ".taken"):
+        for path, ask in _ask_files(suffix):
+            if ask["call"] == call:
+                path.unlink(missing_ok=True)
 
 
 def give_back(nonce: str) -> None:

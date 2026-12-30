@@ -20,7 +20,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.link import client as link
 from threeds_mcp.rosalina.ledger import LEDGER_FILE
-from threeds_mcp.server import radiorecord, releaserecord
+from threeds_mcp.server import poweroff, radiorecord, releaserecord
 from threeds_mcp.server.latchfiles import write_pending
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.unattended import freeze
@@ -247,7 +247,23 @@ def _released(folder: Path) -> Path:
     return releaserecord.path_of(folder)
 
 
-@pytest.mark.parametrize("record", [_off, _released], ids=["wifi-off", "release"])
+def _powered(folder: Path) -> Path:
+    poweroff.write_record(folder, poweroff.PowerRecord("0" * 32, 7, WALL, 1, poweroff.SENT))
+    return folder / poweroff.POWER_FILE
+
+
+@pytest.mark.parametrize(("age", "on_purpose"), [(30, True), (700, False)], ids=["young", "old"])
+def test_a_power_off_still_being_sent_is_on_purpose_only_while_young(folder, age, on_purpose):
+    """Red when a ``sending`` record a dead server left keeps the keeper away for good."""
+    poweroff.write_record(folder, poweroff.PowerRecord("0" * 32, 7, WALL - age, 1, poweroff.SENDING))
+    fake = Fake(folder, None)
+    if on_purpose:
+        assert fake.run() == freeze.Outcome("none") and fake.looks == 0
+    else:
+        parked(fake, "console_silent")
+
+
+@pytest.mark.parametrize("record", [_off, _released, _powered], ids=["wifi-off", "release", "power-off"])
 def test_f4c_off_on_purpose_is_left_alone_and_a_damaged_record_is_not(folder, record):
     """Red when the damaged one counts as off for ever."""
     path = record(folder)

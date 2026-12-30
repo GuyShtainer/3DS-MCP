@@ -260,6 +260,7 @@ class Reason(str, Enum):
     CONSOLE_UNKNOWN = "console_unknown"  # REFUSED: the console id is not configured; nothing sent
     CONSOLE_DISABLED = "console_disabled"  # REFUSED: the console is configured but not enabled; nothing sent (stop and neutral excepted)
     RELEASED = "released"  # REFUSED: the console has a release not yet due (L5); stop and neutral excepted
+    POWERED_OFF = "powered_off"  # REFUSED: the console was sent a power off and does not answer; stop and neutral excepted
     GROUP_OPEN = "group_open"  # REFUSED: the console is a member of an open group
     GROUP_LATE = "group_late"  # REFUSED: a group release came after its prepare's deadline
     MEMBER_AWAY = "member_away"  # REFUSED: a group member is away

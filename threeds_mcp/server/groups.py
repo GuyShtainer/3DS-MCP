@@ -77,7 +77,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "hold",  # AT1b
              "net_fixture"),  # B5 N3b1
     everything=("camera_frame", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",
-                "probe_mem", "probe_override", "probe_override_clear", "probe_script", "probe_record", "probe_record_get", "probe_ring", "reboot", "clock_set", "app_front", "module_update", "soak_summary", "preflight", "keep_awake", "quiet", "net_release", "wireless_off", "record", "grant_folder", "grant_revoke",
+                "probe_mem", "probe_override", "probe_override_clear", "probe_script", "probe_record", "probe_record_get", "probe_ring", "reboot", "power_off", "clock_set", "app_front", "module_update", "soak_summary", "preflight", "keep_awake", "quiet", "net_release", "wireless_off", "record", "grant_folder", "grant_revoke",
                 "grants",
                 "errf_check",  # K2
                 "catch_attach",  # K1

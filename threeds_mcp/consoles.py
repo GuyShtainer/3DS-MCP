@@ -27,7 +27,7 @@ from threeds_mcp.server.latchlog import HISTORY_FILE
 from threeds_mcp.server.results import Reason
 
 STATE_RECORDS = ("latch.json", "latch-pending.json", "unknown-pending.json", "release-pending.json", "radio-off.json",
-                 "radio-off.json.bad", HISTORY_FILE, LAST_WRITE_FILE)
+                 "radio-off.json.bad", "power-off.json", HISTORY_FILE, LAST_WRITE_FILE)
 LEDGER_RECORD = "unknown-pending.json"
 GROUPS_FOLDER = "groups"
 UNREADABLE = "state file unreadable"
@@ -208,7 +208,7 @@ def stray_latches() -> list[StateRecord]:
 
 #: Records an enabled console judges itself (the L5 watch and the radio gate delete them when the console is back): they are not a latch
 #: a human clears, so they never block a call on an enabled slot (they still block enabling an id that has no slot).
-JUDGED_RECORDS = ("release-pending.json", "radio-off.json")
+JUDGED_RECORDS = ("release-pending.json", "radio-off.json", "power-off.json")
 
 
 def enable_blocked_by(console_id: str, *, judged: bool = True) -> list[StateRecord]:

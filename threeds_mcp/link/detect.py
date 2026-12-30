@@ -38,7 +38,7 @@ DETECT_IO_S = 3.0  # then HELLO (and AUTH, STATUS): the console answers these in
 CAP_NAMES: dict[int, str] = {  # PROTOCOL.md section 7
     0: "hello_auth_status", 1: "raw_shot", 2: "pairing_ops_progress", 3: "arm", 4: "files", 5: "self_update",
     6: "title_list", 7: "install", 8: "delete", 9: "jpeg_shot", 10: "stream", 11: "reboot_self_remove", 12: "grants",
-    13: "lossless_shot", 14: "radio_off", 15: "app_launch", 16: "trial_update", 18: "app_front", 19: "clock_set",
+    13: "lossless_shot", 14: "radio_off", 15: "app_launch", 16: "trial_update", 18: "app_front", 19: "clock_set", 21: "power_off",
 }  # fmt: skip
 CAP_HELLO = 0
 CAP_RAW_SHOT = 1
@@ -54,6 +54,7 @@ CAP_LOSSLESS = 13  # SHOT format 2
 CAP_RADIO_OFF = 14  # RADIO_OFF and STATUS bytes 130 to 135 (WIRELESS-OFF.md 26.2)
 CAP_APP_LAUNCH = 15  # APP_LAUNCH and APP_CLOSE (PROTOCOL.md v3.8); a bit index, like the others (link/client.py holds the mask)
 CAP_CLOCK_SET = 19  # CLOCK_SET (a bit index)
+CAP_POWER_OFF = 21  # REBOOT flags 2 (POWER-OFF-PLAN 2); bits 17 and 20 are reserved
 CAP_TRIAL = 16  # UPDATE_APPLY, UPDATE_COMMIT and STATUS bytes 136 to 153 (AUTO-UPDATE-PLAN 4.10)
 CAP_APP_FRONT = 18  # APP_LAUNCH mode 2, restart into a title; bit 17 is reserved for another plan
 STATE_FLAG_NAMES: dict[int, str] = {0: "paired", 1: "inert", 2: "paused_after_failed_start", 3: "pairing_code_shown",

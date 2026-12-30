@@ -46,8 +46,9 @@ _TEMP_SEQ = 0
 CATCH_STOPPED = "catch_lost_stopped"  # a lost catch with the app standing still: only a person clears it
 OTHER_CLASS = "other"  # anything not named: the strictest check a machine has
 NET_FIX_CLASS = "network_fix"  # the network fixture on this Mac; no check is built, so a person clears it
+POWER_CLASS = "power"  # a console sent a power off and not seen off: only a person clears it, no check exists
 CLASSES = ("input", "link_write", "install", "network_fix", CATCH_STOPPED, "catch_lost", "wireless", "group", "module_update",
-           OTHER_CLASS)
+           POWER_CLASS, OTHER_CLASS)
 
 
 def check_console_id(console_id: str) -> str:
@@ -65,10 +66,12 @@ def class_of(value: object) -> str:
 
 def stricter_class(old: str, new: str) -> str:
     """The class of one record that now stands for two events: never one with a lighter check than either asked for. A stopped
-    catch stays person-only; two different classes become ``other``."""
+    catch stays person-only, then a power off does; two other different classes become ``other``."""
     if old == new:
         return old
-    return CATCH_STOPPED if CATCH_STOPPED in (old, new) else OTHER_CLASS
+    if CATCH_STOPPED in (old, new):
+        return CATCH_STOPPED
+    return POWER_CLASS if POWER_CLASS in (old, new) else OTHER_CLASS
 
 
 def new_serial() -> str:
@@ -93,8 +96,9 @@ class Entry:
 
 def needs_person(entry: Entry) -> bool:
     """True when no machine check may clear ``entry``: a lost catch with the app stopped (by class, or by its words on a record
-    without one), or a record with no serial (an old or unreadable one)."""
-    return entry.cls == CATCH_STOPPED or entry.text.startswith(CATCH_STOPPED) or not entry.serial
+    without one), a power off nobody saw,
+    or a record with no serial (an old or unreadable one)."""
+    return entry.cls in (CATCH_STOPPED, POWER_CLASS) or entry.text.startswith(CATCH_STOPPED) or not entry.serial
 
 
 @contextlib.contextmanager

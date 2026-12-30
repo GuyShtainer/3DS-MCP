@@ -37,6 +37,7 @@ from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, ServerIdentity, chat_running, held_consoles, keeper_now, note_seat
 from threeds_mcp.server.groupslots import group_spec
 from threeds_mcp.server.together import together_spec
+from threeds_mcp.server.latchfiles import POWER_CLASS
 from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.registry import Registry
@@ -307,6 +308,7 @@ async def _serve_async() -> None:
     ident = gate.identity
     for slot in dispatcher.slots.values():  # L5 (B3, R2-S3): a record a killed server left is judged once, before any console tool runs
         await judge_release_at_start(slot)
+        await judge_power_at_start(slot)
     rebuild_groups(dispatcher.group_runs.session)  # L2, R2-S7: the open groups of a dead server are marked UNPROVEN before any call
     dispatcher.rebuilding = False
     async with anyio.create_task_group() as tasks:
@@ -377,6 +379,22 @@ async def judge_release_at_start(slot: Any) -> None:
 
     with using_console(slot.console_id):
         await watch.judge(latch)
+
+
+async def judge_power_at_start(slot: Any) -> None:
+    """Judge a ``sending`` ``power-off.json`` a dead server left (POWER-OFF-PLAN 6): the console answers and the record goes, or it is
+    latched ``power``. A slot without a watch (a test's) is skipped."""
+    from threeds_mcp.config import using_console  # noqa: PLC0415
+
+    watch = getattr(slot.wiring, "power", None)
+    if watch is None:
+        return
+
+    async def latch(text: str) -> None:
+        await slot.gate.latch_from_task(slot.console_id, Reason.LINK_UNSETTLED, text, cls=POWER_CLASS)
+
+    with using_console(slot.console_id):
+        await watch.judge_at_start(latch)
 
 
 def rebuild_groups(session: str) -> list[str]:

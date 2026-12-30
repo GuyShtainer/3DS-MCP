@@ -59,6 +59,9 @@ class ToolSpec:
     # CONSOLE only: ``guard_free(args)`` says this call only reads the card over FTP and needs no guard (FULL-FTP-PLAN 4.7). The
     # gate then goes on when the guard does not answer, does not admit this server or gives no lease; every latch still refuses.
     guard_free: Callable[[Mapping[str, Any]], bool] | None = None
+    # CONSOLE only: ``before_ask(session)`` runs after the gate's local checks and before the switches ask the person, so a question is
+    # filed only for a call that can go. A result it returns ends the call; it sends nothing that changes the console.
+    before_ask: Callable[[Any], Awaitable[Any]] | None = None
 
     def __post_init__(self) -> None:
         if not self.name.startswith("n3ds_"):
