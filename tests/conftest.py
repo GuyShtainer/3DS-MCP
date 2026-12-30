@@ -18,6 +18,18 @@ from pathlib import Path
 import pytest
 
 
+NOTES = Path(__file__).resolve().parent.parent / "docs" / "status"
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """The public copy leaves the work notes out, so tests that read them are skipped there and only there."""
+    if NOTES.is_dir():
+        return
+    for item in items:
+        if item.get_closest_marker("notes"):
+            item.add_marker(pytest.mark.skip(reason="the work notes are not in this copy"))
+
+
 class NetworkFence(AssertionError):
     """A test tried to reach a non-loopback address."""
 

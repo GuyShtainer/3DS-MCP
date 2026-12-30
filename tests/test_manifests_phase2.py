@@ -153,6 +153,7 @@ def test_testapp_recipe_is_kill_safe_with_no_saves() -> None:
     assert m.kill_safe and m.saves == () and m.save_size == 0 and m.install_proof == "build_id"  # boot.txt build id
 
 
+@pytest.mark.notes
 def test_the_3dgba_example_manifest_parses_and_is_about_3dgba_only() -> None:
     text = (DOCS / "3dgba-manifest.example.toml").read_text()
     m = parse_manifest("3dgba", text)

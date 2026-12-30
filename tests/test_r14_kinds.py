@@ -146,20 +146,24 @@ def _with_r14_cell(plan_text: str, kind: str, cell: str) -> str:
     return plan_text.replace(line, "|".join(cells), 1)
 
 
+@pytest.mark.notes
 def test_kinds_file_holds_the_step_tables_rev3_kinds():
     assert problems(_plan(), _kinds()) == []
 
 
+@pytest.mark.notes
 def test_an_empty_kinds_file_fails():
     found = problems(_plan(), "")
     assert "tools/r14_kinds.txt is empty, so R14 (f) passes every recipe" in found
 
 
+@pytest.mark.notes
 def test_a_misspelt_r14_cell_fails():
     bad = _with_r14_cell(_plan(), "break", "Rev3")
     assert any("'break' has R14 cell 'Rev3'" in line for line in problems(bad, _kinds()))
 
 
+@pytest.mark.notes
 def test_a_rev3_tool_behind_a_plain_kind_fails():
     """v4's save_copy row named n3ds_kit_save with R14 `—`: a recipe's `via` chose the rev3 tool unseen (S8)."""
     plan_text = _plan()
@@ -169,6 +173,7 @@ def test_a_rev3_tool_behind_a_plain_kind_fails():
     assert any("'save_copy' calls a rev3 tool" in found for found in problems(bad, _kinds()))
 
 
+@pytest.mark.notes
 def test_the_rev3_tools_come_from_the_rev3_rows():
     """N8: the set is derived, not hard-coded; it is not empty and every name in it is a rev3 row's tool."""
     rows = table_rows(_plan())
@@ -179,11 +184,13 @@ def test_the_rev3_tools_come_from_the_rev3_rows():
     assert not tools & plain
 
 
+@pytest.mark.notes
 def test_a_prefix_that_catches_a_plain_kind_fails():
     found = problems(_plan(), _kinds() + "s*\n")
     assert any("entry 's*' makes the non-rev3 kind 'sleep' rev3" in line for line in found)
 
 
+@pytest.mark.notes
 def test_a_prefix_that_catches_a_key_value_fails():
     found = problems(_plan(), _kinds() + "wr*\n")
     assert any("'wr*' matches the key value 'write'" in line for line in found)
@@ -195,6 +202,7 @@ def test_watchpoint_kinds_are_known_key_values():
     assert set(WATCH_KINDS) <= KEY_VALUES
 
 
+@pytest.mark.notes
 def test_step_types_must_equal_the_table():
     """The check K7-1's STEP_TYPES meets, shown on fakes: an extra kind, a missing kind and a wrong rev3 flag each fail."""
     rows = table_rows(_plan())
@@ -209,6 +217,7 @@ def test_step_types_must_equal_the_table():
     assert code_problems(_plan(), _kinds(), flipped) == ["STEP_TYPES['mem_write'].rev3 is False, the kinds file says True"]
 
 
+@pytest.mark.notes
 def test_recipe_steps_agree_once_built():
     """Once K7-1 ships threeds_mcp/recipes/steps.py, STEP_TYPES equals the table and its rev3 flags the kinds file."""
     if importlib.util.find_spec("threeds_mcp.recipes") is None:

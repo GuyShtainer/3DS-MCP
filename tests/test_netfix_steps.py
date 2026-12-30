@@ -267,7 +267,9 @@ GOLDEN = {  # (digest, widening_digest) at 7b9723d8, before the net key
 }
 
 
-@pytest.mark.parametrize("path", sorted(GOLDEN))
+@pytest.mark.parametrize(
+    "path", [pytest.param(p, marks=pytest.mark.notes) if p.startswith("docs/") else p for p in sorted(GOLDEN)]
+)
 def test_t29_no_other_manifest_digest_changes(path: str):
     model = parse_manifest(GOLDEN[path][0], (ROOT / path).read_text(), may_claim_test_app=True)
     assert (model.digest, model.widening_digest) == GOLDEN[path][1:]

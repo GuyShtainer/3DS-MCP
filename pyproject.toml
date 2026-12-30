@@ -29,6 +29,7 @@ threeds_mcp = ["menubar/*.swift"]
 pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
+    "notes: compares the code with the private work notes; skipped in the public copy, which has no docs/status",
     "application_rules: the test pins the refusal of vRun, k and vKill for an SD application (conftest leaves GdbClient._is_application real)",
     "real_time: the point of the test is a real duration, so a loaded Mac can break it: run these last and alone (-m real_time)",
 ]

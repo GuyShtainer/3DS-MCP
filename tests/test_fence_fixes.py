@@ -73,6 +73,7 @@ async def test_h02_fallback_takes_the_oldest_fresh_record():
     assert (await HookFence().consume("n3ds_press", "toolu_second")).allowed
 
 
+@pytest.mark.notes
 def test_h02_fence_md_states_the_known_gap():
     text = (ROOT / "docs" / "phase1" / "FENCE.md").read_text(encoding="utf-8")
     assert "step 5" in text and "more than 5 s" in text and "permission settings" in text

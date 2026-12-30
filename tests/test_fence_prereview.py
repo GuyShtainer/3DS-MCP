@@ -56,6 +56,7 @@ async def test_h02_exact_tool_use_id_match_survives_a_slow_permission_prompt():
 
 # ---- H3 (major, docs): a sub-agent's Bash can mint a record; FENCE.md must say so plainly ---------------------
 
+@pytest.mark.notes
 def test_h03_fence_md_names_the_sub_agent_bash_forgery():
     text = (ROOT / "docs" / "phase1" / "FENCE.md").read_text(encoding="utf-8")
     section = text.split("## What it does not do", 1)[1].split("\n## ", 1)[0]

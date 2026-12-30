@@ -333,6 +333,10 @@ def test_f6_e9_compare_reads_the_earlier_file_first(fx_env):
     assert effects(fx_env, "e9", extra=("--compare-home-idle", str(first))) == 0
     r = res(fx_env, "e9")["e9"]
     assert r["equal_to_earlier_boot_set"] is True and r["saved_as"] != first.name
+
+
+@pytest.mark.notes
+def test_f6_e9_the_runbook_names_the_compare_step():
     runbook = (__import__("pathlib").Path(__file__).resolve().parents[2] / "docs/phase0/RUNBOOK.md").read_text()
     assert "--rows e9 --compare-home-idle" in runbook
 

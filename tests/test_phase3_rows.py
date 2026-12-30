@@ -2210,6 +2210,7 @@ def test_pm9_lid_sample_still_runs_when_the_clock_verdict_is_not_run(rig_env: Re
     assert r.status("PM9") == NOT_RUN and "lid_sample" in r.row("PM9")["numbers"]
 
 
+@pytest.mark.notes
 def test_the_runbook_carries_the_review_notes_m7_m10_m12():
     root = Path(__file__).resolve().parents[1]
     runbook = (root / "docs" / "phase3" / "RUNBOOK.md").read_text()
