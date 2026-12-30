@@ -18,7 +18,6 @@ from typing import Any, Literal
 
 import anyio
 
-from threeds_mcp.config import state_dir
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames, jpegdec, streamview
 from threeds_mcp.link.streamhub import StreamHub
@@ -77,7 +76,7 @@ def build_stream_specs(
     def _proven(session: GateSession, current: Any, names: tuple[str, ...]) -> str | None:
         """Wait (at most about a second after the last press) for a picture of the running stream that says something about that
         press, and say which of the four words it is. None with the proof off or no press noted."""
-        if not lookclock.wanted(state_dir()):
+        if not lookclock.PROOF_ON:
             return None
         context = session.console.context
         clock = lookclock.look_clock(context)
@@ -90,7 +89,6 @@ def build_stream_specs(
             records, newest, first_seq, quiet = current.pictures()
             word = lookclock.judge(clock, records, newest, first_seq, names, session.console.clock.mono(), quiet)
             if word is not None:
-                lookclock.note_trial(state_dir(), clock, records, word, session.console.clock.mono())
                 return word
             if current.state != "running" or time.monotonic() >= give_up:
                 return lookclock.UNPROVEN
@@ -174,7 +172,8 @@ def build_stream_specs(
         """The newest picture of the live screen, with its age (link only, no console round trip while a stream runs). With no
         stream started, one SHOT is taken instead (age 0). A frame older than 2 s with no "same" record since is FAILED
         stale_frame, and a stream that ended is FAILED stream_lost or stream_stopped: a dead stream is never shown as a
-        picture; stop it and start it again. scale 1, 2 or 4 shrinks the inline copy."""
+        picture; stop it and start it again. After a press it waits, at most about a second, for a picture made after that
+        press, and "since_press" says what it got. scale 1, 2 or 4 shrinks the inline copy."""
         if scale not in (1, 2, 4):
             return _arg_refusal("scale is 1, 2 or 4")
         names = ("top", "bottom") if which == "both" else (which,)

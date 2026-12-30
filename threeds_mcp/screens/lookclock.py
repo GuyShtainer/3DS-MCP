@@ -5,25 +5,19 @@ anchor: the tick of one STATUS answer, the Mac's time just before the question a
 the console, no later than ``tick + (T - asked) + round trip`` plus a small allowance for the anchor's age. So a picture or
 a "same" record with a later tick was made after T. With no anchor, or one of another boot, nothing is proven.
 
-The caller brings the records and the time. The only I/O is the trial's own two files in the state folder.
+Only the standard library and no I/O: the caller brings the records and the time.
 """
 
 from __future__ import annotations
 
-import contextlib
-import json
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from threeds_mcp.link.frames import TICKS_PER_SECOND
 
-PROOF_ON = False  # S2 is off: while False ``n3ds_screen`` answers as it did before. It stays off until it is proven on a console.
-
-TRIAL = "look-clock.trial"  # with this file in the state folder this Mac tries the proof and notes the figures of each look
-TRIAL_NOTES = "look-clock.jsonl"
+PROOF_ON = True  # on since 2026-12-30: STATUS and the stream read one clock on n3ds and o3ds (item 364, row H2)
 
 DRIFT = 0.001  # seconds added per second of the anchor's age (far above what the two clocks differ)
 QUIET_S = 0.2  # a changed picture with nothing newer for this long is returned
@@ -31,7 +25,7 @@ MOVING_S = 0.4  # after E: a screen that keeps moving is returned; also what an 
 LIMIT_S = 1.0  # after E: the newest picture is returned as not proven
 ANCHOR_OLD_S = 30.0  # an anchor this old is replaced by any new one, however slow its round trip
 
-CHANGED = "changed since the press"
+CHANGED = "a new picture since the press"  # not always another scene: the console may only have changed the quality
 UNCHANGED = "unchanged since the press"
 MOVING = "still moving"
 UNPROVEN = "not proven new"
@@ -87,34 +81,6 @@ def look_clock(context: Any) -> LookClock:
     if clock is None:
         clock = _CLOCKS[context] = LookClock()
     return clock
-
-
-def wanted(folder: Path) -> bool:
-    """Whether a look waits for the proof: always once it is switched on, else only on a Mac that tries it."""
-    return PROOF_ON or (folder / TRIAL).is_file()
-
-
-def note_trial(folder: Path, clock: LookClock, records: Sequence[Any], word: str, now: float) -> None:
-    """One line for row H2: how late each of the last records arrived by the anchor's clock (a small, steady, positive number
-    when STATUS and the stream read one clock), and how long after the press the first of them was made. Nothing with no
-    trial, no anchor or no press; a note that cannot be written is dropped."""
-    anchor, press = clock.anchor, clock.press
-    if anchor is None or press is None or not (folder / TRIAL).is_file():
-        return
-    ticks = [(r, r.headers[0].tick if r.headers else r.tick) for r in records[-8:] if r.kind != "stopped"]
-    made = [(r, anchor.asked + (tick - anchor.tick) / TICKS_PER_SECOND) for r, tick in ticks]
-    line = {
-        "word": word,
-        "rtt_ms": round(anchor.rtt * 1000, 1),
-        "anchor_age_s": round(now - anchor.asked, 2),
-        "looked_after_press_ms": round((now - press[1]) * 1000, 1),
-        "records": [
-            {"kind": r.kind, "late_ms": round((r.arrived - at) * 1000, 1), "after_press_ms": round((at - press[0]) * 1000, 1)}
-            for r, at in made
-        ],
-    }
-    with contextlib.suppress(OSError), (folder / TRIAL_NOTES).open("a", encoding="utf-8") as out:
-        out.write(json.dumps(line) + "\n")
 
 
 def inputs_seen(context: Any) -> int | None:
@@ -181,4 +147,4 @@ def judge(
     return UNPROVEN if late >= LIMIT_S else None
 
 
-__all__ = ["CHANGED", "LookClock", "MOVING", "PROOF_ON", "UNCHANGED", "UNPROVEN", "inputs_seen", "judge", "look_clock", "note_trial", "wanted"]
+__all__ = ["CHANGED", "LookClock", "MOVING", "PROOF_ON", "UNCHANGED", "UNPROVEN", "inputs_seen", "judge", "look_clock"]
