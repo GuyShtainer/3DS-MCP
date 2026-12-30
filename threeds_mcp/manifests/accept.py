@@ -95,7 +95,8 @@ def question_for(model: ManifestModel, old: dict[str, Any] | None) -> str:
             f"HOLDS KEYS: the assistant may HOLD buttons, the circle pad and the touch screen in this app for up to {model.max_hold_ms / 1000:.1f} seconds"
         )
     if _reads_outside(model, fields):
-        lines.append(f"READS OUTSIDE /3ds: {_show(model.app_folder + "/")} (this app's own folder; the saves listed there become readable)")
+        folder = _show(model.app_folder + "/")
+        lines.append(f"READS OUTSIDE /3ds: {folder} (this app's own folder; the saves listed there become readable)")
     for key in fields:
         if key not in model.widening:  # the field was removed (e.g. ``probe``)
             lines.append(f"- {key}: {_show(old[key]) if old else 'none'}  ->  removed")
