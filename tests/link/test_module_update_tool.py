@@ -162,6 +162,24 @@ def test_the_second_restart_waits_until_the_start_marker_is_gone(mac):
     assert len(found) == 2 and found[1][0] is False and found[1][1] >= 130, found
 
 
+def test_one_lost_status_in_the_wait_does_not_cancel_the_second_restart(mac, monkeypatch):
+    sim = mac.console()
+    found = starts_like_a_console(sim, marker_s=12)
+    prepared = mac.prepare(sim)
+    status, lost = chatupdate.FsOps.status, []
+
+    def once(self, *args, **kwargs):
+        if sim.count("COMMIT") and 20 <= sim.uptime < 100 and not lost:
+            lost.append(sim.uptime)
+            return link.Settled(ResultKind.FAILED, "lost", "no answer")
+        return status(self, *args, **kwargs)
+
+    monkeypatch.setattr(chatupdate.FsOps, "status", once)
+    job = moduleupdate.UpdateJob(prepared)
+    job.run()
+    assert lost and (job.state, job.code) == ("done", "updated") and len(found) == 2, (lost, job.snapshot(), found)
+
+
 def test_a_start_marker_that_stays_means_no_second_restart(mac):
     sim = mac.console()
     found = starts_like_a_console(sim, marker_s=None)

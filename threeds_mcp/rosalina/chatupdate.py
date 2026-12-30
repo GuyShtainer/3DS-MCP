@@ -394,8 +394,10 @@ def _marker_gone(lk: link.Link) -> bool:
     False when that did not happen within ``MARKER_WAIT_S``."""
     end = lk.clock.now() + MARKER_WAIT_S
     while True:
-        status = _read_status(lk)
-        if status.trial_flags is not None and not status.trial_flags & MARKER_FLAG and status.uptime_s >= freeze.MIN_UPTIME_S:
+        got = FsOps(lk).status()  # one lost answer is asked again; only a known good one lets the console restart
+        status = got.value if got.kind is ResultKind.OK else None
+        if (status is not None and status.trial_flags is not None  # type: ignore[attr-defined]
+                and not status.trial_flags & MARKER_FLAG and status.uptime_s >= freeze.MIN_UPTIME_S):  # type: ignore[attr-defined]
             return True
         if lk.clock.now() + MARKER_POLL_S > end:
             return False
