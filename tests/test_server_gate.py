@@ -460,7 +460,7 @@ async def test_an_open_module_update_refuses_a_press_until_settle_closed_it(isol
     sim = Sim(running=bytes.fromhex("abababab"), build=266)
     h.gate.lock.release()  # what n3ds_release does: the command line needs the console's lock
     try:
-        run_settle(io.StringIO(), io.StringIO(), target=sim.target())
+        run_settle(io.StringIO(), io.StringIO(), target=sim.target(), is_tty=True)
     finally:
         sim.stop()
     assert store.read().open is None and h.gate.peek_latch() is None

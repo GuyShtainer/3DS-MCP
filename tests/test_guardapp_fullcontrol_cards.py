@@ -229,7 +229,7 @@ def test_a_wireless_page_is_saved_shown_and_saved_again():
 def test_j3_every_acting_button_is_a_yes_button_on_both_sides():
     """J3. Red when a button that gives, signs, tests or restarts can be clicked at once."""
     plain = {"close", "more", "not_now", "no", "leave", "not_yet", "cancel", "proof_no", "check_rules", "switch_off", "tests",
-             "save_page", "full_on", "full_off"}  # fmt: skip
+             "save_page", "full_on", "full_off", "record"}  # fmt: skip
     found = {b.id: b for module in (cards, flows) for b in vars(module).values() if isinstance(b, cards.Button)}
     tests = CardTests()
     for phase in ("idle", "asking"):

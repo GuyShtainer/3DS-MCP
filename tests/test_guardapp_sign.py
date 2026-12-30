@@ -25,7 +25,7 @@ from tests.test_c10_scan import git_ok
 from tests.test_unattended_policy import FIXTURE, TODAY, FakeFs, edit
 from tests.test_unattended_policycmd import app_repo, mac, registry, two_consoles  # noqa: F401 (a fixture)
 from threeds_mcp import config
-from threeds_mcp.guardapp import sign
+from threeds_mcp.guardapp import fulltext, sign
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended import policycmd
 
@@ -56,6 +56,18 @@ def good(tmp_path) -> sign.Checked:
     checked = checked_from(tmp_path, draft_with_keys(), registry(**{name: repo}))
     assert checked.ok, checked.lines
     return checked
+
+
+@needs_mac
+def test_the_signing_card_shows_the_module_update_line_only_when_the_draft_holds_it(tmp_path):
+    """Red when a key that lets a chat update the module can be signed without the card saying so."""
+    said = "A chat may update Rosalina-MCP under full control: yes"
+    for head, shown in (('module_update = "auto"\n', True), ("", False)):
+        repo = app_repo(tmp_path / f"r{shown}", elf())
+        checked = checked_from(tmp_path, head + draft_with_keys(), registry(**{app_name().replace("-", "_"): repo}))
+        assert checked.ok and (said in checked.lines) is shown, checked.lines
+        full = sign.full(checked, ROWS, pol.MAX_TERM_DAYS, today=TODAY)
+        assert full.ok and (said in fulltext.on_lines(checked, full, today=TODAY)) is shown, full.lines
 
 
 @pytest.fixture

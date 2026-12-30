@@ -409,6 +409,8 @@ def preflight(plan: TreePlan, sd_folder: str, ops: TreeOps, wall: Wall, grants: 
 class TreeJob:
     """One folder copy. ``run()`` blocks until the job ends; ``snapshot()`` and ``cancel()`` may be called from any thread."""
 
+    kind = "folder copy"  # ``TreeJobs`` also holds a module update (``server.moduleupdate.UpdateJob``): texts name the kind
+
     def __init__(self, job_id: str, plan: TreePlan, sd_folder: str, ops: TreeOps, *, wall: Wall, grants: Sequence[str],
                  clock: Any = SYSTEM_CLOCK, on_unknown: Callable[[str], None] | None = None, report_dir: Path | None = None,
                  pause_s: float = PAUSE_S, poll_s: float = POLL_S, latched: Callable[[], str | None] | None = None,

@@ -80,7 +80,7 @@ def factory(t):
 
 def settle(console, *, console_id=None, target=True):
     out, err = io.StringIO(), io.StringIO()
-    code = updatecmds.run_settle(out, err, target=console.target() if target else None, console_id=console_id, link_factory=factory,
+    code = updatecmds.run_settle(out, err, target=console.target() if target else None, console_id=console_id, is_tty=True, link_factory=factory,
                                  now=lambda: 1_700_000_000.0)
     return code, out.getvalue(), err.getvalue()
 

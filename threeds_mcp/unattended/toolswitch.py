@@ -21,7 +21,7 @@ from threeds_mcp.config import ConfigError, console_state_dir, read_console_conf
 from threeds_mcp.server.results import Reason
 from threeds_mcp.standing.log import StandingLog, make_line
 from threeds_mcp.testapp import TEST_APP_NAME
-from threeds_mcp.unattended.policy import REQUIRED_ROWS, Policy, PolicyError, allows
+from threeds_mcp.unattended.policy import REQUIRED_ROWS, Policy, PolicyError, allows, module_update_allowed
 
 COVERED = "covered"  # reads and bookkeeping; the debugger tools are asked at gate check 7 (``debugger_own``)
 PERSON = "person"
@@ -118,8 +118,17 @@ class SwitchBoard:
         try:
             policy = self._load()
         except PolicyError as exc:
+            if tool == "n3ds_module_update":
+                return Refusal(Reason.MODULE_UPDATE_OFF,
+                               f"the signed rules cannot be used ({exc.code}); nothing was sent")
             return _refused_policy(exc)
         switch = TOOL_SWITCH.get(tool, PERSON)
+        if tool == "n3ds_module_update":  # a line of its own: full control alone does not reach it, nor does a yes
+            if not module_update_allowed(policy, console_id):
+                return Refusal(Reason.MODULE_UPDATE_OFF,
+                               'a chat may update only when the signed rules say module_update = "auto", latch mode '
+                               '"recover" and full control for this console; nothing was sent')
+            return self._answered(console_id, tool, args)
         if switch == PERSON:
             if tool in FULL_CONTROL_TOOLS and allows(policy, console_id, "full_control"):
                 return self._answered(console_id, tool, args)

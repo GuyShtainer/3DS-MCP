@@ -560,6 +560,11 @@ def test_a_value_cannot_look_like_the_words_of_a_question_and_a_long_path_keeps_
     assert shown[-1].startswith("On the card: “/luma/aaa") and shown[-1].endswith("/end.bin”"), shown
 
 
+def test_the_question_for_a_module_update_names_the_build_and_its_digits():
+    text = askwords.says("n3ds_module_update", {"build": 5004, "digits": "0a1b2c3d"})
+    assert text.splitlines() == ["It wants to update Rosalina-MCP.", "Build: “5004”", "The build's check digits: “0a1b2c3d”"]
+
+
 def test_a_question_says_which_side_a_path_is_and_what_changes_the_act():
     said = askwords.says("n3ds_title_install", {"path": "/x/a.cia", "replace": True, "apps_closed": True})
     assert "From this Mac: “/x/a.cia”" in said and "On the card" not in said and "Over what is there now." in said, said

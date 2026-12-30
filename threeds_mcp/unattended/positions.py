@@ -27,7 +27,7 @@ from types import MappingProxyType
 from typing import Any
 
 from threeds_mcp.config import state_dir
-from threeds_mcp.unattended.policy import Policy, allows, clock_behind
+from threeds_mcp.unattended.policy import Policy, allows, clock_behind, module_update_allowed
 
 POSITIONS_FILE = "positions.json"
 SAID_FILE = "said.json"  # End and No while positions.json is damaged or not there: they must not write it
@@ -77,7 +77,7 @@ SWITCHES: Mapping[str, Switch] = MappingProxyType({
     "wifi": Switch("Switch the console's Wi-Fi off for a while", "Console", ASK, True),
     "debugger": Switch("Look inside a running app (memory)", "Expert", ASK, True),
     "kit": Switch("Test helpers and mods", "Expert", ASK, True),
-    "update": Switch("Update Rosalina-MCP", "Expert", OFF, True),
+    "update": Switch("Update Rosalina-MCP", "Expert", OFF, False),
 })
 
 
@@ -347,11 +347,11 @@ def save(positions: Positions) -> None:
 # The rules' tool switch behind each switch whose "no" means Off.
 _RULE_TOOL = MappingProxyType({"press": "input", "look": "screens", "room": "room_mic", "install": "install_own",
                                "read": "files_own", "change": "files_own", "restart": "full_control",
-                               "clock": "full_control",
-                               "update": "full_control"})
+                               "clock": "full_control"})
 # A switch that stays at Ask me until the rules have it with its proof rows.
 _PROVEN = MappingProxyType({"restart_open": "reboot_open_app", "wifi": "wireless_off", "debugger": "debugger_own"})
 _NOT_BY_RULES = "the signed rules do not allow it"
+_NOT_FOR_UPDATE = 'the signed rules need module_update = "auto", latch mode "recover" and full control for this console'
 
 
 def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> tuple[str, str]:
@@ -363,6 +363,8 @@ def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> 
     SWITCHES[key]  # noqa: B018 - an unknown key fails here
     if key == "update" and not unattended:
         return OFF, "a chat can update only under full control"
+    if key == "update" and policy is not None:
+        return (ON, "") if module_update_allowed(policy, console) else (OFF, _NOT_FOR_UPDATE)
     if not unattended:
         return ON, ""
     if policy is None:

@@ -176,6 +176,10 @@ class Wiring:
     net_host: FixtureHost | None = None  # the network fixture of this console; None for an inert console
     stream_live: Callable[[], bool] | None = None  # True while this server's own stream runs (the live view steps aside)
 
+    def signed_rules(self):  # noqa: ANN201
+        """The installed signed rules as this console's gate reads them, or None (no gate yet, or none installed)."""
+        return self._gates[0].rules() if self._gates else None
+
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
         job counts as busy, and keeps foreground console tools out)."""
@@ -559,7 +563,8 @@ def build_wiring(
         *build_stimuli_tools(console, console_id=console_id),  # K15
         *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where, release=wiring.release,
                           end_catch=lambda session: end_catch_forced(client, arming, session),
-                          end_catch_budget_s=lambda: catch_end_budget_s(console.calibration, link_hooks)),
+                          end_catch_budget_s=lambda: catch_end_budget_s(console.calibration, link_hooks), jobs=wiring.jobs,
+                          rules=wiring.signed_rules, console_id=console_id),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]

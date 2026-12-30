@@ -13,11 +13,13 @@ import dataclasses
 import time
 from datetime import datetime, timedelta
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import anyio
 
+from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
@@ -30,7 +32,7 @@ from threeds_mcp.server.linkrun import default_link_factory
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
-from threeds_mcp.config import state_dir
+from threeds_mcp.config import ONE_CONSOLE_ID, state_dir
 from threeds_mcp.unattended import freeze
 
 # Kept back from the gate's time when it is handed to the link as ``budget_s``: one slow connect (connect timeout plus two
@@ -163,6 +165,11 @@ def caught_refusal(held: ToolResult, ending: str) -> ToolResult:
     return refused(held.reason or Reason.CATCH_LIVE, f"{held.text}, or {ending}")
 
 
+# The reason of each refusal of an update's checks; any other code is ``NO_GO``.
+_UPDATE_REASONS = {"battery": Reason.BATTERY_LOW, "latched": Reason.LATCH_SET, "bad_digits": Reason.BAD_ARGUMENT,
+                   "not_paired": Reason.LINK_NOT_PAIRED, "unreachable": Reason.LINK_UNREACHABLE}
+
+
 def build_link_tools(
     routes: RouteTable,
     *,
@@ -173,11 +180,15 @@ def build_link_tools(
     end_catch: Callable[[GateSession], Awaitable[ToolResult]] | None = None,
     end_catch_budget_s: Callable[[], float] = lambda: 0.0,
     release: Any = None,
+    jobs: TreeJobs | None = None,
+    rules: Callable[[], Any] = lambda: None,
+    console_id: str = ONE_CONSOLE_ID,
 ) -> list[ToolSpec]:
     """The link-only tool specs. ``link_target`` returns a ``LinkTarget`` or None (default: the config folder's);
     ``link_factory`` builds the ``Link`` (a test passes one with a fast clock). ``end_catch`` is the checked catch end
     (``gdb.tools.end_catch_forced``) that ``n3ds_reboot force=true`` runs on a running catch before the reboot, and
-    ``end_catch_budget_s`` the time it needs; without ``end_catch`` a live catch always refuses."""
+    ``end_catch_budget_s`` the time it needs; without ``end_catch`` a live catch always refuses. ``jobs`` holds the job of a
+    module update; without it none starts. ``rules`` returns the installed signed rules (or None) of the console ``console_id``."""
     factory = link_factory or _default_factory
 
     def settle_restart_note(status: frames.Status) -> None:
@@ -291,12 +302,34 @@ def build_link_tools(
                       proof=settled.proof, route="link")  # fmt: skip
         return result
 
-    async def n3ds_module_update(session: GateSession, set_name: str) -> ToolResult:
-        """Update the Rosalina module on the console (link only). Switched off: the agent never starts a module update, so this
-        always answers REFUSED module_update_off and sends nothing. A person at the Mac runs `3ds-mcp rosalina update --apply`."""
-        if moduleupdate.module_update_policy() != "auto":  # before the route is looked up: nothing reaches the console
+    async def n3ds_module_update(session: GateSession, build: int, digits: str) -> ToolResult:
+        """Update the Rosalina module on the console (link only) to one build of the approved list, named by its build number
+        and the first 8 digits of its SHA-256. Only with nobody at the Mac, under signed rules with their own line for it and
+        full control, and the guard app's switch for it; else REFUSED and nothing is sent. One console in 12 hours. It starts a
+        background job: follow it with n3ds_job_status; n3ds_job_cancel works only while the file is still being sent. The
+        console restarts twice, and the server stays locked afterwards until the keeper or a person has checked the console."""
+        if jobs is None or moduleupdate.module_update_policy(rules(), console_id, await session.is_unattended()) != "auto":
+            # before the route is looked up: nothing reaches the console
             return refused(Reason.MODULE_UPDATE_OFF, "module updates by the agent are switched off; nothing was sent")
-        return refused(Reason.MODULE_UPDATE_OFF, "module updates by the agent are not built; nothing was sent")  # "auto" has no body yet
+        if (held := catch_guard(catch_client())) is not None:
+            return caught_refusal(held, "end it with n3ds_catch_end")
+        decision = await routes.resolve("auto", bit=CAP_REBOOT, link_only=True, tool="n3ds_module_update")
+        if decision.refusal is not None:
+            return decision.refusal
+        target = link_target() if link_target is not None else link.default_link_target(console_id)
+        check = partial(moduleupdate.prepare, console_id, build, digits, target=target, link_factory=link_factory)
+        try:
+            prepared = await anyio.to_thread.run_sync(check)
+        except moduleupdate.Refused as exc:
+            return refused(_UPDATE_REASONS.get(exc.code, Reason.NO_GO), f"{exc.text.rstrip('.')} ({exc.code}); nothing was sent")
+
+        def over() -> None:
+            routes.mark_lost("the module was updated or the update broke off")  # the next call detects again
+
+        job = moduleupdate.UpdateJob(prepared, on_end=over)
+        jobs.start(job)
+        return ok(f"module update {job.job_id} started: build {build}; follow it with n3ds_job_status. Leave the console alone",
+                  job_id=job.job_id, build=build, route="link")
 
     def reboot_budget(args: Mapping[str, Any]) -> ToolBudget:
         """The reboot's time, plus the checked catch end when force=true meets a running catch."""

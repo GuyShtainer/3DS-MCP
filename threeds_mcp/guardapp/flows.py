@@ -21,6 +21,8 @@ from typing import Any
 from threeds_mcp.guardapp import fulltext, pages, proofs, sign
 from threeds_mcp.guardapp.cards import Button, Sheet
 from threeds_mcp.config import guard_socket_path
+from threeds_mcp.link import client as link
+from threeds_mcp.rosalina import approved, install, updatecmds
 from threeds_mcp.unattended import controlcmd, policycmd
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended import switch as switch_module
@@ -34,6 +36,9 @@ FULL_DAYS = pol.MAX_TERM_DAYS
 RENEW_DAYS = 14  # from this many days before the end the home card offers Renew
 PROOF_CONSOLE = proofs.CONSOLE
 NEEDED_ROWS = ("STOP-FRONT", "STOP-KILL", "STOP-WIFI")
+# the consoles that can take an update over the link: the ones whose running build is worth recording
+RECORD_CONSOLES = tuple(cid for cid in pages.NAMES if install.self_update_problem(cid) is None)
+RECORD_SAID_BY = "3ds-mcp rosalina update --record-running: "
 
 CHECK = Button("check_rules", "Check the rules")
 SIGN = Button("sign", "Sign these rules", True)
@@ -51,6 +56,9 @@ TURN_ON = Button("sign", "Turn it on", True)
 TESTS = Button("tests", "Tests on purpose", place="second")
 SAVE_PAGE = Button("save_page", "Save a wireless page", place="second")
 PAGE_BUTTONS = {f"page_{ident}": ident for ident in pages.NAMES}
+RECORD = Button("record", "Record a console's build")
+RECORD_YES = Button("yes", "Record it", True)
+RECORD_NO = Button("no", "No", place="second")
 
 KEEPER_SILENT = "Unattended mode is wanted but does not run."
 NOT_ON = "Unattended mode was NOT switched on."
@@ -142,6 +150,10 @@ class FlowParts:
     keep_page: Callable[[str], bool] = field(default_factory=lambda: pages.keep)
     drop_page: Callable[[str, bool], bool] = field(default_factory=lambda: pages.drop)
     policy: Callable[[], pol.Policy | None] = field(default_factory=lambda: _installed_policy)
+    listed: Callable[[], tuple[approved.Approved, ...]] = field(default_factory=lambda: approved.load)
+    record: Callable[..., int] = field(default_factory=lambda: updatecmds.run_record_running)
+    target: Callable[[str], link.LinkTarget | None] = field(default_factory=lambda: link.default_link_target)
+    link_factory: Callable[[link.LinkTarget], link.Link] = field(default_factory=lambda: updatecmds.default_link_factory)
 
 
 class Flows:
@@ -168,6 +180,7 @@ class Flows:
         self._seen: tuple[float, bool, tuple[bool, bool]] | None = None
         self._tests_serial: int | None = None  # the sheet that shows the tests, so it follows what the test says
         self._tests_view: tuple = ()
+        self._record: tuple[str, approved.Approved, Path] | None = None  # what the record card asks about
         self._offer: tuple[Button, ...] = ()  # "Turn full control on": rules load, the three tests passed, it is not on
         self._due: tuple[Button, ...] = ()  # "Renew": full control ends within RENEW_DAYS or has ended
         self._ticked = 0.0
@@ -310,8 +323,20 @@ class Flows:
             wanted, (loads, full) = self._files()
             first = () if wanted or not loads else (SWITCH_ON,)
             self._pin("Unattended mode", buttons=(*first, CHECK, *self._offer, *self._due, TESTS,
-                                                  SAVE_PAGE, *((FULL_OFF,) if full else ()), CLOSE))  # fmt: skip
+                                                  SAVE_PAGE, *((RECORD,) if self._has_approved() else ()),
+                                                  *((FULL_OFF,) if full else ()), CLOSE))  # fmt: skip
             return True, ""
+        if button == RECORD.id:
+            return self._start_later(self._look_record, "Asking the consoles.")
+        if button == RECORD_YES.id and self._record is not None:
+            asked = self._record
+            answer = self._start_later(lambda: self._write_record(*asked), "Recording.")
+            if answer[0]:
+                self._record = None
+            return answer
+        if button == RECORD_NO.id and self._record is not None:
+            self.sheet, self._record = None, None
+            return True, "Nothing was recorded."
         if button == CLOSE.id:
             self.sheet, self._checked = None, None
             return True, ""
@@ -335,6 +360,7 @@ class Flows:
     def _pin(self, title: str, *, body: str = "", lines: tuple[str, ...] = (), buttons: tuple[Button, ...] = (),
              headline: str = "", tone: str = "calm", first: bool = False, picture: str | None = None) -> None:  # fmt: skip
         self._serial += 1
+        self._record = None  # a new card: the old question is gone
         self.sheet = Sheet(self._serial, title, body, lines, buttons, headline=headline or title, tone=tone, act=self.act,
                            first=first, picture=picture)  # fmt: skip
 
@@ -400,6 +426,67 @@ class Flows:
         if pending and not self.parts.keep_page(console):
             return False, "NOT kept. Save the page again."
         return True, "Kept."
+
+    # -- "this console runs build N" --------------------------------------------------
+    def _has_approved(self) -> bool:
+        try:
+            return bool(self.parts.listed())
+        except approved.ApprovedError:
+            return False
+
+    def _run_record(self, cid: str, entry: approved.Approved, folder: Path,
+                    ask: Callable[[str], str]) -> tuple[int, list[str]]:  # fmt: skip
+        """``rosalina update --record-running`` itself, so the card checks and writes exactly what the Terminal does; ``ask``
+        stands for the typed digits. Returns its exit code and what it said."""
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            code = self.parts.record(out, err, target=self.parts.target(cid), set_name=entry.set_name, build_dir=folder,
+                                     console_id=cid, ask=ask, is_tty=True, link_factory=self.parts.link_factory)  # fmt: skip
+        except (link.LinkError, OSError):
+            return 1, ["the console could not be reached"]
+        return code, [line.removeprefix(RECORD_SAID_BY) for line in (*out.getvalue().splitlines(), *err.getvalue().splitlines())]
+
+    def _look_record(self) -> None:
+        """The first console that runs an approved build this Mac has not recorded gets the card."""
+        self._pin("Asking the consoles what they run.")
+
+        def job() -> Callable[[], None]:
+            said: list[str] = []
+            for cid in RECORD_CONSOLES:
+                name = pages.name_of(cid)
+                for entry in sorted(self.parts.listed(), key=lambda row: row.build, reverse=True):
+                    held = approved.folders(entry)
+                    if len(held) != 1 or str((held[0][1].manifest or {}).get("frozen_key", "")).lower() != entry.frozen_key:
+                        said.append(f"Build {entry.build}: its folder under out/sets is missing, doubled or has another key.")
+                        continue
+                    if updatecmds.recorded(cid, entry.sha256):
+                        said.append(f"{name}: build {entry.build} is recorded already.")
+                        continue
+                    asked: list[str] = []
+                    _, lines = self._run_record(cid, entry, held[0][0], lambda prompt, seen=asked: seen.append(prompt) or "")
+                    if asked:  # every check passed: it stopped only at the digits
+                        return lambda: self._ask_record(cid, entry, held[0][0])
+                    said.extend(f"{name}: {line}" for line in lines)
+            return lambda: self._pin("Nothing to record.", lines=tuple(dict.fromkeys(said)), buttons=(CLOSE,))
+
+        self._work("record", job)
+
+    def _ask_record(self, cid: str, entry: approved.Approved, folder: Path) -> None:
+        lines = (f"Console: {pages.name_of(cid)} ({cid}).", f"Build {entry.build}, set {entry.set_name}.",
+                 f"First 8 digits: {entry.sha256[:8]}.", "A later update starts from what is recorded here.")  # fmt: skip
+        self._pin(f"This console now runs build {entry.build}. Record it?", lines=lines, buttons=(RECORD_YES, RECORD_NO))
+        self._record = (cid, entry, folder)
+
+    def _write_record(self, cid: str, entry: approved.Approved, folder: Path) -> None:
+        self._pin("Recording.")
+
+        def job() -> Callable[[], None]:
+            # the console is read again; a folder that now holds another file does not match the digits
+            code, lines = self._run_record(cid, entry, folder, lambda _: entry.sha256[:8])
+            title = "Recorded." if code == 0 else "Nothing was recorded."
+            return lambda: self._pin(title, lines=tuple(lines), buttons=(CLOSE,), tone="calm" if code == 0 else "warn")
+
+        self._work("record", job)
 
     # -- full control ------------------------------------------------------------------
     def _check_full(self) -> None:

@@ -227,7 +227,7 @@ def test_d7_a_trial_stuck_at_start_refuses_the_run_before_anything_is_sent_and_s
     assert (out.kind, out.code) == (ResultKind.REFUSED, "trial_open"), out
     assert a.sent["SELF_UPDATE"] == 0 and a.sent["UPDATE_APPLY"] == 0
     shown, err = io.StringIO(), io.StringIO()
-    code = updatecmds.run_settle(shown, err, target=a.target, link_factory=lambda t: new_link(a), now=time.time)
+    code = updatecmds.run_settle(shown, err, target=a.target, is_tty=True, link_factory=lambda t: new_link(a), now=time.time)
     assert code == 0 and "STUCK" in shown.getvalue(), (shown.getvalue(), err.getvalue())
 
 

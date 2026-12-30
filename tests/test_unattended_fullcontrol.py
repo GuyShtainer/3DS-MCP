@@ -187,9 +187,26 @@ def test_b5_front_and_reboot_open_only_with_full_control(tmp_path, tool):
         assert board(policy, tmp_path).check(console, tool, {}).reason is Reason.NEEDS_HUMAN
 
 
-@pytest.mark.parametrize("tool", ["n3ds_module_update", "n3ds_kit_save", "n3ds_reset_to", "n3ds_3dsx_run", "n3ds_clock_set"])
+@pytest.mark.parametrize("tool", ["n3ds_kit_save", "n3ds_reset_to", "n3ds_3dsx_run", "n3ds_clock_set"])
 def test_b5_the_other_person_tools_stay(tmp_path, tool):
     assert board(full_policy(), tmp_path).check("n1", tool, {}).reason is Reason.NEEDS_HUMAN
+
+
+def test_t7_the_update_tool_needs_its_own_line_of_the_rules(tmp_path):
+    """Red when full control alone, a yes, or a latch mode other than recover opens ``n3ds_module_update``."""
+    allowed = replace(full_policy(), module_update="auto")
+    allowed = replace(allowed, latch=replace(allowed.latch, mode="recover"))
+    assert board(allowed, tmp_path).check("n1", "n3ds_module_update", {}) is None
+    for policy, console in ((full_policy(), "n1"), (allowed, "o1"), (replace(allowed, full_control=False), "n1"),
+                            (replace(allowed, latch=replace(allowed.latch, mode="human")), "n1")):
+        got = board(policy, tmp_path).check(console, "n3ds_module_update", {}, asked=True)
+        assert got.reason is Reason.MODULE_UPDATE_OFF, (console, got)
+
+    def expired() -> pol.Policy:
+        raise pol.PolicyError("expired", "the rules ran out")
+
+    gone = SwitchBoard(expired, lambda app: f"{TID:016X}", log_of=lambda console: StandingLog(tmp_path / "answers.log"))
+    assert gone.check("n1", "n3ds_module_update", {}).reason is Reason.MODULE_UPDATE_OFF
 
 
 def test_b5_an_answer_that_cannot_be_logged_is_refused(tmp_path):
