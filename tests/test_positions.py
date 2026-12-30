@@ -97,7 +97,7 @@ def tops(value, console="n1", unattended=True) -> dict[str, str]:
 
 
 def test_app_mode_allows_all_but_update_without_a_policy():
-    assert tops(None, unattended=False) == {key: {"update": "off", "power_off": "ask"}.get(key, "on") for key in pos.SWITCHES}
+    assert tops(None, unattended=False) == {key: {"update": "off"}.get(key, "on") for key in pos.SWITCHES}
 
 
 def test_the_keeper_ceiling_follows_the_rules():
@@ -119,12 +119,13 @@ def test_the_keeper_ceiling_follows_the_rules():
     assert pos.ceiling(None, "n1", "press", True)[0] == "off"
 
 
-def test_power_off_never_goes_above_ask_me():
-    """Red when On in the file, full control or a window's minutes lift it (POWER-OFF-PLAN 7)."""
+def test_power_off_is_on_only_by_guys_click_and_without_him_only_under_full_control():
+    """Red when full control alone lifts it above Ask me, or On counts under rules without full control (POWER-OFF-PLAN 7)."""
     value = put(levels={"power_off": "on"})
     full = dataclasses.replace(policy(), full_control=True)
-    assert pos.level(value, None, "n1", "power_off", False) == "ask"
-    assert pos.level(value, policy(), "n1", "power_off", True) == "ask" and pos.level(value, full, "n1", "power_off", True) == "ask"
+    assert pos.level(value, None, "n1", "power_off", False) == "on"
+    assert pos.level(value, policy(), "n1", "power_off", True) == "ask" and pos.level(value, full, "n1", "power_off", True) == "on"
+    assert pos.level(put(), full, "n1", "power_off", True) == "ask"  # not clicked: it asks
     assert pos.level(value, None, "n1", "power_off", True) == "off"  # the keeper with no rules
 
 

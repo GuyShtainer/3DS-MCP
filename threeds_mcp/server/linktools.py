@@ -34,6 +34,7 @@ from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.config import ONE_CONSOLE_ID, state_dir
 from threeds_mcp.unattended import freeze
+from threeds_mcp.unattended import positions as pos
 
 # Kept back from the gate's time when it is handed to the link as ``budget_s``: one slow connect (connect timeout plus two
 # handshake reads), one reply read after the last deadline check, and one poll (review M9 re-check R-S5).
@@ -306,7 +307,7 @@ def build_link_tools(
 
     async def n3ds_power_off(session: GateSession) -> ToolResult:
         """Switch the console fully off (Rosalina-MCP link only). Only a person at the console can switch it on again, so the user is asked first,
-        each time, and asked again afterwards whether it is really off. Refused while an app is open, during a file or install job, a stream, a
+        each time, unless they approved it beforehand (its switch is On), and asked again afterwards whether it is really off. Refused while an app is open, during a file or install job, a stream, a
         running catch, an open group or a module update on trial; it never closes an app. OK only when a person saw it off. No answer is
         UNKNOWN and latches: from the Mac, off, asleep and out of Wi-Fi look the same. To restart a console use n3ds_reboot.
         """
@@ -314,7 +315,9 @@ def build_link_tools(
             return no
         state = session.call_switches
         if state is not None and state.active:
-            if "power_off" not in state.covered or not state.taken:  # only a yes of this call: a switch that is On never counts
+            # a yes of this call, or the switch still On now: the owner's yes given beforehand
+            if not state.taken and pos.level(pos.load(), state.policy, console_id, "power_off", state.unattended) != pos.ON \
+                    or "power_off" not in state.covered:
                 return refused(Reason.NEEDS_HUMAN, "no yes was given for this power off")
         elif await session.is_unattended():
             return refused(Reason.NEEDS_HUMAN, "nobody can be asked: there is no switches file")

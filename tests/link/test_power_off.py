@@ -293,9 +293,9 @@ async def test_b9_an_app_opened_between_the_yes_and_the_send_is_refused(make, is
 
 
 # ---- the keeper (B7, B8) ------------------------------------------------------------------------------------------
-def keeper(make, unit: Unit):
+def keeper(make, unit: Unit, full: bool = False):
     """The real gate with the keeper's guard and loaded rules (``Bench``), carrying the real tool."""
-    b = bench(value=dataclasses.replace(policy(), full_control=False))
+    b = bench(value=dataclasses.replace(policy(), full_control=full))
     console = make(unit.scenario, caps=CAPS)
     table = RouteTable(lambda: det(caps=CAPS), lambda: 0.0)
     table.refresh()
@@ -339,6 +339,20 @@ async def test_b7_under_the_keeper_the_second_card_yes_is_ok(make, isolated_env)
         group.cancel_scope.cancel()
     assert text.startswith("OK") and "person_saw_off" in text, text
     assert seen and "SECOND QUESTION" in seen[0] and len(unit.sent) == 1
+
+
+@pytest.mark.parametrize("full", [True, False])
+async def test_the_switch_on_is_the_yes_beforehand_under_full_control(make, isolated_env, monkeypatch, full):
+    """Red: On still asks under full control, On sends without full control, or an unanswered second question reads as off."""
+    monkeypatch.setattr(poweroff, "ASK_OFF_S", 0.05)
+    put()  # every switch On
+    unit = Unit()
+    b = keeper(make, unit, full=full)
+    text = await b.text("n3ds_power_off")
+    if full:
+        assert "UNKNOWN" in text and "off_unproven" in text and len(unit.sent) == 1, text  # latched: nobody saw it off
+    else:
+        assert text.startswith("REFUSED asked") and unit.sent == [], text
 
 
 async def test_b7_an_unanswered_second_card_is_unknown_and_goes(make, isolated_env, monkeypatch):

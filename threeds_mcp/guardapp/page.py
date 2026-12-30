@@ -349,6 +349,8 @@ def _switch_rows(state: State, key: str) -> list[Row]:
             note = "Without you it is off: your signed rules do not allow it."
         elif top == pos.ASK and level == pos.ON and key != "kit":
             note = "Without you it asks first."
+    if key == "power_off" and level == pos.ON and not note:
+        note = "On is your yes beforehand: a chat may switch a console off without asking, never while an app is open. Only you can switch it on again."
     label = pos.SWITCHES[key].label
     return [_row("switch", f"{label}\n{note}" if note else label, buttons), *more]
 

@@ -73,7 +73,7 @@ SWITCHES: Mapping[str, Switch] = MappingProxyType({
     "change": Switch("Change files on the SD card", "Files", ON, True),
     "restart": Switch("Restart a console", "Console", ON, True),
     "restart_open": Switch("Restart it while a game is open (unsaved play is lost)", "Console", ASK, False),
-    "power_off": Switch("Switch a console fully off", "Console", ASK, False),  # never above Ask me
+    "power_off": Switch("Switch a console fully off", "Console", ASK, False),  # On is Guy's yes given beforehand (12-30)
     "clock": Switch("Set a console's date and time", "Console", ASK, False),  # its own: a restart's yes never sets it
     "wifi": Switch("Switch the console's Wi-Fi off for a while", "Console", ASK, True),
     "debugger": Switch("Look inside a running app (memory)", "Expert", ASK, True),
@@ -367,10 +367,6 @@ def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> 
         return OFF, "a chat can update only under full control"
     if key == "update" and policy is not None:
         return (ON, "") if module_update_allowed(policy, console) else (OFF, _NOT_FOR_UPDATE)
-    if key == "power_off":  # POWER-OFF-PLAN 7: only a person switches it on again, so it never goes above Ask me
-        if unattended and policy is None:
-            return OFF, "the signed rules are not loaded"
-        return ASK, "each use needs your yes"
     if not unattended:
         return ON, ""
     if policy is None:
@@ -379,6 +375,8 @@ def ceiling(policy: Policy | None, console: str, key: str, unattended: bool) -> 
         return ON, ""
     if key == "kit":
         return ASK, "each use needs your yes"
+    if key == "power_off":  # POWER-OFF-PLAN 7: Guy's yes beforehand counts without him only under full control
+        return (ON, "") if allows(policy, console, "full_control") else (ASK, "each use needs your yes")
     if key in _PROVEN:
         return (ON, "") if allows(policy, console, _PROVEN[key]) else (ASK, "its test has not passed yet")
     if key == "uncommitted":
