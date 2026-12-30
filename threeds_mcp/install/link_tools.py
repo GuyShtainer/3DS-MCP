@@ -7,6 +7,7 @@ or an answer that is not an explicit ``y``, is REFUSED). Every state-changing ca
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 from collections.abc import Callable, Mapping
@@ -17,10 +18,12 @@ from typing import Any
 import anyio.to_thread
 
 from threeds_mcp.config import current_console_id
+from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.install import kit_guard
 from threeds_mcp.install.cia import CiaError, InstallFacts, inspect_install
 from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.install.job import InstallJob
 from threeds_mcp.install.link_install import MODES, LinkTitles, TitleListing, decide_replace
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
@@ -28,15 +31,16 @@ from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.link.detect import CAP_APP_LAUNCH, CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
 from threeds_mcp.link.frames import TITLE_SCAN_MAX, TitleEntry
 from threeds_mcp.screens.consent import guard_error
-from threeds_mcp.server import lastwrite
+from threeds_mcp.server import lastwrite, switches
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
-from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.standing.scope import install_problem
 from threeds_mcp.unattended.installs import InstallPolicy, InstallRefused
+from threeds_mcp.unattended.toolswitch import Refusal
 
 CONFIRM_BOUND_S = 130.0  # the guard client's confirm reply bound (asyncguard.confirm)
 LIST_BUDGET = ToolBudget.of(30.0)
@@ -126,12 +130,20 @@ def parse_title_id(text: str) -> int | None:
 def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of: Callable[[str], TitleManifest | None] | None = None,
                            confirms: InstallConfirms | None = None, kit_title_id: int | None = None,
                            reviewed_hashes: Callable[[], frozenset[str]] | None = None,
-                           policy: InstallPolicy | None = None) -> list[ToolSpec]:
+                           policy: InstallPolicy | None = None, jobs: TreeJobs | None = None, records: Path | None = None,
+                           latched: Callable[[], str | None] | None = None,
+                           on_unknown: Callable[[str], bool | None] | None = None) -> list[ToolSpec]:
     """``manifest_of(app)``: the accepted manifest's install facts (None: no such manifest). ``confirms``: the install confirm
     record (``state/installs.json``). Without ``manifest_of`` every install is REFUSED (Phase 2's rules cannot be applied).
     ``kit_title_id`` and ``reviewed_hashes`` are the kit install guard's seams (R5.1; default: ``kit_guard.KIT_TITLE_ID`` and
     ``kitapp/REVIEWED-HASHES.txt`` read at each install). ``policy`` decides installs and deletes while nobody is at the
-    guard window (None: they are REFUSED then)."""
+    guard window (None: they are REFUSED then).
+
+    ``jobs`` makes the chat's own direct install a background job (``install/job.py``); it then needs ``records`` (the gate's
+    state folder, for the open-install record), ``latched`` (``Gate.latch_reason``) and ``on_unknown``
+    (``Gate.latch_from_thread``). Without ``jobs`` every install waits for its end."""
+    if jobs is not None and (records is None or latched is None or on_unknown is None):
+        raise ValueError("an install job needs records, latched and on_unknown")
 
     async def read_listing(session: GateSession, tool: str, decision,  # noqa: ANN001
                            running: list[int | None] | None = None) -> tuple[TitleListing | None, ToolResult | None]:
@@ -238,7 +250,10 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         is asked and again before the first byte. Only for a console that does not say whether an app is open, apps_closed=true
         says that none is: look at n3ds_screenshot first. It never overrides a console that reports an open app. If an install was cancelled in FBI or another installer since the last
         boot, reboot first. If AM refuses a cancel, the next install needs a reboot: call n3ds_reboot. With nobody at the guard
-        window nothing is asked: the unattended policy must list the app, the title ID and every scan find, and the slot must be empty or ours."""
+        window nothing is asked: the unattended policy must list the app, the title ID and every scan find, and the slot must be empty or ours.
+        Called directly it returns a job id once everything is checked and the send runs in the background: follow it with
+        n3ds_job_status, and count the title as there only when that says done (other console calls are refused as busy meanwhile).
+        In a recipe, a group or n3ds_reset_to the call waits for the end."""
         if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
             return held
         tool = "n3ds_title_install"
@@ -314,8 +329,9 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         what = f"install {_tid_text(facts.title_id)}"
         changed: list[bool] = []
         blocked: list[bool] = []
+        stopped: list[Refusal] = []  # a job's last look before the first byte said no
 
-        def call(lk: link.Link, budget_s: float) -> link.Settled:
+        def call(lk: link.Link, budget_s: float, before_first_byte: Callable[[], Refusal | None] | None = None) -> link.Settled:
             titles = LinkTitles(lk)
             end = lk.clock.now() + budget_s
             again = titles.list(budget_s)  # the decision stands only if the title is as it was when it was made
@@ -335,12 +351,18 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             if late is not None:
                 blocked.append(True)
                 return after_disarm(link._refused("app_open", f"{late}; the install was not sent"), stopped_bits)
+            if before_first_byte is not None and (no := before_first_byte()) is not None:
+                stopped.append(no)
+                return after_disarm(link._refused("job_stopped", no.text), stopped_bits)
             return after_disarm(titles.install(data, facts, replace_old=replace_old, before=now, budget_s=max(end - lk.clock.now(), 0.0)),
                                 stopped_bits)  # a refusal after the DISARM (no budget left) is FAILED, naming what was stopped
 
         def done(settled: link.Settled) -> ToolResult:
             if changed:
                 return refused(Reason.FILES_CHANGED, f"{what}: {settled.message}")
+            if stopped:
+                how = refused if settled.kind is link.ResultKind.REFUSED else failed
+                return how(stopped[0].reason, f"{what}: {settled.message}")
             if blocked:  # FAILED instead of REFUSED when the link's input or debugger was stopped first
                 how = refused if settled.kind is link.ResultKind.REFUSED else failed
                 return how(Reason.APP_RUNNING, settled.message)
@@ -354,16 +376,52 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
                               old_copy=settled.value)
             return render(settled, what)
 
-        from threeds_mcp.server.budgets import bulk_lock  # noqa: PLC0415 - budgets imports the screens, which import this package
-        with bulk_lock(current_console_id(), tool):  # S6 (MULTI-CONSOLE 2.4): one bulk job at a time across all consoles
+        async def send(sender, before_first_byte: Callable[[], Refusal | None] | None = None) -> ToolResult:  # noqa: ANN001
+            """The install from the bulk lock on. The waiting call and the job both run this."""
             if unattended:  # written before anything is sent; a line that cannot be written stops the install
                 try:
                     await anyio.to_thread.run_sync(policy.write_line, "install_own", facts.sha256, tool, current_console_id())  # type: ignore[union-attr]
                 except InstallRefused as exc:
                     return refused(exc.reason, exc.text)
             old = None if entry is None else entry.version
-            return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what,
+            return await runner.run(sender, tool, what, functools.partial(call, before_first_byte=before_first_byte), decision=decision,
+                                    render_with=done, effect=what,
                                     wrote=lambda: lastwrite.note_title(lastwrite.here(), lastwrite.INSTALL, facts.title_id, old, facts.version))
+
+        from threeds_mcp.server.budgets import bulk_lock, release_bulk, take_bulk  # noqa: PLC0415 - budgets imports the screens, which import this package
+        # SPEED S5: only the chat's own call of this tool. A step, a group and n3ds_reset_to (which runs this body in its own
+        # call, under its own name) need the proven end and its cia_sha1.
+        if jobs is not None and session.call.by_client and session.spec.name == tool:
+            return start_job(send, what, path, take_bulk(current_console_id(), tool), release_bulk)
+        with bulk_lock(current_console_id(), tool):  # S6 (MULTI-CONSOLE 2.4): one bulk job at a time across all consoles
+            return await send(session)
+
+    def start_job(send, what: str, path: str, bulk: object | None, release_bulk: Callable[[object | None], None]) -> ToolResult:  # noqa: ANN001
+        """Hand the send to a background job that holds the bulk lock until it ends."""
+        assert jobs is not None and records is not None and latched is not None and on_unknown is not None
+        switch_state = switches.CURRENT.get()  # the owner's switches as this call was judged; the job asks them again
+
+        def switched_off() -> Refusal | None:
+            if switch_state is None:
+                return None
+            return switches.refuse_ended() or switches.require_in_call(switch_state, "install")
+
+        def ended(result: ToolResult) -> None:
+            try:
+                if result.cls is ResultClass.REFUSED:  # nothing was sent: a yes the call took is still there
+                    switches.give_back(switch_state)
+            finally:
+                release_bulk(bulk)
+
+        try:
+            job = InstallJob(current_console_id(), what, send, budget_s=install_budget({"path": path}).deadline_s, records=records,
+                             latched=latched, on_unknown=on_unknown, switched_off=switched_off, on_end=ended)
+            jobs.start(job)  # type: ignore[arg-type]  # the job fits TreeJobs
+        except BaseException:  # the job thread never ran: the bulk lock is given back here
+            release_bulk(bulk)
+            raise
+        return ok(f"{what}: job {job.job_id} started; follow it with n3ds_job_status. It is done only when that says done.",
+                  job_id=job.job_id, route="link")
 
     async def n3ds_title_delete(session: GateSession, title_id: str, also_ticket: bool = False) -> ToolResult:
         """Delete an installed SD title through the link (title_id: 16 hex digits; also_ticket removes its ticket too). A title the

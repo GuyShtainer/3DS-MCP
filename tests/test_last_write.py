@@ -232,7 +232,7 @@ TABLE = {
     ("install/hbput.py", "LinkHbFiles._bulk.done", "mark_effect_pending"): NOTED,  # unknown first, then the job notes each file
     ("install/hbtools.py", "build_hb_tools.n3ds_3dsx_run.send", "mark_effect_pending"): UNKNOWN,
     ("install/link_launch.py", "build_link_hooks.one", "run"): NO_WRITE,
-    ("install/link_tools.py", "build_link_title_tools.n3ds_title_install", "run"): NOTED,
+    ("install/link_tools.py", "build_link_title_tools.n3ds_title_install.send", "run"): NOTED,  # the waiting call and the job
     ("install/link_tools.py", "build_link_title_tools.n3ds_title_delete", "run"): NOTED,
     ("server/ftprun.py", "FtpMarks.effect", "mark_effect_pending"): UNKNOWN,
     ("server/linkarm.py", "ArmLink._link_call", "run"): NO_WRITE,

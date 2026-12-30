@@ -290,6 +290,10 @@ class Wiring:
             return None
         job, path = stopped
         what = f"{path} was being written" if path else "its own unknown result was being latched"
+        if getattr(job, "kind", "") == "title install":  # its open record stays too: the next start latches as well
+            reason = f"title install {job.job_id}: the server stopped while {f'{path} was being sent' if path else what}; look at the console's titles"
+            self.job_latch(reason, cls="install")
+            return reason
         reason = f"folder copy {job.job_id}: the server stopped while {what}; the card may hold a half change"
         self.job_latch(reason, cls="link_write")
         return reason
@@ -554,6 +558,8 @@ def build_wiring(
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where),
+                                jobs=wiring.jobs, records=where, latched=wiring.job_latched,  # SPEED S5: a direct install is a job
+                                on_unknown=functools.partial(wiring.job_latch, cls="install"),
                                 policy=InstallPolicy(lambda: load_installed(today=date.today()), StandingLog(where / "unattended-installs.log"))),
         *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr, saves=files,
                         log=GrantLog.for_console(console_id)),

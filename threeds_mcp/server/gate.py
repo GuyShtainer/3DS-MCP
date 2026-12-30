@@ -302,8 +302,9 @@ def _lock_held_text(holder: LockHolder) -> str:
 
 
 def _job_words(job: str) -> str:
-    """The running background job as a refusal names it: a module update's id starts ``update-``."""
-    return f"{'module update' if job.startswith('update-') else 'folder copy'} {job}"
+    """The running background job as a refusal names it: a module update's id starts ``update-``, an install's ``install-``."""
+    kind = "module update" if job.startswith("update-") else "title install" if job.startswith("install-") else "folder copy"
+    return f"{kind} {job}"
 
 
 def module_update_latch(directory: Path) -> str | None:
@@ -904,6 +905,7 @@ class Gate:
         self.recover_catch_records()
         self.ftp_left: list[str] = []  # uploads an earlier server left half sent (for the status)
         self.recover_ftp_records()
+        self.recover_install_record()
         self.add_latch_listener(self._drop_put_record)
 
     def recover_catch_records(self) -> None:
@@ -953,6 +955,23 @@ class Gate:
             self._note_run_latch(text)
             if self.memory_latch is None:  # a latch that lives only in memory: the record must latch the next start too
                 ftprecord.clear_open(self.directory, step.console_id)
+
+    def recover_install_record(self) -> None:
+        """Before any tool is served (SPEED S5): an install job an ended server left open latches, and its record goes only
+        once the latch is on disk."""
+        from threeds_mcp.install import job as installjob  # noqa: PLC0415 - deferred: the install package imports this module
+
+        holder = None if self._lock.unheld() else self._lock.holder()
+        if not installjob.stale_record(self.directory, holder.pid if holder is not None else None):
+            return
+        reason = Reason.LINK_UNSETTLED
+        what = "the server ended while a title install was being sent; look at the console's titles"
+        text = f"{reason.value}: {what}. {with_fix_line(reason, '', ResultClass.UNKNOWN)}"
+        self._invalidate_context()
+        self._write_pending(None, text, cls="install")
+        self._note_run_latch(text)
+        if self.memory_latch is None:  # a latch that lives only in memory: the record must latch the next start too
+            installjob.clear_record(self.directory)
 
     def _drop_put_record(self, reason: str) -> None:
         """A small put that ends UNKNOWN keeps its open record until the latch is written: then it goes, or a cleared latch
