@@ -25,7 +25,7 @@ from tests.test_unattended_control import (  # noqa: F401 - no_way_out and serve
 )
 from threeds_mcp import cli, menubar
 from threeds_mcp.config import guard_socket_path, state_dir
-from threeds_mcp.unattended import caller, controlcmd, keeper, menuline, switch, windowlock
+from threeds_mcp.unattended import caller, controlcmd, keeper, launchd, menuline, switch, windowlock
 from threeds_mcp.unattended.caller import Caller
 
 FORBIDDEN = ("agents may not use this switch; a person allows it in the menu bar or with "
@@ -220,6 +220,7 @@ def test_setting_of_another_owner_is_forbidden(monkeypatch):
 @pytest.mark.parametrize("agent", [True, False])
 def test_command_follows_the_setting(monkeypatch, capsys, allowed, command, agent):
     """Red when an agent passes a forbidding setting, or a person is held by it."""
+    monkeypatch.setattr(launchd, "ELSEWHERE", ())  # conftest answers for launchctl
     monkeypatch.setattr(keeper, "installed_policy", refuses("absent"))
     asks_as(monkeypatch, agent_table() if agent else person_table())
     switch.set_agents(allowed)
@@ -786,6 +787,7 @@ def test_a_removed_working_folder(monkeypatch, capsys, tmp_path, command):
     gone.rmdir()
     monkeypatch.setattr(keeper, "installed_policy", refuses("absent"))
     asks_as(monkeypatch, person_table())
+    monkeypatch.setattr(launchd, "ELSEWHERE", ())  # conftest answers for launchctl
     assert cli.main(["unattended", command]) == (1 if command == "on" else 0)
     assert switch.folder_here() == ""
 

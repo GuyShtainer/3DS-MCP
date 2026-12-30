@@ -102,6 +102,14 @@ def _write_job() -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def _same_folders(command: str, done: str) -> None:
+    """Raise ``StartError`` when this shell looks in other folders than the job does."""
+    for name in ELSEWHERE:
+        if os.environ.get(name):
+            raise StartError(f"{name} is set in this shell and launchd does not pass it on to the keeper: "
+                             f"unset it, then run {command} again. Nothing was {done}.")  # fmt: skip
+
+
 class LaunchdWay:
     """``controlcmd.StartWay`` with a launchd job."""
 
@@ -115,10 +123,7 @@ class LaunchdWay:
         seen before that no keeper holds the lock. A job that is still stopping is left alone: ``kickstart`` answers 0
         there and nothing runs afterwards (measured). Raises ``StartError``; after a failed load the file stays, so the
         keeper stays wanted, and the sentence says so."""
-        for name in ELSEWHERE:
-            if os.environ.get(name):
-                raise StartError(f"{name} is set in this shell and launchd does not pass it on to the keeper: "
-                                 "unset it, then run on again. Nothing was started.")  # fmt: skip
+        _same_folders("on", "started")
         shown = _call("print", _target())
         loaded = shown.returncode == 0
         if loaded and STOPPING_LINE.search(shown.stdout):
@@ -148,7 +153,9 @@ class LaunchdWay:
     def unwant(self) -> None:
         """Remove the job file, then unload the job. Raises ``StartError``. A job that is not loaded is no error, and
         nor is an unload that takes longer than the call's time. It asks the keeper to end and does not wait for that
-        (measured 2026-12-28; the manual does not say): ``off`` waits."""
+        (measured 2026-12-28; the manual does not say): ``off`` waits. With a variable of ``ELSEWHERE`` set nothing is
+        done: ``off`` would ask the keeper of another folder and unload the owner's real job."""
+        _same_folders("off", "stopped")
         try:
             job_file().unlink(missing_ok=True)
         except OSError as exc:

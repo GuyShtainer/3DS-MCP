@@ -54,7 +54,7 @@ from threeds_mcp.unattended.park import REPLACEABLE, clear_park, read_park, writ
 from threeds_mcp.unattended.peer import read_peer
 from threeds_mcp.unattended.policy import Policy, PolicyError, in_quiet_hours, load_installed, read_gateway_mac
 from threeds_mcp.unattended.recovery import Recovery
-from threeds_mcp.unattended.refused import clear_refusal, note_refusal
+from threeds_mcp.unattended.refused import clear_refusal, note_refusal, read_refusal
 from threeds_mcp.unattended.rules import Peer, PolicyRules
 
 EXIT_STOPPED = 0
@@ -875,6 +875,13 @@ def _run(keeper: Keeper, serving: bool) -> None:
         keeper.log_refusals()
 
 
+def _log_problems(parts: KeeperParts) -> None:
+    """Log what is wrong with the owner's own console files."""
+    if parts.consoles is paired_consoles:
+        for problem in audit().problems:  # names ids only
+            log(problem.text)
+
+
 def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     """Run the keeper until ``parts.stop`` or a stop signal; return an exit code.
 
@@ -888,13 +895,12 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
     except PolicyError as exc:
         note_refusal(exc.code, f"not started: {exc.code}: {exc}", log=log)
         return EXIT_NOT_STARTED
-    if parts.consoles is paired_consoles:
-        for problem in audit().problems:  # names ids only
-            log(problem.text)
     keeper = Keeper(sock_path, parts)
     uninstall = None
     try:
         if not keeper.build():
+            if read_refusal() != "no_console":  # started again each minute: said once, like the refusal
+                _log_problems(parts)
             note_refusal("no_console", "not started: no console to serve", log=log)
             return EXIT_NOT_STARTED
         uninstall = _stop_on_signals(parts.stop)
@@ -914,6 +920,7 @@ def run_keeper(sock_path: Path, parts: KeeperParts | None = None) -> int:
                     return EXIT_ALREADY_RUNNING
                 log("a guard window owns the socket; waiting")
         clear_refusal()
+        _log_problems(parts)
         try:
             parts.start_awake()
         except OSError as exc:

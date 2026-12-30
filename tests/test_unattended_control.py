@@ -23,7 +23,7 @@ import pytest
 from tests.test_unattended_keeper import harness  # noqa: F401 - the fixture
 from threeds_mcp import cli
 from threeds_mcp.config import console_state_dir, guard_socket_path, state_dir
-from threeds_mcp.unattended import caller, controlcmd, keeper, windowlock
+from threeds_mcp.unattended import caller, controlcmd, keeper, launchd, windowlock
 from threeds_mcp.unattended.park import HAND_STEPS, read_park, write_park
 from threeds_mcp.unattended.policy import PolicyError
 from threeds_mcp.unattended.refused import note_refusal, read_refusal
@@ -945,6 +945,7 @@ def test_off_waits_for_a_keeper_that_does_not_answer_yet():
 
 def test_the_command_line_reaches_each_command(monkeypatch, capsys):
     """Red when a branch of ``main`` calls the wrong command. The loader is replaced, so nothing starts; conftest answers for launchctl."""
+    monkeypatch.setattr(launchd, "ELSEWHERE", ())
     monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
     monkeypatch.setattr(caller, "process_table", lambda: f"{os.getpid()} 1 /made/up/python3\n")  # who asks: a person
     monkeypatch.setattr(keeper, "installed_policy", refuses("absent"))

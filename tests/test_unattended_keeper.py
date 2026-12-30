@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -235,6 +236,15 @@ def test_no_console_means_no_start(harness):
     harness.world.consoles = {}
     assert harness.run() == 2
     assert not guard_socket_path().exists() and "no console" in harness.log()
+
+
+def test_a_fault_in_the_console_files_is_logged_once_per_refusal(harness, monkeypatch):
+    """Red when a keeper that launchd starts again each minute logs the same fault each time."""
+    found = SimpleNamespace(slots={}, problems=[SimpleNamespace(text="made up fault")])
+    monkeypatch.setattr(keeper_module, "audit", lambda: found)
+    harness.parts.consoles = keeper_module.paired_consoles
+    assert [harness.run() for _ in range(3)] == [2, 2, 2]
+    assert harness.log().count("made up fault") == 1
 
 
 def test_two_ids_on_one_host_are_both_left_out(harness):

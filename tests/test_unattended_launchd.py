@@ -245,6 +245,19 @@ def test_elsewhere_variables_launchd_will_not_see(launchctl, monkeypatch, tmp_pa
     assert fake.calls == [] and not job_path().exists()
 
 
+@pytest.mark.parametrize("name", VARIABLES)
+def test_off_with_the_folders_elsewhere_touches_nothing(launchctl, monkeypatch, tmp_path, name):
+    """Red when the check goes: ``off`` would ask another folder's keeper and unload the owner's real job."""
+    fake = launchctl(loaded=True)
+    write_job()
+    monkeypatch.setenv(name, str(tmp_path / "other"))
+    made = parts(way=launchd.LaunchdWay(), root=checkout(tmp_path), ask=lambda sock: None)
+    assert controlcmd.off(made) == 1
+    assert said(made) == [f"{name} is set in this shell and launchd does not pass it on to the keeper: "
+                          "unset it, then run off again. Nothing was stopped."]  # fmt: skip
+    assert fake.calls == [] and job_path().exists()
+
+
 def test_unwant_a_job_that_is_not_loaded_is_no_error(launchctl):
     """Red when every answer but 0 of `bootout` is an error, or none is."""
     fake = launchctl(bootout=3)
