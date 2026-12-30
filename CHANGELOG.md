@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- STATUS and README corrected from the run logs: touch, folder listing, making a folder, renaming and small-file hashes had
+  already worked on real consoles.
+
 ## 0.1.0 (2026-12-30)
 
 The first public version. What has and has not worked on a real console is in [STATUS.md](STATUS.md).

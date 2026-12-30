@@ -24,7 +24,8 @@ dated console result). [docs/FEATURES.md](docs/FEATURES.md) is the short running
 | Screenshots of both screens | worked | 2026-12-29 New 3DS XL; 2026-12-30 New 3DS, Old 3DS | a 3D shot gave one eye only (2026-11-19, New 3DS XL); the fix is not re-run |
 | Two consoles in one call (`n3ds_together`) | worked | 2026-12-30 New 3DS and Old 3DS | |
 | Live view of the screens | worked | 2026-12-26 New 3DS XL; 2026-12-30 New 3DS, Old 3DS | with an app in front both screens gave no frames on build 5003 (2026-12-26); the fix is not re-run |
-| Touch, swipe, circle pad, C-stick | not tried | | no dated console result on record; the Old 3DS has no C-stick |
+| Touch (`n3ds_touch`) | worked | 2026-12-29 New 3DS XL, New 3DS, Old 3DS | an icon chosen and opened, HOME Menu pages turned, a map used inside an app |
+| Swipe, circle pad, C-stick | not tried | | the Old 3DS has no C-stick |
 | Install your own app over the link (new title) | worked | 2026-12-26 New 3DS XL; 2026-12-29 New 3DS, Old 3DS | |
 | Install over an app the link installed | worked | 2026-12-26 New 3DS XL; 2026-12-30 New 3DS | see the 2026-12-26 crash above |
 | Install over a copy another installer put there | failed | 2026-12-18 New 3DS family | refused: the link does not own it |
@@ -37,9 +38,12 @@ dated console result). [docs/FEATURES.md](docs/FEATURES.md) is the short running
 | Module update with nobody at the console | not tried | | |
 | Power off, clock setting, dark screens, wireless off | not tried | | |
 | Write a file to the SD card, check a path | worked | 2026-12-18 New 3DS family | 17 bytes, read back |
-| Make, rename, remove, list, copy folders | not tried | | |
+| List a folder | worked | 2026-12-26 New 3DS XL; 2026-12-29 New 3DS XL, New 3DS, Old 3DS | |
+| Make a folder, rename a file | worked | 2026-12-29 Old 3DS | |
+| Remove a file or folder, copy a folder | not tried | | |
 | Upload a folder tree (`n3ds_tree_put`) | failed | 2026-12-29 Old 3DS | refused: the module could not read the battery; download not tried |
-| Hash a 512 MB file (`n3ds_hash`) | failed | 2026-12-29 (console not named) | the link was lost |
+| Hash a small file (`n3ds_hash`) | worked | 2026-12-29 New 3DS XL, New 3DS; 2026-12-30 Old 3DS | |
+| Hash a 512 MB file (`n3ds_hash`) | failed | 2026-12-29 Old 3DS | the link was lost |
 | Pairing a computer with the module | worked | 2026-12-02 New 3DS family | |
 | Runs with a verdict, accept an app's manifest | worked | 2026-12-18 New 3DS family | |
 | Guard as a Mac app | worked | 2026-12-29 New 3DS XL | quitting it by a signal hung |
@@ -49,7 +53,8 @@ dated console result). [docs/FEATURES.md](docs/FEATURES.md) is the short running
 | Sound capture over Wi-Fi | failed | 2026-12-18, 12-26 New 3DS family | a longer time limit is in the code, not re-run |
 | Sound capture by cable | failed | 2026-12-26 New 3DS XL | noise only |
 | Run a `.3dsx`, app-test helpers (hold, restart, wait for a value, sheets) | not tried | | |
-| Recipes, stress runner, console groups, watch and record | not tried | | |
+| Watch and record the screens (`n3ds_watch`, `n3ds_record`) | worked in part | 2026-12-26, 12-29 New 3DS XL | 9 of 17 calls worked, 8 lost the link |
+| Recipes, stress runner, console groups | not tried | | |
 | Kit app tools for save data | not tried | | |
 
 ## Tests on the computer

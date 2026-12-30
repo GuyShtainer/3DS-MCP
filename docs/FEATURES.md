@@ -18,7 +18,8 @@ no dated console result · **planned** = not built yet. The full table is in [ST
 - Open / close an app over the link (launch fix): **HW FAIL** 2026-12-18 (close order left the suspended app open; reopened app froze)
 - Reboot from the Rosalina menu (no lease needed): **HW OK** 2026-12-18
 - Buttons and the HOME cursor (`n3ds_press`): **HW OK** 2026-12-29, 12-30; two consoles in one call (`n3ds_together`): **HW OK** 2026-12-30
-- Touch, swipe, circle pad, C-stick: built (no dated console result)
+- Touch (`n3ds_touch`): **HW OK** 2026-12-29 (New 3DS XL, New 3DS, Old 3DS)
+- Swipe, circle pad, C-stick: built (no dated console result)
 - Screenshots of both screens: **HW OK** 2026-12-29, 12-30; a 3D shot: **HW FAIL** 2026-11-19 (one eye only)
 - Live view (`n3ds_stream_start` / `n3ds_screen`): **HW OK** 2026-12-26, 12-30; with an app in front **HW FAIL** 2026-12-26 (no frames on build 5003; fix not re-run)
 - Debugger on your own app (attach, threads, registers, a variable): **HW OK** 2026-12-02/03; hang check, backtrace names,

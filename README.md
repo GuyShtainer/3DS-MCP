@@ -20,7 +20,7 @@ Version 0.1.0 (source only, no prebuilt files). Early software, built for one pe
 Measured on a New 3DS XL, a New 3DS and an Old 3DS running Luma3DS v13.4, **with the optional module installed**. Not
 every item was tried on every console; [STATUS.md](STATUS.md) has each feature with its console and date:
 
-- button presses and screenshots over Wi-Fi, a live view, and two consoles driven in one call;
+- button presses, touch and screenshots over Wi-Fi, a live view, and two consoles driven in one call;
 - installing your own app over the link, listing titles, restarting the console, updating the module;
 - writing a file to the SD card, pairing, test runs with a PASS / FAIL / UNPROVEN verdict;
 - attaching the debugger to your own app, reading its threads, registers and a variable.
@@ -32,7 +32,8 @@ every item was tried on every console; [STATUS.md](STATUS.md) has each feature w
 - A console also crashed on 2026-12-26 at a second install made while an app that was asking for free memory was open.
   The cure is in the code; it has not been checked on a console.
 - Sound capture over Wi-Fi, opening and closing apps over the link, and some debugger steps failed when tried.
-- Much of the tool list has only been tested against fake consoles on the computer, touch input among it.
+- Much of the tool list has only been tested against fake consoles on the computer, swipes, the circle pad and the C-stick
+  among it.
 
 ## Safety
 
