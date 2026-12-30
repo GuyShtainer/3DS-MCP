@@ -13,7 +13,7 @@ provide, or explain how to obtain custom firmware.**
 services the console's custom firmware already exposes.** Some of those services are added by this project's own,
 optional, modified build of Luma3DS's Rosalina menu ([rosalina-mcp/](rosalina-mcp/)).
 
-Version 0.1.0, not released yet. Early software, built for one person's consoles first.
+Version 0.1.0 (source only, no prebuilt files). Early software, built for one person's consoles first.
 
 ## What works on a real console
 

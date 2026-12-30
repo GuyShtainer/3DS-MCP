@@ -1,6 +1,6 @@
 # Status (2026-12-30)
 
-Version 0.1.0, not released. This page says what has been tried on a real console. A test on a computer, against a fake
+Version 0.1.0, released 2026-12-30 as source only. This page says what has been tried on a real console. A test on a computer, against a fake
 console or an emulator, does not count here. Consoles: New 3DS XL, New 3DS and Old 3DS, Luma3DS v13.4, **with the
 optional module installed** (builds up to 5017).
 

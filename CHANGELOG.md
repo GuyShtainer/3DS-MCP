@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-30)
 
 The first public version. What has and has not worked on a real console is in [STATUS.md](STATUS.md).
 
