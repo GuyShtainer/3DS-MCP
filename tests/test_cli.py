@@ -15,7 +15,7 @@ def port(monkeypatch, udp_receiver):
 
 
 def test_version():
-    assert __version__ == "0.0.1"
+    assert __version__ == "0.1.0"
 
 
 def test_setup_writes_console_toml(capsys):

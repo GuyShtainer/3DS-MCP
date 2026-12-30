@@ -132,7 +132,7 @@ _HOST = "my3ds" + "." + "local"
 @pytest.mark.parametrize(
     "source",
     [f"P0.1 from {_IPV4}", "P0.3 fe80::1 host", "P0.3 2001:db8::7334", f"P0.5 mac {_MAC_COLON}",
-     f"P0.5 mac {_MAC_DASH}", f"P0.5 {_HOST}", "P0.1 console.example.com", "P0.7 Etc/UTC"],
+     f"P0.5 mac {_MAC_DASH}", f"P0.5 {_HOST}", "P0.1 console.example.com", "P0.7 Area/City"],
 )
 def test_privacy_patterns_in_source_refused(results, capsys, source):
     code, out, err = run(results(block(f'press_gap_ms = {{ value = 150, source = "{source}" }}')), capsys)

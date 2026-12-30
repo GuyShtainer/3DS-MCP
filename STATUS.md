@@ -1,27 +1,58 @@
-# Status
+# Status (2026-12-30)
 
-Updated 2026-10-20.
+Version 0.1.0, not released. This page says what has been tried on a real console. A test on a computer, against a fake
+console or an emulator, does not count here. Consoles: New 3DS XL, New 3DS and Old 3DS, Luma3DS v13.4, **with the
+optional module installed** (builds up to 5017).
 
-**Built, not proven on hardware.** Everything below was tested only against fake console servers on a computer.
+States: **worked** (on a real console), **failed** (tried on a real console, did not work), **not tried** (built, with no
+dated console result). [docs/FEATURES.md](docs/FEATURES.md) is the short running list.
 
-| Area | State |
-|---|---|
-| Protocol research (InputRedirection, Luma GDB stub, NTR-HR, 3dslink, FBI, ftpd, MCP SDK, camera) | Done, from primary sources: [docs/research/](docs/research/) |
-| Project plan | v3, after two reviews: [docs/PLAN.md](docs/PLAN.md) |
-| Phase 0 (hardware questions) | Plan v3 after two reviews; the computer-side tools are built; **the two sittings with the console have not happened**, so there is no `RESULTS.md` and no measured calibration: [docs/phase0/PLAN.md](docs/phase0/PLAN.md) |
-| Phase 1 (the MCP server) | Plan v3 after two reviews, plus the v3.1 errata at its end: [docs/phase1/PLAN.md](docs/phase1/PLAN.md). **Built and wired:** the gate, the sub-agent fence, the guard with explicit binding and leases, input tools, the fenced GDB client, files over Luma's vFile and ftpd, screenshots through the Rosalina menu, context, manifests and the ELF reader, the run folder with an HMAC-chained transcript, calibration acceptance and `calibrate` (writes the calibration from the Phase 0 results block). One opus review of the integrated server ([SERVER-REVIEW.md](docs/phase1/reviews/SERVER-REVIEW.md), SR-1..SR-7, all fixed). Tested end to end over the MCP SDK's stdio client against loopback fakes (`tests/test_e2e_*.py`); 1655 tests in all. What each fake assumes: [docs/phase1/FAKES.md](docs/phase1/FAKES.md). Wiring choices: [docs/phase1/WIRING-NOTES.md](docs/phase1/WIRING-NOTES.md) |
-| Tested on a real console | Nothing yet. The one test console will be a single New 3DS |
+## Known open faults
 
-Open before the Phase 1 hardware exit (PLAN §7):
+- **2026-12-30: a New 3DS and an Old 3DS both crashed at the HOME Menu** during a session, a few minutes after an install
+  of an app. The cause is not known and nothing is proven about it. No crash text was noted.
+- **2026-12-26: a console crashed at a second install**, made while the installed test app was open and asking for free
+  memory twice a second (a likely cause, not proven). The cure is in the module (build 5016 and later) and in the test
+  app. It has **not** been checked on a console: the consoles still ran older builds on 2026-12-30. Later installs that
+  replaced an app went through (2026-12-26 with no app open; 2026-12-30).
 
-- Phase 0's sittings and `RESULTS.md`, which give the calibration file and turn flags on. Until then the server has
-  no calibration (inert) or the defaults, under which every memory read is refused.
-- The fence acceptance test (`tools/fence_acceptance.md`): does Claude Code pass the tool-use id to the server?
-- Hardware-only questions: Luma's reply to `k`; osdata while attached; whether Luma resumes a halted app when the
-  client disconnects; `vRun` with another app in front; `m` on a running app; the readable address range; the real
-  `ftplib` listing against ftpd.
-- Whether batched stats (`exists_many`, 16 per batch) keep a wide screenshot-name search inside its 15 s deadline
-  before the clock is calibrated: built on the fakes, unmeasured.
+## Features
 
-What "done" means here: a feature counts as working only after it has run against a real New 3DS. Anything only
-tested against the fake console servers on a computer is reported as built, not working.
+| Feature | State | When and where | Note |
+|---|---|---|---|
+| Button presses and the HOME Menu cursor over Wi-Fi | worked | 2026-12-29 New 3DS XL; 2026-12-30 New 3DS, Old 3DS | |
+| Screenshots of both screens | worked | 2026-12-29 New 3DS XL; 2026-12-30 New 3DS, Old 3DS | a 3D shot gave one eye only (2026-11-19, New 3DS XL); the fix is not re-run |
+| Two consoles in one call (`n3ds_together`) | worked | 2026-12-30 New 3DS and Old 3DS | |
+| Live view of the screens | worked | 2026-12-26 New 3DS XL; 2026-12-30 New 3DS, Old 3DS | with an app in front both screens gave no frames on build 5003 (2026-12-26); the fix is not re-run |
+| Touch, swipe, circle pad, C-stick | not tried | | no dated console result on record; the Old 3DS has no C-stick |
+| Install your own app over the link (new title) | worked | 2026-12-26 New 3DS XL; 2026-12-29 New 3DS, Old 3DS | |
+| Install over an app the link installed | worked | 2026-12-26 New 3DS XL; 2026-12-30 New 3DS | see the 2026-12-26 crash above |
+| Install over a copy another installer put there | failed | 2026-12-18 New 3DS family | refused: the link does not own it |
+| List installed titles | worked | 2026-12-18 New 3DS family | |
+| Remove a title | not tried | | |
+| Open an app so it comes to the front | not tried | | earlier start values left the app behind the HOME Menu (failed, 2026-12-26); the new way is not run |
+| Close an app over the link | failed | 2026-12-18 New 3DS family | the reopened app froze; closing is left to a person |
+| Restart the console | worked | 2026-12-18 New 3DS family; 2026-12-26 New 3DS XL | |
+| Update the module over the link (a person presses A) | worked | 2026-12-18 New 3DS family; 2026-12-26 New 3DS XL | |
+| Module update with nobody at the console | not tried | | |
+| Power off, clock setting, dark screens, wireless off | not tried | | |
+| Write a file to the SD card, check a path | worked | 2026-12-18 New 3DS family | 17 bytes, read back |
+| Make, rename, remove, list, copy folders | not tried | | |
+| Upload a folder tree (`n3ds_tree_put`) | failed | 2026-12-29 Old 3DS | refused: the module could not read the battery; download not tried |
+| Hash a 512 MB file (`n3ds_hash`) | failed | 2026-12-29 (console not named) | the link was lost |
+| Pairing a computer with the module | worked | 2026-12-02 New 3DS family | |
+| Runs with a verdict, accept an app's manifest | worked | 2026-12-18 New 3DS family | |
+| Guard as a Mac app | worked | 2026-12-29 New 3DS XL | quitting it by a signal hung |
+| Unattended rules and keeper | worked (start only) | 2026-12-29, three consoles | the acceptance session is not done: experimental |
+| Debugger: attach to your own app, threads, registers, read a variable | worked | 2026-12-02 and 12-03 New 3DS family | |
+| Debugger: hang check, backtrace names, continue past a deliberate break, memory reads after a break | failed | 2026-12-02 and 12-03 New 3DS family | one stopped app froze the console until a power-off |
+| Sound capture over Wi-Fi | failed | 2026-12-18, 12-26 New 3DS family | a longer time limit is in the code, not re-run |
+| Sound capture by cable | failed | 2026-12-26 New 3DS XL | noise only |
+| Run a `.3dsx`, app-test helpers (hold, restart, wait for a value, sheets) | not tried | | |
+| Recipes, stress runner, console groups, watch and record | not tried | | |
+| Kit app tools for save data | not tried | | |
+
+## Tests on the computer
+
+The test suite runs against fake console servers on the computer (`tests/`); some tools also run on a headless
+emulator.
