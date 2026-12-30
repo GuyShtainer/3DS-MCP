@@ -45,6 +45,7 @@ from threeds_mcp.files.treejob import (
     scan_file,
     scan_tree,
     too_many,
+    without_seen_plug,
 )
 from threeds_mcp.link import client as link
 from threeds_mcp.initcmd.write import server_checkout
@@ -204,14 +205,18 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         line = NO_BATTERY_LINE
 
         def read(lk: link.Link, budget_s: float) -> link.Settled:
-            return LinkTreeOps(lk).status()
+            ops = LinkTreeOps(lk)
+            settled = ops.status()
+            if settled.kind is not link.ResultKind.OK:
+                return settled
+            return dataclasses.replace(settled, value=without_seen_plug(battery_problems(settled.value), ops))  # type: ignore[arg-type]
 
         def judge(settled: link.Settled) -> ToolResult:
             nonlocal line
             if settled.kind is not link.ResultKind.OK:
                 return ok("not read")
-            if problems := battery_problems(settled.value):  # type: ignore[arg-type]
-                return render(link._refused("battery_low", _shown(problems)), f"tree_put {target}")
+            if problems := settled.value:
+                return render(link._refused("battery_low", _shown(problems)), f"tree_put {target}")  # type: ignore[arg-type]
             line = ""
             return ok("battery good")
 

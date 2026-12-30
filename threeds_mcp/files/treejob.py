@@ -55,6 +55,15 @@ READ_CHUNK = 1 << 20
 LOSS_CODES = frozenset({"link_lost", "unreachable"})  # the command did not reach the console, or a read lost its reply
 RETRY_CODES = LOSS_CODES | RESUMABLE  # RESUMABLE: settled by the console as "target unchanged", the part file may be kept
 TERMINAL = frozenset({"done", "failed", "paused", "cancelled", "unknown"})
+# The HOME Menu's battery sign with the plug on it, top screen, x 374 to 395 and y 4 to 15, as SHA-256 of its RGB bytes. The same bytes
+# in every exact picture of 2026-12-29 (16 of them). A level without a plug, a dimmed menu, a game or a JPEG gives other bytes.
+PLUG_BOX = (374, 4, 22, 12)
+PLUG_SIGNS = {
+    "2f8686411e666b2f76af122c09ff50c44972821086c82bd80c8d33791414a0a3": "full, on its charger",  # blue
+    "efad7500f02a03e01084e9d380cedb1cabf6aa8f45e7ae0dbdebd719ae29db86": "charging",  # orange
+}
+PLUG_LOOKS = 4  # while it charges the menu shows the plug and the level in turn
+PLUG_PAUSE_S = 0.5
 STATE_INERT = 1 << 1
 STATE_PAUSED = 1 << 2
 
@@ -239,6 +248,7 @@ class TreeOps(Protocol):
     def mkdir(self, path: str) -> Settled: ...
     def free(self) -> Settled: ...
     def status(self) -> Settled: ...
+    def on_charger(self) -> bool: ...
     def grants(self) -> list[str] | None: ...
     def write(self, dest: str, file: TreeFile, stop: Callable[[], bool], progress: Callable[[int], None]) -> Settled: ...
     def close(self) -> None: ...
@@ -266,6 +276,18 @@ class LinkTreeOps:
 
     def status(self) -> Settled:
         return self.fs.status()
+
+    def on_charger(self) -> bool:
+        """True when an exact picture of the top screen shows the HOME Menu's plug sign. No picture, or no plug: False."""
+        for look in range(PLUG_LOOKS):
+            if look:
+                SYSTEM_CLOCK.sleep(PLUG_PAUSE_S)
+            settled = self.link.read_only(frames.ROLE_CONTROL, lambda client: client.shot_exact(frames.SCREEN_TOP))
+            if settled.kind is not ResultKind.OK:
+                return False
+            if (top := settled.value.pixels.get("top")) is not None and plug_sign(top) is not None:  # type: ignore[union-attr]
+                return True
+        return False
 
     def grants(self) -> list[str] | None:
         settled = GrantView().refresh(self.link)
@@ -312,6 +334,26 @@ def battery_problems(status: frames.Status) -> list[str]:
         elif status.charging is False:
             problems.append(f"battery_low: {status.battery_pct} % and not charging (needs {MIN_BATTERY_PCT} % or the charger)")
     return problems
+
+
+def plug_sign(top: Any) -> str | None:
+    """The words for the plug sign on an exact picture of the top screen (``screens.image.Pixels``), or None."""
+    from threeds_mcp.screens.image import Region  # noqa: PLC0415 - the screens import this package
+
+    if (top.width, top.height) != (400, 240):
+        return None
+    return PLUG_SIGNS.get(hashlib.sha256(top.crop(Region(*PLUG_BOX)).rgb).hexdigest())
+
+
+def without_seen_plug(problems: list[str], ops: TreeOps) -> list[str]:
+    """``problems`` without "the battery level is not reported" when the HOME Menu shows the plug: a module that cannot report
+    the battery still shows it on the screen (Guy, 2026-12-30). A level the console did report is never overruled."""
+    if not any(p.startswith("battery_unreadable") for p in problems):
+        return problems
+    if ops.on_charger():
+        return [p for p in problems if not p.startswith("battery_unreadable")]
+    return [f"{p}, and the top screen shows no HOME Menu with the plug sign (put it on its charger, at the HOME Menu)"
+            if p.startswith("battery_unreadable") else p for p in problems]
 
 
 def tree_problems(status: frames.Status) -> list[str]:
@@ -372,7 +414,7 @@ def preflight(plan: TreePlan, sd_folder: str, ops: TreeOps, wall: Wall, grants: 
     if status.kind is not ResultKind.OK:
         result.failure = status
         return result
-    result.problems += tree_problems(status.value)  # type: ignore[arg-type]
+    result.problems += without_seen_plug(tree_problems(status.value), ops)  # type: ignore[arg-type]
     other: list[str] = []
     for item in plan.files:
         found = ops.stat(f"{sd_folder}/{item.rel}")

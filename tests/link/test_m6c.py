@@ -99,6 +99,8 @@ class FakeSd:
     ends FAILED and the link stays down ``s`` seconds), ``("unknown",)``. ``cut_at_stat`` maps the Nth stat to a down time."""
 
     def __init__(self, clock: FakeClock, free: int = 1 << 30) -> None:
+        self.tail: dict | None = {}  # None: the module reports no battery
+        self.plugged, self.looks = False, 0
         self.clock = clock
         self.files: dict[str, bytes] = {}
         self.parts: dict[str, int] = {}
@@ -175,7 +177,11 @@ class FakeSd:
     def status(self):
         if (down := self._up()) is not None:
             return down
-        return status_ok()
+        return status_ok(**self.tail) if self.tail is not None else ok(frames.decode_status(status_payload(tail={"input_arm": 0, "debugger_arm": 0})))
+
+    def on_charger(self):
+        self.looks += 1
+        return self.plugged
 
     def grants(self):
         self.grants_read += 1
@@ -359,6 +365,36 @@ def test_tree_problems_rules(tail, word):
     status = status_ok(**tail).value
     found = tree_problems(status)
     assert (word is None and found == []) or (word is not None and len(found) == 1 and found[0].startswith(word)), found
+
+
+def test_a_battery_that_is_not_reported_is_read_off_the_home_menu(tmp_path):
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 1)))
+    sd = FakeSd(FakeClock())
+    sd.tail = None  # the module reports the arming but no battery, as builds 5003 and 5017 do
+    assert "plug sign" in " ".join(run_preflight(plan, sd).problems) and sd.looks == 1
+    sd.plugged = True
+    assert run_preflight(plan, sd).problems == [] and sd.looks == 2
+    sd.tail = {"battery_pct": 30, "charging": 0}  # a level that is reported is never overruled by the picture, nor looked for
+    assert run_preflight(plan, sd).problems[0].startswith("battery_low") and sd.looks == 2
+
+
+def _top(rgb, box=(374, 4, 22, 12)):
+    from threeds_mcp.screens.image import Pixels
+
+    x, y, w, h = box
+    pixels = bytearray(b"\xfe" * (400 * 240 * 3))
+    for row in range(h):
+        at = ((y + row) * 400 + x) * 3
+        pixels[at:at + w * 3] = rgb[row * w * 3:(row + 1) * w * 3]
+    return Pixels(400, 240, bytes(pixels))
+
+
+def test_the_plug_sign_is_known_by_its_exact_pixels(monkeypatch):
+    sign = bytes(range(256)) * 3 + bytes(22 * 12 * 3 - 768)
+    monkeypatch.setitem(treejob.PLUG_SIGNS, sha(sign), "test")
+    assert treejob.plug_sign(_top(sign)) == "test"
+    assert treejob.plug_sign(_top(sign, (373, 4, 22, 12))) is None  # one pixel to the left
+    assert treejob.plug_sign(_top(b"\x01" + sign[1:])) is None  # one byte off, as in a JPEG or a dimmed menu
 
 
 def test_tree_problems_inert_paused_stalled_and_unreported_fields():
