@@ -11,6 +11,7 @@ import pytest
 from tests import test_together
 from tests.server_helpers import PRESS, Harness, build
 from threeds_mcp.config import ConsoleConfig, write_console_config
+from threeds_mcp.run import RecordError
 from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.server import app
 from threeds_mcp.server.deadlines import ToolBudget, input_budget
@@ -103,7 +104,7 @@ async def test_a_press_refused_health_due_brings_the_picture_and_sends_nothing(i
     h.gate.link.owe("the console was quiet")
     got = await h.call("n3ds_press")
     text = got.content[0].text
-    assert text.startswith("REFUSED health_due") and "nothing was sent" in text and "run n3ds_screenshot first" not in text, text
+    assert text.startswith("REFUSED health_due") and "no input was sent" in text and "run n3ds_screenshot first" not in text, text
     assert [block.type for block in got.content] == ["text", "image"] and routes == ["link"]
     assert not h.rig.guard.plays and not h.gate.link.due
     lines = [entry["tool"] for entry in h.rig.run.entries if entry.get("tool", "").startswith("n3ds_")]
@@ -124,6 +125,23 @@ async def test_without_a_full_picture_the_debt_stays_and_the_reply_is_todays(iso
     assert text.startswith("REFUSED health_due") and "run n3ds_screenshot first" in text, text
     assert [block.type for block in got.content] == ["text"] and not h.rig.guard.plays and h.gate.link.due
     assert not h.rig.guard.latch_calls
+
+
+@pytest.mark.parametrize("shot", [FULL, failed(Reason.LINK_ERROR, "no picture")], ids=["full", "no-picture"])
+async def test_a_health_picture_whose_line_fails_answers_unknown(isolated_env, shot):
+    """Review m1. Red when the latch it sets goes back under the press's REFUSED, or unnamed when the picture is not full."""
+    h, _routes = health_rig([shot])
+    real = h.rig.run.record
+
+    def record(entry):  # noqa: ANN001
+        if entry.get("tool") == "n3ds_screenshot":
+            raise RecordError("disk full")
+        real(entry)
+
+    h.rig.run.record = record
+    h.gate.link.owe("the console was quiet")
+    text = await h.text("n3ds_press")
+    assert text.startswith("LATCH SET") and "). UNKNOWN " in text and not h.rig.guard.plays, text
 
 
 async def test_the_server_binds_the_health_picture(isolated_env):

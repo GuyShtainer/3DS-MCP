@@ -41,7 +41,7 @@ NEXT_SLACK_S = 5.0
 
 # The store's own refusals, as ``run/tools.py`` maps them.
 STORE_REASONS = {"run_open": Reason.BUSY, "run_owned": Reason.LOCK_HELD, "recipe_owned": Reason.BUSY, "latched": Reason.LATCH_SET,
-                  "latched_earlier": Reason.LATCH_SET, "in_flight": Reason.BUSY, "broken": Reason.INTERNAL}  # fmt: skip
+                  "latched_earlier": Reason.LATCH_SET, "in_flight": Reason.BUSY, "broken": Reason.INTERNAL, "job_failed": Reason.BAD_ARGUMENT}  # fmt: skip
 
 CHECK_REASONS = frozenset({Reason.RECIPE_INVALID, Reason.RECIPE_MISMATCH, Reason.RECIPE_HIDDEN, Reason.FLAG_OFF, Reason.BAD_ARGUMENT})
 START_REASONS = CHECK_REASONS | {Reason.RECIPE_CONSOLE, Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.LATCH_SET, Reason.BUSY, Reason.LOCK_HELD,

@@ -132,7 +132,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
                            reviewed_hashes: Callable[[], frozenset[str]] | None = None,
                            policy: InstallPolicy | None = None, jobs: TreeJobs | None = None, records: Path | None = None,
                            latched: Callable[[], str | None] | None = None,
-                           on_unknown: Callable[[str], bool | None] | None = None) -> list[ToolSpec]:
+                           on_unknown: Callable[[str], bool | None] | None = None,
+                           note_end: Callable[[str, str, str, str], None] | None = None) -> list[ToolSpec]:
     """``manifest_of(app)``: the accepted manifest's install facts (None: no such manifest). ``confirms``: the install confirm
     record (``state/installs.json``). Without ``manifest_of`` every install is REFUSED (Phase 2's rules cannot be applied).
     ``kit_title_id`` and ``reviewed_hashes`` are the kit install guard's seams (R5.1; default: ``kit_guard.KIT_TITLE_ID`` and
@@ -141,7 +142,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
 
     ``jobs`` makes the chat's own direct install a background job (``install/job.py``); it then needs ``records`` (the gate's
     state folder, for the open-install record), ``latched`` (``Gate.latch_reason``) and ``on_unknown``
-    (``Gate.latch_from_thread``). Without ``jobs`` every install waits for its end."""
+    (``Gate.latch_from_thread``). ``note_end(job_id, class, reason, call_id)`` writes the job's end into the run transcript
+    (``Gate.note_job_end``). Without ``jobs`` every install waits for its end."""
     if jobs is not None and (records is None or latched is None or on_unknown is None):
         raise ValueError("an install job needs records, latched and on_unknown")
 
@@ -392,11 +394,11 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         # SPEED S5: only the chat's own call of this tool. A step, a group and n3ds_reset_to (which runs this body in its own
         # call, under its own name) need the proven end and its cia_sha1.
         if jobs is not None and session.call.by_client and session.spec.name == tool:
-            return start_job(send, what, path, take_bulk(current_console_id(), tool), release_bulk)
+            return start_job(send, what, path, session.call.call_id, take_bulk(current_console_id(), tool), release_bulk)
         with bulk_lock(current_console_id(), tool):  # S6 (MULTI-CONSOLE 2.4): one bulk job at a time across all consoles
             return await send(session)
 
-    def start_job(send, what: str, path: str, bulk: object | None, release_bulk: Callable[[object | None], None]) -> ToolResult:  # noqa: ANN001
+    def start_job(send, what: str, path: str, call_id: str, bulk: object | None, release_bulk: Callable[[object | None], None]) -> ToolResult:  # noqa: ANN001
         """Hand the send to a background job that holds the bulk lock until it ends."""
         assert jobs is not None and records is not None and latched is not None and on_unknown is not None
         switch_state = switches.CURRENT.get()  # the owner's switches as this call was judged; the job asks them again
@@ -408,10 +410,17 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
 
         def ended(result: ToolResult) -> None:
             try:
+                if note_end is not None:
+                    try:
+                        note_end(job.job_id, result.cls.value, result.reason.value if result.reason else "", call_id)
+                    except RecordError as exc:  # an end with no line is unrecorded evidence: latch, as for a call
+                        on_unknown(f"transcript write failed: {exc}")
                 if result.cls is ResultClass.REFUSED:  # nothing was sent: a yes the call took is still there
                     switches.give_back(switch_state)
             finally:
                 release_bulk(bulk)
+
+        from threeds_mcp.run import RecordError  # noqa: PLC0415 - deferred: the run package imports the gate's users
 
         try:
             job = InstallJob(current_console_id(), what, send, budget_s=install_budget({"path": path}).deadline_s, records=records,

@@ -254,6 +254,11 @@ class Wiring:
         finally:
             self.client.set_spawn(None)
 
+    def job_note(self, job_id: str, cls: str, reason: str, call_id: str) -> None:
+        """A job's end line in the run transcript (SPEED S5); raises ``RecordError``."""
+        if self._gates:
+            self._gates[0].note_job_end(job_id, cls, reason, call_id)
+
     def job_latched(self) -> str | None:
         """The latch reason as the folder-copy job reads it before each change; with no gate bound it fails closed."""
         return self._gates[0].latch_reason() if self._gates else "no gate is bound"
@@ -290,9 +295,10 @@ class Wiring:
             return None
         job, path = stopped
         what = f"{path} was being written" if path else "its own unknown result was being latched"
-        if getattr(job, "kind", "") == "title install":  # its open record stays too: the next start latches as well
+        if getattr(job, "kind", "") == "title install":  # the record stays only when the latch missed the disk
             reason = f"title install {job.job_id}: the server stopped while {f'{path} was being sent' if path else what}; look at the console's titles"
-            self.job_latch(reason, cls="install")
+            if self.job_latch(reason, cls="install") is True:  # on disk: one latch for one event, not one more at each start
+                job.drop_record()
             return reason
         reason = f"folder copy {job.job_id}: the server stopped while {what}; the card may hold a half change"
         self.job_latch(reason, cls="link_write")
@@ -559,7 +565,7 @@ def build_wiring(
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where),
                                 jobs=wiring.jobs, records=where, latched=wiring.job_latched,  # SPEED S5: a direct install is a job
-                                on_unknown=functools.partial(wiring.job_latch, cls="install"),
+                                on_unknown=functools.partial(wiring.job_latch, cls="install"), note_end=wiring.job_note,
                                 policy=InstallPolicy(lambda: load_installed(today=date.today()), StandingLog(where / "unattended-installs.log"))),
         *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr, saves=files,
                         log=GrantLog.for_console(console_id)),

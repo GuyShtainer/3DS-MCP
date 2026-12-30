@@ -32,6 +32,7 @@ JOB_PREFIX = "install-"
 RECORD = "install-open.json"
 
 Before = Callable[[], "Refusal | None"]
+_LIVE: set[str] = set()  # jobs of this process that run now: their open record is theirs, never an ended server's
 
 
 def write_record(directory: Path, job_id: str) -> None:
@@ -46,16 +47,19 @@ def clear_record(directory: Path) -> None:
 
 
 def stale_record(directory: Path, holder_pid: int | None) -> bool:
-    """True when a record is there and its server is gone: our own pid (an earlier process), not the holder of the machine
-    lock, or dead. A record that cannot be read counts as stale: a damaged file must latch."""
+    """True when a record is there and its server is gone: not the holder of the machine lock, dead, or our own pid with no
+    job of this process running it. A record that cannot be read counts as stale: a damaged file must latch."""
     path = directory / RECORD
     if not path.exists():
         return False
     try:
-        pid = int(json.loads(path.read_text(encoding="utf-8"))["pid"])
+        body = json.loads(path.read_text(encoding="utf-8"))
+        pid, job_id = int(body["pid"]), str(body.get("job_id"))
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return True
-    if pid <= 0 or pid == os.getpid() or pid != holder_pid:
+    if pid == os.getpid():
+        return job_id not in _LIVE
+    if pid <= 0 or pid != holder_pid:
         return True
     try:
         os.kill(pid, 0)
@@ -124,6 +128,9 @@ class InstallJob:
         with self._lock:  # only the cancel and the record: cancel() runs on the server's loop and must not wait for the reads
             if self._cancel.is_set():
                 return Refusal(Reason.CANCELLED, "the job was cancelled; the install was not sent")
+            if (self.records / RECORD).exists():  # another install's trace: it is kept, and the next call latches on it
+                return Refusal(Reason.LINK_UNSETTLED, "an earlier title install left its record open; the install was not sent")
+            _LIVE.add(self.job_id)  # before the record: a look on the server's loop must never see it without its owner
             try:
                 write_record(self.records, self.job_id)
             except OSError:
@@ -150,6 +157,7 @@ class InstallJob:
             state = self._end(result)
         finally:
             self.in_flight = ""
+            _LIVE.discard(self.job_id)  # a record still here now is one the next look latches on
             if result is not None:
                 self.code, self.message, self.data = result.reason.value if result.reason else "", result.text, dict(result.data)
                 try:
@@ -167,14 +175,15 @@ class InstallJob:
             finally:
                 self.latching = False
             if on_disk is True:
-                self._drop_record()
+                self.drop_record()
             return "unknown"
-        self._drop_record()
+        self.drop_record()
         if result.cls is ResultClass.OK:
             return "done"
         return "cancelled" if result.reason is Reason.CANCELLED else "failed"
 
-    def _drop_record(self) -> None:
+    def drop_record(self) -> None:
+        """The record goes: the end is proven, or the latch for it is on disk."""
         if not self._recorded:
             return
         try:

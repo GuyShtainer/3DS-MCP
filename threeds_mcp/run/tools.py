@@ -41,6 +41,7 @@ _REASONS = {
     "unknown_pending": Reason.BAD_ARGUMENT,
     "in_flight": Reason.BUSY,
     "no_calls": Reason.BAD_ARGUMENT,
+    "job_failed": Reason.BAD_ARGUMENT,
     "broken": Reason.INTERNAL,
 }
 GUARD_DOWN = "guard unreachable at run_end"

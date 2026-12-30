@@ -707,7 +707,7 @@ class GateSession:
             link = self._gate.link
             link.owe(proof.text)
             if self.spec.name not in HEALTH_TOOLS:
-                raise Refused(Reason.HEALTH_DUE, f"{link.due}; nothing was sent; run n3ds_screenshot first, then ask again")
+                raise Refused(Reason.HEALTH_DUE, f"{link.due}; no input was sent; run n3ds_screenshot first, then ask again")
         await self.recheck(lease_required_s)  # the ARM took time of its own: the lease may be over (as after check 7's ARM)
         context.settle_menu("arm")
         return proof
@@ -957,10 +957,12 @@ class Gate:
                 ftprecord.clear_open(self.directory, step.console_id)
 
     def recover_install_record(self) -> None:
-        """Before any tool is served (SPEED S5): an install job an ended server left open latches, and its record goes only
-        once the latch is on disk."""
+        """At the start and each time the lock is taken (SPEED S5): an install job an ended server left open latches, and its
+        record goes only once the latch is on disk. A server can die while this one already runs."""
         from threeds_mcp.install import job as installjob  # noqa: PLC0415 - deferred: the install package imports this module
 
+        if self.memory_latch is not None or not (self.directory / installjob.RECORD).exists():
+            return  # a latch in memory already stands for it; the record stays for the next start
         holder = None if self._lock.unheld() else self._lock.holder()
         if not installjob.stale_record(self.directory, holder.pid if holder is not None else None):
             return
@@ -971,7 +973,10 @@ class Gate:
         self._write_pending(None, text, cls="install")
         self._note_run_latch(text)
         if self.memory_latch is None:  # a latch that lives only in memory: the record must latch the next start too
-            installjob.clear_record(self.directory)
+            try:
+                installjob.clear_record(self.directory)
+            except OSError as exc:  # it latches again at the next look: the safe side
+                LOG.error("the open-install record could not be removed: %s", type(exc).__name__)
 
     def _drop_put_record(self, reason: str) -> None:
         """A small put that ends UNKNOWN keeps its open record until the latch is written: then it goes, or a cleared latch
@@ -1257,13 +1262,18 @@ class Gate:
             self.link.healthy(spec.name)
         result = await self._record(spec, validated, result, call)
         self._give_back(child, result)
-        if call.record_failed or result.cls is ResultClass.UNKNOWN:
-            session.absorb(child, result, acts=False)  # the refusal must not hide a latch
-        if not full:
-            return refusal
         from threeds_mcp.screens.tools import ImageResult  # noqa: PLC0415 - deferred: the screens import the gate
 
-        text = (f"{why}; nothing was sent. This reply carries the picture a health check takes ({result.text}); "
+        if call.record_failed or result.cls is ResultClass.UNKNOWN:  # it latched: the reply is UNKNOWN, not the refusal
+            child.latched = child.latched or call.record_failed  # ``_record`` latched outside the session
+            said = "its transcript line could not be written" if call.record_failed else result.text
+            unknown = ToolResult(ResultClass.UNKNOWN, result.reason or Reason.INTERNAL,
+                                 f"{why}; no input was sent. The health picture this call took latched: {said}", {}, result.latch)  # fmt: skip
+            session.absorb(child, unknown, acts=False)
+            return self._finish(unknown, session)
+        if not full:
+            return refusal
+        text = (f"{why}; no input was sent. This reply carries the picture a health check takes ({result.text}); "
                 "look at it, then ask again if the input is still right")  # fmt: skip
         return ImageResult(refusal.cls, refusal.reason, text, refusal.data, refusal.latch or result.latch, images=pictures)
 
@@ -1422,6 +1432,7 @@ class Gate:
             return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
         if holder is not None:
             return self._finish(refused(Reason.LOCK_HELD, _lock_held_text(holder)))
+        self.recover_install_record()  # one stat when there is no record
         return None
 
     def _after_new_lock(self) -> ToolResult | None:
@@ -2360,6 +2371,23 @@ class Gate:
         except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
             LOG.error("transcript record failed: %r", exc)
         return result
+
+    def note_job_end(self, job: str, cls: str, reason: str, call_id: str) -> None:
+        """The transcript line of a background job's end (SPEED S5): the call that started it answered OK long before. Runs on
+        the job's thread; raises ``RecordError``."""
+        from threeds_mcp.run.transcript import JOB_END_EVENT  # noqa: PLC0415 - deferred: the run package imports this module
+
+        entry: dict[str, Any] = {
+            "event": JOB_END_EVENT, "tool": "title_install_job", "args": {"job_id": job}, "class": cls, "reason": reason, "latch": "",
+            "call_id": f"{call_id}-job", "anchor_wall": time.time(), "anchor_mono": time.monotonic(), "sent_ms": [],
+            "lease_left_s": None, "luma": "", "console": False,
+        }  # fmt: skip
+        if self.tag_lines:
+            entry["console_id"] = self.console_id
+        try:
+            self.console.run.record(entry)
+        except NotImplementedError:
+            pass  # the transcript lane is not wired (tests with UnbuiltRun)
 
     async def _record_radio_settle(self, call: CallInfo, settle: Any) -> None:
         """The transcript line of the frames a settle of an earlier ``wait=false`` Wi-Fi off sent (its own line, before the call's)."""

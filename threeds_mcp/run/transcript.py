@@ -47,6 +47,7 @@ NORUN_MAX_BYTES = 1024 * 1024  # over it the newest half is kept
 OPEN_MARKER = ".open.json"
 TRANSCRIPT = "transcript.jsonl"
 VERDICTS = ("PASS", "FAIL", "UNPROVEN")
+JOB_END_EVENT = "job_end"  # the line a background job writes at its end; a FAILED one refuses PASS
 FOLDER_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-z0-9][a-z0-9-]*")
 RUN_TOOLS = frozenset({"n3ds_run_start", "n3ds_run_end"})  # these never count as a console call
 MAX_PID = 2**31 - 1
@@ -264,6 +265,7 @@ class RunStore:
         self._calls = 0
         self._console_calls = 0
         self._classes: dict[str, int] = {}
+        self._failed_jobs = 0
         self._unknown = 0
         self._latch_history: list[dict[str, Any]] = []
         self._last_latch = ""
@@ -328,6 +330,7 @@ class RunStore:
                 self._write_marker(folder, now)
                 self._info = RunInfo(str(folder), clean, _utc(now), owner=str(owner))
                 self._calls, self._console_calls, self._classes, self._unknown = 0, 0, {}, 0
+                self._failed_jobs = 0
                 self._latch_history, self._last_latch, self._first_latch = [], "", ""
                 self._history_at_start = self._history_lines()
                 self._last_latch_at_start = self._open_last_latch()
@@ -477,6 +480,8 @@ class RunStore:
             raise RunRefused("latched", f"PASS refused while the latch is set ({latched})")
         if self._unknown:
             raise RunRefused("unknown_calls", f"PASS refused: {self._unknown} call(s) in this run were UNKNOWN")
+        if self._failed_jobs:
+            raise RunRefused("job_failed", f"PASS refused: {self._failed_jobs} title install job(s) of this run ended FAILED")
         if self._first_latch:
             raise RunRefused("latched_earlier", f"PASS refused: a latch was set during this run ({self._first_latch})")
         if (events := self._latch_events()) != 0:
@@ -745,6 +750,8 @@ class RunStore:
                 self._console_calls += 1
             if cls == "UNKNOWN":
                 self._unknown += 1
+            if cls == "FAILED" and body.get("event") == JOB_END_EVENT:
+                self._failed_jobs += 1
         latch = body.get("latch")
         if isinstance(latch, str) and latch:
             if not self._first_latch:
