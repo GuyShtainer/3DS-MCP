@@ -113,6 +113,8 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "FSDIR_Close": _IPC,
     "FSUSER_GetSdmcArchiveResource": _IPC,
     "APT_HardwareResetAsync": _IPC,
+    # The power off (item 320). libctru srv.o disassembled 2026-12-30: push {r4, lr} (8 B), no sub sp, one svcSendSyncRequest.
+    "srvPublishToSubscriber": _IPC,
     "nwmExtInit": _INIT, "nwmExtExit": _INIT, "NWMEXT_ControlWirelessEnabled": _IPC,
     "acInit": _INIT, "acExit": _INIT, "ACU_GetWifiStatus": _IPC, "ACU_GetStatus": _IPC, # WO-2: the association check of the wireless off
     "PMDBG_GetCurrentAppInfo": _IPC, "pmDbgGetSessionHandle": _IPC,
