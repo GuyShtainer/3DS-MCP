@@ -132,7 +132,10 @@ def _step(slot: ConsoleSlot, number: int, step: object) -> _Step:
 
 
 def _limited(name: str, given: Mapping[str, Any], checked: dict[str, Any]) -> dict[str, Any]:
-    """The two narrowings of a step: a screenshot takes the link route only (no menu macro), a wait is short."""
+    """The narrowings of a step: a screenshot takes the link route only (no menu macro), a screen shows both screens unless
+    one is named, a wait is short."""
+    if name == "n3ds_screen" and "which" not in given:
+        checked["which"] = "both"
     if name == "n3ds_screenshot":
         if "route" in given and checked["route"] != "link":
             raise ValueError('a screenshot step takes route "link" only')
@@ -300,9 +303,10 @@ def _reply(lanes: Sequence[_Lane], started: float, ended: float) -> ToolResult:
 async def _stub(session: GateSession, plans: list[dict[str, Any]]) -> ToolResult:
     """Run short step lists on several consoles side by side, in one call. `plans` is a list of {console, steps}: 1 to 6 consoles, each
     named once and enabled, and 1 to 8 steps each; a step is {tool, args}, with the same args as the single call (no `console` in
-    them). Each console runs its own steps in order. The tools a step may use: n3ds_screenshot (the link route only; a JPEG unless `format` is named), n3ds_ls,
-    n3ds_exists, n3ds_hash, n3ds_get, n3ds_put, n3ds_title_list, n3ds_press and n3ds_wait_for_change (`timeout` at most 10 s, 10 when
-    none is given; it reads a running stream of that screen only). Anything else stays a single call. Everything is checked before anything is sent. Every step passes its own
+    them). Each console runs its own steps in order. The tools a step may use: n3ds_screenshot (the link route only; a JPEG unless `format` is named), n3ds_screen
+    (both screens unless `which` is named), n3ds_ls, n3ds_exists, n3ds_hash, n3ds_get, n3ds_put, n3ds_title_list, n3ds_press,
+    n3ds_circle, n3ds_cstick and n3ds_wait_for_change (`timeout` at most 10 s, 10 when
+    none is given; it reads a running stream of that screen only). So a press and the look after it are one call. Anything else stays a single call. Everything is checked before anything is sent. Every step passes its own
     console's lock, latch, lease, grants and link proof like a single call. A step that is not OK ends that console's list only;
     UNKNOWN latches that console only. n3ds_stop, n3ds_neutral or a stop key in the guard window ends every list. In unattended
     mode a step cannot look, so A or a touch outside a listed app is refused: make it a single call. The whole call is bounded at 600 s: a console still busy then is UNKNOWN and latched.

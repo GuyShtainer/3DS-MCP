@@ -392,31 +392,34 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
 
     async def n3ds_job_status(job_id: str = "") -> ToolResult:
         """Say how a folder copy is going: state (running, done, failed, paused, cancelled or unknown), files done, bytes, rate,
-        time left, the file in flight and how many times the link dropped. For a module update: its state and what it says.
-        job_id: omit for the newest job."""
+        time left, the file in flight and how many times the link dropped. For a module update or a title install: its state
+        and what it says. A title is installed only when the state is done. job_id: omit for the newest job."""
         job = registry.get(job_id or None)
         if job is None:
             return failed(Reason.BAD_ARGUMENT, f"no folder copy {job_id!r} in this server" if job_id else "no folder copy has run in this server")
         snap = job.snapshot()
         if _kind(job) != TreeJob.kind:
             said = f" ({snap['message']})" if snap["message"] else ""
-            return ok(f"{_kind(job)} {snap['job_id']}: {snap['state']}, build {snap['build']}{said}", **snap)
+            build = f", build {snap['build']}" if "build" in snap else ""
+            return ok(f"{_kind(job)} {snap['job_id']}: {snap['state']}{build}{said}", **snap)
         return ok(f"folder copy {snap['job_id']}: {snap['state']}, {snap['files_done']} of {snap['files_total']} files"
                   + (f" ({snap['message']})" if snap["message"] else "") + (f". {snap['notice']}" if snap["notice"] else ""), **snap)
 
     async def n3ds_job_cancel(job_id: str = "") -> ToolResult:
         """Stop a running folder copy at the next piece. Nothing is removed; a part file is kept, and the same
         copy call (n3ds_tree_put, or n3ds_tree_get with the same local) continues it. A module update stops only while its
-        file is still being sent, never once it is applied. job_id: omit for the newest job."""
+        file is still being sent, never once it is applied; a title install only before its send begins. job_id: omit for the
+        newest job."""
         job = registry.get(job_id or None)
         if job is None:
             return failed(Reason.BAD_ARGUMENT, f"no folder copy {job_id!r} in this server" if job_id else "no folder copy has run in this server")
         if not job.active:
             return ok(f"{_kind(job)} {job.job_id} had already ended ({job.state})", cancelled=False, state=job.state)
-        if job.cancel() is False:  # a module update past its apply
+        if job.cancel() is False:  # a module update past its apply, or an install that is being sent
             return refused(Reason.BUSY, f"{_kind(job)} {job.job_id} is past the point where it can be stopped; wait for it")
         if _kind(job) != TreeJob.kind:
-            return ok(f"{_kind(job)} {job.job_id} will not be applied; it ends after the step it is in", cancelled=True,
+            word = "sent" if _kind(job) == "title install" else "applied"
+            return ok(f"{_kind(job)} {job.job_id} will not be {word}; it ends after the step it is in", cancelled=True,
                       state=job.snapshot()["state"])
         return ok(f"folder copy {job.job_id} will stop at the next piece", cancelled=True, state=job.snapshot()["state"])
 

@@ -440,8 +440,8 @@ async def test_it_takes_no_console_argument():
 
 # ---- the frozen list and the step token ----------------------------------------------------------------------------------------------
 def test_the_step_list_is_frozen_and_a_step_token_is_only_for_it():
-    assert TOGETHER_STEP_TOOLS == {"n3ds_screenshot", "n3ds_ls", "n3ds_exists", "n3ds_hash", "n3ds_get", "n3ds_put", "n3ds_title_list",
-                                   "n3ds_press", "n3ds_wait_for_change"}  # fmt: skip
+    assert TOGETHER_STEP_TOOLS == {"n3ds_screenshot", "n3ds_screen", "n3ds_ls", "n3ds_exists", "n3ds_hash", "n3ds_get", "n3ds_put",
+                                   "n3ds_title_list", "n3ds_press", "n3ds_circle", "n3ds_cstick", "n3ds_wait_for_change"}  # fmt: skip
     token = FenceToken(together.TOGETHER_TOOL, "u1", by_client=True)
     joint = JointCall()
     step = token.for_together_step("n3ds_press", joint)

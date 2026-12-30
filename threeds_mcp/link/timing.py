@@ -7,7 +7,10 @@ Times are ARM11 system ticks (the core's own clock), not milliseconds."""
 from __future__ import annotations
 
 import struct
+from contextvars import ContextVar
 from dataclasses import dataclass
+
+CONNECT_TIMES: ContextVar[list[float] | None] = ContextVar("link_connect_times", default=None)  # a call's connects, in ms
 
 REC_LEN = 68  # version 1
 REC_LEN_V2 = 72

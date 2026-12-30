@@ -884,8 +884,14 @@ class TreeJobs:
         with self._lock:
             self._jobs[job.job_id] = job
             self._order.append(job.job_id)
-        thread = self._thread_factory(target=job.run, name=job.job_id, daemon=True)
-        thread.start()
+        try:
+            thread = self._thread_factory(target=job.run, name=job.job_id, daemon=True)
+            thread.start()
+        except BaseException:  # no thread will ever end it: a job left registered keeps the console BUSY
+            with self._lock:
+                del self._jobs[job.job_id]
+                self._order.remove(job.job_id)
+            raise
         self._threads[job.job_id] = thread
         return thread
 

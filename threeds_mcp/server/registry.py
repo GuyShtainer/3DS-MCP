@@ -41,7 +41,7 @@ INSTRUCTIONS = (
     '(screens="both").\n'
     '2. Look with n3ds_screen, which="both", full size (scale 1): a smaller copy does not count as a look.\n'
     "3. For two or more consoles use one n3ds_together call, and put several steps in each console's list. "
-    "A joint step that looks is n3ds_screenshot.\n"
+    "A joint step that looks is n3ds_screen (n3ds_screenshot without a live view).\n"
     "4. A file step pushes the live view aside, so the look right after it may be a slower single picture."
 )
 

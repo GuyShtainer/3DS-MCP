@@ -67,6 +67,11 @@ def test_the_title_install_tool_runs_inside_the_bulk_lock() -> None:
 
     tree = ast.parse(inspect.getsource(link_tools))
     install = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "n3ds_title_install")
+    send = next(n for n in ast.walk(install) if isinstance(n, ast.AsyncFunctionDef) and n.name == "send")
+    assert any(getattr(c.func, "attr", "") == "run" for c in ast.walk(send) if isinstance(c, ast.Call))  # the link call is in send
     locked = [n for n in ast.walk(install) if isinstance(n, ast.With) and any(
         isinstance(i.context_expr, ast.Call) and getattr(i.context_expr.func, "id", "") == "bulk_lock" for i in n.items)]
-    assert locked and any(isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "run" for w in locked for c in ast.walk(w))
+    sends = [c for c in ast.walk(install) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "send"]
+    assert locked and len(sends) == 1 and any(c is sends[0] for w in locked for c in ast.walk(w))  # the waiting call: inside the lock
+    # the job's way (fast control S5) takes the same lock before the thread starts
+    assert any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "take_bulk" for c in ast.walk(install))

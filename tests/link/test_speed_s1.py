@@ -4,6 +4,8 @@ counted there) and, for the file call, over ``fakeconsole --arm``. Loopback addr
 A trip here is what the Mac waits for: a connect, HELLO, the sign-in, and then each request."""
 
 import asyncio
+import contextlib
+import socket
 import struct
 from types import SimpleNamespace
 
@@ -35,6 +37,7 @@ class Console:
     def __init__(self) -> None:
         self.asked: list[tuple[int, int]] = []  # (connection, frame type)
         self.cut = lambda conn, ftype: False
+        self.op_state = frames.OpState.DONE_OK
         self.it = ScriptedConsole(KEY, self.serve)
         self.port = self.it.port
 
@@ -43,7 +46,7 @@ class Console:
             frames.T_STATUS: lambda: conn.ok(status_payload(tail={"input_arm": 1})),
             frames.T_ARM: lambda: conn.ok(ARM_ON),
             frames.T_GRANT_LIST: lambda: conn.ok(b"\x00"),
-            frames.T_OP_QUERY: lambda: conn.ok(bytes([frames.OpState.DONE_OK])),
+            frames.T_OP_QUERY: lambda: conn.ok(bytes([self.op_state])),
         }
 
         def answer(ftype: int):
@@ -85,7 +88,7 @@ async def press(rig: Home) -> str:
     return await rig.text("n3ds_press", buttons=["RIGHT"])
 
 
-async def test_a_press_is_six_trips_and_the_first_one_seven(scripted, monkeypatch):
+async def test_a_press_is_five_trips_and_the_first_one_six(scripted, monkeypatch):
     """T4. Red on a press that connects for each question or asks for the grant list first."""
     console, rig = scripted()
     silences: list[tuple[int, float]] = []
@@ -102,10 +105,10 @@ async def test_a_press_is_six_trips_and_the_first_one_seven(scripted, monkeypatc
     console.clear()
     silences.clear()
     assert (await press(rig)).startswith("OK")
-    assert (console.trips(), console.count(frames.T_ARM)) == (6, 1), console.asked
-    assert first == (7, 1, 3), first  # one trip more: the STATUS that says input is still on
+    assert (console.trips(), console.count(frames.T_ARM)) == (5, 1), console.asked
+    assert first == (6, 1, 2), first  # one trip more: the STATUS that says input is still on (ARM asks none: S4 point 4)
     assert frames.T_GRANT_LIST not in kinds | {ftype for _, ftype in console.asked}
-    assert [s for f, s in silences if f == frames.T_STATUS] == [10.0, 2.0]  # the title on a new connection, the proof's on the same one
+    assert [s for f, s in silences if f == frames.T_STATUS] == [10.0]  # the title on a new connection; the proof takes that STATUS
 
 
 @pytest.mark.parametrize("case", ["cut before STATUS", "cut after ARM", "a link call in between", "too old"])
@@ -127,6 +130,7 @@ async def test_a_connection_handed_on_fails_safely(scripted, monkeypatch, case):
         return place
 
     if case == "cut before STATUS":
+        monkeypatch.setattr(link, "JUST_READ_S", -1.0)  # ARM reads its own STATUS, as after a pause
         console.cut = lambda c, ftype: c.index == 0 and ftype == frames.T_STATUS and console.count(frames.T_STATUS) == 2
     elif case == "cut after ARM":
         console.cut = lambda c, ftype: ftype == frames.T_ARM
@@ -143,6 +147,33 @@ async def test_a_connection_handed_on_fails_safely(scripted, monkeypatch, case):
     assert len(console.it.connections) == {"cut before STATUS": 2, "a link call in between": 3, "too old": 2}[case], console.asked
     if case == "a link call in between":
         assert kept == [None]  # closed before the other call signed in
+
+
+async def test_a_kept_connection_dead_right_before_arm_is_not_ok(scripted, monkeypatch):
+    """Review missing test 3, with the default ``JUST_READ_S``: the connection dies after STATUS, so ARM is the first frame on
+    the dead connection and the console never gets it. Red when the lost ARM is sent again, or the call ends OK."""
+    console, rig = scripted()
+    sent: list[int] = []
+    real = link.LinkClient.call_s
+
+    def call_s(self, frame_type, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if frame_type == frames.T_ARM:
+            if not sent:
+                for conn in console.it.connections:
+                    with contextlib.suppress(OSError):  # one already closed
+                        conn.sock.shutdown(socket.SHUT_RDWR)
+            sent.append(frame_type)
+        return real(self, frame_type, *args, **kwargs)
+
+    assert (await press(rig)).startswith("OK")  # a connection is kept
+    console.clear()
+    console.op_state = frames.OpState.NOT_SEEN  # what a console says of an op it never received
+    monkeypatch.setattr(link.LinkClient, "call_s", call_s)
+    shown = len(rig.shown)
+    text = await press(rig)
+    assert sent == [frames.T_ARM] and console.count(frames.T_ARM) == 0, (sent, console.asked)
+    assert not text.startswith("OK") and "internal" not in text and len(rig.shown) == shown, text
+
 
 
 async def test_a_file_call_after_a_press_still_asks_for_the_grants(fake, isolated_env, tmp_path, monkeypatch):
