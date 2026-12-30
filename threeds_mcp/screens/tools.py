@@ -26,6 +26,7 @@ import anyio
 from threeds_mcp.config import state_dir
 from threeds_mcp.screens.camera import ROOM_WARNING, CameraError, Runner, grab_frame, run_ffmpeg
 from threeds_mcp.screens.image import ImageError, Pixels, Region, downscale, encode_png, mean_abs_diff
+from threeds_mcp.screens.jpegladder import JpegMemory
 from threeds_mcp.screens.macro import Capture, MacroResult
 from threeds_mcp.screens.service import GFRAME, Screens, captures_for
 from threeds_mcp.screens.stereo import build_stereo_tools
@@ -170,6 +171,7 @@ def build_screen_specs(
 ) -> list[ToolSpec]:
     """Return the screen tools' specs, bound to ``screens`` and ``console``."""
     store = lambda: TemplateStore(templates_dir() if templates_dir else state_dir() / "templates")  # noqa: E731
+    jpeg_memory = JpegMemory(JPEG_QUALITY)  # one console's specs, so one memory per server and console
 
     def _stream_slack() -> float:
         """A decode started just before the timeout ends a little after it: while a stream runs the budget holds that."""
@@ -218,6 +220,11 @@ def build_screen_specs(
         jpeg_done: list[int] = []  # the quality that succeeded (empty: the shot was raw)
         start = jpeg_start.get()  # not None: JPEG is this call's own choice, so a console without it gets the raw shot
 
+        first = 0
+        if jpeg:
+            boot = routes.last_boot_count if routes is not None else None
+            first = jpeg_memory.start(wanted, boot, JPEG_QUALITY if start is None else start)
+
         def run() -> link_client.ShotResult:
             end = time.monotonic() + link_client.SHOT_DEADLINE_S  # one deadline for the whole retry chain
 
@@ -226,17 +233,22 @@ def build_screen_specs(
 
             with link_client.LinkClient(target.host, target.port, target.key) as link:
                 if jpeg:
-                    quality = JPEG_QUALITY if start is None else start
+                    quality = first
+                    stepped = False  # a TOO_BIG was answered in this shot
                     while True:  # TOO_BIG: one quality lower, down to 0; LOW_MEMORY, BUSY (or still too big): the raw shot
                         try:
                             got = link.shot(wanted, fmt=1, quality=quality, deadline_s=left())
                             jpeg_done.append(quality)
+                            (jpeg_memory.too_big if stepped else jpeg_memory.fitted)(wanted, quality)
                             return got
                         except link_client.ConsoleError as exc:
                             if exc.name == "TOO_BIG" and quality > 0:
                                 quality -= 1
+                                stepped = True
                                 jpeg_notes.append(f"JPEG too big at quality {quality + 1}; retried at {quality}")
                                 continue
+                            if exc.name == "TOO_BIG":
+                                jpeg_memory.too_big(wanted, 0)
                             if exc.name in ("TOO_BIG", "LOW_MEMORY"):
                                 jpeg_notes.append(f"JPEG refused ({exc.name}); raw shot instead")
                                 break
