@@ -1,1 +1,5 @@
-{"builds": []}
+{"builds": [
+  {"build": 5037, "sha256": "e943941116b1dcb783ff85796305b3216ad137618b8de40a976a640bc3fdf4ff", "set": "launch-auto-pack", "frozen_key": "c55fa1e04e1d2da3a4c4c144deb283a79caea563d33b7289d16894d9fa42e484", "second_console": false},
+  {"build": 5038, "sha256": "b2c88c54bfa6f8fa47372b15d994f34b64862abda8d7e95d4c0f7d2bdf3e77ec", "set": "launch-auto-pack", "frozen_key": "c55fa1e04e1d2da3a4c4c144deb283a79caea563d33b7289d16894d9fa42e484", "second_console": false},
+  {"build": 5041, "sha256": "ca9b977692139072d72cf10a64a9ec0e80be52533a92d857afe4f890e18da101", "set": "launch-auto-pack", "frozen_key": "c55fa1e04e1d2da3a4c4c144deb283a79caea563d33b7289d16894d9fa42e484", "second_console": false}
+]}
