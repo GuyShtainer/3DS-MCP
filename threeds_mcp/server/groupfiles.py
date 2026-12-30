@@ -27,6 +27,7 @@ from typing import Any
 from threeds_mcp import consoles
 from threeds_mcp.config import console_state_dir, state_dir, validate_console_id
 from threeds_mcp.server.latchfiles import write_pending
+from threeds_mcp.server.poweroff import POWER_FILE
 from threeds_mcp.server.releaserecord import RELEASE_FILE
 
 LOG = logging.getLogger("threeds_mcp.server")
@@ -185,6 +186,8 @@ def pin_of(console_id: str, directory: Path, root: Path | None = None) -> tuple[
         return "released", f"{console_id} is away on a release; it comes back by itself, or the next call judges it"
     if off_in_force(directory):
         return "released", f"{console_id} has its Wi-Fi off until its return time"
+    if (directory / POWER_FILE).exists():
+        return "released", f"{console_id} was sent a power off; a person switches it on, then the next call judges it"
     return None
 
 

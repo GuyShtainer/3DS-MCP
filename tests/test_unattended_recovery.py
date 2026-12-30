@@ -298,6 +298,16 @@ def test_k6_six_failed_tries_park_and_the_tries_go_on(told):
     assert len(told.started) == 7 and not told.latched() and told.park("n1") is None
 
 
+def test_a_power_off_latch_gets_no_try_and_no_restart(told):
+    """Red when the keeper's recovery treats ``power`` as a class a machine may check."""
+    told.answers = [{"outcome": "fail"}] * 3
+    told.build()
+    told.latch_job(cls="power")
+    for _ in range(3):
+        told.attempt(wait=600)
+    assert told.started == [] and told.latched()
+
+
 def test_k6b_power_would_not_help_another_class(told):
     """Red when the class of the failing check is not looked at."""
     told.answers = [{"outcome": "fail", "cls": "wireless"}] * 7

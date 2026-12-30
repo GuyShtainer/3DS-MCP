@@ -491,3 +491,12 @@ async def test_c12_a_group_mirror_says_group_and_the_member_keeps_its_own_class(
     await rig.gates["n1"].latch_from_task("n1", "boom", "x", cls="install")
     assert classes_of("latched in group", console_state_dir("o3") / PENDING_LATCH_FILE) == ["group"]
     assert classes_of("boom") == ["install"]
+
+
+def test_a_power_off_nobody_saw_is_a_persons():
+    """Red when ``power`` leaves ``needs_person``, or a lighter class wins over it."""
+    from threeds_mcp.server.latchfiles import CATCH_STOPPED, Entry, needs_person, stricter_class  # noqa: PLC0415
+
+    assert needs_person(Entry("made up", serial="s", cls="power"))
+    assert stricter_class("power", "input") == stricter_class("input", "power") == "power"
+    assert stricter_class(CATCH_STOPPED, "power") == stricter_class("power", CATCH_STOPPED) == CATCH_STOPPED

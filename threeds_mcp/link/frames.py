@@ -492,6 +492,7 @@ OP_ID_LEN = 16
 PROGRESS_LEN = 19  # u8 job kind, u64 done, u64 total, u16 seconds of the current SD or AM call
 ARM_REPLY_LEN = 10  # input then debugger: u8 state, i32 code
 REBOOT_FORCE = 0x01
+REBOOT_OFF = 2  # REBOOT flags byte: off instead of restart
 SELFTEST_FAKE_HASH = 0x10
 SELFTEST_FAKE_STALL = 0x11
 # Debug builds, the 5-byte form (u8 selector + u32 argument; PROTOCOL.md section 3, PLAN 12.1 S1-1 / S1-3)
@@ -566,6 +567,11 @@ def decode_progress(payload: bytes) -> Progress:
 def encode_reboot(op_id: bytes, force: bool = False) -> bytes:
     """REBOOT: op id, flags byte (bit 0 force)."""
     return encode_op_query(op_id) + bytes([REBOOT_FORCE if force else 0])
+
+
+def encode_power_off(op_id: bytes) -> bytes:
+    """REBOOT with flags 2: switch the console off (capability bit 21)."""
+    return encode_op_query(op_id) + bytes([REBOOT_OFF])
 
 
 CLOCK_MAX_MS = 3_155_760_000_000  # 100 years after 2000

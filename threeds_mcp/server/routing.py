@@ -332,6 +332,11 @@ class RouteTable:
         """The boot count of the newest STATUS any link call read, or None."""
         return getattr(self._status, "boot_count", None)
 
+    @property
+    def heard_age_s(self) -> float | None:
+        """Seconds since this server last heard the console's module, or None."""
+        return None if self._heard_at is None else self._now() - self._heard_at
+
     def note_status(self, status: frames.Status | None) -> None:
         """Remember the newest STATUS any link call read, for ``describe``."""
         if status is not None:

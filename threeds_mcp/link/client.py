@@ -57,6 +57,9 @@ PENDING_S = 60.0  # PLAN 9.3: `pending` is asked again for this long, then UNKNO
 RECONNECT_S = 30.0  # no reconnect within this long: UNKNOWN
 RECONNECT_FOLDER_COPY_S = 600.0  # inside a folder-copy job
 RECONNECT_REBOOT_S = 120.0
+CAP_POWER_OFF_BIT = 1 << 21
+POWER_LISTEN_S = 60.0  # how long a console switched off is listened for (POWER-OFF-PLAN 3 step 7)
+POWER_STOP_S = 10.0  # before this a ``done ok`` from the same boot may be a console still on its way down
 RUNNING_WAIT_MAX_S = 3600.0  # a `started` op whose job still runs is waited for, at most this long
 IDLE_PING_S = 20.0  # a connection quiet for this long is pinged before a state-changing command (the console idles at 60 s)
 JUST_READ_S = 1.0  # how old a STATUS of the same connection may be and still stand for the one ``arm`` would read
@@ -984,6 +987,26 @@ class RadioFacts:
     back_after_s: float
 
 
+@dataclass(frozen=True)
+class PowerSent:
+    """A power off that went out: ``reply_lost`` when no OK came back."""
+
+    op_id: bytes
+    boot_count: int
+    reply_lost: bool
+
+
+@dataclass(frozen=True)
+class PowerHeard:
+    """What was heard after a power off. ``heard`` False: silent to the end. ``status`` None with ``heard``: the console answered
+    the connection and could not be read."""
+
+    heard: bool
+    status: frames.Status | None = None
+    op_state: frames.OpState | None = None
+    op_code: int = 0
+
+
 def _ok(proof: str, message: str = "", reply: bytes = b"") -> Settled:
     return Settled(ResultKind.OK, "ok", proof, message, reply)
 
@@ -1825,6 +1848,84 @@ class Link:
         except (LinkLost, LinkProtocolError) as exc:
             return _unknown("no_return", f"the console came back and the connection broke before it could say how the off ended: {exc}")
         return Settled(ResultKind.OK, "ok", "op_query", value=RadioFacts(status, state, code, back_s))
+
+    def power_off(self, cannot: Callable[[frames.Status], object], prepare: Callable[[bytes, int], None],
+                  before_send: Callable[[], None], budget_s: float | None = None) -> object:
+        """Switch the console off: REBOOT with flags 2, sent once and never resent. STATUS (the op id), ``cannot``, ``prepare``
+        (the caller's record; its error stops everything), STATUS and ``cannot`` once more, the neutral step, ``before_send``,
+        the frame. Returns a ``Settled`` or what ``cannot`` gave when nothing was done, else ``PowerSent``."""
+        if budget_s is not None and budget_s <= 0:
+            return _refused("no_budget", "the power off was not sent: the tool's time is used up")
+        budget_end = None if budget_s is None else self.clock.now() + budget_s
+        try:
+            hello = self.client().hello
+            if hello is not None and not hello.caps & CAP_POWER_OFF_BIT:  # an older module would read flags 2 as a restart
+                return _refused("unsupported", "this module cannot switch the console off; it needs a newer module")
+            op_id = self.new_op_id(fresh=True)
+            pre = self._last_status
+            assert pre is not None
+            if (no := cannot(pre)) is not None:
+                return no
+            prepare(op_id, pre.boot_count)
+            status = self.client().status_info()
+            self._note_status(status)
+            if (no := cannot(status)) is not None:
+                return no
+            self._run_neutral_step()
+            client = self.client()
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        if budget_end is not None and self.clock.now() >= budget_end:
+            return _refused("no_budget", "the power off was not sent: the tool's time is used up")
+        before_send()
+        lost = False
+        try:
+            silence_s = LOST_S if budget_end is None else min(LOST_S, max(budget_end - self.clock.now(), 0.0))
+            client.call_s(frames.T_REBOOT, frames.encode_power_off(op_id), silence_s=silence_s, deadline=budget_end)
+        except ConsoleError as exc:
+            self.close()
+            return settle_console_error(exc)
+        except Exception:  # noqa: BLE001 - the frame may have gone out: never FAILED
+            lost = True
+        self.close()  # the console closes every connection after its OK
+        return PowerSent(op_id, pre.boot_count, lost)
+
+    def power_listen(self, sent: PowerSent, seconds: float) -> PowerHeard:
+        """One short login a second for ``seconds``. Returns at once on an answer that settles it: a newer boot count, or the op
+        not seen, cancelled or ended with an error; ``done ok`` after ``POWER_STOP_S`` (the console stops its link first)."""
+        started = self.clock.now()
+        end = started + max(seconds, 0.0)
+        saved = self._limit
+        last = PowerHeard(False)
+        try:
+            self.close()
+            self.set_limit(end)
+            while True:
+                try:
+                    client = self.client(frames.ROLE_CONTROL)
+                    status = client.status_info()
+                    self._note_status(status)
+                    if status.boot_count != sent.boot_count:
+                        return PowerHeard(True, status)
+                    state, code = client.op_query(sent.op_id)
+                    last = PowerHeard(True, status, state, code)
+                    if state in (frames.OpState.NOT_SEEN, frames.OpState.CANCELLED, frames.OpState.DONE_ERROR):
+                        return last
+                    if state is frames.OpState.DONE_OK and self.clock.now() - started >= POWER_STOP_S:
+                        return last
+                except (ConsoleError, LinkNotPaired, LinkInert, LinkBadKey):
+                    last = PowerHeard(True)
+                except (LinkError, FrameError):
+                    last = PowerHeard(False)  # silent now: an older answer no longer says it is on
+                self.close()
+                if self.clock.now() + POLL_S > end:
+                    return last
+                self.clock.sleep(POLL_S)
+        finally:
+            self.close()
+            self.set_limit(saved)
 
     def quiet(self, milliseconds: int, budget_s: float | None = None) -> Settled:
         """QUIET: the stream stops and bulk jobs pause for ``milliseconds`` (0 ends it, at most one hour)."""

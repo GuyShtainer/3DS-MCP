@@ -306,6 +306,7 @@ MC_FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.CONSOLE_UNKNOWN: ("That console id is not configured; read the ids from n3ds_status and ask again.", frozenset({R})),
     Reason.CONSOLE_DISABLED: ("That console is configured but switched off in its console.toml; enable it, restart the server, then ask again.", frozenset({R})),
     Reason.RELEASED: ("That console was released and is not back yet; wait until the time n3ds_status gives, then ask again.", frozenset({R})),
+    Reason.POWERED_OFF: ("That console was switched off; a person switches it on by hand. Go on with other work until then.", frozenset({R})),
     Reason.GROUP_OPEN: ("That console is in an open group; end the group run first.", frozenset({R})),
     Reason.GROUP_LATE: ("The group's release came after its deadline; nothing was sent. Prepare the group again.", frozenset({R})),
     Reason.MEMBER_AWAY: ("A member of the group is away; wait for it to come back, then ask again.", frozenset({R})),

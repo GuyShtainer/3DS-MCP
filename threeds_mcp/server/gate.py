@@ -50,7 +50,7 @@ from threeds_mcp.server import switches
 from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, LOCK_IDLE_RELEASE_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
-from threeds_mcp.server.latchfiles import CATCH_STOPPED, NET_FIX_CLASS, ONE_CONSOLE_ID, OTHER_CLASS, check_console_id, read_latch, stricter_class
+from threeds_mcp.server.latchfiles import CATCH_STOPPED, NET_FIX_CLASS, ONE_CONSOLE_ID, OTHER_CLASS, POWER_CLASS, check_console_id, read_latch, stricter_class
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import LockHolder, MachineLock
 from threeds_mcp.server.results import (
@@ -98,6 +98,7 @@ TOOL_CLASSES = {  # the latch class of a tool whose effect mark was out (``Gate.
     "n3ds_title_install": "install", "n3ds_title_delete": "install",
     "n3ds_put": "link_write", "n3ds_rm": "link_write", "n3ds_mkdir": "link_write", "n3ds_rename": "link_write", "n3ds_tree_put": "link_write",
     "n3ds_wireless_off": "wireless",
+    "n3ds_power_off": "power",
 }  # fmt: skip
 
 
@@ -887,6 +888,7 @@ class Gate:
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
         self.group_mirror: Callable[[str, str], None] | None = None  # L2: a latch here is mirrored into the open group's other members
         self.release: Any = None  # L5 (``releaserecord.ReleaseWatch``): a console away on a release; None: none is looked for
+        self.power: Any = None  # ``poweroff.PowerWatch``: a console switched off on purpose; None: none is looked for
         self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.switches: SwitchBoard | None = None  # the unattended policy's switches, set by the wiring; None refuses every listed tool
@@ -1584,6 +1586,17 @@ class Gate:
                                 await self._ensure_latched(session, gone.latch or gone.text)
                                 self.release.end_record()  # the record ends only after the latch is down
                             return self._finish(gone, session)
+                    if self.power is not None:  # POWER-OFF-PLAN 6: a console switched off on purpose is REFUSED powered_off (or UNKNOWN, latched)
+                        gone = await self.power.gate_check()
+                        if gone is not None:
+                            if gone.cls is ResultClass.UNKNOWN:
+                                await self._ensure_latched(session, gone.latch or gone.text, cls=POWER_CLASS)
+                                self.power.latched()  # the record says ``sent`` only once the latch is down
+                            return self._finish(gone, session)
+                    if spec.before_ask is not None:  # everything that can refuse, before a person is asked
+                        gone = await spec.before_ask(session)
+                        if gone is not None:
+                            return self._finish(gone, session)
                     await self._ask_switches(session.call_switches)
                     if session.unattended:
                         await self._check_first_setup(session)
@@ -1734,7 +1747,7 @@ class Gate:
         board = self._board(session.spec.name)
         if board is not None:
             state = session.call_switches
-            asked = state is not None and state.active and bool({"kit", "clock"} & set(state.keys))  # that yes is the person
+            asked = state is not None and state.active and bool({"kit", "clock", "power_off"} & set(state.keys))  # that yes is the person
             self._obey(board.check(self._console_id, session.spec.name, args, **({"asked": True} if asked else {})))
 
     # ---- the guard app's switches (TOGGLES-PLAN 3 to 5) -------------------------------------

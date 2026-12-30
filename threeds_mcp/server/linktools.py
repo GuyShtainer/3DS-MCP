@@ -23,9 +23,9 @@ from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.link.detect import CAP_APP_FRONT, CAP_CLOCK_SET, CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
+from threeds_mcp.link.detect import CAP_APP_FRONT, CAP_CLOCK_SET, CAP_HELLO, CAP_PAIRING_OPS, CAP_POWER_OFF, CAP_RADIO_OFF, CAP_REBOOT
 from threeds_mcp.server.deadlines import ToolBudget
-from threeds_mcp.server import moduleupdate, radiorecord, radioreport
+from threeds_mcp.server import groupfiles, moduleupdate, poweroff, radiorecord, radioreport
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkarm import ARM_STEP_S
 from threeds_mcp.server.linkrun import default_link_factory
@@ -42,6 +42,8 @@ SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
 TIMER_BUDGET = ToolBudget.of(2 * link.LOST_S + link.RECONNECT_S + 15.0 + SETTLE_MARGIN_S)
 # the command, up to 120 s for the link to return, STATUS reads, and the settle margin (a slow first connect must not cut the window)
 REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0 + SETTLE_MARGIN_S)
+# 20 s of checks, the first question, the listening, the second question, and a margin (POWER-OFF-PLAN 4)
+POWER_BUDGET = ToolBudget.of(345.0)
 # the restart as for REBOOT, then the wait for HOME to open the title
 APP_FRONT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + link.FRONT_WAIT_S + 45.0 + SETTLE_MARGIN_S)
 NET_RELEASE_BUDGET_CAP_S = 1800.0  # the guard lease must cover the budget; the link stops settling at the budget (UNKNOWN no_reconnect_in_budget), because the gate cannot cut a worker thread
@@ -59,6 +61,10 @@ PREFLIGHT_MIN_SD_FREE = 256 * 1024 * 1024
 STATE_INERT = 1 << 1  # STATUS state flags (PROTOCOL.md, HELLO_R): bit 1 inert, bit 2 paused after a failed start
 STATE_PAUSED = 1 << 2
 LinkFactory = Callable[[link.LinkTarget], link.Link]
+
+
+class _NoRecord(Exception):
+    """The power off record could not be written: nothing is sent."""
 
 
 _default_factory = default_link_factory  # the neutral step is wired in (PLAN 4.3: before NET_RELEASE and REBOOT)
@@ -183,6 +189,7 @@ def build_link_tools(
     jobs: TreeJobs | None = None,
     rules: Callable[[], Any] = lambda: None,
     console_id: str = ONE_CONSOLE_ID,
+    power: poweroff.PowerWatch | None = None,
 ) -> list[ToolSpec]:
     """The link-only tool specs. ``link_target`` returns a ``LinkTarget`` or None (default: the config folder's);
     ``link_factory`` builds the ``Link`` (a test passes one with a fast clock). ``end_catch`` is the checked catch end
@@ -190,6 +197,7 @@ def build_link_tools(
     ``end_catch_budget_s`` the time it needs; without ``end_catch`` a live catch always refuses. ``jobs`` holds the job of a
     module update; without it none starts. ``rules`` returns the installed signed rules (or None) of the console ``console_id``."""
     factory = link_factory or _default_factory
+    watch = power or poweroff.build_power_watch(console_id, radio_directory or state_dir, routes, target=link_target, factory=factory)
 
     def settle_restart_note(status: frames.Status) -> None:
         with contextlib.suppress(OSError):  # a note is never worth a failed call
@@ -254,6 +262,147 @@ def build_link_tools(
         if caught_note:  # every class of result says the catch was ended first
             result = ToolResult(result.cls, result.reason, caught_note + result.text, result.data, result.latch)
         return result
+
+    async def power_local() -> ToolResult | None:
+        """What refuses a power off without asking the console: run before the question and again after it (POWER-OFF-PLAN 4)."""
+        held = catch_guard(catch_client())  # no force road: the tool never ends a catch
+        if held is not None:
+            return caught_refusal(held, "end it with n3ds_catch_end first")
+        if groupfiles.groups_of(console_id):
+            return refused(Reason.GROUP_OPEN, "end the group with n3ds_run_end first")
+        if jobs is not None and jobs.running() is not None:
+            return refused(Reason.BUSY, "a file or install job of this server is running")
+        decision = await routes.resolve("auto", bit=CAP_POWER_OFF, link_only=True, tool="n3ds_power_off")
+        if decision.refusal is not None:
+            if decision.refusal.reason is Reason.LINK_UNSUPPORTED:
+                return refused(Reason.LINK_UNSUPPORTED, "this module cannot switch the console off; it needs a newer module")
+            return decision.refusal
+        if (link_target or link.default_link_target)() is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+        return None
+
+    async def power_before_ask(session: GateSession) -> ToolResult | None:
+        if (no := await power_local()) is not None:
+            return no
+        state = session.call_switches
+        if (state is None or not state.active) and await session.is_unattended():
+            return refused(Reason.NEEDS_HUMAN, "nobody can be asked: there is no switches file")
+        target = (link_target or link.default_link_target)()
+
+        def look() -> link.Settled:
+            with factory(target) as lk:
+                lk.set_limit(lk.clock.now() + poweroff.PROBE_BUDGET_S)
+                settled = lk.read_only(frames.ROLE_CONTROL, lambda client: client.status_info())
+                routes.note_status(lk.last_status)
+                return settled
+
+        settled = await anyio.to_thread.run_sync(look)
+        if settled.kind is not link.ResultKind.OK:
+            return settled_result(settled, "power off", route="link")
+        return poweroff.cannot(settled.value)
+
+    async def n3ds_power_off(session: GateSession) -> ToolResult:
+        """Switch the console fully off (Rosalina-MCP link only). Only a person at the console can switch it on again, so the user is asked first,
+        each time, and asked again afterwards whether it is really off. Refused while an app is open, during a file or install job, a stream, a
+        running catch, an open group or a module update on trial; it never closes an app. OK only when a person saw it off. No answer is
+        UNKNOWN and latches: from the Mac, off, asleep and out of Wi-Fi look the same. To restart a console use n3ds_reboot.
+        """
+        if (no := await power_local()) is not None:
+            return no
+        state = session.call_switches
+        if state is not None and state.active:
+            if "power_off" not in state.covered or not state.taken:  # only a yes of this call: a switch that is On never counts
+                return refused(Reason.NEEDS_HUMAN, "no yes was given for this power off")
+        elif await session.is_unattended():
+            return refused(Reason.NEEDS_HUMAN, "nobody can be asked: there is no switches file")
+        else:
+            answer = await session.console.guard.confirm(
+                f"Switch console {console_id} fully off? Only you can switch it on again. After your yes it can go off at any time "
+                "in the next hour.", "n3ds_power_off", timeout_s=poweroff.ASK_OFF_S)  # fmt: skip
+            if answer.yes is not True:
+                no_one = answer.reason in ("", "no") or answer.reason.startswith("key ")
+                return refused(Reason.NEEDS_HUMAN, "the person said no" if no_one else f"no yes from a person ({answer.reason})")
+        target = (link_target or link.default_link_target)()
+        sent_at: list[float] = []  # set once the frame may go out
+        written: list[str] = []  # the op id of the record this call wrote
+
+        def prepare(op_id: bytes, boot_count: int) -> None:
+            try:
+                watch.write(op_id.hex(), boot_count, poweroff.SENDING, time.time())
+            except OSError as exc:
+                raise _NoRecord(type(exc).__name__) from exc
+            written.append(op_id.hex())
+
+        def before_send() -> None:
+            now = time.time()
+            session.mark_effect_pending(poweroff.sent_line(console_id, now), Reason.LINK_UNSETTLED)
+            sent_at.append(now)
+
+        budget_s = max(session.time_left_s() - SETTLE_MARGIN_S - poweroff.ASK_OFF_S, 0.0)
+        t0 = time.monotonic()
+
+        def run() -> tuple[object, link.PowerHeard | None]:
+            with factory(target) as lk:
+                out = lk.power_off(poweroff.cannot, prepare, before_send, max(budget_s - (time.monotonic() - t0), 0.0))
+                heard = None
+                if isinstance(out, link.PowerSent):
+                    heard = lk.power_listen(out, min(link.POWER_LISTEN_S, max(budget_s - (time.monotonic() - t0), 0.0)))
+                routes.note_status(lk.last_status)
+                return out, heard
+
+        try:
+            out, heard = await anyio.to_thread.run_sync(run)
+            if heard is None:  # nothing was done: not sent, or the module said no
+                session.clear_effect_pending()
+                if written:
+                    watch.end()
+                if isinstance(out, ToolResult):
+                    return out
+                assert isinstance(out, link.Settled)
+                return _power_result(settled_result(out, "power off", route="link"), out.code)
+            assert isinstance(out, link.PowerSent)
+            routes.mark_lost("the console was told to switch off")
+            line = poweroff.sent_line(console_id, sent_at[0])
+            if heard.heard:  # it answers: nobody is asked
+                session.clear_effect_pending()
+                watch.end()
+                if heard.status is not None and heard.status.boot_count != out.boot_count:
+                    return unknown(Reason.LINK_UNSETTLED, f"{line}; it answers with a newer boot count: it restarted, or its link did", code="came_back")
+                if heard.op_state in (frames.OpState.NOT_SEEN, frames.OpState.CANCELLED, frames.OpState.DONE_ERROR):
+                    code = "not_received" if heard.op_state is frames.OpState.NOT_SEEN else "cancelled"
+                    if heard.op_state is frames.OpState.DONE_ERROR:
+                        code = frames.error_name(heard.op_code).lower()
+                    return _power_result(failed(Reason.LINK_ERROR, f"Not switched off: the console did not do it ({code}). The console is still on.",
+                                                code=code), code)  # fmt: skip
+                return unknown(Reason.LINK_UNSETTLED, f"{line}; {console_id} still answers", code="still_on")
+            said = await poweroff.ask_off(session, console_id, out.op_id.hex())  # the effect stays pending until the answer is in
+            session.clear_effect_pending()
+            if said == "yes":
+                watch.mark(poweroff.SEEN)
+                return ok(f"{console_id} is off: a person saw it. A person must switch it on again.", code="person_saw_off")
+            watch.mark(poweroff.SENT)
+            if said == "no":
+                return unknown(Reason.LINK_UNSETTLED, f"{line}; the person says it is still on, or cannot tell", code="person_says_on")
+            return unknown(Reason.LINK_UNSETTLED, f"{line}; nobody answered the second question", code="off_unproven")
+        except _NoRecord as exc:
+            return refused(Reason.STATE_DIR_UNUSABLE, f"the power off record could not be written ({exc}); nothing was sent")
+        except BaseException:  # a cancel or a fault: a record of a sent frame says ``sent``, one of an unsent frame goes
+            if written and sent_at:
+                watch.mark(poweroff.SENT)
+            elif written:
+                watch.end()
+            raise
+
+    def _power_result(result: ToolResult, code: str) -> ToolResult:
+        """The module's refusals in their own words (POWER-OFF-PLAN 3)."""
+        words = {
+            "running_title": f"an app is open on {console_id} and may hold unsaved data. Save and close it, then call again.",
+            "busy": f"a file or install job is running on {console_id}.",
+            "io": f"{console_id} could not tell whether an app is open.",
+        }.get(code)
+        if words is None or result.cls is not ResultClass.FAILED:
+            return result
+        return ToolResult(result.cls, result.reason, f"Not switched off: {words} The console is still on.", result.data, result.latch)
 
     async def n3ds_app_front(session: GateSession, title_id: str) -> ToolResult:
         """Open an installed SD application so it comes to the front: the console leaves HOME's own note and restarts once
@@ -654,6 +803,7 @@ def build_link_tools(
 
     return [
         ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", reboot_budget),
+        ToolSpec("n3ds_power_off", n3ds_power_off, Kind.CONSOLE, n3ds_power_off.__doc__ or "", POWER_BUDGET, before_ask=power_before_ask),
         ToolSpec("n3ds_app_front", n3ds_app_front, Kind.CONSOLE, n3ds_app_front.__doc__ or "", APP_FRONT_BUDGET),
         ToolSpec("n3ds_module_update", n3ds_module_update, Kind.CONSOLE, n3ds_module_update.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_preflight", n3ds_preflight, Kind.CONSOLE, n3ds_preflight.__doc__ or "", PREFLIGHT_BUDGET),

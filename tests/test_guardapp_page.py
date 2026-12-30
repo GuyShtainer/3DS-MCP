@@ -153,6 +153,17 @@ def test_answers_to_a_question():
     assert page.click(a_state(), "ask:q1:yes") == page.Click(False, page.NOT_COUNTED)
 
 
+def test_the_second_power_card_names_no_switch_and_only_thanks():
+    """Red when "is it off?" reads as a question for leave."""
+    proof = {**ask(keys=("power_off",)), "proof": True, "once": True, "text": "SECOND QUESTION: is it off?"}
+    state = a_state(asks=[proof])
+    card = page.rows(state)[0]["text"]
+    assert pos.SWITCHES["power_off"].label not in card and "SECOND QUESTION" in card
+    for button in ("ask:q1:yes", "ask:q1:no"):
+        assert page.click(state, button).text == "Thank you. The chat is told."
+    assert pos.SWITCHES["power_off"].label in page.rows(a_state(asks=[ask(keys=("power_off",))]))[0]["text"]
+
+
 def test_what_is_used_up_goes():
     old = replace(pos.Positions(), yes={"gone": NOW, "on": NOW + 5}, no={"a": NOW - pos.NO_S, "b": NOW},
                   grants=({"until": NOW - 1}, {"until": NOW + 1}), ended=tuple(str(i) for i in range(150)))

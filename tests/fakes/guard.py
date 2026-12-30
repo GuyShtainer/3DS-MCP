@@ -115,7 +115,7 @@ class FakeGuard:
         self.aborts += 1
         return self.reachable
 
-    async def confirm(self, question: str, tool: str) -> ConfirmResult:
+    async def confirm(self, question: str, tool: str, timeout_s: float | None = None) -> ConfirmResult:
         self.log.append("confirm")
         self.confirms.append((question, tool))
         return ConfirmResult(self.confirm_answer, "" if self.confirm_answer else "no")
