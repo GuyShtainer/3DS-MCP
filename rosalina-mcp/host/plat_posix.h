@@ -191,6 +191,7 @@ typedef struct {
     int reboot_fail;             /* plat_reboot returns PLAT_E_IO */
     unsigned long reboot_calls;
     int reboot_pending;          /* set by plat_reboot; the fake console acts on it */
+    int reboot_off;              /* plat_reboot's last `off`: switch off, not restart */
     void (*reboot_hook)(void);   /* a test's look at the world at the moment of the reset call */
     unsigned long order_disarm;  /* order_clock when plat_disarm / plat_stop_link / plat_reboot last ran */
     unsigned long order_stop;

@@ -36,7 +36,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->delete_setting = 0xFFu;
     c->launch_setting = 0xFFu;
     c->auto_worker = 1;
-    c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT | CMD_CAP_CLOCK; /* PROTOCOL 7: bits 2, 11 and 19, code that is always here */
+    c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT | CMD_CAP_CLOCK | CMD_CAP_POWER_OFF; /* PROTOCOL 7: bits 2, 11, 19 and 21, code that is always here */
     c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
 #ifdef MCP_LAUNCH
     c->running_title = ~(uint64_t)0; /* not read until the worker's first cmd_title_poll */

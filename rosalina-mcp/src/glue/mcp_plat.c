@@ -768,9 +768,12 @@ int plat_stop_link(void)
 
 /* PLAN 4.8: the call the Rosalina menu's own item makes. It is asynchronous: when the console is still running 20 s later the
  * call failed, and the link is started again exactly as for SLA_START_LINK. */
-int plat_reboot(void)
+int plat_reboot(int off)
 {
-    APT_HardwareResetAsync();
+    if (off)
+        (void)srvPublishToSubscriber(0x203, 0); /* what Luma's "Power off" item does; a failure shows as still running */
+    else
+        APT_HardwareResetAsync();
     return McpPlat_AwaitReset(true);
 }
 

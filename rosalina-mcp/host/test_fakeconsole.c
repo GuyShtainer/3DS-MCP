@@ -293,6 +293,49 @@ static void test_reboot_fails(const char *bin)
     (void)PCLOSE(p);
 }
 
+/* REBOOT flags 2 (power off): HELLO has capability bit 21, the request answers OK, then nothing answers and the fake ends. */
+static void test_power_off(const char *bin)
+{
+    unsigned port = 0;
+    FILE *p = start(bin, "--max-conns 2", &port);
+    PxSock s;
+    MacSide m;
+    RFrame f;
+    int paired = 0;
+    uint8_t pl[17];
+    uint8_t d[16];
+    static uint8_t buf[PROTO_MAX_FRAME];
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        exit(77);
+    }
+    s = px_connect(port);
+    mac_init(&m);
+    expect(s != PX_NOSOCK && handshake(s, &m, &paired) == 0, "power off: connection");
+    expect((g_hello_caps & (1u << 21)) != 0u, "power off: HELLO_R sets capability bit 21");
+    memset(pl, 0x5A, 16u);
+    wr_u32(pl, 7u);
+    wr_u32(pl + 4, 0u);
+    pl[16] = 2;
+    expect(send_frame(s, &m, CMD_T_REBOOT, 0, pl, sizeof pl) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 &&
+               f.h.type == PT_OK, "power off: REBOOT flags 2 answers OK");
+    if (px_wait_readable(s, 10000u) == 1) {
+        (void)px_sock_recv(s, d, sizeof d); /* the old link closes */
+    }
+    px_close(s);
+    plat_sleep_ms(1000u); /* the link closes right after OK, before the call: let the fake act, or a restart would pass too */
+    s = px_connect(port);
+    mac_init(&m);
+    expect(s == PX_NOSOCK || handshake(s, &m, &paired) != 0, "power off: nothing answers afterwards");
+    if (s != PX_NOSOCK) {
+        px_close(s);
+    }
+    if (g_failed != 0) {
+        dump_child(p);
+    }
+    expect(PCLOSE(p) == 0, "power off: the fake ended with exit code 0");
+}
+
 /* M5-1: the arming switches. STATUS bytes 110 and 111 from --arm-hand, --arm-byte-*, and the cut of --status-len. */
 static void arm_status(const char *bin, const char *opts, size_t *len, int *b110, int *b111)
 {
@@ -1167,6 +1210,7 @@ int main(int argc, char **argv)
     run_variant(bin, "--fmt 0 --stride 1024", 2, 0, 0, 320u * 1024u, 0, "RGBA8 with a padded stride");
 
     test_reboot_fails(bin);
+    test_power_off(bin);
     test_arm_switches(bin);
     test_many_connections(bin);
     test_fs_drop(bin);

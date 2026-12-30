@@ -1264,10 +1264,11 @@ int plat_stop_link(void)
     return px.stop_fail ? PLAT_E_IO : PLAT_OK;
 }
 
-int plat_reboot(void)
+int plat_reboot(int off)
 {
     plat_mem_nolock("plat_reboot");
     px.reboot_calls++;
+    px.reboot_off = off;
     px.order_reboot = ++px.order_clock;
     if (px.reboot_hook != NULL) {
         px.reboot_hook();

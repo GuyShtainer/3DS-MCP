@@ -68,6 +68,7 @@
  *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
  *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
+ *     (REBOOT flags 2, power off, has no option: the fake closes every connection and ends with exit code 0.)
  *     --fs-fail-write-at <n> the SD write to a *.mcp-part file that crosses part-file byte n (counted over part-file writes only) fails with IO
  *     --fs-drop-at <n>       once, close the uploading connection after at least n DATA bytes went into cmd_fs_data (checked between
  *                            pumps, so a chunk may carry it a little past n); the part file and the resume slot stay
@@ -1558,6 +1559,9 @@ static int serve_all(PxSock *lp, const Opts *o, unsigned port)
                 if (g_used[i]) {
                     close_conn((int)i);
                 }
+            }
+            if (px.reboot_off) {
+                return 0; /* switched off: nothing answers again */
             }
             g_boot++;
             plat_mem_power_back();

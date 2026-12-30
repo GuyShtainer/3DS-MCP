@@ -469,7 +469,7 @@ static unsigned reboot_refusal(const CmdCtx *c, unsigned flags, uint32_t *detail
     return 0u;
 }
 
-/* payload: op_id(16), u8 flags (bit 0 force). */
+/* payload: op_id(16), u8 flags (0 restart, REBOOT_FORCE restart, REBOOT_OFF switch off). */
 int cmd_reboot(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
     if (s == NULL || h == NULL || s->cmd == NULL || payload == NULL) {
@@ -478,7 +478,7 @@ int cmd_reboot(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (s->role != MCP_ROLE_CONTROL) {
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
-    if (h->len != 17u || (payload[16] & ~REBOOT_FORCE) != 0u) {
+    if (h->len != 17u || payload[16] > REBOOT_OFF) {
         (void)session_err(s, MCP_E_BAD_FRAME, h->type);
         return 1;
     }
@@ -773,7 +773,7 @@ int cmd_exec_sys(CmdCtx *c, CmdPend *p)
     }
 }
 
-/* REBOOT after OK: disarm what the link armed, the stop path, `done`, the reset call (which returns only on failure).
+/* REBOOT after OK: disarm what the link armed, the stop path, `done`, the reset or power-off call (returns only on failure).
  * Without force the running title is read once more first, as in cmd_post_app: an application opened since the worker's
  * check, or a read that fails, ends it with RUNNING_TITLE and nothing is stopped (OPEN-APP L3). */
 int cmd_post_sys(CmdCtx *c, CmdPend *p)
@@ -793,5 +793,5 @@ int cmd_post_sys(CmdCtx *c, CmdPend *p)
         return rc;
     }
     cmd_journal_done(c, p, 0u);
-    return plat_reboot();
+    return plat_reboot((p->arg8 & REBOOT_OFF) != 0u);
 }

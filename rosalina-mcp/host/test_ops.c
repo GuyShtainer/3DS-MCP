@@ -905,7 +905,7 @@ __attribute__((noinline)) static void test_reboot_late_app(void)
         world(1);
         expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
         mkid(id, 9);
-        fl = 0;
+        fl = unread ? 0 : REBOOT_OFF; /* an opened application stops a power off too */
         expect(send_only(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u)) == 0, "late app: accepted");
         work();
         px.running_title = unread ? 0u : 0x0004000000123400ull;
@@ -1066,6 +1066,10 @@ static void test_reboot(void)
     expect(rd_u32(g_f[0].p + 2) == 0u, "S8: the RUNNING_TITLE detail is 0, no title id leaves the console");
     expect(journal_current_line(&g_j) == 2u, "S2: the worker checks the title after begin: begin and done(error)");
     expect(query_on(0, id) == JOP_DONE_ERR, "the refusal is a done line with the error");
+    fl = REBOOT_OFF;
+    mkid(id, 5);
+    n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_RUNNING_TITLE && !closed && px.reboot_calls == 0u, "an application runs, power off: RUNNING_TITLE");
     /* a bulk job: BUSY at accept (memory only), even with force */
     g_c.link.bulk_running = 1;
     fl = REBOOT_FORCE;
@@ -1080,9 +1084,14 @@ static void test_reboot(void)
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_IO && px.reboot_calls == 0u, "the running title cannot be read: refused, never guessed");
     px.running_title_fail = 0;
     mkid(id, 8);
-    fl = 2;
+    fl = 3; /* power off never carries force */
     n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
-    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME && closed, "an unknown flag bit: BAD_FRAME");
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME && closed, "flags 3: BAD_FRAME");
+    world(1);
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
+    fl = 4;
+    n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME && closed, "flags 4: BAD_FRAME");
     /* a bulk connection cannot reboot */
     world(1);
     expect(open_role(1, MCP_ROLE_BULK) == 0, "bulk");
@@ -1100,7 +1109,7 @@ static void test_reboot(void)
     n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
     expect(n == 1 && g_f[0].h.type == PT_OK && closed, "force: OK, then the connection closes");
     work();
-    expect(px.disarm_calls == 1u && px.stop_calls == 1u && px.reboot_calls == 1u, "disarm, stop path, reset: once each");
+    expect(px.disarm_calls == 1u && px.stop_calls == 1u && px.reboot_calls == 1u && px.reboot_off == 0, "disarm, stop path, reset: once each");
     expect(px.order_disarm < px.order_stop && px.order_stop < px.order_reboot, "in that order");
     g_done_before_reset = (g_line_at_reset == 2u);
     expect(g_done_before_reset, "the journal's done line is on the card before the reset call");
@@ -1111,7 +1120,19 @@ static void test_reboot(void)
     fl = 0;
     n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
     work();
-    expect(n == 1 && g_f[0].h.type == PT_OK && px.reboot_calls == 1u, "at HOME: OK without force");
+    expect(n == 1 && g_f[0].h.type == PT_OK && px.reboot_calls == 1u && px.reboot_off == 0, "at HOME: OK without force, a restart");
+    /* power off at HOME: the same road, the other call */
+    world(1);
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
+    px.reboot_hook = reset_hook;
+    g_line_at_reset = 0u;
+    mkid(id, 11);
+    fl = REBOOT_OFF;
+    n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
+    expect(n == 1 && g_f[0].h.type == PT_OK && closed, "power off: OK, then the connection closes");
+    work();
+    expect(px.disarm_calls == 1u && px.stop_calls == 1u && px.reboot_calls == 1u && px.reboot_off == 1, "disarm, stop path, power off: once each");
+    expect(px.order_disarm < px.order_stop && px.order_stop < px.order_reboot && g_line_at_reset == 2u, "power off: in that order, done on the card first");
     /* a bulk job that began between accept and the worker: BUSY, state unchanged */
     world(1);
     expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");

@@ -56,6 +56,7 @@ extern const char mcp_tag_selftest[]; /* T5a's tag (PLAN 3.5), read by cmd_selft
 #endif
 
 #define REBOOT_FORCE 1u
+#define REBOOT_OFF 2u /* switch off instead of restarting; never carries force */
 #define SELF_REMOVE_CXI "/luma/sysmodules/rosalina.cxi"
 #define SELF_REMOVE_OFF "/luma/sysmodules/rosalina.cxi.off"
 /* SELFTEST (host and debug builds): payload op_id(16), u8 selector, u32 argument. Selectors 0x10 = a fake long job of
@@ -359,6 +360,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */
 #define CMD_CAP_CLOCK (1u << 19)  /* capability bit 19: CLOCK_SET exists; cmd_init sets it */
 #define CMD_CAP_REBOOT (1u << 11)  /* capability bit 11: REBOOT and SELF_REMOVE; cmd_init sets it */
+#define CMD_CAP_POWER_OFF (1u << 21) /* capability bit 21: REBOOT takes REBOOT_OFF; cmd_init sets it (bits 17 and 20 stay reserved) */
 #define CMD_CAP_GRANTS (1u << 12)  /* capability bit 12: GRANT_ADD, GRANT_REVOKE, GRANT_LIST; cmd_fs_init sets it */
 #ifdef MCP_AUTO_UPDATE
 #define CMD_CAP_TRIAL (1u << 16) /* capability bit 16: UPDATE_APPLY and UPDATE_COMMIT exist and the trial bytes are real; cmd_fs_set_trial sets it (AU2a) */

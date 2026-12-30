@@ -204,9 +204,10 @@ int plat_running_title(uint64_t *tid);
  * after the core has sent OK and disarmed. PLAT_OK, or a negative code (the core then cancels the reboot). When it
  * fails half-way the glue brings back whatever it stopped, exactly as for SLA_START_LINK: the link is never left stopped. */
 int plat_stop_link(void);
-/* APT_HardwareResetAsync (PLAN 4.8). Called last, after the journal's `done` line. Returns only when it failed; when it
- * returns, the glue starts the link again exactly as for SLA_START_LINK (the stop path already closed it). */
-int plat_reboot(void);
+/* APT_HardwareResetAsync (PLAN 4.8), or with off != 0 the menu's "Power off" (notification 0x203). Called last, after the
+ * journal's `done` line. Returns only when it failed; when it returns, the glue starts the link again exactly as for
+ * SLA_START_LINK (the stop path already closed it). */
+int plat_reboot(int off);
 
 /* ---- M7-1: titles (AM) -------------------------------------------------------------------------------------------
  * The title part of the seam (the main loop's word, brief M7-1). Only the worker (mcp_work) calls any of it, never mcp_net.
