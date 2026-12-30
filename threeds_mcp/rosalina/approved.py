@@ -2,7 +2,7 @@
 
 A chat (``chatupdate.py``), the Terminal's ``update --apply`` and the guard app's update card each take a build only when this
 list names its full SHA-256. A build is added by a person's commit, never by a tool. One row is
-``{"build": 7, "sha256": "<64 hex>", "set": "launch-auto", "frozen_key": "<64 hex>", "second_console": false}``;
+``{"build": 7, "sha256": "<64 hex>", "set": "launch-auto-pack", "frozen_key": "<64 hex>", "second_console": false}``;
 ``second_console`` true lets a chat put it on a second console after the first one has proven it (``chatupdate.py``).
 A file that is not exactly that refuses every build.
 """

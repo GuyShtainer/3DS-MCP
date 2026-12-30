@@ -333,7 +333,10 @@ def _switch_rows(state: State, key: str) -> list[Row]:
     if key == "press":
         note = "When On, a chat can also press Save in a game."
     if key == "update":
-        note = "A chat cannot do this yet: the tool still refuses." if state.full else "Only with full control."
+        if not state.full:
+            note = "Only with full control."
+        elif state.policy is not None and state.policy.module_update != "auto":
+            note = "The signed rules do not let a chat do this."
     elif state.full and state.policy is not None and level != pos.OFF:
         top = _top(state, key)
         if key in _PROOF_NOTES and top != pos.ON:

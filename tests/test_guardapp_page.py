@@ -9,8 +9,9 @@ from dataclasses import replace
 from datetime import date, datetime
 from types import SimpleNamespace
 
-from tests.test_guardapp_host import apps, claimed, playing, wait_until  # noqa: F401  (apps is a fixture)
+import pytest
 
+from tests.test_guardapp_host import apps, claimed, playing, wait_until  # noqa: F401  (apps is a fixture)
 from threeds_mcp.config import state_dir
 from threeds_mcp.guardapp import host, page
 from threeds_mcp.guardapp.pagefiles import PageFiles
@@ -306,10 +307,17 @@ def test_the_state_line_carries_the_page(apps):
 def test_the_first_click_under_full_control_takes_the_save_folders_from_the_rules(isolated_env):
     title = SimpleNamespace(save_folder="/3ds/myapp/saves")
     flows = SimpleNamespace(full_on=lambda: True, offer_on=False, renew_due=False, days=None, parts=SimpleNamespace(today=date.today),
-                            policy=SimpleNamespace(titles={"t": title}, consoles={}, switches={}))  # fmt: skip
+                            policy=SimpleNamespace(titles={"t": title}, consoles={}, switches={}, module_update="off"))  # fmt: skip
     files = PageFiles(flows, lambda: [], clock=time.monotonic, wall=time.time)
     assert files.click("sw:press:ask", False).ok
     assert pos.load().saves == ("/3ds/myapp/saves",) and pos.load().levels["press"] == "ask"
+
+
+@pytest.mark.parametrize(("rules", "note"), [("off", "The signed rules do not let a chat do this."), ("auto", "")])
+def test_the_update_switch_says_when_the_signed_rules_refuse(rules, note):
+    """Red when the switch can be On while the rules still refuse, and the page is silent; or when it says so without need."""
+    shown = page._switch_rows(full_state(policy=SimpleNamespace(module_update=rules)), "update")
+    assert ("The signed rules do not let a chat do this." in json.dumps(shown)) is bool(note)
 
 
 def test_end_and_no_leave_a_damaged_settings_file_as_it_is(isolated_env):
