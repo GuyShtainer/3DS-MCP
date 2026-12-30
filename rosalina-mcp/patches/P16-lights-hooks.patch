@@ -20,7 +20,7 @@ diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main
          menuShouldExit = false;
      } else {
          // Shell closed
-@@ -272,6 +277,8 @@
+@@ -272,6 +277,10 @@
  #ifdef MCP_SELFTEST_RADIO
      { 0x206,                        McpPlat_Note206                         },
  #endif
@@ -28,6 +28,8 @@ diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main
 +    { 0x204,                        McpLights_Button                        }, // Rosalina-MCP (patch P16): HOME
      { 0x000, NULL },
  };
++// Rosalina-MCP (patch P16): sm allows 0x11 notification subscriptions per process; one more panics at boot, before trial boot
++_Static_assert(sizeof(notifications) / sizeof(notifications[0]) - 1 <= 17, "too many notification rows");
  
 diff --git a/sysmodules/rosalina/source/menu.c b/sysmodules/rosalina/source/menu.c
 --- a/sysmodules/rosalina/source/menu.c

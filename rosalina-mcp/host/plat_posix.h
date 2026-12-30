@@ -210,6 +210,7 @@ typedef struct {
     uint32_t send_rate_bps;      /* manual time: each send of n bytes advances now_ms by n * 1000 / rate */
     uint64_t send_rate_acc;
     void (*send_hook)(int conn, size_t n); /* after each send that moved bytes */
+    void (*region_hook)(void);             /* runs inside plat_region_free: what another thread does meanwhile */
     unsigned long setopt_calls[2];  /* 0 TCP_NODELAY, 1 SO_SNDBUF */
     int setopt_last[2];
     int setopt_conn[2];

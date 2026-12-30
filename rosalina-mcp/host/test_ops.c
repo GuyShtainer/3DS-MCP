@@ -662,6 +662,14 @@ static int battery_is(uint8_t percent, uint8_t charging)
     return status94(&p) && p[72] == percent && p[73] == charging;
 }
 
+/* The worker stores a reading after STATUS has started: it is newer than the time STATUS took first (review F2). */
+static void battery_store_late(void)
+{
+    px.region_hook = NULL;
+    px.now_ms += 5u;
+    cmd_battery_store(&g_c, 1, 4u, 0u);
+}
+
 static void test_battery(void)
 {
     world(1);
@@ -693,6 +701,9 @@ static void test_battery(void)
     px.now_ms += 1u;
     expect(battery_is(0xFFu, 0xFFu), "C2: a reading older than 3 minutes is not sent");
     px.menu_open = 0;
+    g_c.mem_have = 0u; /* STATUS reads the free memory again, between its first look at the time and the lock */
+    px.region_hook = battery_store_late;
+    expect(battery_is(31u, 0u) && px.region_hook == NULL, "F2: a reading newer than STATUS's first time is still sent");
 }
 
 static void test_status94_job_keeps_reading(void)

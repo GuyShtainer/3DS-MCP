@@ -236,6 +236,7 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
         fr[i] = cmd_mem_shown(s->cmd, i); /* not read yet: all ones, which sat32 sends as 0xFFFFFFFF (STREAMFIX F5) */
     }
     plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
+    now = plat_now_ms(); /* F2: taken under the lock, so a battery reading stored meanwhile is never newer than it */
     job = c->job;
     sd_free = c->sd_free;
     if (c->bat_read != 0u && (uint32_t)(now - c->bat_ms) <= CMD_BATTERY_OLD_MS) {
