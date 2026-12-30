@@ -20,9 +20,10 @@ from typing import Any
 
 from threeds_mcp.guardapp import fulltext, pages, proofs, sign
 from threeds_mcp.guardapp.cards import Button, Sheet
-from threeds_mcp.config import guard_socket_path
+from threeds_mcp.config import console_state_dir, guard_socket_path
 from threeds_mcp.link import client as link
 from threeds_mcp.rosalina import approved, install, updatecmds
+from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.unattended import controlcmd, policycmd
 from threeds_mcp.unattended import policy as pol
 from threeds_mcp.unattended import switch as switch_module
@@ -473,9 +474,20 @@ class Flows:
 
     def _ask_record(self, cid: str, entry: approved.Approved, folder: Path) -> None:
         lines = (f"Console: {pages.name_of(cid)} ({cid}).", f"Build {entry.build}, set {entry.set_name}.",
-                 f"First 8 digits: {entry.sha256[:8]}.", "A later update starts from what is recorded here.")  # fmt: skip
+                 f"First 8 digits: {entry.sha256[:8]}.", "A later update starts from what is recorded here.", *self._open_line(cid, entry))  # fmt: skip
         self._pin(f"This console now runs build {entry.build}. Record it?", lines=lines, buttons=(RECORD_YES, RECORD_NO))
         self._record = (cid, entry, folder)
+
+    def _open_line(self, cid: str, entry: approved.Approved) -> tuple[str, ...]:
+        """What Yes does to an update that is still open on this console: ``LedgerStore.add_running`` closes it."""
+        try:
+            opened = LedgerStore(console_state_dir(cid)).read().open
+        except (LedgerError, OSError):
+            return ()
+        if opened is None:
+            return ()
+        end = "it worked" if opened.new.sha256 == entry.sha256 else "it went back (one rollback is counted)"
+        return (f"The update to build {opened.new.build} is still open. Yes also closes it as: {end}.",)
 
     def _write_record(self, cid: str, entry: approved.Approved, folder: Path) -> None:
         self._pin("Recording.")

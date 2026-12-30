@@ -17,7 +17,7 @@ import pytest
 
 from tests.fakes.screens import make_screen_rig
 from tests.link.test_routing import CAPS_ALL, anyio_backend, det  # noqa: F401 - fixture
-from tests.link.waitclock import WaitClock
+from tests.link.waitclock import WaitClock, line_now
 from tests.rosalina.approve import list_builds
 from tests.rosalina.test_cxi import make_file
 from tests.rosalina.test_install import pinned_cap  # noqa: F401 - autouse
@@ -28,6 +28,7 @@ from threeds_mcp.files.tools import LinkFiles
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
 from threeds_mcp.link import client as link
+from threeds_mcp.link.client import ResultKind
 from threeds_mcp.rosalina import chatupdate, install, updatecmds
 from threeds_mcp.rosalina.ledger import BuildRow, LedgerStore
 from threeds_mcp.server import latchfiles, moduleupdate
@@ -129,6 +130,107 @@ def test_t8_a_good_update_restarts_twice_writes_the_proof_and_leaves_the_latch(m
 
 
 # ------------------------------------------------------------------------------------------------------------ T9, T11
+def starts_like_a_console(sim, *, marker_s):
+    """Every restart sets the start marker and the uptime back; the marker goes after ``marker_s`` (None: it stays). Returns what
+    each REBOOT frame found: (marker set, uptime)."""
+    started, found = [], []
+
+    def after(_sim):
+        started.append(line_now())
+        sim.flags |= 4
+        sim.uptime = 0
+
+    def status(_sim):
+        if started:
+            sim.uptime = int(line_now() - started[-1])
+            if marker_s is not None and sim.uptime >= marker_s:
+                sim.flags &= ~4
+
+    sim.after_reboot = after
+    sim.hooks["STATUS"] = status
+    sim.hooks["REBOOT"] = lambda _sim: found.append((bool(sim.flags & 4), sim.uptime))
+    return found
+
+
+def test_the_second_restart_waits_until_the_start_marker_is_gone(mac):
+    """A console that starts with its marker still on the card stays paused until a hand presses A (review F1)."""
+    sim = mac.console()
+    found = starts_like_a_console(sim, marker_s=12)
+    job = moduleupdate.UpdateJob(mac.prepare(sim))
+    job.run()
+    assert (job.state, job.code) == ("done", "updated"), (job.snapshot(), found)
+    assert len(found) == 2 and found[1][0] is False and found[1][1] >= 130, found
+
+
+def test_a_start_marker_that_stays_means_no_second_restart(mac):
+    sim = mac.console()
+    found = starts_like_a_console(sim, marker_s=None)
+    job = moduleupdate.UpdateJob(mac.prepare(sim))
+    job.run()
+    assert (job.state, job.code) == ("done", "updated_unproven"), (job.snapshot(), found)
+    assert len(found) == 1 and night()["proofs"] == [] and "start-up marker" in job.message, (found, job.message)
+
+
+@pytest.mark.parametrize("disk_full", [False, True])
+def test_a_second_restart_without_a_known_end_is_unknown_also_when_its_latch_cannot_be_written(mac, monkeypatch, disk_full):
+    sim = mac.console()
+    prepared = mac.prepare(sim)
+    write = latchfiles.write_pending
+
+    def lost(lk):
+        reboot = lk.reboot
+
+        def second(*args, **kwargs):
+            if sim.count("COMMIT"):
+                return link.Settled(ResultKind.UNKNOWN, "unsettled", "no answer")
+            return reboot(*args, **kwargs)
+        return second
+
+    def noted(lk, directory, inner=chatupdate._note_restarts):
+        inner(lk, directory)
+        lk.reboot = lost(lk)
+
+    def full(text, *args, **kwargs):
+        if disk_full and "second restart" in text:
+            raise OSError(28, "disk full")
+        return write(text, *args, **kwargs)
+
+    monkeypatch.setattr(chatupdate, "_note_restarts", noted)
+    monkeypatch.setattr(latchfiles, "write_pending", full)
+    job = moduleupdate.UpdateJob(prepared)
+    job.run()
+    assert job.state == "unknown", job.snapshot()
+    assert len(entries()) == (1 if disk_full else 2) and ("could not be written" in job.message) is disk_full, (entries(), job.message)
+
+
+def test_a_break_before_the_first_frame_says_that_nothing_was_sent(mac, monkeypatch):
+    sim = mac.console()
+    prepared = mac.prepare(sim)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("before anything")
+
+    monkeypatch.setattr(chatupdate.autoupdate, "run_flow", broken)
+    job = moduleupdate.UpdateJob(prepared)
+    job.run()
+    assert (job.state, job.code) == ("failed", "interrupted") and "nothing was sent" in job.message, job.snapshot()
+    assert entries() == []
+
+
+def test_a_latch_that_cannot_be_written_says_what_stays_written_down(mac, monkeypatch):
+    sim = mac.console()
+    prepared = mac.prepare(sim)
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "disk full")
+
+    monkeypatch.setattr(latchfiles, "write_pending", full)
+    job = moduleupdate.UpdateJob(prepared)
+    job.run()
+    assert (job.state, job.code) == ("failed", "record") and sim.count("SELF_UPDATE") == 0, job.snapshot()
+    assert len(night()["starts"]) == 1 and "12 hours" in job.message, (night(), job.message)
+
+
 def test_t9_what_is_refused_sends_nothing_that_changes_the_console(mac):
     sim = mac.console()
     refused("bad_digits", lambda: mac.prepare(sim, digits="zz"))

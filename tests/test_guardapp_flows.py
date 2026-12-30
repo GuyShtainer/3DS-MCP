@@ -449,6 +449,20 @@ def test_t17_the_record_card_writes_the_terminals_row(make, built):
     assert row and (row.build, row.sha256, row.frozen_key, row.set) == (NEW_BUILD, build.sha256, FROZEN, "auto-pack") and row.at >= before, row
 
 
+def test_t17_the_record_card_says_that_yes_closes_an_open_update(make, built):
+    build, console = built
+    store = LedgerStore(config.console_state_dir("n1"))
+    old = BuildRow(OLD_BUILD, OLD_SHA, FROZEN, "auto-pack", 1.0)
+    store.add_running(old)
+    store.open_update(new=BuildRow(NEW_BUILD, build.sha256, FROZEN, "auto-pack", 2.0), old=old, old_sha4=OLD_SHA[:8], now=2.0,
+                      step="applied", sitting=False, boot_count=5, result_file=None)
+    app = record_app(make, {"n1": console(new=True)})
+    assert app.shows("yes", 20), app.card()
+    assert any(f"build {NEW_BUILD} is still open" in line and "it worked" in line for line in app.card()["list"]), app.card()
+    app.click("yes")
+    assert wait_until(lambda: ledger().open is None, 20)
+
+
 def test_t17_a_console_that_runs_another_build_gets_nothing_written(make, built):
     _, console = built
     LedgerStore(config.console_state_dir("n1")).add_running(BuildRow(OLD_BUILD, OLD_SHA, FROZEN, "auto-pack", 1.0))

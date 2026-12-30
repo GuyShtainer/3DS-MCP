@@ -41,6 +41,9 @@ LOG = logging.getLogger(__name__)
 
 NIGHT_S = 12 * 3600.0  # one console per this long; a longer number or a different rule is changed here
 PROOF_AGE_S = 12 * 3600.0  # how old a proof must be before a second console takes the build
+MARKER_FLAG = 4  # STATUS trial_flags bit 2: the start marker is on the card; a start that finds it stays paused until a hand presses A
+MARKER_WAIT_S = 150.0  # the longest wait before the second restart for the marker to go and the uptime to reach MIN_UPTIME_S
+MARKER_POLL_S = 3.0
 NIGHT_FILE = "module-night.json"  # beside each console's ledger: {"starts": [...], "proofs": [...]}
 LOCK_FILE = "module-update.lock"  # in the state folder: one check-and-record at a time for every console
 LATCH_CLASS = "module_update"
@@ -344,6 +347,8 @@ def execute(prepared: Prepared, *, pass_point: Callable[[], bool], cancelled: Ca
     directory = config.console_state_dir(cid)
     store = LedgerStore(directory)
     why: list[Refused] = []
+    begun: list[bool] = []  # set once the start and the latch are written: before that no frame changes the console
+    stays = f"The start is written down, so no chat updates another console for {NIGHT_S / 3600:g} hours"
     with prepared.link_factory(prepared.target) as lk:
         _note_restarts(lk, directory)
 
@@ -355,24 +360,46 @@ def execute(prepared: Prepared, *, pass_point: Callable[[], bool], cancelled: Ca
             except Refused as exc:
                 why.append(exc)
                 return False
+            begun.append(True)
             return True
 
-        outcome = autoupdate.run_flow(lk, prepared.build, _Store(store, pass_point),  # type: ignore[arg-type]
-                                      sitting=False, no_commit=False, confirm=confirm, say=say, now=prepared.now,
-                                      console_id=cid)
+        try:
+            outcome = autoupdate.run_flow(lk, prepared.build, _Store(store, pass_point),  # type: ignore[arg-type]
+                                          sitting=False, no_commit=False, confirm=confirm, say=say, now=prepared.now,
+                                          console_id=cid)
+        except Exception as exc:
+            if begun:
+                raise  # the job reports it as unknown; the latch stands
+            LOG.error("the module update broke off before its first frame: %s", type(exc).__name__)
+            return Result("failed", "interrupted", f"the job broke off ({type(exc).__name__}); nothing was sent.")
         if why:
+            left = f" {stays}." if why[0].code == "record" else ""
             return Result("cancelled" if why[0].code == "cancelled" else "failed", why[0].code,
-                          f"{why[0].text}; nothing was sent.")
+                          f"{why[0].text}; nothing was sent.{left}")
         if outcome.kind is ResultKind.UNKNOWN:
             return Result("unknown", outcome.code, outcome.text)
         if outcome.kind is not ResultKind.OK:
             if cancelled():
                 return Result("cancelled", "cancelled", "cancelled before the apply; nothing was replaced, the file is only "
                                                         "staged. The console stays latched until the keeper or a person has looked.")
-            return Result("failed", outcome.code, outcome.text)
+            left = f" {stays}, and this one stays latched until the keeper or a person has looked." if begun else ""
+            return Result("failed", outcome.code, f"{outcome.text}{left}")
         committed = prepared.now()
         say("committed; restarting once more to prove the new module ...")
         return _prove(prepared, lk, store, directory, committed, outcome.text)
+
+
+def _marker_gone(lk: link.Link) -> bool:
+    """Wait until the console may restart: its start marker is off the card and it has run as long as every other restart asks for.
+    False when that did not happen within ``MARKER_WAIT_S``."""
+    end = lk.clock.now() + MARKER_WAIT_S
+    while True:
+        status = _read_status(lk)
+        if status.trial_flags is not None and not status.trial_flags & MARKER_FLAG and status.uptime_s >= freeze.MIN_UPTIME_S:
+            return True
+        if lk.clock.now() + MARKER_POLL_S > end:
+            return False
+        lk.clock.sleep(MARKER_POLL_S)
 
 
 def _prove(prepared: Prepared, lk: link.Link, store: LedgerStore, directory: Path, committed: float, text: str) -> Result:
@@ -385,15 +412,23 @@ def _prove(prepared: Prepared, lk: link.Link, store: LedgerStore, directory: Pat
 
     unproven = f"{text} It is not written down as proven, so no chat puts this build on another console."
     try:
+        if not _marker_gone(lk):
+            return Result("done", "updated_unproven", f"{text} The console's start-up marker did not go, so it was not restarted "
+                                                      "again. It is not written down as proven.")
         before = _read_status(lk)
         running = store.read().running
         if not good(before) or running is None or running.sha256 != entry.sha256:
             return Result("done", "updated_unproven", unproven)
         settled = lk.reboot(force=False)
         if settled.kind is ResultKind.UNKNOWN:
-            latchfiles.write_pending("module update from a chat: the second restart ended UNKNOWN", directory,
-                                     console_id=prepared.console_id)
-            return Result("unknown", settled.code, f"{text} The restart that follows ended without a known result.")
+            unknown = f"{text} The restart that follows ended without a known result."
+            try:
+                latchfiles.write_pending("module update from a chat: the second restart ended UNKNOWN", directory,
+                                         console_id=prepared.console_id)
+            except OSError as exc:  # never "done": what the console does now is not known
+                LOG.error("module update: the latch of the second restart was not written: %s", type(exc).__name__)
+                unknown += " Its own latch could not be written; a person must look at the console."
+            return Result("unknown", settled.code, unknown)
         if settled.kind is not ResultKind.OK:
             return Result("done", "updated_unproven", unproven)
         after = _read_status(lk)
