@@ -179,8 +179,8 @@ async def test_a_tool_takes_the_link_for_its_call_and_an_input_tool_does_not(mon
         harness.gate.lock.release()
 
 
-def test_the_tools_that_leave_the_view_on_are_the_input_tools():
-    assert gate_module.VIEW_STAYS <= {spec.name for spec in input_specs()}
+def test_the_tools_that_leave_the_view_on_are_the_input_tools_and_the_screen():
+    assert gate_module.VIEW_STAYS - {"n3ds_screen"} == gate_module.INPUT_TOOLS <= {spec.name for spec in input_specs()}
 
 
 @pytest.fixture

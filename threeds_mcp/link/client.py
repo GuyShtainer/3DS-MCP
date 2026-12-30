@@ -40,6 +40,7 @@ from threeds_mcp.link import auth, frames, jpegdec, lossless
 from threeds_mcp.link.armstate import armed_bits
 from threeds_mcp.link.convert import ConvertError, to_pixels, upright
 from threeds_mcp.link.frames import Frame, FrameError, HelloR, ImageHeader
+from threeds_mcp.link.timing import CONNECT_TIMES
 from threeds_mcp.screens.image import Pixels
 
 LOG = logging.getLogger(__name__)
@@ -58,6 +59,7 @@ RECONNECT_FOLDER_COPY_S = 600.0  # inside a folder-copy job
 RECONNECT_REBOOT_S = 120.0
 RUNNING_WAIT_MAX_S = 3600.0  # a `started` op whose job still runs is waited for, at most this long
 IDLE_PING_S = 20.0  # a connection quiet for this long is pinged before a state-changing command (the console idles at 60 s)
+JUST_READ_S = 1.0  # how old a STATUS of the same connection may be and still stand for the one ``arm`` would read
 SHOT_DEADLINE_S = 20.0  # a whole shot (PLAN 5.2 aims at 0.7 s)
 CAP_RAW_SHOT = 1 << 1  # PROTOCOL.md 7 capability bit 1
 CAP_JPEG_SHOT = 1 << 9  # capability bit 9: SHOT format 1 (JPEG); a console without it answers UNSUPPORTED
@@ -262,6 +264,7 @@ class LinkClient:
         self.hello: HelloR | None = None
         self.limit: float | None = None  # clock time past which no wait starts or goes on (the caller's hard stop; see ``Link.set_limit``)
         self.connect_ms: dict[str, float] = {}  # the last connect's TCP connect and HELLO+AUTH times (for the shot driver)
+        self._just_read: tuple[frames.Status, float] | None = None  # the last STATUS, while nothing was sent after it
 
     @property
     def is_open(self) -> bool:
@@ -313,6 +316,8 @@ class LinkClient:
             self.close()
             raise
         self.connect_ms = {"tcp": (connected - began) * 1000, "hello_auth": (time.perf_counter() - connected) * 1000}
+        if (times := CONNECT_TIMES.get()) is not None:
+            times.append(sum(self.connect_ms.values()))
         return hello
 
     def _connect_wait(self) -> float:
@@ -391,6 +396,7 @@ class LinkClient:
     def _send(self, frame_type: int, payload: bytes = b"", flags: int = 0, timeout_s: float | None = None) -> None:
         if self._sock is None:
             raise LinkLost("not connected")
+        self._just_read = None  # whatever was read before this frame is no longer "just read"
         raw = frames.encode_frame(frame_type, payload, seq=self._tx, flags=flags, key=self._session_key)
         try:
             if timeout_s is not None:  # a send's own limit; the receive poll's short timeout would cut a slow card
@@ -515,9 +521,17 @@ class LinkClient:
         """STATUS, parsed (boot count and journal line for op ids, the job and the seconds in its current call)."""
         try:
             caps = 0 if self.hello is None else self.hello.caps
-            return frames.decode_status(self.status(), radio=bool(caps & CAP_RADIO_OFF), trial=bool(caps & CAP_TRIAL_UPDATE))
+            status = frames.decode_status(self.status(), radio=bool(caps & CAP_RADIO_OFF), trial=bool(caps & CAP_TRIAL_UPDATE))
+            self._just_read = (status, self._clock.now())
+            return status
         except FrameError as exc:
             raise self._violation(str(exc)) from exc
+
+    def just_read_status(self) -> frames.Status | None:
+        """The STATUS this open connection read a moment ago, when nothing was sent on it since; else None."""
+        if self._just_read is None or not self.is_open or self._clock.now() - self._just_read[1] > JUST_READ_S:
+            return None
+        return self._just_read[0]
 
     def op_query(self, op_id: bytes) -> tuple[frames.OpState, int]:
         """OP_QUERY: ``(state, error code)``. Allowed while another command of this connection is outstanding."""
@@ -1217,11 +1231,13 @@ class Link:
                     self.close_role(role)
 
     # ---- op ids ----------------------------------------------------------------------------------------------
-    def new_op_id(self, *, fresh: bool = False) -> bytes:
+    def new_op_id(self, *, fresh: bool = False, just_read: bool = False) -> bytes:
         """Boot count and journal line as the Mac last read them in STATUS, then 8 random bytes. ``fresh`` reads STATUS
-        now (a REBOOT needs the boot count to be today's). Raises the connect errors and ``LinkLost`` when STATUS fails."""
+        now (a REBOOT needs the boot count to be today's); with ``just_read`` the STATUS this very connection read a moment ago,
+        with nothing sent since, stands for it. Raises the connect errors and ``LinkLost`` when STATUS fails."""
         if fresh or self._last_status is None:
-            self._note_status(self.client().status_info())
+            client = self.client()
+            self._note_status((client.just_read_status() if just_read else None) or client.status_info())
         return frames.make_op_id(self._last_status.boot_count, self._last_status.journal_line, self._random(8))
 
     # ---- read-only calls -------------------------------------------------------------------------------------
@@ -1536,7 +1552,7 @@ class Link:
             if not self._run_neutral_step():  # three neutral packets 20 ms apart and the 50 ms wait, before input stops (PLAN 4.3)
                 return _refused("neutral_failed", "DISARM of input was not sent: the neutral packets before it could not be sent, so input stays on")
         try:
-            op_id = self.new_op_id(fresh=True)
+            op_id = self.new_op_id(fresh=True, just_read=True)
             body = frames.encode_arm(op_id, bits)
         except LinkError as exc:
             return settle_connect_error(exc)

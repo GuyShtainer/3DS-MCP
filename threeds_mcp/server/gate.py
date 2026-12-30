@@ -43,6 +43,7 @@ import anyio.lowlevel
 from threeds_mcp.config import state_dir
 from threeds_mcp.guardapp import words
 from threeds_mcp.link.livefiles import FOLDER_NAME, showing
+from threeds_mcp.link.timing import CONNECT_TIMES
 from threeds_mcp.rosalina.ledger import LedgerError, LedgerStore
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server import switches
@@ -80,7 +81,8 @@ JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long
 LAUNCH_TOOLS = frozenset({"n3ds_launch", "n3ds_restart", "n3ds_home_and_back"})  # an OK one opened an app (``OneWay``)
 LOOK_TOOLS = frozenset({"n3ds_screen", "n3ds_screenshot"})  # their pictures are what the agent was shown
 # CONSOLE tools that only send input: the screens window's live view stays on through them. Every other one takes the link for itself.
-VIEW_STAYS = frozenset({"n3ds_press", "n3ds_touch", "n3ds_swipe", "n3ds_circle", "n3ds_cstick", "n3ds_sequence"})
+INPUT_TOOLS = frozenset({"n3ds_press", "n3ds_touch", "n3ds_swipe", "n3ds_circle", "n3ds_cstick", "n3ds_sequence"})
+VIEW_STAYS = INPUT_TOOLS | {"n3ds_screen"}  # these leave the window's live view running
 VIEW_WAIT_S = 1.5  # a tool waits at most this long for the live view to step aside, then goes on
 VIEW_POLL_S = 0.05
 JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
@@ -244,6 +246,8 @@ class CallInfo:
     parent_call_id: str = ""  # a recipe step's call: the ``n3ds_recipe_next`` call it ran inside (Phase 4)
     tag: StepTag | None = None  # a recipe step's call: which step (the transcript line carries it)
     record_failed: bool = False  # the transcript line of this call could not be written (``_record`` latched)
+    parts_ms: dict[str, float] = field(default_factory=dict)  # the first play: when it reached the guard, when the guard answered, the send
+    connects_ms: list[float] = field(default_factory=list)  # each link connect made while the call's body ran
     by_client: bool = False  # the client called this tool itself (its fence token says so); False for a step, a recipe, a runner (CLOSE-SWITCH part B)
     joint: JointCall | None = None  # a step of ``n3ds_together``
 
@@ -253,9 +257,12 @@ class CallInfo:
         return cls(tool_use_id or f"call-{uuid.uuid4().hex[:12]}", console.clock.wall(), console.clock.mono())
 
     def note_sends(self, outcome: PlayOutcome) -> None:
-        """Add one play's send times, re-based on this call's anchor."""
-        shift = (outcome.anchor_mono - self.anchor_mono) * 1000.0 if outcome.anchor_mono else 0.0
-        self.sent_ms.extend(round(shift + ms, 1) for ms in outcome.sent_ms)
+        """Add one play's send times. The guard's are monotonic ms; the line's are ms after this call's anchor."""
+        self.sent_ms.extend(round(ms - self.anchor_mono * 1000.0, 1) for ms in outcome.sent_ms)
+
+    def since_anchor_ms(self, mono: float) -> float:
+        """``mono`` (the console clock) as ms after this call's anchor."""
+        return round((mono - self.anchor_mono) * 1000.0, 1)
 
 
 async def keeper_now(guard: Any) -> bool:
@@ -727,6 +734,7 @@ class GateSession:
         self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
         if place is not None:  # noted before the send: a call cut in the middle of its script still has it
             self.call.places.append(place)
+        asked = self._gate.console.clock.mono()
         if listed:  # the real guard client names the console; a protocol-2 guard ignores the id
             outcome = await self._gate.console.guard.play(steps, console_id=self._gate.console_id)
         else:
@@ -741,7 +749,11 @@ class GateSession:
             if place is not None:
                 self.call.places.pop()
             raise Refused(Reason.POLICY_REFUSED, outcome.error)
+        answered = self._gate.console.clock.mono()
         self.call.note_sends(outcome)
+        if not self.call.parts_ms and self.call.sent_ms:
+            self.call.parts_ms = {"gate": self.call.since_anchor_ms(asked), "guard": self.call.since_anchor_ms(answered),
+                                  "send": self.call.sent_ms[0]}  # fmt: skip
         if outcome.lost:
             await self._gate.guard_lost(self, outcome.error)
             raise Unknown(Reason.GUARD_LOST, "the guard went away during a play; neutral sent directly")
@@ -819,8 +831,8 @@ class FenceToken:
 
 GROUP_STEP_TOOLS = frozenset({"n3ds_put", "n3ds_launch", "n3ds_kill", "n3ds_keep_awake", "n3ds_net_release", "n3ds_get", "n3ds_rm", "n3ds_preflight"})
 # mc-together: nothing here removes, installs, restarts, launches or nests another call
-TOGETHER_STEP_TOOLS = frozenset({"n3ds_screenshot", "n3ds_ls", "n3ds_exists", "n3ds_hash", "n3ds_get", "n3ds_put", "n3ds_title_list",
-                                 "n3ds_press", "n3ds_wait_for_change"})  # fmt: skip
+TOGETHER_STEP_TOOLS = frozenset({"n3ds_screenshot", "n3ds_screen", "n3ds_ls", "n3ds_exists", "n3ds_hash", "n3ds_get", "n3ds_put",
+                                 "n3ds_title_list", "n3ds_press", "n3ds_circle", "n3ds_cstick", "n3ds_wait_for_change"})  # fmt: skip
 
 
 class GateBusy(Exception):
@@ -886,6 +898,7 @@ class Gate:
         self._latch_listeners: list[Callable[[str], None]] = []  # told of every latch (``add_latch_listener``)
         self.observer_faults = 0  # observers that raised; a taint source for the runner (fail closed)
         self._validate: Callable[[ToolSpec, Mapping[str, Any]], dict[str, Any]] | None = None
+        self._health_picture: ToolSpec | None = None
         self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
         self.recovered_catches: list[str] = []  # the latch texts written at start from stale catch records (for the status line)
         self.recover_catch_records()
@@ -1191,6 +1204,49 @@ class Gate:
             self._lock.touch()
             self._absorb_step(parent, child, result, call, tag)
         return StepOutcome(result, call.call_id, call.record_failed, result.reason is Reason.CANCELLED)
+
+    def bind_health_picture(self, spec: ToolSpec | None) -> None:
+        """The ``n3ds_screenshot`` spec of this console: what a press refused "health due" takes with its refusal."""
+        self._health_picture = spec
+
+    async def _with_health_picture(self, session: GateSession, refusal: ToolResult) -> ToolResult:
+        """An input call refused "health due" takes the health picture itself (SPEED-PLAN S4 point 3): the input is still not
+        sent, and the reply carries the picture, so the next call may act. Only the link route is asked, which sends no
+        input. A recipe step is left alone (its run has its own steps), and so is every case with no full picture at the end:
+        the debt then stays and ``refusal`` is the reply."""
+        spec = self._health_picture
+        if spec is None or session.spec.name not in INPUT_TOOLS or session.call.tag is not None:
+            return refusal
+        why = self.link.due
+        await self._take_view()  # an input call leaves the live view running; the picture needs the link
+        call = CallInfo.new(self.console)
+        call.parent_call_id, call.joint = session.call.call_id, session.call.joint
+        child = GateSession(self, spec, ToolBudget(0.0, 0.0), call)
+        child.parent_switches = session.call_switches or session.parent_switches
+        args: dict[str, Any] = {"route": "link"}
+        validated = args
+        try:
+            early, validated = self._admit_step(spec, args, child)
+            result = early if early is not None else await self._run_child(child, spec, validated)
+        except anyio.get_cancelled_exc_class():
+            if call.fenced:  # SR-1: an admitted call leaves one line, whatever its end
+                await self._record_cancelled(spec, validated, call)
+            raise
+        pictures = getattr(result, "images", ())
+        full = result.cls is ResultClass.OK and bool(pictures) and result.data.get("inline_scale") == 1
+        if full:
+            self.link.healthy(spec.name)
+        result = await self._record(spec, validated, result, call)
+        self._give_back(child, result)
+        if call.record_failed or result.cls is ResultClass.UNKNOWN:
+            session.absorb(child, result, acts=False)  # the refusal must not hide a latch
+        if not full:
+            return refusal
+        from threeds_mcp.screens.tools import ImageResult  # noqa: PLC0415 - deferred: the screens import the gate
+
+        text = (f"{why}; nothing was sent. This reply carries the picture a health check takes ({result.text}); "
+                "look at it, then ask again if the input is still right")  # fmt: skip
+        return ImageResult(refusal.cls, refusal.reason, text, refusal.data, refusal.latch or result.latch, images=pictures)
 
     def _admit_step(
         self, spec: ToolSpec, args: Mapping[str, Any], child: GateSession
@@ -1508,9 +1564,11 @@ class Gate:
                             await self.check_gdb(session)
                 session.call.body_started = True
                 current = switches.CURRENT.set(session.call_switches)
+                timed = CONNECT_TIMES.set(session.call.connects_ms)
                 try:
                     result = await body(session)
                 finally:
+                    CONNECT_TIMES.reset(timed)
                     switches.CURRENT.reset(current)
         except Refused as exc:
             if session.effect_pending is not None:  # a marker is out: whatever refused, its effect is not known
@@ -1524,6 +1582,8 @@ class Gate:
             if session.state_sent:  # a state change went out and nothing is pending: the state is known, it is not "nothing sent"
                 return self._finish(failed(exc.reason, f"{exc.text} (after a state change was sent)"), session)
             done = self._finish(refused(exc.reason, exc.text), session)
+            if exc.reason is Reason.HEALTH_DUE:
+                return await self._with_health_picture(session, done)
             if isinstance(exc, LookRefused):
                 from threeds_mcp.screens.tools import ImageResult  # noqa: PLC0415 - deferred: the screens import the gate
 
@@ -2242,6 +2302,10 @@ class Gate:
             "lease_left_s": call.lease_left_s,
             "luma": luma.version if luma is not None else "",
         }
+        if call.parts_ms:
+            entry["parts_ms"] = dict(call.parts_ms)
+        if call.connects_ms:
+            entry["connect_ms"] = round(sum(call.connects_ms), 1)
         if call.neutral:
             entry["neutral"] = call.neutral
         if call.places:  # only an unattended call has them

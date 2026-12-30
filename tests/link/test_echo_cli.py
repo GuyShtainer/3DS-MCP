@@ -64,8 +64,8 @@ def test_disarm_with_nothing_armed_says_so(fake, monkeypatch, tmp_path):
 
 
 def test_a_lost_disarm_reply_is_unknown_and_latches(fake, monkeypatch, tmp_path):
-    # the connection is cut after five frames (HELLO_R, AUTH_R, three STATUS reads): the DISARM's reply is lost and the console cannot say what became of it
-    console = fake("--arm", "--arm-byte-input", "2", "--drop-after-frame", "5")
+    # the connection is cut after four frames (HELLO_R, AUTH_R, two STATUS reads): the DISARM's reply is lost and the console cannot say what became of it
+    console = fake("--arm", "--arm-byte-input", "2", "--drop-after-frame", "4")
     target_for(monkeypatch, console.port)
     code, text = disarm(tmp_path)
     assert code == 3 and "UNKNOWN" in text, text

@@ -227,6 +227,7 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
     wiring.bind_gate(gate)
     gate.recipe_probe = registry.recipe_open
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
+    gate.bind_health_picture(registry.spec("n3ds_screenshot"))
     if wiring.emu_binding is not None:
         wiring.emu_binding.bind(lambda: RecipeServices.from_wiring(wiring, gate, registry))  # K13-BIND: the emulator tool's resolve and hardware seams
     registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry), open_probe=registry.set_recipe_probe))  # K7-3: needs the registry, so after assemble

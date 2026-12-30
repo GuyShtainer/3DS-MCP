@@ -85,7 +85,7 @@ async def press(rig: Home) -> str:
     return await rig.text("n3ds_press", buttons=["RIGHT"])
 
 
-async def test_a_press_is_six_trips_and_the_first_one_seven(scripted, monkeypatch):
+async def test_a_press_is_five_trips_and_the_first_one_six(scripted, monkeypatch):
     """T4. Red on a press that connects for each question or asks for the grant list first."""
     console, rig = scripted()
     silences: list[tuple[int, float]] = []
@@ -102,10 +102,10 @@ async def test_a_press_is_six_trips_and_the_first_one_seven(scripted, monkeypatc
     console.clear()
     silences.clear()
     assert (await press(rig)).startswith("OK")
-    assert (console.trips(), console.count(frames.T_ARM)) == (6, 1), console.asked
-    assert first == (7, 1, 3), first  # one trip more: the STATUS that says input is still on
+    assert (console.trips(), console.count(frames.T_ARM)) == (5, 1), console.asked
+    assert first == (6, 1, 2), first  # one trip more: the STATUS that says input is still on (ARM asks none: S4 point 4)
     assert frames.T_GRANT_LIST not in kinds | {ftype for _, ftype in console.asked}
-    assert [s for f, s in silences if f == frames.T_STATUS] == [10.0, 2.0]  # the title on a new connection, the proof's on the same one
+    assert [s for f, s in silences if f == frames.T_STATUS] == [10.0]  # the title on a new connection; the proof takes that STATUS
 
 
 @pytest.mark.parametrize("case", ["cut before STATUS", "cut after ARM", "a link call in between", "too old"])
@@ -127,6 +127,7 @@ async def test_a_connection_handed_on_fails_safely(scripted, monkeypatch, case):
         return place
 
     if case == "cut before STATUS":
+        monkeypatch.setattr(link, "JUST_READ_S", -1.0)  # ARM reads its own STATUS, as after a pause
         console.cut = lambda c, ftype: c.index == 0 and ftype == frames.T_STATUS and console.count(frames.T_STATUS) == 2
     elif case == "cut after ARM":
         console.cut = lambda c, ftype: ftype == frames.T_ARM
