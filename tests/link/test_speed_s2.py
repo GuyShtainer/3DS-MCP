@@ -1,6 +1,7 @@
 """SPEED-PLAN S2: a look that proves it is new. The look clock on made record lists and a made clock (T7, T8), then its two
 ends: a press notes its send times and STATUS the anchor, and ``n3ds_screen`` says the word over ``fakeconsole``'s stream."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -107,3 +108,21 @@ async def test_the_live_screen_says_the_word_only_when_the_proof_is_on(rig, monk
     clock.drop_anchor()
     clock.note_anchor(-(10**15), now - 3.0, 0.0, 7)
     assert f'"since_press": "{UNPROVEN}"' in await r.text("n3ds_screen")
+
+
+async def test_a_mac_that_tries_the_proof_gets_the_word_and_a_note_of_the_clocks(rig, monkeypatch, tmp_path):  # noqa: F811
+    """Red when the trial file does not switch the proof on, or its line lacks how late the records came."""
+    monkeypatch.setenv("THREEDS_MCP_STATE_DIR", str(tmp_path))
+    r = rig("--stream", "--stream-still", "3")
+    assert (await r.text("n3ds_stream_start")).startswith("OK")
+    assert wait_until(lambda: r.hub.session.counts["real"] >= 2 and r.hub.session.counts["same"] >= 1)
+    r.rig.clock.advance(5.0)
+    now, context = r.rig.clock.mono(), r.rig.screens.context
+    clock = lookclock.look_clock(context)
+    clock.note_press([now - 2.0], lookclock.inputs_seen(context))
+    clock.note_anchor(-(10**15), now - 3.0, 0.0, 7)
+    assert "since_press" not in await r.text("n3ds_screen") and not (tmp_path / lookclock.TRIAL_NOTES).exists()
+    (tmp_path / lookclock.TRIAL).touch()
+    assert f'"since_press": "{CHANGED}"' in await r.text("n3ds_screen")
+    line = json.loads((tmp_path / lookclock.TRIAL_NOTES).read_text().splitlines()[0])
+    assert line["word"] == CHANGED and line["records"] and {"kind", "late_ms", "after_press_ms"} <= set(line["records"][0])

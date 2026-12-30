@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import anyio
 
+from threeds_mcp.config import state_dir
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames, jpegdec, streamview
 from threeds_mcp.link.streamhub import StreamHub
@@ -76,7 +77,7 @@ def build_stream_specs(
     def _proven(session: GateSession, current: Any, names: tuple[str, ...]) -> str | None:
         """Wait (at most about a second after the last press) for a picture of the running stream that says something about that
         press, and say which of the four words it is. None with the proof off or no press noted."""
-        if not lookclock.PROOF_ON:
+        if not lookclock.wanted(state_dir()):
             return None
         context = session.console.context
         clock = lookclock.look_clock(context)
@@ -89,6 +90,7 @@ def build_stream_specs(
             records, newest, first_seq, quiet = current.pictures()
             word = lookclock.judge(clock, records, newest, first_seq, names, session.console.clock.mono(), quiet)
             if word is not None:
+                lookclock.note_trial(state_dir(), clock, records, word, session.console.clock.mono())
                 return word
             if current.state != "running" or time.monotonic() >= give_up:
                 return lookclock.UNPROVEN
